@@ -55,11 +55,17 @@
 - **Why Deferred:** Adding signed `Int64.tmod`/`tdiv` simp/omega bridge lemmas in `Tactic.lean` is a prover ergonomics upgrade, not a semantic blocker. During bootstrap, alignment/unsigned-count kernels (`layout.sal`, `scan.sal`) use `UInt64` cleanly.
 - **Target `sal2` Seam:** `backends/formal/lean.sal` + `SAL/Extract/Rt/Tactic.lean`.
 
+### D9. Portable Verified SIMD (`Simd<T, N>`) & Lean `bv_decide` Scalar-Equivalence Proofs
+- **Temptation:** Add portable fixed-width vector types (`Simd<UInt8, 16>`, `Simd<Int64, 4>`, etc.) plus `bv_decide` bit-blasting in Lean `sal_ok` so bulk byte/math/hash kernels (`utf8`, `scan`, `intern` SwissTable probing, columnar `arith`/`decimal`, constant-time `Secret<T>` scrubbing) hit `15–40 GB/s` NEON/AVX2 speed while formally proving 100% equivalence to the Wave 1 scalar kernels—and also discharge mixed signed `Int64` bitwise + comparison tricks (`(a ^ s) & (b ^ s) >= 0`, `b | 32`) inside the Lean kernel instead of falling back to `smt1`.
+- **Stage 0 Behavior:** Stage 0 has no user-facing `Simd<T, N>` type; scalar Wave 1 kernels already reach `~1.0–1.2 ns/op` via LLVM `-O3` + Lean `--proofs` elision (and trap-free slice loops can still benefit from LLVM auto-vectorization), while `sal_ok` does not dispatch `bv_decide` on signed `Int64` bitwise+comparison goals.
+- **Why Deferred:** Introduces new host-language types/intrinsics and Lean tactic extensions that are unnecessary for Stage 1 bootstrap parity (`sal0 -> sal1`).
+- **Target `sal2` Seam:** `types/ty.sal`, `backends/llvm/` (LLVM `<N x T>` vector IR), `backends/formal/lean.sal` (`bv_decide` dispatch), `runtime/c_shim/`, and SIMD fast-paths proved equivalent to `kernels/{utf8,scan,intern,arith,decimal}.sal`.
+
 ---
 
 ## How to Add a New Entry
 When you spot something worth improving in SAL while building `sal1`, append an entry with:
-1. **ID & Title** (`D6. ...`)
+1. **ID & Title** (`D10. ...`)
 2. **Temptation** (what you want to change)
 3. **Stage 0 Behavior** (exact verified behavior in `sal`)
 4. **Why Deferred** (how changing it early would break bootstrap parity)
