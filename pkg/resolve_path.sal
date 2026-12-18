@@ -1,0 +1,318 @@
+namespace pkg.resolve
+  use types::span
+
+  use types::diag
+
+  use types::ty
+
+  use types::ast_stmt
+
+  -- pkg.resolve (paths): canonical `a::b` namespace paths (Stage 0 `ns.join("::")`), the
+  -- Stage 0 `stdlib` root rule and `use`-target extraction. Graph/topo code: pkg/resolve.sal.
+  function isIdentByte(b: Int) returns Bool
+  do
+    return b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122 or b == 95
+  end
+
+  function joinSegments(segs: List<String>) returns String effects [alloc]
+  do
+    var out = ""
+    for i in 0..listLength(segs)
+      if i > 0
+        out = stringConcat(out, "::")
+      end
+      out = stringConcat(out, listGet(segs, i))
+    end
+    return out
+  end
+
+  -- Canonical `a::b::c` from `.` / `::` separated input; leading/trailing separators are
+  -- stripped. Returns "" (invalid) on `..` traversal, a lone `:`, an empty middle segment,
+  -- `/`, `\` or any non-identifier byte.
+  function normalizeModulePath(raw: String) returns String effects [alloc]
+  do
+    let n = stringLength(raw)
+    var segs: List<String> = listNew()
+    var start = 0
+    var i = 0
+    while i < n
+      let b = stringByteAt(raw, i) as Int
+      var sep = 0
+      if b == 46
+        if i + 1 < n and stringByteAt(raw, i + 1) as Int == 46
+          return ""
+        end
+        sep = 1
+      end
+      if b == 58
+        if i + 1 >= n or stringByteAt(raw, i + 1) as Int != 58
+          return ""
+        end
+        sep = 2
+      end
+      if sep == 0 and not isIdentByte(b)
+        return ""
+      end
+      if sep > 0
+        listPush(segs, stringSlice(raw, start, i))
+        start = i + sep
+        i = i + sep
+      end
+      if sep == 0
+        i = i + 1
+      end
+    end
+    listPush(segs, stringSlice(raw, start, n))
+    var lo = 0
+    while lo < listLength(segs) and listGet(segs, lo) == ""
+      lo = lo + 1
+    end
+    var hi = listLength(segs)
+    while hi > lo and listGet(segs, hi - 1) == ""
+      hi = hi - 1
+    end
+    var kept: List<String> = listNew()
+    for k in lo..hi
+      if listGet(segs, k) == ""
+        return ""
+      end
+      listPush(kept, listGet(segs, k))
+    end
+    return joinSegments(kept)
+  end
+
+  -- `s` equals `prefix` or starts with `prefix::` (byte compare, safe on any UTF-8 text).
+  function hasPrefixSeg(s: String, prefix: String) returns Bool effects [alloc]
+  do
+    let pn = stringLength(prefix)
+    if s == prefix
+      return true
+    end
+    if pn == 0 or stringLength(s) < pn + 2
+      return false
+    end
+    for i in 0..pn
+      if stringByteAt(s, i) != stringByteAt(prefix, i)
+        return false
+      end
+    end
+    return stringByteAt(s, pn) == 58 and stringByteAt(s, pn + 1) == 58
+  end
+
+  -- Stage 0 `STD_NAMESPACE`: a namespace is stdlib code iff its root segment is `stdlib`.
+  function isStdlibNamespace(nsPath: String) returns Bool effects [alloc]
+  do
+    let canon = normalizeModulePath(nsPath)
+    return canon != "" and hasPrefixSeg(canon, "stdlib")
+  end
+
+  function insertSortedUnique(edit xs: List<String>, s: String) effects [alloc]
+  do
+    let n = listLength(xs)
+    var pos = n
+    var i = 0
+    while i < n
+      let cur = listGet(xs, i)
+      if cur == s
+        return
+      end
+      if s < cur
+        pos = i
+        i = n
+      end
+      if i < n
+        i = i + 1
+      end
+    end
+    listPush(xs, s)
+    var j = n
+    while j > pos
+      listSet(xs, j, listGet(xs, j - 1))
+      j = j - 1
+    end
+    listSet(xs, pos, s)
+  end
+
+  function nameSeqJoin(s: NameSeq) returns String effects [alloc]
+  do
+    return match s
+      case NameNil
+        ""
+      case NameCons(name, tail)
+        match unbox(tail)
+          case NameNil
+            name
+          else
+            stringConcat(stringConcat(name, "::"), nameSeqJoin(unbox(tail)))
+        end
+    end
+  end
+
+  -- Stage 0 `expand_target_path`: an alias head declared in the use's namespace or an
+  -- enclosing one (deepest wins) is replaced by its target.
+  function expandAliasHead(
+    path: String,
+    nsKey: String,
+    aliasNames: List<String>,
+    aliasNs: List<String>,
+    aliasTargets: List<String>
+  ) returns String
+    effects [alloc]
+  do
+    var best = -1
+    var bestDepth = -1
+    for i in 0..listLength(aliasNames)
+      let scope = listGet(aliasNs, i)
+      let name = listGet(aliasNames, i)
+      let inScope = scope == "" or hasPrefixSeg(nsKey, scope)
+      if inScope and hasPrefixSeg(path, name) and stringLength(scope) > bestDepth
+        best = i
+        bestDepth = stringLength(scope)
+      end
+    end
+    if best < 0
+      return path
+    end
+    let name = listGet(aliasNames, best)
+    let rest = stringSlice(path, stringLength(name), stringLength(path))
+    return stringConcat(listGet(aliasTargets, best), rest)
+  end
+
+  -- `use` targets (canonical, sorted, unique) and the alias table built along the way.
+  record UseScan
+    imports: List<String>
+    aliasNames: List<String>
+    aliasNs: List<String>
+    aliasTargets: List<String>
+  end
+
+  -- Walks every `use` of `m` in item order (alias heads expanded per Stage 0 `build_scopes`).
+  function scanUses(m: Module) returns UseScan effects [alloc]
+  do
+    var out: List<String> = listNew()
+    var aliasNames: List<String> = listNew()
+    var aliasNs: List<String> = listNew()
+    var aliasTargets: List<String> = listNew()
+    var cur = m.items
+    var going = true
+    while going
+      match cur
+        case ItemNil
+          going = false
+        case ItemCons(nsPath, head, tail)
+          match head
+            case ItemUse(u)
+              let nsKey = nameSeqJoin(nsPath)
+              let target = normalizeModulePath(expandAliasHead(nameSeqJoin(u.path), nsKey, aliasNames, aliasNs, aliasTargets))
+              match u.alias
+                case Some(short)
+                  if short != target and not aliasDeclared(aliasNames, aliasNs, short, nsKey)
+                    listPush(aliasNames, short)
+                    listPush(aliasNs, nsKey)
+                    listPush(aliasTargets, target)
+                  end
+                case None
+                  going = going
+              end
+              if target != ""
+                insertSortedUnique(edit out, target)
+              end
+            else
+              going = going
+          end
+          cur = unbox(tail)
+      end
+    end
+    return UseScan(
+      imports: out,
+      aliasNames: aliasNames,
+      aliasNs: aliasNs,
+      aliasTargets: aliasTargets,
+    )
+  end
+
+  -- Every `use` target of `m` (alias heads expanded per Stage 0 `build_scopes`), canonical,
+  -- sorted and unique. Invalid paths are dropped. Qualified `a::b::f` references without a
+  -- `use` are collected by `extractQualifiedNamespaces` (pkg/resolve_refs.sal).
+  function extractModuleImports(m: Module) returns List<String> effects [alloc]
+  do
+    return scanUses(m).imports
+  end
+
+  function aliasDeclared(
+    aliasNames: List<String>,
+    aliasNs: List<String>,
+    short: String,
+    nsKey: String
+  ) returns Bool
+  do
+    for i in 0..listLength(aliasNames)
+      if listGet(aliasNames, i) == short and listGet(aliasNs, i) == nsKey
+        return true
+      end
+    end
+    return false
+  end
+
+  function names2(a: String, b: String) returns NameSeq effects [alloc]
+  do
+    return NameCons(name: a, tail: own(NameCons(name: b, tail: own(NameNil))))
+  end
+
+  function useItem(ns: NameSeq, path: NameSeq, alias: Option<String>, tail: ItemSeq) returns ItemSeq
+    effects [alloc]
+  do
+    return ItemCons(
+      nsPath: ns,
+      head: ItemUse(decl: UseDecl(path: path, alias: alias, span: dummySpan())),
+      tail: own(tail),
+    )
+  end
+
+  test "pkg.resolve normalizeModulePath canonicalizes separators and rejects traversal" effects [alloc]
+  do
+    assertEq(normalizeModulePath("stdlib.fs"), "stdlib::fs")
+    assertEq(normalizeModulePath("stdlib::fs"), "stdlib::fs")
+    assertEq(normalizeModulePath("::a::b::"), "a::b")
+    assertEq(normalizeModulePath(".a.b."), "a::b")
+    assertEq(normalizeModulePath("a.b::c_1"), "a::b::c_1")
+    assertEq(normalizeModulePath("a..b"), "")
+    assertEq(normalizeModulePath("..a"), "")
+    assertEq(normalizeModulePath("a:b"), "")
+    assertEq(normalizeModulePath("a::::b"), "")
+    assertEq(normalizeModulePath("a/b"), "")
+    assertEq(normalizeModulePath("a\\b"), "")
+    assertEq(normalizeModulePath(""), "")
+    assertEq(normalizeModulePath("::"), "")
+    assert(isStdlibNamespace("stdlib"))
+    assert(isStdlibNamespace("stdlib.crypto"))
+    assert(isStdlibNamespace("::stdlib::json"))
+    assert(not isStdlibNamespace("stdlibx::json"))
+    assert(not isStdlibNamespace("std::fs"))
+    assert(not isStdlibNamespace("app::stdlib"))
+    assert(not isStdlibNamespace("stdlib..fs"))
+  end
+
+  test "pkg.resolve extractModuleImports sorts, dedups and expands aliases" effects [alloc]
+  do
+    let inner = names2("app", "core")
+    var items = ItemCons(
+      nsPath: NameNil,
+      head: ItemTest(decl: TestDecl(testName: "t", effs: effNone(), body: BlockNil, span: dummySpan())),
+      tail: own(ItemNil),
+    )
+    items = useItem(inner, NameCons(name: "j", tail: own(NameCons(name: "pretty", tail: own(NameNil)))), None, items)
+    items = useItem(NameNil, names2("stdlib", "fs"), None, items)
+    items = useItem(NameNil, names2("stdlib", "json"), Some("j"), items)
+    items = useItem(inner, names2("types", "span"), None, items)
+    items = useItem(NameNil, names2("stdlib", "fs"), None, items)
+    items = useItem(NameNil, NameCons(name: "a..b", tail: own(NameNil)), None, items)
+    let imports = extractModuleImports(Module(fileId: 3, items: items))
+    assertEq(listLength(imports), 4)
+    assertEq(listGet(imports, 0), "stdlib::fs")
+    assertEq(listGet(imports, 1), "stdlib::json")
+    assertEq(listGet(imports, 2), "stdlib::json::pretty")
+    assertEq(listGet(imports, 3), "types::span")
+    assertEq(listLength(extractModuleImports(Module(fileId: 0, items: ItemNil))), 0)
+  end
+end

@@ -1,0 +1,387 @@
+namespace frontend.parser.contracts
+  use types::span
+
+  use types::diag
+
+  use types::token
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use frontend::parser::cursor
+
+  use frontend::parser::ty
+
+  use frontend::parser::expr
+
+  use frontend::parser::stmt
+
+  -- Contracts, `law`, `test`, and zero-`#ifdef` target-override parsing (Stage 0 parser/{laws,specs,target_overrides}.rs).
+  -- Stage 0 `TargetId::parse_keyword`: the 9 VALID_TARGETS plus the `c11` alias of `c` (no `glsl`, DEFERRED D7).
+  function isValidTargetName(name: String) returns Bool
+  do
+    return name == "native" or name == "wasm" or name == "c" or name == "c11" or name == "rust" or name == "swift" or name == "kotlin" or name == "js" or name == "wgsl" or name == "st"
+  end
+
+  function canonicalTargetName(name: String) returns String
+  do
+    if name == "c11"
+      return "c"
+    end
+    return name
+  end
+
+  function validTargetsText() returns String
+  do
+    return "native, wasm, c, rust, swift, kotlin, js, wgsl, st"
+  end
+
+  function parseLeanTheoremName(edit p: Parser) returns String effects [alloc]
+  do
+    match expectKind(edit p, TokIdent, "Lean theorem name after `proof lean`")
+      case Some(first)
+        var path = first.text
+        while atKind(p, TokDot)
+          let _ = advance(edit p)
+          match expectKind(edit p, TokIdent, "Lean name segment after `.`")
+            case Some(seg)
+              path = path + "." + seg.text
+            case None
+              return path
+          end
+        end
+        return path
+      case None
+        return ""
+    end
+  end
+
+  -- `proof auto | lean <A.B.name> | tested`; returns ProofAuto (no tokens eaten) when not at `proof`.
+  function parseProofHint(edit p: Parser) returns ProofHint effects [alloc]
+  do
+    if not atContextual(p, "proof")
+      return ProofAuto
+    end
+    let _ = advance(edit p)
+    let how = peek(p)
+    if how.kind != TokIdent
+      pushError(edit p, 2001 as UInt16, how.span, "expected `auto`, `lean <Name>` or `tested` after `proof`, found `" + how.text + "`")
+      return ProofAuto
+    end
+    let _ = advance(edit p)
+    if how.text == "auto"
+      return ProofAuto
+    end
+    if how.text == "tested"
+      return ProofTested
+    end
+    if how.text == "lean"
+      return ProofLean(theorem: parseLeanTheoremName(edit p))
+    end
+    pushErrorHint(edit p, 2401 as UInt16, how.span, "unknown proof mode `" + how.text + "`: expected `auto`, `lean <Name>` or `tested`", "write `proof auto`, `proof lean <TheoremName>`, or `proof tested`")
+    return ProofAuto
+  end
+
+  -- Zero or more `requires e` / `ensures e` clauses in source order (Stage 0 `parse_fn`).
+  function parseContractClauses(edit p: Parser) returns ContractSeq effects [alloc]
+  do
+    skipNewlines(edit p)
+    let tok = peek(p)
+    if tok.kind != TokRequires and tok.kind != TokEnsures
+      return ContractNil
+    end
+    let _ = advance(edit p)
+    var kind = ClauseRequires
+    if tok.kind == TokEnsures
+      kind = ClauseEnsures
+    end
+    let clause = ContractClause(kind: kind, expr: parseExpr(edit p), span: tok.span)
+    return ContractCons(head: clause, tail: own(parseContractClauses(edit p)))
+  end
+
+  -- Text of an expected identifier, or `""` after a diagnostic.
+  function expectIdentText(edit p: Parser, what: String) returns String effects [alloc]
+  do
+    let tok = peek(p)
+    if isNone(expectKind(edit p, TokIdent, what))
+      return ""
+    end
+    return tok.text
+  end
+
+  -- `let x [: T] = e` inside a law (the current token is `let`).
+  function parseLawLet(edit p: Parser) returns LawClause effects [alloc]
+  do
+    let span = advance(edit p).span
+    let name = expectIdentText(edit p, "law `let` name")
+    var declTy: Option<TypeExpr> = None
+    if eatKind(edit p, TokColon)
+      declTy = Some(parseType(edit p))
+    end
+    let _ = expectKind(edit p, TokEq, "`=`")
+    return LawLet(name: name, declTy: declTy, value: parseExpr(edit p), span: span)
+  end
+
+  -- Any-order `requires` / `let` / `ensures` law clauses in source order.
+  function parseLawClauses(edit p: Parser) returns LawClauseSeq effects [alloc]
+  do
+    skipNewlines(edit p)
+    let tok = peek(p)
+    if tok.kind == TokLet
+      let c = parseLawLet(edit p)
+      return LawClauseCons(head: c, tail: own(parseLawClauses(edit p)))
+    end
+    if tok.kind != TokRequires and tok.kind != TokEnsures
+      return LawClauseNil
+    end
+    let _ = advance(edit p)
+    let e = parseExpr(edit p)
+    var c = LawRequires(expr: e, span: tok.span)
+    if tok.kind == TokEnsures
+      c = LawEnsures(expr: e, span: tok.span)
+    end
+    return LawClauseCons(head: c, tail: own(parseLawClauses(edit p)))
+  end
+
+  function lawHasEnsures(s: LawClauseSeq) returns Bool
+  do
+    return match s
+      case LawClauseNil
+        false
+      case LawClauseCons(head, tail)
+        match head
+          case LawEnsures(e, sp)
+            true
+          else
+            lawHasEnsures(unbox(tail))
+        end
+    end
+  end
+
+  -- `law name(params) clauses [proof ...] end` (the current token is the word `law`).
+  function parseLawDecl(edit p: Parser) returns LawDecl effects [alloc]
+  do
+    let span = advance(edit p).span
+    let name = expectIdentText(edit p, "law name")
+    let params = parseParamList(edit p)
+    let clauses = parseLawClauses(edit p)
+    let hint = parseProofHint(edit p)
+    skipNewlines(edit p)
+    let here = peekSpan(p)
+    if not lawHasEnsures(clauses)
+      pushErrorHint(edit p, 2402 as UInt16, here, "law `" + name + "` needs at least one `ensures` clause", "add `ensures <Bool expr>` before `end`")
+    end
+    let _ = expectKind(edit p, TokEnd, "`end` closing the law")
+    return LawDecl(name: name, params: params, clauses: clauses, proofHint: hint, span: span)
+  end
+
+  -- `test "name" [effects ...] [do] <stmt>* end` (the current token is the word `test`).
+  function parseTestDecl(edit p: Parser) returns TestDecl effects [alloc]
+  do
+    let span = advance(edit p).span
+    let nameTok = peek(p)
+    var name = ""
+    if nameTok.kind == TokString
+      let _ = advance(edit p)
+      name = nameTok.text
+    else
+      pushError(edit p, 2001 as UInt16, nameTok.span, "expected a test name string after `test`, e.g. `test \"adds totals\"`")
+    end
+    skipNewlines(edit p)
+    let effs = parseEffectClause(edit p)
+    skipNewlines(edit p)
+    let _ = eatKind(edit p, TokDo)
+    let body = parseBlock(edit p)
+    let _ = expectKind(edit p, TokEnd, "`end`")
+    return TestDecl(testName: name, effs: effs, body: body, span: span)
+  end
+
+  -- A `default` section header: the word `default` alone on its line.
+  function atDefaultHeader(p: Parser) returns Bool
+  do
+    return atContextual(p, "default") and peekAt(p, 1).kind == TokNewline
+  end
+
+  -- `<name>` of a `target(<name>)` header alone on its line (Stage 0 `target_header_name`).
+  function targetHeaderName(p: Parser) returns Option<String>
+  do
+    let head = peek(p)
+    let lp = peekAt(p, 1)
+    let id = peekAt(p, 2)
+    let rp = peekAt(p, 3)
+    let after = peekAt(p, 4).kind
+    if not atContextual(p, "target") or lp.kind != TokLParen or rp.kind != TokRParen or id.kind != TokIdent
+      return None
+    end
+    if lp.span.line != head.span.line or id.span.line != head.span.line or rp.span.line != head.span.line
+      return None
+    end
+    if after != TokNewline and after != TokEnd and after != TokEof
+      return None
+    end
+    return Some(id.text)
+  end
+
+  function atOverrideBoundary(p: Parser, defaultCol: UInt32) returns Bool
+  do
+    return match targetHeaderName(p)
+      case Some(name)
+        isValidTargetName(name) or peekSpan(p).col <= defaultCol
+      case None
+        false
+    end
+  end
+
+  -- A section stops before `end`, a target header, or a `default` header at the section's column.
+  function overrideSectionEnds(p: Parser, defaultCol: UInt32) returns Bool
+  do
+    if atKind(p, TokEof) or atKind(p, TokEnd) or atOverrideBoundary(p, defaultCol)
+      return true
+    end
+    return atDefaultHeader(p) and peekSpan(p).col <= defaultCol
+  end
+
+  -- Statements of one `default` / `target(..)` section, built iteratively (constant stack).
+  function parseOverrideSection(edit p: Parser, defaultCol: UInt32) returns StmtBlock
+    effects [alloc]
+  do
+    if not enterDepth(edit p)
+      return BlockNil
+    end
+    var rev = BlockNil
+    var going = true
+    while going
+      skipNewlines(edit p)
+      going = not overrideSectionEnds(p, defaultCol)
+      if going
+        let st = parseBlockItem(edit p)
+        rev = BlockCons(head: own(st), tail: own(take rev))
+      end
+    end
+    leaveDepth(edit p)
+    return reverseBlock(take rev)
+  end
+
+  function overridesHave(s: OverrideSeq, name: String) returns Bool
+  do
+    return match s
+      case OverrideNil
+        false
+      case OverrideCons(head, tail)
+        head.targetName == name or overridesHave(unbox(tail), name)
+    end
+  end
+
+  -- `target(<name>)` sections after a `default` body; `prev` holds the sections already parsed.
+  function parseOverridesAfter(
+    edit p: Parser,
+    defaultCol: UInt32,
+    prev: OverrideSeq
+  ) returns OverrideSeq
+    effects [alloc]
+  do
+    skipNewlines(edit p)
+    let here = peekSpan(p)
+    if atDefaultHeader(p) and here.col <= defaultCol
+      pushError(edit p, 2404 as UInt16, here, "duplicate `default` block in function body")
+      let _ = advance(edit p)
+      let _ = parseOverrideSection(edit p, defaultCol)
+      return parseOverridesAfter(edit p, defaultCol, prev)
+    end
+    if not atOverrideBoundary(p, defaultCol)
+      return OverrideNil
+    end
+    let span = advance(edit p).span
+    let _ = advance(edit p)
+    let id = advance(edit p)
+    let _ = advance(edit p)
+    let name = canonicalTargetName(id.text)
+    var keep = isValidTargetName(id.text)
+    if not keep
+      pushError(edit p, 2403 as UInt16, id.span, "unknown target `" + id.text + "` in `target(...)` override (expected one of: " + validTargetsText() + ")")
+    end
+    if keep and overridesHave(prev, name)
+      pushErrorHint(edit p, 2405 as UInt16, span, "duplicate `target(" + name + ")` override", "remove the duplicate `target(" + name + ")` block")
+      keep = false
+    end
+    let ov = TargetOverride(
+      targetName: name,
+      body: parseOverrideSection(edit p, defaultCol),
+      span: span,
+    )
+    if not keep
+      return parseOverridesAfter(edit p, defaultCol, prev)
+    end
+    let seen = OverrideCons(
+      head: TargetOverride(targetName: name, body: BlockNil, span: span),
+      tail: own(prev),
+    )
+    return OverrideCons(head: ov, tail: own(parseOverridesAfter(edit p, defaultCol, seen)))
+  end
+
+  function parseTargetOverrides(edit p: Parser, defaultCol: UInt32) returns OverrideSeq
+    effects [alloc]
+  do
+    return parseOverridesAfter(edit p, defaultCol, OverrideNil)
+  end
+
+  record FnBody
+    body: StmtBlock
+    overrides: OverrideSeq
+  end
+
+  -- A plain body, built iteratively; a known `target(..)` header first in a do-less body needs a
+  -- `default` before it.
+  function parsePlainFnBody(edit p: Parser, sawDo: Bool) returns StmtBlock effects [alloc]
+  do
+    if not enterDepth(edit p)
+      return BlockNil
+    end
+    var rev = BlockNil
+    var first = true
+    var going = true
+    while going
+      skipNewlines(edit p)
+      going = not atKind(p, TokEof) and not atKind(p, TokEnd)
+      let misplaced = going and first and not sawDo and atKnownTargetHeader(p)
+      if misplaced
+        let here = peekSpan(p)
+        pushError(edit p, 2406 as UInt16, here, "`target(...)` override requires a preceding `default` body")
+        syncToLineEnd(edit p)
+      end
+      if going and not misplaced
+        let st = parseBlockItem(edit p)
+        rev = BlockCons(head: own(st), tail: own(take rev))
+        first = false
+      end
+    end
+    leaveDepth(edit p)
+    return reverseBlock(take rev)
+  end
+
+  -- Function body after contracts (Stage 0 `parse_fn_body_and_overrides`); `end` is not consumed.
+  function parseFnBodyAndOverrides(edit p: Parser, sawDo: Bool) returns FnBody
+    effects [alloc]
+  do
+    skipNewlines(edit p)
+    if not sawDo and atDefaultHeader(p)
+      let defaultCol = advance(edit p).span.col
+      let body = parseOverrideSection(edit p, defaultCol)
+      return FnBody(body: body, overrides: parseTargetOverrides(edit p, defaultCol))
+    end
+    return FnBody(body: parsePlainFnBody(edit p, sawDo), overrides: OverrideNil)
+  end
+
+  function atKnownTargetHeader(p: Parser) returns Bool
+  do
+    return match targetHeaderName(p)
+      case Some(name)
+        isValidTargetName(name)
+      case None
+        false
+    end
+  end
+end

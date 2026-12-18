@@ -1,0 +1,383 @@
+namespace frontend.lexer.literals
+  use types::span
+
+  use types::diag
+
+  use types::token
+
+  use kernels::scan
+
+  use kernels::utf8
+
+  -- Stateless literal scanners for the Wave 2 lexer (Stage 0 `lexer/scan.rs` + `lexer/interp.rs`).
+  -- Token text: Int/Float = source with `_` removed (`0xFF00`, `2.5E-3`); String = unescaped value;
+  -- InterpString = raw source between `$"` and the closing `"`. A `diag` means Stage 0 aborts here.
+  -- Codes: 1101 invalid int, 1102 int overflow, 1103 float overflow, 1104 unterminated string,
+  -- 1105 unknown escape, 1106 interpolation brace error, 1107 unterminated interpolation.
+  record LitScanResult
+    token: Token
+    nextOffset: Int
+    nextCol: UInt32
+    diag: Option<Diag>
+  end
+
+  -- Byte at `i`, or `-1` outside the source.
+  function litByte(src: String, i: Int) returns Int
+  do
+    if i < 0 or i >= stringLength(src)
+      return -1
+    end
+    return stringByteAt(src, i)
+  end
+
+  function litSpan(fileId: UInt32, line: UInt32, col: Int, startOff: Int, endOff: Int) returns Span
+  do
+    return Span(
+      file: fileId,
+      line: line,
+      col: col as UInt32,
+      startOffset: startOff as UInt32,
+      endOffset: endOff as UInt32,
+    )
+  end
+
+  function litOk(
+    kind: TokenKind,
+    sp: Span,
+    text: String,
+    nextOff: Int,
+    nextCol: Int
+  ) returns LitScanResult
+  do
+    return LitScanResult(
+      token: mkToken(kind, sp, text),
+      nextOffset: nextOff,
+      nextCol: nextCol as UInt32,
+      diag: None,
+    )
+  end
+
+  function litErr(
+    kind: TokenKind,
+    sp: Span,
+    code: UInt16,
+    msg: String,
+    nextOff: Int,
+    nextCol: Int
+  ) returns LitScanResult
+  do
+    return LitScanResult(
+      token: mkToken(kind, sp, ""),
+      nextOffset: nextOff,
+      nextCol: nextCol as UInt32,
+      diag: Some(mkError(code, sp, msg)),
+    )
+  end
+
+  function litStripUnderscores(s: String) returns String effects [alloc]
+  do
+    var out = ""
+    var run = 0
+    let n = stringLength(s)
+    for i in 0..n
+      if stringByteAt(s, i) == 95
+        out = out + stringSlice(s, run, i)
+        run = i + 1
+      end
+    end
+    return out + stringSlice(s, run, n)
+  end
+
+  -- `u128::from_str_radix` of the `_`-free digits after an optional `0x`/`0X`/`0b`/`0B` prefix;
+  -- `None` for no digits, a non-digit, or a value above `UInt128` max.
+  function parseIntMagnitude(text: String) returns Option<UInt128>
+  do
+    let r = prefixRadix(litByte(text, 0), litByte(text, 1))
+    var i = 0
+    if r != RadixDec
+      i = 2
+    end
+    let base = radixBase(r) as UInt128
+    var acc: UInt128 = 0
+    var digits = 0
+    while i < stringLength(text)
+      let b = stringByteAt(text, i)
+      i = i + 1
+      if b != 95
+        let d = digitVal(r, b)
+        if d < 0
+          return None
+        end
+        let dv = d as UInt128
+        if acc > (~0 as UInt128 - dv) / base
+          return None
+        end
+        acc = acc * base + dv
+        digits = digits + 1
+      end
+    end
+    if digits == 0
+      return None
+    end
+    return Some(acc)
+  end
+
+  -- Stage 0 `lex_radix_int`: the prefix, then every `[A-Za-z0-9_]` byte; errors quote the literal.
+  function scanRadixInt(
+    src: String,
+    r: Radix,
+    start: Int,
+    fileId: UInt32,
+    line: UInt32,
+    col: Int
+  ) returns LitScanResult
+    effects [alloc]
+  do
+    var p = start + 2
+    var digits = 0
+    var valid = true
+    while isIdentContAscii(litByte(src, p))
+      let b = stringByteAt(src, p)
+      if b != 95
+        digits = digits + 1
+        valid = valid and isDigitFor(r, b)
+      end
+      p = p + 1
+    end
+    let full = stringSlice(src, start, p)
+    let sp = litSpan(fileId, line, col, start, p)
+    let endCol = col + (p - start)
+    var label = "binary"
+    if r == RadixHex
+      label = "hex"
+    end
+    if digits == 0
+      return litErr(TokInt, sp, 1101, "invalid " + label + " integer literal `" + full + "`: expected digits", p, endCol)
+    end
+    if not valid
+      return litErr(TokInt, sp, 1101, "invalid " + label + " integer literal `" + full + "`", p, endCol)
+    end
+    if isNone(parseIntMagnitude(full))
+      return litErr(TokInt, sp, 1102, label + " integer literal `" + full + "` overflows 128-bit integer literal range", p, endCol)
+    end
+    return litOk(TokInt, sp, litStripUnderscores(full), p, endCol)
+  end
+
+  function litSkipDecDigits(src: String, p: Int) returns Int
+  do
+    var q = p
+    while isDigitFor(RadixDec, litByte(src, q)) or litByte(src, q) == 95
+      q = q + 1
+    end
+    return q
+  end
+
+  -- Exponent marker length at `p`: `e`/`E` + digit is 1, `e`/`E` + `+`/`-` + digit is 2, else 0.
+  function litExpPrefixLen(src: String, p: Int) returns Int
+  do
+    let b = litByte(src, p)
+    if b != 101 and b != 69
+      return 0
+    end
+    if isDigitFor(RadixDec, litByte(src, p + 1))
+      return 1
+    end
+    let s = litByte(src, p + 1)
+    if (s == 43 or s == 45) and isDigitFor(RadixDec, litByte(src, p + 2))
+      return 2
+    end
+    return 0
+  end
+
+  -- Digits of `2^1024 - 2^970` (309 of them): the least decimal that `f64` parsing rounds to infinity.
+  function litF64LimitDigits() returns String
+  do
+    return "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792"
+  end
+
+  -- Stage 0 `v.is_finite()` check: with mantissa `0.D x 10^E`, infinite iff `E > 309`, or `E == 309`
+  -- and `D >= litF64LimitDigits()` digit by digit. `raw` has no `_`. The mantissa shifts `E` by at
+  -- most `n` (its length), so the exponent saturates once it exceeds `n + 310` (no Int64 overflow).
+  function litFloatOverflows(raw: String) returns Bool
+  do
+    let n = stringLength(raw)
+    var m = 0
+    var dot = -1
+    var first = -1
+    while m < n and litByte(raw, m) != 101 and litByte(raw, m) != 69
+      let b = stringByteAt(raw, m)
+      if b == 46
+        dot = m
+      end
+      if first < 0 and b >= 49 and b <= 57
+        first = m
+      end
+      m = m + 1
+    end
+    if first < 0
+      return false
+    end
+    if dot < 0
+      dot = m
+    end
+    var e = dot - first
+    if first > dot
+      e = e + 1
+    end
+    var ex = 0
+    var q = m + 1
+    if litByte(raw, q) == 43 or litByte(raw, q) == 45
+      q = q + 1
+    end
+    let cap = n + 310
+    while q < n and ex <= cap
+      ex = ex * 10 + (stringByteAt(raw, q) - 48)
+      q = q + 1
+    end
+    if litByte(raw, m + 1) == 45
+      ex = 0 - ex
+    end
+    e = e + ex
+    if e != 309
+      return e > 309
+    end
+    let lim = litF64LimitDigits()
+    var j = first
+    for k in 0..309
+      if j == dot
+        j = j + 1
+      end
+      var d = 48
+      if j < m
+        d = stringByteAt(raw, j)
+      end
+      let t = stringByteAt(lim, k)
+      if d != t
+        return d > t
+      end
+      j = j + 1
+    end
+    return true
+  end
+
+  -- Stage 0 `lex_number` at a digit: `0x`/`0b` radix ints, else decimal digits and `_`, an optional
+  -- `.digit` fraction (so `0..10` stops before `..`) and an optional exponent.
+  function scanNumberLiteral(
+    src: String,
+    startOffset: Int,
+    fileId: UInt32,
+    line: UInt32,
+    col: UInt32
+  ) returns LitScanResult
+    effects [alloc]
+  do
+    let c0 = col as Int
+    let r = prefixRadix(litByte(src, startOffset), litByte(src, startOffset + 1))
+    if r != RadixDec
+      return scanRadixInt(src, r, startOffset, fileId, line, c0)
+    end
+    var p = litSkipDecDigits(src, startOffset)
+    var isFloat = false
+    if litByte(src, p) == 46 and isDigitFor(RadixDec, litByte(src, p + 1))
+      isFloat = true
+      p = litSkipDecDigits(src, p + 1)
+    end
+    let plen = litExpPrefixLen(src, p)
+    if plen > 0
+      isFloat = true
+      p = litSkipDecDigits(src, p + plen)
+    end
+    let raw = litStripUnderscores(stringSlice(src, startOffset, p))
+    let sp = litSpan(fileId, line, c0, startOffset, p)
+    let endCol = c0 + (p - startOffset)
+    if isFloat
+      if litFloatOverflows(raw)
+        return litErr(TokFloat, sp, 1103, "float literal `" + raw + "` overflows finite `Float` range", p, endCol)
+      end
+      return litOk(TokFloat, sp, raw, p, endCol)
+    end
+    if isNone(parseIntMagnitude(raw))
+      return litErr(TokInt, sp, 1102, "integer literal `" + raw + "` overflows 128-bit integer literal range", p, endCol)
+    end
+    return litOk(TokInt, sp, raw, p, endCol)
+  end
+
+  function litNum(src: String) returns LitScanResult effects [alloc]
+  do
+    return scanNumberLiteral(src, 0, 1, 1, 1)
+  end
+
+  function litDiagMsg(r: LitScanResult) returns String
+  do
+    return match r.diag
+      case Some(d)
+        d.message
+      case None
+        ""
+    end
+  end
+
+  test "parseIntMagnitude: decimal, hex, binary, separators, UInt128 max and overflow" effects [alloc]
+  do
+    assertEq(parseIntMagnitude("42"), Some(42 as UInt128))
+    assertEq(parseIntMagnitude("1_000_000"), Some(1000000 as UInt128))
+    assertEq(parseIntMagnitude("0xFF_00"), Some(65280 as UInt128))
+    assertEq(parseIntMagnitude("0X1f"), Some(31 as UInt128))
+    assertEq(parseIntMagnitude("0b1010_0101"), Some(165 as UInt128))
+    assertEq(parseIntMagnitude("0B1"), Some(1 as UInt128))
+    assertEq(parseIntMagnitude("0"), Some(0 as UInt128))
+    assertEq(parseIntMagnitude("340282366920938463463374607431768211455"), Some((~0 as UInt128) as UInt128))
+    assertEq(parseIntMagnitude("0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF"), Some((~0 as UInt128) as UInt128))
+    assert(isNone(parseIntMagnitude("340282366920938463463374607431768211456")))
+    assert(isNone(parseIntMagnitude("0x1_0000_0000_0000_0000_0000_0000_0000_0000")))
+    assert(isNone(parseIntMagnitude("0x")) and isNone(parseIntMagnitude("0b_")) and isNone(parseIntMagnitude("")))
+    assert(isNone(parseIntMagnitude("0b102")) and isNone(parseIntMagnitude("0xFG")) and isNone(parseIntMagnitude("12a")))
+    assert(isNone(parseIntMagnitude("1.5")) and isNone(parseIntMagnitude("0o17")))
+  end
+
+  test "scanNumberLiteral: ints, radix prefixes, spans, ranges and Stage 0 errors" effects [alloc]
+  do
+    let a = litNum("1_000_000 ")
+    assert(a.token.kind == TokInt and a.token.text == "1000000" and a.nextOffset == 9 and a.nextCol == 10 and isNone(a.diag))
+    let h = scanNumberLiteral("x = 0xFF_00)", 4, 7, 3, 5)
+    assert(h.token.kind == TokInt and h.token.text == "0xFF00" and h.nextOffset == 11 and h.nextCol == 12)
+    assert(h.token.span.file == 7 and h.token.span.line == 3 and h.token.span.col == 5 and h.token.span.startOffset == 4 and h.token.span.endOffset == 11)
+    assert(litNum("0b1010_0101").token.text == "0b10100101" and litNum("0B1").nextOffset == 3 and litNum("0X1f").token.text == "0X1f")
+    let r = litNum("0..10")
+    assert(r.token.kind == TokInt and r.token.text == "0" and r.nextOffset == 1 and isNone(r.diag))
+    assert(litNum("0o17").token.text == "0" and litNum("0o17").nextOffset == 1 and litNum("1_").token.text == "1" and litNum("1_").nextOffset == 2)
+    assert(litNum("7").nextOffset == 1 and litNum("1.e5").token.kind == TokInt and litNum("1.e5").nextOffset == 1)
+    assert(litNum("1e").token.kind == TokInt and litNum("1e").nextOffset == 1 and litNum("1e+").nextOffset == 1 and litNum("1e_5").nextOffset == 1)
+    assertEq(litDiagMsg(litNum("0x")), "invalid hex integer literal `0x`: expected digits")
+    assertEq(litDiagMsg(litNum("0b__ ")), "invalid binary integer literal `0b__`: expected digits")
+    assertEq(litDiagMsg(litNum("0xFG+1")), "invalid hex integer literal `0xFG`")
+    assertEq(litDiagMsg(litNum("0b102")), "invalid binary integer literal `0b102`")
+    assertEq(litDiagMsg(litNum("0x1_0000_0000_0000_0000_0000_0000_0000_0000")), "hex integer literal `0x1_0000_0000_0000_0000_0000_0000_0000_0000` overflows 128-bit integer literal range")
+    let big = litNum("340282366920938463463374607431768211456")
+    assertEq(litDiagMsg(big), "integer literal `340282366920938463463374607431768211456` overflows 128-bit integer literal range")
+    assert(big.nextOffset == 39 and litNum("340282366920938463463374607431768211455").token.text == "340282366920938463463374607431768211455")
+    let e = litNum("0x")
+    assert(match e.diag
+      case Some(d)
+        d.code == 1101 and d.span.startOffset == 0 and d.span.endOffset == 2
+      case None
+        false
+    end)
+  end
+
+  test "scanNumberLiteral: floats, exponents and the finite f64 boundary" effects [alloc]
+  do
+    let f = litNum("3.14)")
+    assert(f.token.kind == TokFloat and f.token.text == "3.14" and f.nextOffset == 4 and f.nextCol == 5 and isNone(f.diag))
+    assert(litNum("1e10").token.kind == TokFloat and litNum("1e10").token.text == "1e10" and litNum("2.5E-3").token.text == "2.5E-3")
+    assert(litNum("1e+5").token.kind == TokFloat and litNum("1e+5").nextOffset == 4 and litNum("1_0.2_5e1_0").token.text == "10.25e10")
+    assert(litNum("1.5.3").token.text == "1.5" and litNum("1.5.3").nextOffset == 3 and litNum("0.5").token.kind == TokFloat)
+    assert(isNone(litNum("1.7976931348623157e308").diag) and isNone(litNum("1.7976931348623158e308").diag))
+    assert(isNone(litNum("1797693134862315807937e287").diag) and isNone(litNum("17976931348623158079e289").diag))
+    assert(isNone(litNum("0.0e99999999999").diag) and isNone(litNum("1e-400").diag) and isNone(litNum("0.000123e-99999").diag))
+    assertEq(litDiagMsg(litNum("1e309")), "float literal `1e309` overflows finite `Float` range")
+    assert(isSome(litNum("1.797693134862315808e308").diag) and isSome(litNum("1797693134862315807938e287").diag))
+    assert(isSome(litNum("0.00017976931348623158079372897140530341508e312").diag) and isSome(litNum("1e99999999999999999999").diag))
+    assert(isNone(litNum("0.00017976931348623158079372897140530341507e312").diag))
+  end
+end

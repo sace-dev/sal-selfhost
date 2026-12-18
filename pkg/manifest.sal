@@ -1,0 +1,349 @@
+namespace pkg.manifest
+  use types::span
+
+  use types::diag
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use pkg::manifest_fields
+
+  use pkg::manifest_paths
+
+  use pkg::manifest_web
+
+  -- `sal.manifest.json` schema (Stage 0 `crates/sal-cli/src/manifest.rs` `Manifest` / `DepSpec`).
+  choice ManifestTarget
+    MtNative
+    MtWasm
+    MtC11
+    MtRust
+    MtSwift
+    MtKotlin
+    MtJs
+    MtWgsl
+    MtSt
+  end
+
+  -- One `dependencies` entry; `namespace` is canonical `a::b`, `rawKey` the JSON key as written.
+  record DepEntry
+    namespace: String
+    rawKey: String
+    path: String
+    contentKey: Option<String>
+    sha256: Option<String>
+    span: Span
+  end
+
+  -- `deps` is sorted by canonical namespace (Stage 0 `BTreeMap` order); `targets` is deduplicated.
+  record PackageManifest
+    name: String
+    version: Option<String>
+    sources: List<String>
+    targets: List<ManifestTarget>
+    entries: List<String>
+    linkFlags: List<String>
+    deps: List<DepEntry>
+    web: Option<WebConfig>
+    span: Span
+  end
+
+  record ManifestResult
+    manifest: Option<PackageManifest>
+    diags: List<Diag>
+  end
+
+  function manifestFileName() returns String
+  do
+    return "sal.manifest.json"
+  end
+
+  function targetName(t: ManifestTarget) returns String
+  do
+    return match t
+      case MtNative
+        "native"
+      case MtWasm
+        "wasm"
+      case MtC11
+        "c"
+      case MtRust
+        "rust"
+      case MtSwift
+        "swift"
+      case MtKotlin
+        "kotlin"
+      case MtJs
+        "js"
+      case MtWgsl
+        "wgsl"
+      case MtSt
+        "st"
+    end
+  end
+
+  -- Stage 0 `ResolvedManifest::display_label`: `name@version` or bare `name`.
+  function displayLabel(m: PackageManifest) returns String effects [alloc]
+  do
+    return match m.version
+      case Some(v)
+        m.name + "@" + v
+      case None
+        m.name
+    end
+  end
+
+  function parseTargetId(raw: String) returns Option<ManifestTarget>
+  do
+    if raw == "native"
+      return Some(MtNative)
+    end
+    if raw == "wasm"
+      return Some(MtWasm)
+    end
+    if raw == "c" or raw == "c11"
+      return Some(MtC11)
+    end
+    if raw == "rust"
+      return Some(MtRust)
+    end
+    if raw == "swift"
+      return Some(MtSwift)
+    end
+    if raw == "kotlin"
+      return Some(MtKotlin)
+    end
+    if raw == "js"
+      return Some(MtJs)
+    end
+    if raw == "wgsl"
+      return Some(MtWgsl)
+    end
+    if raw == "st" or raw == "plc"
+      return Some(MtSt)
+    end
+    return None
+  end
+
+  -- Stage 0 `parse_dep_spec` for member node `at` (`rawKey` is the JSON key as written).
+  function parseDepSpec(
+    nodes: List<JsNode>,
+    at: Int,
+    canonical: String
+  ) returns Result<DepEntry, Diag>
+    effects [alloc]
+  do
+    let n = listGet(nodes, at)
+    let dep = "dependency `" + n.key + "`"
+    if n.kind != JsObj
+      return Err(schemaErr(n, dep + " must be a JSON object"))
+    end
+    let allowed = textsOf("path", "content_key", "sha256", "")
+    let bad = firstUnknownMember(nodes, at, allowed)
+    if bad >= 0
+      return Err(schemaErr(listGet(nodes, bad), dep + " has unknown field `" + listGet(nodes, bad).key + "`"))
+    end
+    let p = memberOf(nodes, at, "path")
+    if p < 0 or listGet(nodes, p).kind != JsStr or isBlankText(listGet(nodes, p).text)
+      return Err(schemaErr(n, dep + " missing non-empty string field `path`"))
+    end
+    let digests: List<String> = listNew()
+    for field in ["content_key", "sha256"]
+      let d = memberOf(nodes, at, field)
+      if d < 0
+        listPush(digests, "")
+      else
+        let dn = listGet(nodes, d)
+        if dn.kind != JsStr
+          return Err(schemaErr(dn, dep + " field `" + field + "` must be a string"))
+        end
+        match normalizeHexDigest(dn.text, field)
+          case Ok(hex)
+            listPush(digests, hex)
+          case Err(msg)
+            return Err(schemaErr(dn, dep + ": " + msg))
+        end
+      end
+    end
+    return Ok(DepEntry(
+      namespace: canonical,
+      rawKey: n.key,
+      path: listGet(nodes, p).text,
+      contentKey: someText(listGet(digests, 0)),
+      sha256: someText(listGet(digests, 1)),
+      span: n.span,
+    ))
+  end
+
+  function someText(t: String) returns Option<String>
+  do
+    if stringLength(t) == 0
+      return None
+    end
+    return Some(t)
+  end
+
+  -- `dependencies` in key order; duplicates after `a.b` -> `a::b` canonicalization are rejected.
+  function parseDependencies(nodes: List<JsNode>, root: Int) returns Result<List<DepEntry>, Diag>
+    effects [alloc]
+  do
+    let out: List<DepEntry> = listNew()
+    let at = memberOf(nodes, root, "dependencies")
+    if at < 0
+      return Ok(out)
+    end
+    if listGet(nodes, at).kind != JsObj
+      return Err(schemaErr(listGet(nodes, at), "field `dependencies` must be a JSON object"))
+    end
+    let kids = sortedMembers(nodes, at)
+    for k in 0..listLength(kids)
+      let n = listGet(nodes, listGet(kids, k))
+      let segs = match parseNamespaceSegments(n.key)
+        case Ok(parts)
+          parts
+        case Err(msg)
+          return Err(schemaErr(n, msg))
+      end
+      let canonical = joinSegments(segs, "::")
+      for j in 0..listLength(out)
+        if listGet(out, j).namespace == canonical
+          return Err(schemaErr(n, "duplicate dependency namespace `" + canonical + "` (from `" + n.key + "`)"))
+        end
+      end
+      listPush(out, try parseDepSpec(nodes, listGet(kids, k), canonical))
+    end
+    return Ok(sortDeps(out))
+  end
+
+  function sortDeps(deps: List<DepEntry>) returns List<DepEntry> effects [alloc]
+  do
+    var xs = listClone(deps)
+    for i in 1..listLength(xs)
+      var j = i
+      while j > 0 and textLess(listGet(xs, j).namespace, listGet(xs, j - 1).namespace)
+        let t = listGet(xs, j)
+        listSet(xs, j, listGet(xs, j - 1))
+        listSet(xs, j - 1, t)
+        j = j - 1
+      end
+    end
+    return xs
+  end
+
+  function nameOk(t: String) returns Bool
+  do
+    return not isBlankText(t) and not hasByte(t, 47) and not hasByte(t, 92) and not hasByte(t, 0) and not hasByte(t, 13) and not hasByte(t, 10)
+  end
+
+  function versionOk(t: String) returns Bool
+  do
+    return not isBlankText(t) and not hasByte(t, 0) and not hasByte(t, 13) and not hasByte(t, 10)
+  end
+
+  function parseTargets(nodes: List<JsNode>, root: Int) returns Result<List<ManifestTarget>, Diag>
+    effects [alloc]
+  do
+    let out: List<ManifestTarget> = listNew()
+    let raws = try stringListField(nodes, root, "targets", false, "")
+    for i in 0..listLength(raws)
+      let raw = listGet(raws, i)
+      let expected = " (expected: native, wasm, c, rust, swift, kotlin, js, wgsl, st)"
+      match parseTargetId(raw)
+        case Some(t)
+          var seen = false
+          for j in 0..listLength(out)
+            if listGet(out, j) == t
+              seen = true
+            end
+          end
+          if not seen
+            listPush(out, t)
+          end
+        case None
+          let tn = listGet(nodes, memberOf(nodes, root, "targets"))
+          return Err(schemaErr(tn, "unknown manifest target `" + raw + "`" + expected))
+      end
+    end
+    return Ok(out)
+  end
+
+  -- Stage 0 `parse_manifest_str` over a checked JSON arena (fail-fast, Stage 0 field order).
+  function parseManifestNodes(nodes: List<JsNode>) returns Result<PackageManifest, Diag>
+    effects [alloc]
+  do
+    let root = listGet(nodes, 0)
+    if root.kind != JsObj
+      return Err(schemaErr(root, "manifest root must be a JSON object"))
+    end
+    let allowed = textsOf("name", "version", "sources", "targets")
+    for extra in ["entries", "link_flags", "dependencies", "web"]
+      listPush(allowed, extra)
+    end
+    let bad = firstUnknownMember(nodes, 0, allowed)
+    if bad >= 0
+      return Err(schemaErr(listGet(nodes, bad), "unknown manifest field `" + listGet(nodes, bad).key + "`"))
+    end
+    let nm = memberOf(nodes, 0, "name")
+    if nm < 0 or listGet(nodes, nm).kind != JsStr or not nameOk(listGet(nodes, nm).text)
+      return Err(schemaErr(root, "manifest missing valid non-empty string field `name`"))
+    end
+    let vn = memberOf(nodes, 0, "version")
+    var version: Option<String> = None
+    if vn >= 0
+      if listGet(nodes, vn).kind != JsStr or not versionOk(listGet(nodes, vn).text)
+        return Err(schemaErr(listGet(nodes, vn), "field `version` must be a non-empty string"))
+      end
+      version = Some(listGet(nodes, vn).text)
+    end
+    let sources = try stringListField(nodes, 0, "sources", true, "")
+    if listLength(sources) == 0
+      let sn = listGet(nodes, memberOf(nodes, 0, "sources"))
+      return Err(schemaErr(sn, "field `sources` must contain at least one source path"))
+    end
+    let targets = try parseTargets(nodes, 0)
+    let entries = try stringListField(nodes, 0, "entries", false, "")
+    let linkFlags = try stringListField(nodes, 0, "link_flags", false, "")
+    for i in 0..listLength(linkFlags)
+      try failAt(linkFlagError(listGet(linkFlags, i)), listGet(nodes, memberOf(nodes, 0, "link_flags")))
+    end
+    let deps = try parseDependencies(nodes, 0)
+    let wn = memberOf(nodes, 0, "web")
+    var web: Option<WebConfig> = None
+    if wn >= 0
+      web = Some(try parseWeb(nodes, wn))
+    end
+    return Ok(PackageManifest(
+      name: listGet(nodes, nm).text,
+      version: version,
+      sources: sources,
+      targets: targets,
+      entries: entries,
+      linkFlags: linkFlags,
+      deps: deps,
+      web: web,
+      span: root.span,
+    ))
+  end
+
+  -- Parses raw `sal.manifest.json` text; on failure `diags` holds Stage 0's single error.
+  function parseManifestJson(src: String, fileId: UInt32) returns ManifestResult
+    effects [alloc]
+  do
+    let ds: List<Diag> = listNew()
+    let doc = parseJsonDoc(src, fileId)
+    match doc.err
+      case Some(d)
+        listPush(ds, d)
+        return ManifestResult(manifest: None, diags: ds)
+      case None
+        match parseManifestNodes(doc.nodes)
+          case Ok(m)
+            return ManifestResult(manifest: Some(m), diags: ds)
+          case Err(d)
+            listPush(ds, d)
+            return ManifestResult(manifest: None, diags: ds)
+        end
+    end
+  end
+end

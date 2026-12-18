@@ -1,0 +1,331 @@
+namespace frontend.parser.stmt
+  use types::span
+
+  use types::token
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use frontend::parser::cursor
+
+  use frontend::parser::ty
+
+  use frontend::parser::pat
+
+  use frontend::parser::expr
+
+  use frontend::parser::stmt_flow
+
+  use frontend::parser::stmt_kit
+
+  -- Statement and block parser: Stage 0 `parser/stmts.rs` plus `specs.rs::parse_loop_body`.
+  function isBlockStopper(p: Parser) returns Bool
+  do
+    return match peekKind(p)
+      case TokEnd
+        true
+      case TokElse
+        true
+      case TokCase
+        true
+      case TokEof
+        true
+      else
+        false
+    end
+  end
+
+  -- Parses one statement and guarantees progress so a bad token can never stall a block loop.
+  function parseBlockItem(edit p: Parser) returns Stmt effects [alloc]
+  do
+    let start = p.pos
+    let st = parseStmt(edit p)
+    if p.pos == start
+      let _ = advance(edit p)
+    end
+    return st
+  end
+
+  -- Statements up to a block stopper (Stage 0 `parse_block`): one nesting level for the block,
+  -- built iteratively so a long statement run uses constant stack.
+  function parseBlock(edit p: Parser) returns StmtBlock effects [alloc]
+  do
+    if not enterDepth(edit p)
+      return BlockNil
+    end
+    var rev = BlockNil
+    skipNewlines(edit p)
+    while not isBlockStopper(p)
+      let st = parseBlockItem(edit p)
+      rev = BlockCons(head: own(st), tail: own(take rev))
+      skipNewlines(edit p)
+    end
+    leaveDepth(edit p)
+    return reverseBlock(take rev)
+  end
+
+  -- Reverses a block in a loop (the accumulator of `parseBlock` is built newest-first).
+  function reverseBlock(take b: StmtBlock) returns StmtBlock effects [alloc]
+  do
+    var src = b
+    var out = BlockNil
+    var going = true
+    while going
+      match src
+        case BlockCons(head, tail)
+          out = BlockCons(head: head, tail: own(take out))
+          src = unbox(tail)
+        case BlockNil
+          going = false
+      end
+    end
+    return out
+  end
+
+  -- `var name` starts a mutable binding; `var` stays an ordinary identifier elsewhere.
+  function atVarDecl(p: Parser) returns Bool
+  do
+    let k2 = peekAt(p, 2).kind
+    return atContextual(p, "var") and peekAt(p, 1).kind == TokIdent and (k2 == TokEq or k2 == TokColon)
+  end
+
+  function bindingName(edit p: Parser) returns String effects [alloc]
+  do
+    return match expectKind(edit p, TokIdent, "variable name")
+      case Some(t)
+        t.text
+      case None
+        ""
+    end
+  end
+
+  function parseOptType(edit p: Parser) returns Option<TypeExpr> effects [alloc]
+  do
+    if eatKind(edit p, TokColon)
+      return Some(parseType(edit p))
+    end
+    return None
+  end
+
+  function parseInitializer(edit p: Parser) returns Expr effects [alloc]
+  do
+    let at = peekSpan(p)
+    if eatKind(edit p, TokEq)
+      return parseExpr(edit p)
+    end
+    let _ = expectKind(edit p, TokEq, "`=`")
+    syncToLineEnd(edit p)
+    return ExprUnit(span: at)
+  end
+
+  -- `var` (or a rejected `let mut`, recovered as `var`) after its keyword(s) were consumed.
+  function parseVarRest(edit p: Parser, span: Span) returns Stmt effects [alloc]
+  do
+    let name = bindingName(edit p)
+    let ty = parseOptType(edit p)
+    let value = parseInitializer(edit p)
+    return StmtVar(name: name, declTy: ty, value: value, span: span)
+  end
+
+  function parseLet(edit p: Parser) returns Stmt effects [alloc]
+  do
+    let span = advance(edit p).span
+    let next = peek(p)
+    if next.kind == TokMut or next.kind == TokIdent and next.text == "mut"
+      let msg = "use `var` instead of `let mut` for mutable bindings"
+      pushErrorHint(edit p, 2001 as UInt16, next.span, msg, "SAL uses `var`, not `let mut`")
+      let _ = advance(edit p)
+      return parseVarRest(edit p, span)
+    end
+    if atRecordPattern(p)
+      return parseDestructure(edit p, span)
+    end
+    let pat = PatBind(name: bindingName(edit p))
+    let ty = parseOptType(edit p)
+    let value = parseInitializer(edit p)
+    return StmtLet(pat: pat, declTy: ty, value: value, span: span)
+  end
+
+  -- Stage 0 `parse_destructuring_take`: `let Record(..) = take source` moves a whole variable; the
+  -- `take` is mandatory and a field path source is rejected. The value is the source variable.
+  function parseDestructure(edit p: Parser, span: Span) returns Stmt effects [alloc]
+  do
+    let pat = parseRecordPattern(edit p)
+    let at = peekSpan(p)
+    let bad = StmtLet(pat: pat, declTy: None, value: ExprUnit(span: at), span: span)
+    if isNone(expectKind(edit p, TokEq, "`=`"))
+      syncToLineEnd(edit p)
+      return bad
+    end
+    if isNone(expectKind(edit p, TokTake, "`take`"))
+      syncToLineEnd(edit p)
+      return bad
+    end
+    let src = peek(p)
+    if isNone(expectKind(edit p, TokIdent, "record variable"))
+      syncToLineEnd(edit p)
+      return bad
+    end
+    if atKind(p, TokDot)
+      let msg = "cannot `take` a field path of `" + src.text + "`: a destructuring move takes a whole variable; destructure `" + src.text + "` itself with a nested pattern, e.g. `let Outer(inner: Inner(..), ..) = take " + src.text + "`"
+      let here = peekSpan(p)
+      pushError(edit p, 2001 as UInt16, here, msg)
+      syncToLineEnd(edit p)
+    end
+    let value = ExprIdent(name: src.text, span: src.span)
+    return StmtLet(pat: pat, declTy: None, value: value, span: span)
+  end
+
+  function atDeferStmt(p: Parser) returns Bool
+  do
+    let head = peek(p)
+    let next = peekAt(p, 1)
+    if head.kind != TokIdent or head.text != "defer" or next.span.line != head.span.line
+      return false
+    end
+    let k = next.kind
+    if k == TokLet or k == TokIf or k == TokMatch or k == TokWhile or k == TokFor
+      return true
+    end
+    if k == TokReturn or k == TokBreak or k == TokContinue
+      return true
+    end
+    if k != TokIdent
+      return false
+    end
+    if next.text == "defer"
+      return true
+    end
+    let after = peekAt(p, 2)
+    let a = after.kind
+    let callish = a == TokLParen or a == TokDot or a == TokEq or a == TokLt
+    return after.span.line == next.span.line and (callish or a == TokColonColon or a == TokLBracket)
+  end
+
+  function parseDefer(edit p: Parser) returns Stmt effects [alloc]
+  do
+    let span = advance(edit p).span
+    let inner = parseStmt(edit p)
+    return StmtDefer(body: BlockCons(head: own(inner), tail: own(BlockNil)), span: span)
+  end
+
+  function parseReturn(edit p: Parser) returns Stmt effects [alloc]
+  do
+    let span = advance(edit p).span
+    if atKind(p, TokNewline) or isBlockStopper(p)
+      return StmtReturn(value: None, span: span)
+    end
+    let value = parseExpr(edit p)
+    return StmtReturn(value: Some(value), span: span)
+  end
+
+  -- `place = value` becomes `StmtAssign`; any other expression is an expression statement.
+  function parseExprStmt(edit p: Parser) returns Stmt effects [alloc]
+  do
+    let place = parseExpr(edit p)
+    let span = exprSpan(place)
+    if eatKind(edit p, TokEq)
+      let value = parseExpr(edit p)
+      return StmtAssign(place: place, value: value, span: span)
+    end
+    return StmtExpr(expr: place, span: span)
+  end
+
+  function parseStmt(edit p: Parser) returns Stmt effects [alloc]
+  do
+    if atDeferStmt(p)
+      return parseDefer(edit p)
+    end
+    if atVarDecl(p)
+      let span = advance(edit p).span
+      return parseVarRest(edit p, span)
+    end
+    let tok = peek(p)
+    if tok.kind == TokLet
+      return parseLet(edit p)
+    end
+    if tok.kind == TokIf
+      return parseIf(edit p)
+    end
+    if tok.kind == TokWhile
+      return parseWhile(edit p)
+    end
+    if tok.kind == TokFor
+      return parseFor(edit p)
+    end
+    if tok.kind == TokMatch
+      return parseMatch(edit p)
+    end
+    if tok.kind == TokBreak
+      let _ = advance(edit p)
+      return StmtBreak(span: tok.span)
+    end
+    if tok.kind == TokContinue
+      let _ = advance(edit p)
+      return StmtContinue(span: tok.span)
+    end
+    if tok.kind == TokReturn
+      return parseReturn(edit p)
+    end
+    return parseExprStmt(edit p)
+  end
+
+  test "frontend.parser.stmt block stoppers" effects [alloc]
+  do
+    let stops = ["end", "else", "case", ""]
+    for i in 0..4
+      assert(isBlockStopper(stmtTestParse(arrayGet(stops, i))))
+    end
+    assert(not isBlockStopper(stmtTestParse("break")))
+    assert(not isBlockStopper(stmtTestParse("default")))
+  end
+
+  test "frontend.parser.stmt break, continue, return, and defer" effects [alloc]
+  do
+    var p = stmtTestParse("\nbreak\n\ncontinue\nreturn\ndefer break\ndefer defer continue\nend")
+    let b = parseBlock(edit p)
+    assertEq(blockShape(b), "break; continue; return; defer(break); defer(defer(continue))")
+    assertEq(stmtBlockLen(b), 5)
+    assert(atKind(p, TokEnd))
+    assertEq(listLength(p.diags), 0)
+    var q = stmtTestParse("return end")
+    assertEq(blockShape(parseBlock(edit q)), "return")
+    assert(atKind(q, TokEnd))
+    var r = stmtTestParse("if x\nreturn\nelse\nbreak")
+    let _ = advance(edit r)
+    let _ = advance(edit r)
+    assertEq(blockShape(parseBlock(edit r)), "return")
+    assert(atKind(r, TokElse))
+    assert(not atDeferStmt(stmtTestParse("defer\nbreak")))
+    assert(not atDeferStmt(stmtTestParse("defer x")))
+    assert(atDeferStmt(stmtTestParse("defer close ( h )")))
+    assert(atDeferStmt(stmtTestParse("defer x = 1")))
+  end
+
+  test "frontend.parser.stmt let, var, assignment, and expression statements" effects [alloc]
+  do
+    var p = stmtTestParse("let x = a\nlet y : Int = b\nvar z = c\nvar w : T = d\nx = y\nf\nvar = a\nend")
+    assertEq(blockShape(parseBlock(edit p)), "let x; let y:T; var z; var w:T; assign; expr; assign")
+    assertEq(listLength(p.diags), 0)
+    assert(atKind(p, TokEnd))
+    var q = stmtTestParse("let Pair ( a , b ) = take q\nlet _ = r\nreturn x")
+    assertEq(blockShape(parseBlock(edit q)), "let Pair; let _; return value")
+    assertEq(listLength(q.diags), 0)
+    var r = stmtTestParse("let mut n : Int = a\nbreak")
+    assertEq(blockShape(parseBlock(edit r)), "var n:T; break")
+    assertEq(listLength(r.diags), 1)
+    assertEq(stmtTestErr(r, 0), "use `var` instead of `let mut` for mutable bindings")
+    match listGet(r.diags, 0).hint
+      case Some(h)
+        assertEq(h, "SAL uses `var`, not `let mut`")
+      case None
+        assert(false)
+    end
+    var s = stmtTestParse("let x a\nbreak")
+    assertEq(blockShape(parseBlock(edit s)), "let x; break")
+    assertEq(stmtTestErr(s, 0), "expected `=`, found `a`")
+  end
+end

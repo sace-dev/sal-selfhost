@@ -1,0 +1,404 @@
+namespace diag.render
+  use types::span
+
+  use types::diag
+
+  use kernels::scan
+
+  -- `--diag-format=text` renderer (Stage 0 `sal-cli/src/source/diag.rs::format_text`): header, snippet, caret, hint, note.
+  -- Decimal text of a non-negative `n` (negative values render as `0`).
+  function decText(n: Int) returns String effects [alloc]
+  do
+    if n <= 0
+      return "0"
+    end
+    var out = ""
+    var rest = n
+    while rest > 0
+      decreases rest
+      out = stringConcat(stringSlice("0123456789", rest % 10, rest % 10 + 1), out)
+      rest = rest / 10
+    end
+    return out
+  end
+
+  -- `s` repeated `n` times (`n <= 0` yields the empty string).
+  function repeatText(s: String, n: Int) returns String effects [alloc]
+  do
+    var out = ""
+    var i = 0
+    while i < n
+      decreases n - i
+      out = stringConcat(out, s)
+      i = i + 1
+    end
+    return out
+  end
+
+  -- Byte at `i`, or 0 past the end (0 never starts a line break).
+  function byteOr0(src: String, i: Int) returns Int
+  do
+    if i < 0 or i >= stringLength(src)
+      return 0
+    end
+    return stringByteAt(src, i)
+  end
+
+  -- Width of the line break starting at byte `i` (`\r\n` = 2, NEL = 2, LS/PS = 3), else 0 (also for `i` outside `[0, len)`).
+  function breakWidthAt(src: String, i: Int) returns Int
+  do
+    let len = stringLength(src)
+    if i < 0 or i >= len
+      return 0
+    end
+    var b1 = 0
+    var b2 = 0
+    if len - i > 1
+      b1 = stringByteAt(src, i + 1)
+    end
+    if len - i > 2
+      b2 = stringByteAt(src, i + 2)
+    end
+    return lineBreakStepWidth(stringByteAt(src, i), b1, b2)
+  end
+
+  -- 3 when `src` opens with a UTF-8 BOM (`EF BB BF`, which the lexer skips when counting columns), else 0.
+  function bomWidth(src: String) returns Int
+  do
+    if byteOr0(src, 0) == 239 and byteOr0(src, 1) == 187 and byteOr0(src, 2) == 191
+      return 3
+    end
+    return 0
+  end
+
+  -- Byte offset where 1-based line `targetLine` starts, or -1 when the line is 0 or past the end.
+  function lineStartOffset(src: String, targetLine: UInt32) returns Int
+  do
+    let want = targetLine as Int
+    if want < 1
+      return -1
+    end
+    let len = stringLength(src)
+    var line = 1
+    var i = 0
+    while line < want and i < len
+      decreases len - i
+      var step = breakWidthAt(src, i)
+      if step > 0
+        line = line + 1
+      else
+        step = 1
+      end
+      i = i + step
+    end
+    if line < want
+      return -1
+    end
+    return i
+  end
+
+  -- Offset of the first line break at or after `start` (or the source length).
+  function lineEndOffset(src: String, start: Int) returns Int
+  do
+    let len = stringLength(src)
+    var i = start
+    if i < 0
+      i = 0
+    end
+    while i < len and breakWidthAt(src, i) == 0
+      decreases len - i
+      i = i + 1
+    end
+    return i
+  end
+
+  -- Text of 1-based line `targetLine` without its terminator; empty when out of range.
+  function extractSourceLine(src: String, targetLine: UInt32) returns String effects [alloc]
+  do
+    let start = lineStartOffset(src, targetLine)
+    if start < 0
+      return ""
+    end
+    return stringSlice(src, start, lineEndOffset(src, start))
+  end
+
+  -- `col - 1` spaces then `max(width, 1)` carets (`col` is 1-based; 0 is treated as 1).
+  function renderCaretLine(col: UInt32, width: UInt32) returns String effects [alloc]
+  do
+    var w = width as Int
+    if w < 1
+      w = 1
+    end
+    return stringConcat(repeatText(" ", col as Int - 1), repeatText("^", w))
+  end
+
+  -- `E` plus the zero-padded 4-digit code (`E0101`); codes past 9999 print all digits.
+  function codeLabel(code: UInt16) returns String effects [alloc]
+  do
+    let digits = decText(code as Int)
+    return stringConcat("E", stringConcat(repeatText("0", 4 - stringLength(digits)), digits))
+  end
+
+  -- `error[E0101]`, or the bare severity label when the code is 0.
+  function severityCodeText(d: Diag) returns String effects [alloc]
+  do
+    if d.code == 0
+      return severityLabel(d.severity)
+    end
+    return stringConcat(severityLabel(d.severity), stringConcat("[", stringConcat(codeLabel(d.code), "]")))
+  end
+
+  -- Stage 0 header: `file:line:col body`, `file: body` for dummy spans, bare `body` with no file either.
+  function renderDiagHeader(fileName: String, d: Diag) returns String effects [alloc]
+  do
+    let body = stringConcat(severityCodeText(d), stringConcat(": ", d.message))
+    if d.span.line == 0 and d.span.col == 0
+      if stringLength(fileName) == 0
+        return body
+      end
+      return stringConcat(fileName, stringConcat(": ", body))
+    end
+    let loc = stringConcat(decText(d.span.line as Int), stringConcat(":", decText(d.span.col as Int)))
+    return stringConcat(fileName, stringConcat(":", stringConcat(loc, stringConcat(" ", body))))
+  end
+
+  -- True for bytes that start a UTF-8 code point (not `10xxxxxx` continuations).
+  function isCpStart(b: Int) returns Bool
+  do
+    return b < 128 or b >= 192
+  end
+
+  -- Byte offset of 1-based code-point column `col` in `text`, clamped to `[0, len]`.
+  function byteOfCol(text: String, col: Int) returns Int
+  do
+    let len = stringLength(text)
+    var seen = 1
+    var i = 0
+    while i < len and seen < col
+      decreases len - i
+      i = i + 1
+      if i >= len or isCpStart(stringByteAt(text, i))
+        seen = seen + 1
+      end
+    end
+    return i
+  end
+
+  -- Code points starting in `[from, to)` of `text`, with both bounds clamped to `[0, len]`.
+  function cpCount(text: String, from: Int, to: Int) returns Int
+  do
+    let len = stringLength(text)
+    var hi = to
+    if hi > len
+      hi = len
+    end
+    var n = 0
+    var i = from
+    if i < 0
+      i = 0
+    end
+    while i < hi
+      decreases hi - i
+      if isCpStart(stringByteAt(text, i))
+        n = n + 1
+      end
+      i = i + 1
+    end
+    return n
+  end
+
+  -- Caret indent for byte offset `upTo`: one space per code point, tabs copied so carets stay aligned.
+  function caretPrefix(text: String, upTo: Int) returns String effects [alloc]
+  do
+    var out = ""
+    var i = 0
+    while i < upTo and i < stringLength(text)
+      decreases upTo - i
+      let b = stringByteAt(text, i)
+      if b == 9
+        out = stringConcat(out, "\t")
+      end
+      if b != 9 and isCpStart(b)
+        out = stringConcat(out, " ")
+      end
+      i = i + 1
+    end
+    return out
+  end
+
+  -- `  N | text` + `    | ^^^`; carets cover the span clamped to its first line (min 1); "" for dummy/out-of-range spans.
+  function renderSnippet(src: String, sp: Span) returns String effects [alloc]
+  do
+    var start = lineStartOffset(src, sp.line)
+    if start < 0
+      return ""
+    end
+    if start == 0
+      start = bomWidth(src)
+    end
+    let text = stringSlice(src, start, lineEndOffset(src, start))
+    let len = stringLength(text)
+    let at = byteOfCol(text, sp.col as Int)
+    var stop = at + 1
+    if sp.endOffset > sp.startOffset
+      stop = at + (sp.endOffset as Int - sp.startOffset as Int)
+    end
+    if stop > len
+      stop = len
+    end
+    var carets = cpCount(text, at, stop)
+    if carets < 1
+      carets = 1
+    end
+    let gutter = decText(sp.line as Int)
+    let numbered = stringConcat("  ", stringConcat(gutter, stringConcat(" | ", text)))
+    let marks = stringConcat(caretPrefix(text, at), repeatText("^", carets))
+    let blank = stringConcat("  ", stringConcat(repeatText(" ", stringLength(gutter)), " | "))
+    return stringConcat(numbered, stringConcat("\n", stringConcat(blank, marks)))
+  end
+
+  -- `\n  label: text` when `extra` is `Some(text)`, else "" (no trailing newline).
+  function optLine(label: String, extra: Option<String>) returns String effects [alloc]
+  do
+    return match extra
+      case Some(text)
+        stringConcat("\n  ", stringConcat(label, stringConcat(": ", text)))
+      case None
+        ""
+    end
+  end
+
+  -- One diagnostic: header, numbered source line + carets, then `  hint:` / `  note:` lines (Stage 0 indent).
+  function renderDiagText(fileName: String, src: String, d: Diag) returns String
+    effects [alloc]
+  do
+    var out = renderDiagHeader(fileName, d)
+    let snippet = renderSnippet(src, d.span)
+    if stringLength(snippet) > 0
+      out = stringConcat(out, stringConcat("\n", snippet))
+    end
+    out = stringConcat(out, optLine("hint", d.hint))
+    return stringConcat(out, optLine("note", d.secondary))
+  end
+
+  -- Diagnostics in `ds` whose severity label (`severityLabel`) equals `label`.
+  function countSeverity(ds: List<Diag>, label: String) returns Int
+  do
+    var n = 0
+    for i in 0..listLength(ds)
+      if stringEquals(severityLabel(listGet(ds, i).severity), label)
+        n = n + 1
+      end
+    end
+    return n
+  end
+
+  function countErrors(ds: List<Diag>) returns Int
+  do
+    return countSeverity(ds, "error")
+  end
+
+  -- `1 error`, `2 errors`, `0 warnings`.
+  function countText(n: Int, noun: String) returns String effects [alloc]
+  do
+    let base = stringConcat(decText(n), stringConcat(" ", noun))
+    if n == 1
+      return base
+    end
+    return stringConcat(base, "s")
+  end
+
+  -- `summary: 2 errors, 1 warning`; "" when there are no errors or warnings (notes alone stay quiet).
+  function renderSummary(ds: List<Diag>) returns String effects [alloc]
+  do
+    let errs = countErrors(ds)
+    let warns = countSeverity(ds, "warning")
+    if errs == 0 and warns == 0
+      return ""
+    end
+    return stringConcat("summary: ", stringConcat(countText(errs, "error"), stringConcat(", ", countText(warns, "warning"))))
+  end
+
+  -- Every diagnostic joined by `\n` (Stage 0 `format_diagnostics` Text), then the summary line when non-empty.
+  function renderDiagsText(fileName: String, src: String, ds: List<Diag>) returns String
+    effects [alloc]
+  do
+    var out = ""
+    for i in 0..listLength(ds)
+      if i > 0
+        out = stringConcat(out, "\n")
+      end
+      out = stringConcat(out, renderDiagText(fileName, src, listGet(ds, i)))
+    end
+    let summary = renderSummary(ds)
+    if stringLength(summary) == 0
+      return out
+    end
+    return stringConcat(out, stringConcat("\n", summary))
+  end
+
+  test "diag.render line lookup, caret builder and decimal text" effects [alloc]
+  do
+    assertEq(decText(0), "0")
+    assertEq(decText(7), "7")
+    assertEq(decText(4096), "4096")
+    assertEq(decText(-3), "0")
+    assertEq(repeatText("ab", 3), "ababab")
+    assertEq(repeatText("x", 0), "")
+    let src = "alpha\r\nbeta\ngamma\rdelta"
+    assertEq(lineStartOffset(src, 1), 0)
+    assertEq(lineStartOffset(src, 2), 7)
+    assertEq(lineStartOffset(src, 4), 18)
+    assertEq(lineStartOffset(src, 0), -1)
+    assertEq(lineStartOffset(src, 5), -1)
+    assertEq(extractSourceLine(src, 1), "alpha")
+    assertEq(extractSourceLine(src, 2), "beta")
+    assertEq(extractSourceLine(src, 3), "gamma")
+    assertEq(extractSourceLine(src, 4), "delta")
+    assertEq(extractSourceLine(src, 9), "")
+    assertEq(extractSourceLine("", 1), "")
+    assertEq(extractSourceLine("a\n", 2), "")
+    assertEq(lineStartOffset("a\n", 3), -1)
+    assertEq(renderCaretLine(3, 2), "  ^^")
+    assertEq(renderCaretLine(1, 0), "^")
+    assertEq(renderCaretLine(0, 1), "^")
+  end
+
+  test "diag.render headers, code labels and single-diagnostic snippets" effects [alloc]
+  do
+    let src = "let a = 1\r\nlet bb = foo(a)\n\tx\n"
+    let e = mkError(101, Span(file: 1, line: 2, col: 10, startOffset: 20, endOffset: 23), "unknown fn `foo`")
+    assertEq(codeLabel(7), "E0007")
+    assertEq(codeLabel(12345), "E12345")
+    assertEq(severityCodeText(e), "error[E0101]")
+    assertEq(renderDiagHeader("m.sal", e), "m.sal:2:10 error[E0101]: unknown fn `foo`")
+    assertEq(renderDiagText("m.sal", src, e), "m.sal:2:10 error[E0101]: unknown fn `foo`\n  2 | let bb = foo(a)\n    |          ^^^")
+    let w = withHint(mkWarning(0, Span(file: 1, line: 3, col: 2, startOffset: 28, endOffset: 28), "unused"), "prefix with `_`")
+    assertEq(renderDiagText("m.sal", src, w), "m.sal:3:2 warning: unused\n  3 | \tx\n    | \t^\n  hint: prefix with `_`")
+    let n = withSecondary(mkNote(9, dummySpan(), "see docs"), "declared here")
+    assertEq(renderDiagText("m.sal", src, n), "m.sal: note[E0009]: see docs\n  note: declared here")
+    assertEq(renderDiagText("", src, n), "note[E0009]: see docs\n  note: declared here")
+  end
+
+  test "diag.render multi-diagnostic output, counts and summary" effects [alloc]
+  do
+    let src = "x = 1\ny = x\n"
+    var ds: List<Diag> = listNew()
+    assertEq(renderDiagsText("m.sal", src, ds), "")
+    assertEq(countErrors(ds), 0)
+    listPush(ds, withHint(mkError(12, Span(file: 1, line: 1, col: 1, startOffset: 0, endOffset: 1), "unbound `x`"), "declare it with `let`"))
+    listPush(ds, mkWarning(3, Span(file: 1, line: 2, col: 5, startOffset: 10, endOffset: 11), "shadowed"))
+    listPush(ds, withSecondary(mkNote(0, dummySpan(), "checked 1 file"), "stage 1"))
+    listPush(ds, mkError(13, dummySpan(), "aborting"))
+    assertEq(countErrors(ds), 2)
+    assertEq(countSeverity(ds, "warning"), 1)
+    assertEq(countSeverity(ds, "note"), 1)
+    assertEq(countText(1, "error"), "1 error")
+    assertEq(renderSummary(ds), "summary: 2 errors, 1 warning")
+    let want = "m.sal:1:1 error[E0012]: unbound `x`\n  1 | x = 1\n    | ^\n  hint: declare it with `let`\nm.sal:2:5 warning[E0003]: shadowed\n  2 | y = x\n    |     ^\nm.sal: note: checked 1 file\n  note: stage 1\nm.sal: error[E0013]: aborting\nsummary: 2 errors, 1 warning"
+    assertEq(renderDiagsText("m.sal", src, ds), want)
+    var notes: List<Diag> = listNew()
+    listPush(notes, mkNote(0, dummySpan(), "fyi"))
+    assertEq(renderDiagsText("", src, notes), "note: fyi")
+  end
+end

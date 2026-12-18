@@ -1,0 +1,333 @@
+namespace frontend.lexer.interp_lit
+  use types::span
+
+  use types::diag
+
+  use types::token
+
+  use kernels::scan
+
+  use kernels::utf8
+
+  use frontend::lexer::literals
+
+  use frontend::lexer::string_lit
+
+  -- Stateless `$"..."` scanner (Stage 0 `lexer/interp.rs`); token text is the raw body.
+  -- One `InterpPart` per Stage 0 `InterpPart`: a literal holds unescaped text (`{{` -> `{`), an
+  -- expression holds its raw source and the position just after its `{`.
+  record InterpPart
+    isExpr: Bool
+    text: String
+    line: UInt32
+    col: UInt32
+    offset: Int
+  end
+
+  record InterpScan
+    result: LitScanResult
+    parts: List<InterpPart>
+  end
+
+  -- Code point at `i` via the UTF-8 kernel decoders; `-1` for a malformed sequence.
+  function litCpAt(src: String, i: Int) returns Int
+  do
+    let b0 = litByte(src, i)
+    let b1 = litByte(src, i + 1)
+    let b2 = litByte(src, i + 2)
+    if validUtf8_1(b0)
+      return decodeUtf8_1(b0)
+    end
+    if validUtf8_2(b0, b1)
+      return decodeUtf8_2(b0, b1)
+    end
+    if validUtf8_3(b0, b1, b2)
+      return decodeUtf8_3(b0, b1, b2)
+    end
+    let b3 = litByte(src, i + 3)
+    if validUtf8_4(b0, b1, b2, b3)
+      return decodeUtf8_4(b0, b1, b2, b3)
+    end
+    return -1
+  end
+
+  -- Rust `char::is_whitespace` minus the line breaks (those end the literal before any `trim`).
+  function litIsTrimSpace(cp: Int) returns Bool
+  do
+    return cp == 9 or cp == 32 or cp == 160 or cp == 5760 or cp >= 8192 and cp <= 8202 or cp == 8239 or cp == 8287 or cp == 12288
+  end
+
+  -- Stage 0 `skip_nested_string` from just after the opening `"`: only `$"..."` counts braces.
+  function litSkipNested(
+    src: String,
+    p0: Int,
+    c0: Int,
+    fileId: UInt32,
+    line: UInt32,
+    openOff: Int,
+    openCol: Int,
+    isInterp: Bool
+  ) returns LitScanResult
+    effects [alloc]
+  do
+    let n = stringLength(src)
+    var p = p0
+    var c = c0
+    var depth = 0
+    while p < n and not litIsBreakAt(src, p)
+      let b = stringByteAt(src, p)
+      let b1 = litByte(src, p + 1)
+      if b == 34 and depth == 0
+        return litOk(TokInterpString, litSpan(fileId, line, openCol, openOff, p + 1), "", p + 1, c + 1)
+      end
+      if b == 92 and p + 1 < n
+        if litIsBreakAt(src, p + 1)
+          return litFail(TokInterpString, fileId, line, openCol, openOff, 1104, "unterminated string literal inside interpolation", p + 1, c + 1)
+        end
+        p = p + 1 + litCharWidth(src, p + 1)
+        c = c + 2
+      else
+        let pairOpen = isInterp and b == 123 and b1 == 123
+        let pairClose = isInterp and b == 125 and b1 == 125 and depth == 0
+        if isInterp and b == 123 and not pairOpen
+          depth = depth + 1
+        end
+        if isInterp and b == 125 and not pairClose
+          depth = max(depth - 1, 0)
+        end
+        if pairOpen or pairClose
+          p = p + 1
+          c = c + 1
+        end
+        p = p + litCharWidth(src, p)
+        c = c + 1
+      end
+    end
+    return litFail(TokInterpString, fileId, line, openCol, openOff, 1104, "unterminated string literal inside interpolation", p, c)
+  end
+
+  -- Stage 0 `scan_interp_expr` from just after `{`; ok result: the raw expression text and its span.
+  function litScanInterpExpr(
+    src: String,
+    p0: Int,
+    c0: Int,
+    fileId: UInt32,
+    line: UInt32,
+    openOff: Int,
+    openCol: Int
+  ) returns LitScanResult
+    effects [alloc]
+  do
+    let n = stringLength(src)
+    var p = p0
+    var c = c0
+    var blank = true
+    while p < n and not litIsBreakAt(src, p)
+      let b = stringByteAt(src, p)
+      if b == 125
+        if blank
+          return litFail(TokInterpString, fileId, line, openCol, openOff, 1106, "empty interpolation `{}` in interpolated string", p + 1, c + 1)
+        end
+        return litOk(TokInterpString, litSpan(fileId, line, c0, p0, p), stringSlice(src, p0, p), p + 1, c + 1)
+      end
+      if b == 123
+        return litFail(TokInterpString, fileId, line, c, p, 1106, "unexpected `{` inside string interpolation expression", p + 1, c + 1)
+      end
+      if b == 34 or b == 36 and litByte(src, p + 1) == 34
+        var q = p + 1
+        if b == 36
+          q = p + 2
+        end
+        let sub = litSkipNested(src, q, c + (q - p), fileId, line, p, c, b == 36)
+        if isSome(sub.diag)
+          return sub
+        end
+        p = sub.nextOffset
+        c = sub.nextCol as Int
+        blank = false
+        continue
+      end
+      if not litIsTrimSpace(litCpAt(src, p))
+        blank = false
+      end
+      p = p + litCharWidth(src, p)
+      c = c + 1
+    end
+    return litFail(TokInterpString, fileId, line, openCol, openOff, 1107, "unterminated interpolation `{` in interpolated string", p, c)
+  end
+
+  function litPart(isExpr: Bool, text: String, line: UInt32, col: Int, offset: Int) returns InterpPart
+  do
+    return InterpPart(isExpr: isExpr, text: text, line: line, col: col as UInt32, offset: offset)
+  end
+
+  -- Stage 0 `lex_interp_string` at `$`, plus its parts. `{{`/`}}` are literal braces, a lone `}` is unmatched.
+  function scanInterpParts(
+    src: String,
+    startOffset: Int,
+    fileId: UInt32,
+    line: UInt32,
+    col: UInt32
+  ) returns InterpScan
+    effects [alloc]
+  do
+    let n = stringLength(src)
+    var parts: List<InterpPart> = listNew()
+    var p = startOffset + 2
+    var c = col as Int + 2
+    var lit = ""
+    var run = p
+    var litOff = p
+    var litCol = c
+    while p < n and not litIsBreakAt(src, p)
+      let b = stringByteAt(src, p)
+      let b1 = litByte(src, p + 1)
+      if b == 34
+        lit = lit + stringSlice(src, run, p)
+        if lit != ""
+          listPush(parts, litPart(false, lit, line, litCol, litOff))
+        end
+        let sp = litSpan(fileId, line, col as Int, startOffset, p + 1)
+        return InterpScan(
+          result: litOk(TokInterpString, sp, stringSlice(src, startOffset + 2, p), p + 1, c + 1),
+          parts: parts,
+        )
+      end
+      if b == 92 and p + 1 < n
+        let v = escapeByte(b1)
+        if v < 0
+          return InterpScan(
+            result: litBadEscape(TokInterpString, src, p + 1, fileId, line, c + 1),
+            parts: parts,
+          )
+        end
+        lit = lit + stringSlice(src, run, p) + litEscapeText(v)
+      end
+      if b == 123 and b1 == 123 or b == 125 and b1 == 125
+        lit = lit + stringSlice(src, run, p + 1)
+      end
+      if b == 125 and b1 != 125
+        return InterpScan(
+          result: litFail(TokInterpString, fileId, line, c, p, 1106, "unmatched `}` in interpolated string (use `}}` for a literal brace)", p + 1, c + 1),
+          parts: parts,
+        )
+      end
+      if b == 123 and b1 != 123
+        lit = lit + stringSlice(src, run, p)
+        if lit != ""
+          listPush(parts, litPart(false, lit, line, litCol, litOff))
+        end
+        let e = litScanInterpExpr(src, p + 1, c + 1, fileId, line, p, c)
+        if isSome(e.diag)
+          return InterpScan(result: e, parts: parts)
+        end
+        listPush(parts, litPart(true, e.token.text, line, c + 1, p + 1))
+        lit = ""
+        p = e.nextOffset
+        c = e.nextCol as Int
+        run = p
+        litOff = p
+        litCol = c
+        continue
+      end
+      if b == 92 and p + 1 < n or b == 123 or b == 125
+        p = p + 2
+        c = c + 2
+        run = p
+      else
+        p = p + litCharWidth(src, p)
+        c = c + 1
+      end
+    end
+    return InterpScan(
+      result: litFail(TokInterpString, fileId, line, col as Int, startOffset, 1104, "unterminated interpolated string literal", p, c),
+      parts: parts,
+    )
+  end
+
+  -- `$"..."` token: text is the raw body; `scanInterpParts` gives the Stage 0 literal/expression parts.
+  function scanInterpStringLiteral(
+    src: String,
+    startOffset: Int,
+    fileId: UInt32,
+    line: UInt32,
+    col: UInt32
+  ) returns LitScanResult
+    effects [alloc]
+  do
+    return scanInterpParts(src, startOffset, fileId, line, col).result
+  end
+
+  function litInterpMsg(src: String) returns String effects [alloc]
+  do
+    return litDiagMsg(scanInterpStringLiteral(src, 0, 1, 1, 1))
+  end
+
+  function litPartIs(s: InterpScan, i: Int, isExpr: Bool, text: String) returns Bool
+  do
+    if i >= listLength(s.parts)
+      return false
+    end
+    let pt = listGet(s.parts, i)
+    return pt.isExpr == isExpr and pt.text == text
+  end
+
+  test "scanInterpStringLiteral: parts, nested strings, doubled braces and escapes" effects [alloc]
+  do
+    let h = scanInterpParts("$\"hello {name}!\" + 1", 0, 3, 2, 1)
+    assert(h.result.token.kind == TokInterpString and h.result.token.text == "hello {name}!" and isNone(h.result.diag))
+    assert(h.result.nextOffset == 16 and h.result.nextCol == 17 and listLength(h.parts) == 3 and litPartIs(h, 0, false, "hello "))
+    assert(litPartIs(h, 1, true, "name") and listGet(h.parts, 1).col == 10 and listGet(h.parts, 1).offset == 9 and litPartIs(h, 2, false, "!"))
+    let b = scanInterpParts("$\"{{a}} {x + f(\"}\")} \\n\"", 0, 1, 1, 1)
+    assert(isNone(b.result.diag) and listLength(b.parts) == 3 and litPartIs(b, 0, false, "{a} "))
+    assert(litPartIs(b, 1, true, "x + f(\"}\")") and litPartIs(b, 2, false, " \n") and b.result.nextOffset == 24)
+    let n = scanInterpParts("$\"a{$\"b{c}\"}d\"", 0, 1, 1, 1)
+    assert(listLength(n.parts) == 3 and litPartIs(n, 1, true, "$\"b{c}\"") and litPartIs(n, 2, false, "d"))
+    let d = scanInterpParts("$\"{ $\"{ {x} }\" }\"", 0, 1, 1, 1)
+    assert(isNone(d.result.diag) and listLength(d.parts) == 1 and litPartIs(d, 0, true, " $\"{ {x} }\" "))
+    let p = scanInterpParts("$\"{$\"}}\"}\"", 0, 1, 1, 1)
+    assert(isNone(p.result.diag) and litPartIs(p, 0, true, "$\"}}\""))
+    let k = scanInterpParts("$\"\\\"{{\\\\}}\"", 0, 1, 1, 1)
+    assert(isNone(k.result.diag) and listLength(k.parts) == 1 and litPartIs(k, 0, false, "\"{\\}"))
+    let z = scanInterpParts("$\"\"", 0, 1, 1, 1)
+    assert(isNone(z.result.diag) and listLength(z.parts) == 0 and z.result.nextOffset == 3 and z.result.token.text == "")
+  end
+
+  test "scanInterpStringLiteral: Stage 0 interpolation errors" effects [alloc]
+  do
+    assertEq(litInterpMsg("$\"abc"), "unterminated interpolated string literal")
+    assertEq(litInterpMsg("$\"a\nb\""), "unterminated interpolated string literal")
+    assertEq(litInterpMsg("$\"a\\"), "unterminated interpolated string literal")
+    assertEq(litInterpMsg("$\"\\\""), "unterminated interpolated string literal")
+    assertEq(litInterpMsg("$\"a}b\""), "unmatched `}` in interpolated string (use `}}` for a literal brace)")
+    assertEq(litInterpMsg("$\"{ \t}\""), "empty interpolation `{}` in interpolated string")
+    assertEq(litInterpMsg("$\"{" + litTestUtf8(160) + litTestUtf8(12288) + "}\""), "empty interpolation `{}` in interpolated string")
+    assertEq(litInterpMsg("$\"{a{b}}\""), "unexpected `{` inside string interpolation expression")
+    assertEq(litInterpMsg("$\"{a\""), "unterminated string literal inside interpolation")
+    assertEq(litInterpMsg("$\"{\"a\\\n\"}\""), "unterminated string literal inside interpolation")
+    assertEq(litInterpMsg("$\"{a"), "unterminated interpolation `{` in interpolated string")
+    assertEq(litInterpMsg("$\"{a\n}\""), "unterminated interpolation `{` in interpolated string")
+    assertEq(litInterpMsg("$\"\\q\""), "unknown escape sequence `\\q`")
+    let r = scanInterpStringLiteral("$\"a}b\"", 0, 1, 1, 1)
+    assert(match r.diag
+      case Some(dg)
+        dg.code == 1106 and dg.span.col == 4 and dg.span.startOffset == 3
+      case None
+        false
+    end)
+    let x = scanInterpStringLiteral("$\"{a{b}}\"", 0, 1, 1, 1)
+    assert(match x.diag
+      case Some(dg)
+        dg.code == 1106 and dg.span.col == 5
+      case None
+        false
+    end)
+    let o = scanInterpStringLiteral("$\"{a", 0, 1, 1, 1)
+    assert(match o.diag
+      case Some(dg)
+        dg.code == 1107 and dg.span.col == 3 and dg.span.startOffset == 2
+      case None
+        false
+    end)
+  end
+end

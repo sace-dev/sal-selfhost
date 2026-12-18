@@ -1,0 +1,387 @@
+namespace pkg.json_scan
+  use types::span
+
+  use types::diag
+
+  use kernels::scan
+
+  use kernels::utf8
+
+  use pkg::json_num
+
+  -- Pure RFC 8259 JSON scanner for `sal.manifest.json`: a flat pre-order node arena with
+  -- serde_json-shaped syntax errors plus Stage 0 `JsonKeyChecker` duplicate-key/depth rules.
+  choice JsKind
+    JsNull
+    JsBool
+    JsNum
+    JsStr
+    JsArr
+    JsObj
+  end
+
+  record JsNode
+    kind: JsKind
+    parent: Int
+    depth: Int
+    key: String
+    text: String
+    span: Span
+  end
+
+  record JsScanner
+    src: String
+    len: Int
+    pos: Int
+    line: Int
+    lineStart: Int
+    fileId: UInt32
+    nodes: List<JsNode>
+  end
+
+  record JsDoc
+    nodes: List<JsNode>
+    err: Option<Diag>
+  end
+
+  function jsonSyntaxCode() returns UInt16
+  do
+    return 6001 as UInt16
+  end
+
+  function intText(n: Int) returns String effects [alloc]
+  do
+    if n == 0
+      return "0"
+    end
+    var v = n
+    var sign = ""
+    if v < 0
+      sign = "-"
+      v = 0 - v
+    end
+    var out = ""
+    while v > 0
+      let d = v % 10
+      out = stringSlice("0123456789", d, d + 1) + out
+      v = v / 10
+    end
+    return sign + out
+  end
+
+  function newScanner(src: String, fileId: UInt32) returns JsScanner effects [alloc]
+  do
+    let ns: List<JsNode> = listNew()
+    return JsScanner(
+      src: src,
+      len: stringLength(src),
+      pos: 0,
+      line: 1,
+      lineStart: 0,
+      fileId: fileId,
+      nodes: ns,
+    )
+  end
+
+  function curByte(s: JsScanner) returns Int
+  do
+    if s.pos < s.len
+      return stringByteAt(s.src, s.pos)
+    end
+    return -1
+  end
+
+  function spanFrom(s: JsScanner, start: Int, stop: Int) returns Span
+  do
+    return Span(
+      file: s.fileId,
+      line: s.line as UInt32,
+      col: (start - s.lineStart + 1) as UInt32,
+      startOffset: start as UInt32,
+      endOffset: stop as UInt32,
+    )
+  end
+
+  -- serde_json reports the 1-based column of the offending byte; at EOF the last byte's column.
+  function syntaxErr(s: JsScanner, what: String) returns Diag effects [alloc]
+  do
+    var col = s.pos - s.lineStart + 1
+    if s.pos >= s.len
+      col = s.pos - s.lineStart
+    end
+    let msg = "invalid manifest JSON: " + what + " at line " + intText(s.line) + " column " + intText(col)
+    return mkError(jsonSyntaxCode(), spanFrom(s, s.pos, s.pos), msg)
+  end
+
+  function skipWs(edit s: JsScanner)
+  do
+    while s.pos < s.len
+      let b = stringByteAt(s.src, s.pos)
+      if not (b == 32 or b == 9 or b == 10 or b == 13)
+        return
+      end
+      if b == 10
+        s.line = s.line + 1
+        s.lineStart = s.pos + 1
+      end
+      s.pos = s.pos + 1
+    end
+  end
+
+  function pushUtf8(edit buf: Bytes, cp: Int) effects [alloc]
+  do
+    let n = encodedLen(cp)
+    if n == 1
+      bytesPush(buf, cp as UInt8)
+      return
+    end
+    if n == 2
+      bytesPush(buf, (192 + cp / 64) as UInt8)
+      bytesPush(buf, (128 + cp % 64) as UInt8)
+      return
+    end
+    if n == 3
+      bytesPush(buf, (224 + cp / 4096) as UInt8)
+      bytesPush(buf, (128 + cp / 64 % 64) as UInt8)
+      bytesPush(buf, (128 + cp % 64) as UInt8)
+      return
+    end
+    bytesPush(buf, (240 + cp / 262144) as UInt8)
+    bytesPush(buf, (128 + cp / 4096 % 64) as UInt8)
+    bytesPush(buf, (128 + cp / 64 % 64) as UInt8)
+    bytesPush(buf, (128 + cp % 64) as UInt8)
+  end
+
+  function readHex4(edit s: JsScanner, at: Int) returns Result<Int, Diag> effects [alloc]
+  do
+    var acc = 0
+    for k in 0..4
+      if at + k >= s.len
+        s.pos = s.len
+        return Err(syntaxErr(s, "EOF while parsing a string"))
+      end
+      let d = digitVal(RadixHex, stringByteAt(s.src, at + k))
+      if d < 0
+        s.pos = at + k
+        return Err(syntaxErr(s, "invalid escape"))
+      end
+      acc = acc * 16 + d
+    end
+    return Ok(acc)
+  end
+
+  function simpleEscapeByte(e: Int) returns Int
+  do
+    if e == 34 or e == 92 or e == 47
+      return e
+    end
+    if e == 98
+      return 8
+    end
+    if e == 102
+      return 12
+    end
+    if e == 110
+      return 10
+    end
+    if e == 114
+      return 13
+    end
+    if e == 116
+      return 9
+    end
+    return -1
+  end
+
+  -- Decodes the escape whose backslash sits at `j`; returns the offset after it.
+  function decodeEscape(edit s: JsScanner, j: Int, edit buf: Bytes) returns Result<Int, Diag>
+    effects [alloc]
+  do
+    if j + 1 >= s.len
+      s.pos = s.len
+      return Err(syntaxErr(s, "EOF while parsing a string"))
+    end
+    let e = stringByteAt(s.src, j + 1)
+    let simple = simpleEscapeByte(e)
+    if simple >= 0
+      bytesPush(buf, simple as UInt8)
+      return Ok(j + 2)
+    end
+    if e != 117
+      s.pos = j + 1
+      return Err(syntaxErr(s, "invalid escape"))
+    end
+    let hi = try readHex4(edit s, j + 2)
+    if hi >= 56320 and hi <= 57343
+      s.pos = j + 5
+      return Err(syntaxErr(s, "lone leading surrogate in hex escape"))
+    end
+    if hi < 55296 or hi > 56319
+      pushUtf8(edit buf, hi)
+      return Ok(j + 6)
+    end
+    if j + 7 >= s.len
+      s.pos = s.len
+      return Err(syntaxErr(s, "EOF while parsing a string"))
+    end
+    if stringByteAt(s.src, j + 6) != 92 or stringByteAt(s.src, j + 7) != 117
+      s.pos = j + 6
+      return Err(syntaxErr(s, "unexpected end of hex escape"))
+    end
+    let lo = try readHex4(edit s, j + 8)
+    if lo < 56320 or lo > 57343
+      s.pos = j + 11
+      return Err(syntaxErr(s, "lone leading surrogate in hex escape"))
+    end
+    pushUtf8(edit buf, 65536 + (hi - 55296) * 1024 + (lo - 56320))
+    return Ok(j + 12)
+  end
+
+  -- `s.pos` sits on the opening quote; returns the decoded text and leaves `s.pos` past the close.
+  function parseJsonString(edit s: JsScanner) returns Result<String, Diag> effects [alloc]
+  do
+    var buf = bytesNew()
+    var j = s.pos + 1
+    while j < s.len
+      let b = stringByteAt(s.src, j)
+      if b == 34
+        s.pos = j + 1
+        return Ok(bytesToString(buf))
+      end
+      if b < 32
+        s.pos = j
+        return Err(syntaxErr(s, "control character (\\u0000-\\u001F) found while parsing a string"))
+      end
+      if b == 92
+        j = try decodeEscape(edit s, j, edit buf)
+      else
+        bytesPush(buf, b as UInt8)
+        j = j + 1
+      end
+    end
+    s.pos = s.len
+    return Err(syntaxErr(s, "EOF while parsing a string"))
+  end
+
+  function digitsEnd(s: JsScanner, start: Int) returns Int
+  do
+    var i = start
+    while i < s.len and isDigitFor(RadixDec, stringByteAt(s.src, i))
+      i = i + 1
+    end
+    return i
+  end
+
+  -- Requires at least one digit at `s.pos` (serde `invalid number` vs `EOF while parsing a value`).
+  function needDigits(edit s: JsScanner) returns Result<Unit, Diag> effects [alloc]
+  do
+    if s.pos >= s.len
+      return Err(syntaxErr(s, "EOF while parsing a value"))
+    end
+    let stop = digitsEnd(s, s.pos)
+    if stop == s.pos
+      return Err(syntaxErr(s, "invalid number"))
+    end
+    s.pos = stop
+    return Ok()
+  end
+
+  function parseJsonNumber(edit s: JsScanner) returns Result<String, Diag> effects [alloc]
+  do
+    let start = s.pos
+    if curByte(s) == 45
+      s.pos = s.pos + 1
+    end
+    if curByte(s) == 48
+      s.pos = s.pos + 1
+      if isDigitFor(RadixDec, curByte(s))
+        return Err(syntaxErr(s, "invalid number"))
+      end
+    else
+      try needDigits(edit s)
+    end
+    if curByte(s) == 46
+      s.pos = s.pos + 1
+      try needDigits(edit s)
+    end
+    if curByte(s) == 101 or curByte(s) == 69
+      s.pos = s.pos + 1
+      if curByte(s) == 43 or curByte(s) == 45
+        s.pos = s.pos + 1
+      end
+      try needDigits(edit s)
+    end
+    let text = stringSlice(s.src, start, s.pos)
+    let bad = numberRangeErrorAt(text)
+    if bad >= 0
+      s.pos = start + bad
+      return Err(syntaxErr(s, "number out of range"))
+    end
+    return Ok(text)
+  end
+
+  function parseJsonIdent(edit s: JsScanner, word: String) returns Result<String, Diag>
+    effects [alloc]
+  do
+    for k in 0..stringLength(word)
+      if s.pos >= s.len
+        return Err(syntaxErr(s, "EOF while parsing a value"))
+      end
+      if stringByteAt(s.src, s.pos) != stringByteAt(word, k)
+        return Err(syntaxErr(s, "expected ident"))
+      end
+      s.pos = s.pos + 1
+    end
+    return Ok(word)
+  end
+
+  test "pkg.json_scan decodes escapes, surrogate pairs, numbers and literals" effects [alloc]
+  do
+    var s = newScanner("\"a\\\"\\n\\u00e9\\ud83d\\ude00\" -12.5e+3 true", 3 as UInt32)
+    match parseJsonString(edit s)
+      case Ok(text)
+        assertEq(stringLength(text), 9)
+        assertEq(stringByteAt(text, 0), 97)
+        assertEq(stringByteAt(text, 1), 34)
+        assertEq(stringByteAt(text, 2), 10)
+        assertEq(stringByteAt(text, 3), 195)
+        assertEq(stringByteAt(text, 4), 169)
+        assertEq(stringByteAt(text, 5), 240)
+        assertEq(stringByteAt(text, 8), 128)
+      case Err(_)
+        assert(false)
+    end
+    skipWs(edit s)
+    match parseJsonNumber(edit s)
+      case Ok(num)
+        assertEq(num, "-12.5e+3")
+      case Err(_)
+        assert(false)
+    end
+    skipWs(edit s)
+    match parseJsonIdent(edit s, "true")
+      case Ok(word)
+        assertEq(word, "true")
+      case Err(_)
+        assert(false)
+    end
+    assertEq(s.pos, s.len)
+    assertEq(intText(0), "0")
+    assertEq(intText(-407), "-407")
+    var bad = newScanner("01", 0 as UInt32)
+    match parseJsonNumber(edit bad)
+      case Ok(_)
+        assert(false)
+      case Err(d)
+        assertEq(d.message, "invalid manifest JSON: invalid number at line 1 column 2")
+        assertEq(d.code as Int, 6001)
+    end
+    var esc = newScanner("\"\\q\"", 0 as UInt32)
+    match parseJsonString(edit esc)
+      case Ok(_)
+        assert(false)
+      case Err(d)
+        assertEq(d.message, "invalid manifest JSON: invalid escape at line 1 column 3")
+    end
+  end
+end
