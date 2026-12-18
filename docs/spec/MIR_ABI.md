@@ -1,0 +1,121 @@
+# SAL-MIR, TargetCaps & Runtime ABI Specification (`MIR_ABI.md`)
+
+Grounded 100% in Stage 0 `crates/sal-mir/src/{mir.rs,trap.rs,mir/sites.rs,rt_manifest.rs,fir.rs,elide/mod.rs}`, `crates/sal-core/src/targets.rs`, and `docs/ARCHITECTURE.md`.
+
+---
+
+## 1. Canonical `SAL-MIR` Operations
+
+`SAL-MIR` preserves structured control flow so both SSA backends (LLVM, Cranelift) and structured backends (VM, WASM, C11/Rust/Swift/Kotlin/JS/ST/WGSL) consume the exact same pre-lowered IR.
+
+### `MirStmt` (13 forms)
+| Group | Variants |
+|---|---|
+| Bindings & State | `Let { name, ty, value }`, `Assign { place, value }`, `ArraySet { place, index, value }` |
+| Control Flow | `If { cond, then_body, else_body }`, `While { cond, body }`, `ForRange { loopVar, ty, startExpr, endExpr, body }` *(Stage 0 Rust: `var`, `start`, `end`)*, `Break`, `Continue`, `Match { scrutinee, arms }`, `Return(Option<MirExpr>)` |
+| Effects, Safety & Ownership | `Expr(MirExpr)`, `TrapIf { cond, code: u8 }`, `Drop(MirPlace)` |
+
+### `MirExprKind` (25 forms)
+- **Literals & Places:** `Int(i128)`, `Float(f64)`, `Bool(bool)`, `Str(String)`, `DecLit(String)`, `Zero`, `Local(String)`, `Field { base, field }`, `ArrayLit(Vec<MirExpr>)`
+- **Checked Arithmetic & Bits:** `Unary { op, operand }`, `Binary { op, lhs, rhs }`, `Cast(expr)`, `Rotate { left, value, count }`, `BitCount(kind, expr)`, `Wrapping { op, lhs, rhs }`, `FloatMath { op, args }`
+- **Aggregates & Views:** `Record { name, fields }`, `Variant { choiceName, tag, fields }` *(Stage 0 Rust: `choice`)*, `ArrayGet { array, index }`, `View { op, args }`
+- **Calls & Runtime:** `Call { callee, args }`, `Runtime { symbol, args, check_error }`
+- **Heap Ownership:** `OwnNew(expr)`, `Unbox { boxed, consumeBox }` *(Stage 0 Rust: `take`)*, `DeepClone(expr)`
+
+---
+
+## 2. Exact `TrapCode` & `SiteKind` Tables (`crates/sal-mir/src/trap.rs`)
+
+`TrapCode` is the single authority for SAL's six runtime faults (`code = 1..=6`; `0` = no trap):
+
+| Code | `TrapCode` | `short_name()` | `message()` | Default `SiteKind` | Logic Fault? |
+|---:|---|---|---|---|---|
+| **1** | `Overflow` | `overflow` | `integer overflow` | `Overflow` | No |
+| **2** | `DivZero` | `division by zero` | `division by zero` | `DivZero` | No |
+| **3** | `Cast` | `cast out of range` | `cast out of range` | `CastOverflow` | No |
+| **4** | `Contract` | `contract violated` | `contract violation` | `Contract` | **Yes** |
+| **5** | `Bounds` | `index out of bounds` | `index out of bounds` | `ArrayBounds` | No |
+| **6** | `Assert` | `assertion failed` | `assertion failed` | `Assert` | **Yes** |
+
+**19 `SiteKind` Obligation Kinds (`mir/sites.rs`):** `AddOverflow`, `SubOverflow`, `MulOverflow`, `DivZero`, `DivOverflow`, `RemZero`, `RemOverflow`, `NegOverflow`, `CastOverflow`, `ShiftCount`, `RotateCount`, `ArrayBounds`, `SliceBounds`, `Requires`, `Ensures`, `Assert`, `Runtime`, `Contract`, `Overflow`.
+**`SitePart`:** `Body | Requires(u32) | Ensures(u32)`.
+
+### `TrapSiteInfo` & Span-Invariance Rule
+- `TrapSiteInfo { fnName: String, span: Span, code: TrapCode, detail: String }` is **diagnostic-only** (used for `-g` trap locations and runtime error reporting).
+- `ObligationSite { id, kind, part, callee, span }` excludes `span` from canonical equality and `fir_fn_hash` so comment/whitespace/line edits never invalidate proofs.
+
+---
+
+## 3. Shared 7-Stage `ir/` Pipeline Order (Clean-Seam Rule)
+
+Every backend consumes the output of **ONE** shared `ir/` pipeline parameterized by `TargetCaps`—backends **never** duplicate lowering passes:
+
+1. **`ir/lower_ast.sal`** — Typed AST → `SAL-MIR` (attaches optional diagnostic `TrapSiteInfo`; desugars `requires`/`ensures`/`old(...)` into `TrapIf` & snapshots; evaluates short-circuit/branch preambles in order).
+2. **`ir/mono.sal`** — Monomorphizes generics, derives structural `==`/`<`/`hash`, resolves `target(...)` overrides for `TargetCaps.id`, tree-shakes from `--entry`.
+3. **`ir/elide_apply.sal`** — Consults `kernels/elide.sal` (Lean-proved fail-closed) to drop certified contracts/checks and synthesize `f$proved` clones for certified call sites.
+4. **`ir/secret_lower.sal`** — Inserts explicit `Secret<T>` zeroization on every normal exit, overwrite, and trap path when `TargetCaps.scrub_secrets` is true.
+5. **`ir/cow_lower.sal`** — Inserts explicit CoW `retain`/`detach`/`Drop` and direct-ownership (`*_unique`/`*_drop_direct`) rewrites via `kernels/cow.sal`.
+6. **`ir/opt.sal`** — Constant folding (never folds a trap) and interval narrowing via `kernels/arith.sal`.
+7. **`ir/check_lower.sal`** — Expands checked arithmetic/cast/bounds into explicit `TrapIf` or target checked intrinsics according to `TargetCaps.has_checked_ops` and `TargetCaps.trap_style`.
+- *(Verification branch)* **`ir/fir_lower.sal`** — Lowers contract-free spec MIR into pure `FIR` + canonical alpha-normal printer/hash (runs before `secret_lower`/`cow_lower`).
+
+---
+
+## 4. `TargetCaps` & 10-Backend Preset Matrix
+
+Locked Phase 0 shape (`backends/caps.sal`):
+- `TrapStyle = HardwareTrap | ReturnFault | OutFlag | HostCallback`
+- `SecretScrub = ScrubFull | ScrubStackOnly | ScrubNone`
+- `TargetCaps { id: TargetId, hasHeap: Bool, hasInt128: Bool, hasFloat64: Bool, hasCheckedOps: Bool, needsStructuredCf: Bool, trapStyle: TrapStyle, secretScrub: SecretScrub, maxStackBytes: UInt32, targetOverrideKey: String }`
+
+| Backend (`TargetId`) | Heap & `Own` | `Int128` | `Float64` | Struct CF? | `TrapStyle` | Secret Scrub | Notes (Stage 0 `TargetProfile`) |
+|---|---|---|---|---|---|---|---|
+| **VM** (Tier 0) | Full | Yes | Yes | No (BC) | `ReturnFault` | Full | Pure-SAL bytecode VM (`<1ms` tests) |
+| **Cranelift** (Tier 1) | Full | Yes | Yes | No (SSA) | `HardwareTrap` | Full | Frozen `libcranelift_sal` C-ABI shim |
+| **LLVM** (Tier 2) | Full | Yes | Yes | No (SSA) | `HardwareTrap` | Full | `.ll` emitter + C11 shim; self-hosting |
+| **WASM** | Full (linear) | Yes | Yes | **Yes** | `HardwareTrap` | Full | Matches Native row for row |
+| **C11** | No | Yes | Yes | **Yes** | `OutFlag` / abort | StackOnly | Zero-heap C11; `Secret` stack-scrubbed |
+| **Rust** | No | Yes | Yes | **Yes** | `HardwareTrap` | None | Panics `sal: <message>` |
+| **Swift** | No | No | Yes | **Yes** | `HardwareTrap` | None | Host binding (`SAL <message>`) |
+| **Kotlin** | No | No | Yes | **Yes** | `HardwareTrap` | None | No `edit` scalars/choices/slices |
+| **JS** | No | No | Yes | **Yes** | `HardwareTrap` | None | No `Bytes`; no `edit` scalars |
+| **ST (PLC)** | No | No | Yes | **Yes** | `OutFlag` | None | Zero-heap device; no payload choice/recursion |
+| **WGSL / GLSL** | No | No | No (32b) | **Yes** | `OutFlag` | None | Pure GPU kernels; no 8/16/64b, no `match` |
+
+---
+
+## 5. `runtime/abi.sal` C11 Runtime Shim Contract (`RT_MANIFEST`)
+
+All `sal_rt_*` names are reserved except 6 exact signatures whitelisted in Stage 0 `crates/sal-core/src/checker/ffi.rs` (any other user `extern function sal_rt_*` is rejected):
+```sal
+extern function sal_rt_live_allocations() returns Int
+extern function sal_rt_pool_drop(handle: Int) returns Int effects [alloc]
+extern function sal_rt_bytes_drop(handle: Bytes) returns Int effects [alloc]
+extern function sal_rt_hash_init() returns UInt64
+extern function sal_rt_hash_mix(acc: UInt64, word: Int) returns UInt64
+extern function sal_rt_dec_hash(acc: UInt64, word: Decimal) returns UInt64
+```
+
+Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 groups (`crates/sal-mir/src/rt_manifest.rs`):
+
+| Group | Representative Symbols | Fault Protocol |
+|---|---|---|
+| `Core` | `sal_rt_str_{from_utf8,len,byte_at,slice,concat,eq,clone}`, `sal_rt_hash_{init,mix}`, `sal_rt_io_print_{i64,str}`, `sal_rt_{has,set,take}_arith_error`, `sal_rt_set_trap`, `sal_rt_live_{allocations,strings}`, `sal_rt_handle_release` | Sticky trap flag (`0` or `1..=6`), cleared & read via `sal_rt_take_arith_error` |
+| `Collections` | `sal_rt_list_{new,clone,drop,rc,push,len,get,set}`, `sal_rt_map_{new,clone,drop,rc,set,get,has,len,remove,key_at,val_at}` | `get`/`key_at`/`val_at` set `Bounds`/`Overflow` |
+| `Ordered` | `sal_rt_set_{new,clone,drop,rc,insert,contains,remove,len,get_at}`, `sal_rt_queue_{new,clone,drop,rc,push,pop,peek,len}` | `get_at` → `Bounds`; `pop`/`peek` → `Overflow` |
+| `Pool` | `sal_rt_pool_{new,new_bounded,drop,alloc,get,set,free,is_live,len,capacity}` | `new_bounded` → `Bounds`; stale `get` → `Overflow` |
+| `Own` | `sal_rt_own_{new,mark_child,get_word,set_word,take_child,clone,drop,make_unique,same}` | CoW `Own<T>` box operations |
+| `Decimal` | `sal_rt_dec_{from_*,add,sub,mul,neg,eq,lt,cmp,hash,mantissa,scale,to_*,drop,mark,keep,release_from}` | Checked `Overflow`/`Cast` |
+| `Bytes` | `sal_rt_bytes_{new,drop,len,push,get,set,from_str,to_str,slice,append}` | `get`/`slice` → `Bounds`; `to_str` → `Cast` |
+| `DirectOwn` | `sal_rt_{list,map,set,queue}_*_{unique,drop_direct}` | `rc == 1` fast paths; traps `Overflow` if shared |
+| `MultiWord` | `sal_rt_{words,list,map,set,queue,pool}_*_words` | Multi-word aggregate container slots |
+| `Secret` | `sal_rt_secret_scrub_{str,bytes}`, `sal_rt_own_scrub` | `Void`; volatile zeroize before free |
+| `Ffi` | `sal_rt_{str,bytes}_data`, `sal_rt_bytes_from_slice`, `sal_rt_str_from_utf8_owned` | Borrowed views & fresh handles for `sal_std_*` |
+
+---
+
+## 6. Tiered Execution Boundaries
+
+1. **Tier 0 — Pure-SAL Bytecode VM (`backends/vm/`):** Compiles pre-lowered `SAL-MIR` to compact stack/register bytecode in `<1ms`, zero external tools; traps return `Fault(TrapCode)` directly (`TrapStyle::ReturnFault`).
+2. **Tier 1 — Cranelift JIT/AOT (`backends/cranelift/`):** Emits IR calls across a narrow frozen C-ABI (`libcranelift_sal` static lib) linking `runtime/abi.sal`; zero Cargo invokes during `sal-selfhost` iteration.
+3. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/c_shim/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the ~400–600 line C11 runtime shim to produce standalone `sal1`/`sal2`/`sal3` binaries.

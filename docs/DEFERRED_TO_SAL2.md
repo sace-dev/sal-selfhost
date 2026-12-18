@@ -1,0 +1,60 @@
+# Deferred to SAL 2 (`sal2`) — Post-Bootstrap Parking Lot
+
+> **Golden Rule of Bootstrapping:** Never change host-language semantics during the `sal0 -> sal1` bootstrap pass. Stage 0 (`sal0`) must compile `sal1` cleanly, and fixed-point verification (`sha256(sal2) == sha256(sal3)`) requires `sal0` and `sal1` to agree on the language `sal1` is written in. Whenever you are tempted to "improve" SAL semantics, type rules, or prover ergonomics while building `sal1`, **match Stage 0 today and park the upgrade here** for `sal2` (after Stage 0 is retired).
+
+---
+
+## Parked Upgrades
+
+### D1. Automatic O(1) CoW on `List` / `Map` / `Set` / `Queue` `let` Copy
+- **Temptation:** Make plain `let snap = xs` automatically bump `rc += 1` (O(1) CoW snapshot) so containers can never alias through a plain binding copy.
+- **Stage 0 Behavior:** `Own<T>` is automatic O(1) CoW, whereas `List`/`Map`/`Set`/`Queue` are `MirType::Container` handles whose snapshotting is **explicit** via `listClone`/`mapClone`/`setClone`/`queueClone` (`crates/sal-mir/src/mir/ty.rs::needs_drop`, `crates/sal-core/src/builtins.rs`). A bare `let snap = xs` copies the handle (mutating `xs` is visible through `snap`).
+- **Why Deferred (Measured Blast Radius):** Extending `Own<T>`'s `DeepClone`/`Drop`/`own_pass` pipeline to `List`/`Map`/`Set`/`Queue` in Stage 0 touches **37 files** across `sal-mir`, `sal-native` (JIT/LLVM/WASM), `sal-emit` (C/JS/Rust/Swift/Kotlin), and `sal-cli`—a multi-day Rust refactor on the compiler we are retiring. Writing `sal1` assuming automatic container CoW would also create silent aliasing bugs when compiled by `sal0`.
+- **Bootstrap Mitigation (Until `sal2`):** Use `Own<T>` (already automatic CoW) for recursive trees and snapshots; mutate flat `List`/`Map` buffers in place via `edit`; always call `listClone`/`mapClone` explicitly when snapshotting (which becomes a harmless no-op in `sal2`); blind audits check every `List`/`Map` binding for accidental bare handle copies.
+- **Target `sal2` Seam:** One single shared pass—`ir/cow_lower.sal` + `kernels/cow.sal`—in front of all 10 backends (insert automatic retain/release on container copies while keeping `own_pass` in-place specialization when `rc == 1`).
+
+### D2. Automatic Entry Assumptions for Refined Record Fields
+- **Temptation:** Assume a refined field's predicate (e.g. `must record PortLease { port: Port }`) as a known precondition when a record is passed into a function, avoiding redundant `requires lease.port >= 1 and lease.port <= 65535`.
+- **Stage 0 Behavior:** Stage 0 enforces refined record fields at construction (`guard_ctor_field`) and emits runtime `TrapIf` guards when a field crosses a refinement-enforcing boundary (destructuring/returning as the refined type; reading as plain `Int` emits no guard), but does **not** emit entry assumptions on record-typed parameters.
+- **Why Deferred:** Requires keeping `sal0` and `sal1` proof obligations aligned while `sal0` proves `sal1`.
+- **Target `sal2` Seam:** `ir/fir_lower.sal` + `prove/` (emit structural field-invariant axioms for refined record/choice fields in FIR).
+
+### D3. Expanded Tier 0 Interval Narrowing (`ensures`, Bitmasks `&`, `sliceLength >= 1`)
+- **Temptation:** Teach Tier 0 to propagate callee `ensures`, narrow bitwise masks (`idx & 3 -> [0, 3]`), and discharge `sliceGet(xs, 0)` from `requires sliceLength(xs) >= 1`.
+- **Stage 0 Behavior:** Tier 0 currently discharges body arithmetic/casts/shifts, `for i in 0..sliceLength(xs)` loops, fixed-trip accumulators, and call-site `requires`; `ensures`, bitmasks, and `sliceLength >= 1` fall through to Tier 1 SMT (Z3) or Lean 4.
+- **Why Deferred:** Not needed to hit `sal1` fixed-point; Z3 discharges these in ~15 ms.
+- **Target `sal2` Seam:** `prove/tier0.sal` + `kernels/arith.sal`.
+
+### D4. Direct `sal emit quint` State-Machine & `--mbt` Driver Generation
+- **Temptation:** Extend `sal emit quint` to emit runnable Quint state machines (`var`, `action init`, `action step`, `val InvAll`) directly from annotated SAL modules so no companion `.qnt` driver is needed.
+- **Stage 0 Behavior:** `sal emit quint` emits pure functional `pure def`s only. A thin ~75-line companion `--mbt` `.qnt` driver imports those emitted `pure def`s directly (`import CowPoolModel as M from "./cow_pool_model"`), so transitions and invariants already have a single source of truth with zero duplication (see `docs/patterns/05_quint_cow_slot.qnt`).
+- **Why Deferred:** Importing `sal emit quint` already eliminates transition/invariant drift today; this `sal2` upgrade is purely about generating the remaining `var`/`action step` boilerplate automatically.
+- **Target `sal2` Seam:** `backends/formal/quint.sal`.
+
+### D5. Verified Stack-Slot Zeroization on Native Trap Paths
+- **Temptation:** Require formal verification that every `Secret<T>` stack spill slot is zeroed along native unwind/trap exits in addition to normal exits and heap `sal_rt_*_scrub` calls.
+- **Stage 0 Behavior:** Heap `Secret<T>` buffers and normal/early-return exits are scrubbed by `secret_scrub*`; native trap-path stack-slot scrubbing is not yet verified.
+- **Why Deferred:** Requires backend register-allocator/frame-teardown cooperation best added once `backends/llvm/` and `backends/cranelift/` are owned by `sal2`.
+- **Target `sal2` Seam:** `ir/secret_lower.sal` + `backends/{llvm,cranelift}/`.
+
+### D6. Nesting `Own<T>` Inside `List`/`Map`/`Set`/`Queue` (and Vice Versa)
+- **Temptation:** Use `List<Expr>` or `List<Stmt>` directly inside recursive AST/MIR/FIR nodes (or box a `List` inside `Own<T>`).
+- **Stage 0 Behavior:** Stage 0 rejects `List<T>` whenever `T` transitively contains `Own<...>` ("Own boxes inside a container would escape scope-based drops"), and the native runtime rejects boxing any `List` inside `Own<...>` ("a container cannot be boxed by the native runtime yet").
+- **Why Deferred:** Requires unifying container ownership with `Own<T>` drop-tracking across all backends (paired with D1). During bootstrap, `types/{ty,ast_expr,ast_stmt,mir,fir}.sal` cleanly represent variable-arity tree children with `Own`-linked cons-lists (`*Seq`).
+- **Target `sal2` Seam:** `ir/cow_lower.sal` + `runtime/c_shim/` (paired with D1).
+
+### D7. `target(glsl)` Language Override Keyword
+- **Temptation:** Add `"glsl"` to `VALID_TARGETS` so `target(glsl)` overrides parse alongside `target(wgsl)`.
+- **Stage 0 Behavior:** Stage 0's `crates/sal-core/src/parser/target_overrides.rs::VALID_TARGETS` has 9 targets (`native`, `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`) and no `"glsl"` override key (`backends/caps.sal` maps `TargetGlsl` to `""` during bootstrap).
+- **Why Deferred:** Adding a new target keyword changes host-language parsing before fixed-point bootstrap.
+- **Target `sal2` Seam:** `frontend/parser/` + `backends/caps.sal` + `backends/text/glsl.sal`.
+
+---
+
+## How to Add a New Entry
+When you spot something worth improving in SAL while building `sal1`, append an entry with:
+1. **ID & Title** (`D6. ...`)
+2. **Temptation** (what you want to change)
+3. **Stage 0 Behavior** (exact verified behavior in `sal`)
+4. **Why Deferred** (how changing it early would break bootstrap parity)
+5. **Target `sal2` Seam** (which `sal-selfhost` module will own it post-bootstrap)
