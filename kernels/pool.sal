@@ -1,0 +1,396 @@
+namespace kernels.pool
+  -- Wave 1 microkernel #13: generational handle-pool verdicts + a 2-slot Free/Live/Tombstone pool
+  -- (Lean 4 kernel-proved; Quint `--mbt` + replay). Like Stage 0 `GenArena` (never reuses a
+  -- generation, refuses to allocate once they run out), a slot freed at `maxGen()` is tombstoned
+  -- for good, so a stale handle can never alias a later tenant (no ABA wrap-around).
+  choice SlotTag
+    TagFree
+    TagLive
+    TagTombstone
+  end
+
+  record GenHandle
+    slot: Int
+    gen: Int
+  end
+
+  choice PoolOp
+    OpOk
+    OpBadSlot
+    OpStaleGen
+    OpNotLive
+    OpTombstoned
+    OpNotFree
+    OpFull
+  end
+
+  record PoolState
+    tag0: SlotTag
+    gen0: Int
+    val0: Int
+    tag1: SlotTag
+    gen1: Int
+    val1: Int
+    reused: Bool
+    tombstoned: Bool
+    staleRejected: Bool
+  end
+
+  -- Saturation generation: a live slot freed at `maxGen()` becomes a permanent tombstone.
+  function maxGen() returns Int
+    ensures result == 3
+  do
+    return 3
+  end
+
+  -- Gens start at 1 and stay in `1..maxGen()`; only live slots hold values; tombstones sit at `maxGen()`.
+  function slotInv(tag: SlotTag, gen: Int, val: Int) returns Bool
+  do
+    let top = maxGen()
+    if tag == TagTombstone
+      return gen == top and val == 0
+    end
+    if tag == TagFree
+      return val == 0 and gen >= 1 and gen <= top
+    end
+    return gen >= 1 and gen <= top
+  end
+
+  function invAll(s: PoolState) returns Bool
+  do
+    return slotInv(s.tag0, s.gen0, s.val0) and slotInv(s.tag1, s.gen1, s.val1)
+  end
+
+  -- Read/write access through `(slot, reqGen)`: only a live slot of the same generation answers.
+  function decideLookup(slotTag: SlotTag, slotGen: Int, reqGen: Int) returns PoolOp
+    ensures result == OpOk == (slotTag == TagLive and reqGen == slotGen)
+    ensures result == OpTombstoned == (slotTag == TagTombstone)
+    ensures result == OpStaleGen == (slotTag != TagTombstone and reqGen != slotGen)
+    ensures result == OpNotLive == (slotTag == TagFree and reqGen == slotGen)
+  do
+    if slotTag == TagTombstone
+      return OpTombstoned
+    end
+    if reqGen != slotGen
+      return OpStaleGen
+    end
+    if slotTag == TagLive
+      return OpOk
+    end
+    return OpNotLive
+  end
+
+  -- Free shares the lookup gate: a double free or a stale-handle free is never `OpOk`.
+  function decideFree(slotTag: SlotTag, slotGen: Int, reqGen: Int) returns PoolOp
+    ensures result == decideLookup(slotTag, slotGen, reqGen)
+    ensures result == OpOk == (slotTag == TagLive and reqGen == slotGen)
+    ensures result == OpStaleGen == (slotTag != TagTombstone and reqGen != slotGen)
+  do
+    return decideLookup(slotTag, slotGen, reqGen)
+  end
+
+  -- Only a free slot can be (re)allocated; a tombstone never comes back.
+  function decideAlloc(slotTag: SlotTag) returns PoolOp
+    ensures result == OpOk == (slotTag == TagFree)
+    ensures result == OpNotFree == (slotTag == TagLive)
+    ensures result == OpTombstoned == (slotTag == TagTombstone)
+  do
+    if slotTag == TagFree
+      return OpOk
+    end
+    if slotTag == TagLive
+      return OpNotFree
+    end
+    return OpTombstoned
+  end
+
+  function decideAllocAny(s: PoolState) returns PoolOp
+    ensures result == OpFull == (s.tag0 != TagFree and s.tag1 != TagFree)
+    ensures result == OpOk == (s.tag0 == TagFree or s.tag1 == TagFree)
+  do
+    if s.tag0 == TagFree or s.tag1 == TagFree
+      return OpOk
+    end
+    return OpFull
+  end
+
+  -- Resolve a packed handle against the pool: out-of-range slots are `OpBadSlot`.
+  function lookupHandle(s: PoolState, h: GenHandle) returns PoolOp
+    ensures h.slot != 0 and h.slot != 1 implies result == OpBadSlot
+    ensures h.slot == 0 implies result == decideLookup(s.tag0, s.gen0, h.gen)
+    ensures h.slot == 1 implies result == decideLookup(s.tag1, s.gen1, h.gen)
+  do
+    if h.slot == 0
+      return decideLookup(s.tag0, s.gen0, h.gen)
+    end
+    if h.slot == 1
+      return decideLookup(s.tag1, s.gen1, h.gen)
+    end
+    return OpBadSlot
+  end
+
+  function init() returns PoolState
+    ensures invAll(result) and result.tag0 == TagFree and result.tag1 == TagFree
+    ensures result.gen0 == 1 and result.gen1 == 1 and result.val0 == 0 and result.val1 == 0
+    ensures not result.reused and not result.tombstoned and not result.staleRejected
+  do
+    return PoolState(
+      tag0: TagFree,
+      gen0: 1,
+      val0: 0,
+      tag1: TagFree,
+      gen1: 1,
+      val1: 0,
+      reused: false,
+      tombstoned: false,
+      staleRejected: false,
+    )
+  end
+
+  -- Slot 0 (resp. slot 1) of `a` and `b` agree on tag, generation and value.
+  function keeps0(a: PoolState, b: PoolState) returns Bool
+  do
+    return a.tag0 == b.tag0 and a.gen0 == b.gen0 and a.val0 == b.val0
+  end
+
+  function keeps1(a: PoolState, b: PoolState) returns Bool
+  do
+    return a.tag1 == b.tag1 and a.gen1 == b.gen1 and a.val1 == b.val1
+  end
+
+  -- Rewrite slot 0 (resp. 1) and the reuse/tombstone flags; sibling slot + `staleRejected` untouched.
+  function putSlot0(s: PoolState, t: SlotTag, g: Int, v: Int, re: Bool, tb: Bool) returns PoolState
+    ensures result.tag0 == t and result.gen0 == g and result.val0 == v
+    ensures result.tag1 == s.tag1 and result.gen1 == s.gen1 and result.val1 == s.val1
+    ensures result.reused == re and result.tombstoned == tb and result.staleRejected == s.staleRejected
+  do
+    var p = s
+    p.tag0 = t
+    p.gen0 = g
+    p.val0 = v
+    p.reused = re
+    p.tombstoned = tb
+    return p
+  end
+
+  function putSlot1(s: PoolState, t: SlotTag, g: Int, v: Int, re: Bool, tb: Bool) returns PoolState
+    ensures result.tag1 == t and result.gen1 == g and result.val1 == v
+    ensures result.tag0 == s.tag0 and result.gen0 == s.gen0 and result.val0 == s.val0
+    ensures result.reused == re and result.tombstoned == tb and result.staleRejected == s.staleRejected
+  do
+    var p = s
+    p.tag1 = t
+    p.gen1 = g
+    p.val1 = v
+    p.reused = re
+    p.tombstoned = tb
+    return p
+  end
+
+  -- A rejected stale handle: both slots and the other flags stay exactly as they were.
+  function markStale(s: PoolState) returns PoolState
+    ensures result.tag0 == s.tag0 and result.gen0 == s.gen0 and result.val0 == s.val0
+    ensures result.tag1 == s.tag1 and result.gen1 == s.gen1 and result.val1 == s.val1
+    ensures result.reused == s.reused and result.tombstoned == s.tombstoned and result.staleRejected
+  do
+    var p = s
+    p.staleRejected = true
+    return p
+  end
+
+  -- Allocate a free slot at its current generation; reuse = a generation >= 2 comes back.
+  function allocSlot(s: PoolState, slot: Int, initVal: Int) returns PoolState
+    requires invAll(s)
+    ensures invAll(result)
+    ensures slot != 0 implies keeps0(result, s)
+    ensures slot != 1 implies keeps1(result, s)
+    ensures slot == 0 and s.tag0 == TagFree implies result == putSlot0(s, TagLive, s.gen0, initVal, s.reused or s.gen0 >= 2, s.tombstoned)
+    ensures slot == 1 and s.tag1 == TagFree implies result == putSlot1(s, TagLive, s.gen1, initVal, s.reused or s.gen1 >= 2, s.tombstoned)
+    ensures slot == 0 and s.tag0 != TagFree implies result == s
+    ensures slot == 1 and s.tag1 != TagFree implies result == s
+    ensures slot != 0 and slot != 1 implies result == s
+  do
+    if slot == 0 and decideAlloc(s.tag0) == OpOk
+      return putSlot0(s, TagLive, s.gen0, initVal, s.reused or s.gen0 >= 2, s.tombstoned)
+    end
+    if slot == 1 and decideAlloc(s.tag1) == OpOk
+      return putSlot1(s, TagLive, s.gen1, initVal, s.reused or s.gen1 >= 2, s.tombstoned)
+    end
+    return s
+  end
+
+  -- Write through a handle: same-generation live slots update in place, stale ones are flagged.
+  function writeLive(s: PoolState, slot: Int, reqGen: Int, nextVal: Int) returns PoolState
+    requires invAll(s)
+    ensures invAll(result)
+    ensures slot != 0 implies keeps0(result, s)
+    ensures slot != 1 implies keeps1(result, s)
+    ensures slot == 0 and s.tag0 == TagLive and reqGen == s.gen0 implies result == putSlot0(s, TagLive, s.gen0, nextVal, s.reused, s.tombstoned)
+    ensures slot == 1 and s.tag1 == TagLive and reqGen == s.gen1 implies result == putSlot1(s, TagLive, s.gen1, nextVal, s.reused, s.tombstoned)
+    ensures slot == 0 and s.tag0 != TagTombstone and reqGen != s.gen0 implies result == markStale(s)
+    ensures slot == 1 and s.tag1 != TagTombstone and reqGen != s.gen1 implies result == markStale(s)
+    ensures slot == 0 and (s.tag0 == TagTombstone or s.tag0 == TagFree and reqGen == s.gen0) implies result == s
+    ensures slot == 1 and (s.tag1 == TagTombstone or s.tag1 == TagFree and reqGen == s.gen1) implies result == s
+    ensures slot != 0 and slot != 1 implies result == s
+  do
+    let verdict = lookupHandle(s, GenHandle(slot: slot, gen: reqGen))
+    if verdict == OpStaleGen
+      return markStale(s)
+    end
+    if verdict != OpOk
+      return s
+    end
+    if slot == 0
+      return putSlot0(s, TagLive, s.gen0, nextVal, s.reused, s.tombstoned)
+    end
+    return putSlot1(s, TagLive, s.gen1, nextVal, s.reused, s.tombstoned)
+  end
+
+  -- Free through a handle: the generation advances, or saturates into a permanent tombstone.
+  function freeSlot(s: PoolState, slot: Int, reqGen: Int) returns PoolState
+    requires invAll(s)
+    ensures invAll(result)
+    ensures slot != 0 implies keeps0(result, s)
+    ensures slot != 1 implies keeps1(result, s)
+    ensures slot == 0 and s.tag0 == TagLive and reqGen == s.gen0 and s.gen0 < maxGen() implies result == putSlot0(s, TagFree, s.gen0 + 1, 0, s.reused, s.tombstoned)
+    ensures slot == 1 and s.tag1 == TagLive and reqGen == s.gen1 and s.gen1 < maxGen() implies result == putSlot1(s, TagFree, s.gen1 + 1, 0, s.reused, s.tombstoned)
+    ensures slot == 0 and s.tag0 == TagLive and reqGen == s.gen0 and s.gen0 >= maxGen() implies result == putSlot0(s, TagTombstone, s.gen0, 0, s.reused, true)
+    ensures slot == 1 and s.tag1 == TagLive and reqGen == s.gen1 and s.gen1 >= maxGen() implies result == putSlot1(s, TagTombstone, s.gen1, 0, s.reused, true)
+    ensures slot == 0 and s.tag0 != TagTombstone and reqGen != s.gen0 implies result == markStale(s)
+    ensures slot == 1 and s.tag1 != TagTombstone and reqGen != s.gen1 implies result == markStale(s)
+    ensures slot == 0 and (s.tag0 == TagTombstone or s.tag0 == TagFree and reqGen == s.gen0) implies result == s
+    ensures slot == 1 and (s.tag1 == TagTombstone or s.tag1 == TagFree and reqGen == s.gen1) implies result == s
+    ensures slot != 0 and slot != 1 implies result == s
+  do
+    if slot == 0
+      let d0 = decideFree(s.tag0, s.gen0, reqGen)
+      if d0 == OpStaleGen
+        return markStale(s)
+      end
+      if d0 != OpOk
+        return s
+      end
+      if s.gen0 < maxGen()
+        return putSlot0(s, TagFree, s.gen0 + 1, 0, s.reused, s.tombstoned)
+      end
+      return putSlot0(s, TagTombstone, s.gen0, 0, s.reused, true)
+    end
+    if slot != 1
+      return s
+    end
+    let d1 = decideFree(s.tag1, s.gen1, reqGen)
+    if d1 == OpStaleGen
+      return markStale(s)
+    end
+    if d1 != OpOk
+      return s
+    end
+    if s.gen1 < maxGen()
+      return putSlot1(s, TagFree, s.gen1 + 1, 0, s.reused, s.tombstoned)
+    end
+    return putSlot1(s, TagTombstone, s.gen1, 0, s.reused, true)
+  end
+
+  law staleHandleNeverReadsOrFrees(tag: SlotTag, slotGen: Int, reqGen: Int)
+    requires reqGen != slotGen
+    ensures decideLookup(tag, slotGen, reqGen) != OpOk
+    ensures decideFree(tag, slotGen, reqGen) != OpOk
+    ensures tag != TagTombstone implies decideFree(tag, slotGen, reqGen) == OpStaleGen
+  end
+
+  -- Law fixture: a pool with clear flags from per-slot tags, generations and values.
+  function poolOf(t0: SlotTag, g0: Int, v0: Int, t1: SlotTag, g1: Int, v1: Int) returns PoolState
+    ensures result.tag0 == t0 and result.gen0 == g0 and result.val0 == v0
+    ensures result.tag1 == t1 and result.gen1 == g1 and result.val1 == v1
+    ensures not result.reused and not result.tombstoned and not result.staleRejected
+  do
+    return putSlot1(putSlot0(init(), t0, g0, v0, false, false), t1, g1, v1, false, false)
+  end
+
+  law freeAlwaysAdvancesOrTombstones(g0: Int, v0: Int, t1: SlotTag, g1: Int, v1: Int)
+    requires g0 >= 1 and g0 <= 3
+    requires g1 >= 1 and g1 <= 3
+    ensures invAll(poolOf(TagLive, g0, v0, t1, g1, v1)) and g0 < maxGen() implies freeSlot(poolOf(TagLive, g0, v0, t1, g1, v1), 0, g0).gen0 == g0 + 1
+    ensures invAll(poolOf(TagLive, g0, v0, t1, g1, v1)) and g0 == maxGen() implies freeSlot(poolOf(TagLive, g0, v0, t1, g1, v1), 0, g0).tag0 == TagTombstone
+    ensures invAll(poolOf(TagLive, g0, v0, t1, g1, v1)) implies freeSlot(poolOf(TagLive, g0, v0, t1, g1, v1), 0, g0).val0 == 0
+    ensures invAll(poolOf(TagLive, g0, v0, t1, g1, v1)) implies freeSlot(poolOf(TagLive, g0, v0, t1, g1, v1), 0, g0).tag0 != TagLive
+    ensures invAll(poolOf(t1, g1, v1, TagLive, g0, v0)) and g0 < maxGen() implies freeSlot(poolOf(t1, g1, v1, TagLive, g0, v0), 1, g0).gen1 == g0 + 1
+    ensures invAll(poolOf(t1, g1, v1, TagLive, g0, v0)) and g0 == maxGen() implies freeSlot(poolOf(t1, g1, v1, TagLive, g0, v0), 1, g0).tag1 == TagTombstone
+    ensures invAll(poolOf(t1, g1, v1, TagLive, g0, v0)) implies freeSlot(poolOf(t1, g1, v1, TagLive, g0, v0), 1, g0).val1 == 0
+    ensures invAll(poolOf(t1, g1, v1, TagLive, g0, v0)) implies freeSlot(poolOf(t1, g1, v1, TagLive, g0, v0), 1, g0).tag1 != TagLive
+  end
+
+  law tombstoneIsPermanent(t1: SlotTag, g1: Int, v1: Int, slot: Int, g: Int, v: Int)
+    requires g1 >= 1 and g1 <= 3
+    requires slot >= -1 and slot <= 2
+    ensures invAll(poolOf(TagTombstone, 3, 0, t1, g1, v1)) implies allocSlot(poolOf(TagTombstone, 3, 0, t1, g1, v1), slot, v).tag0 == TagTombstone
+    ensures invAll(poolOf(TagTombstone, 3, 0, t1, g1, v1)) implies writeLive(poolOf(TagTombstone, 3, 0, t1, g1, v1), slot, g, v).tag0 == TagTombstone
+    ensures invAll(poolOf(TagTombstone, 3, 0, t1, g1, v1)) implies freeSlot(poolOf(TagTombstone, 3, 0, t1, g1, v1), slot, g).tag0 == TagTombstone
+    ensures invAll(poolOf(TagTombstone, 3, 0, t1, g1, v1)) implies lookupHandle(poolOf(TagTombstone, 3, 0, t1, g1, v1), GenHandle(slot: 0, gen: g)) == OpTombstoned
+    ensures invAll(poolOf(t1, g1, v1, TagTombstone, 3, 0)) implies allocSlot(poolOf(t1, g1, v1, TagTombstone, 3, 0), slot, v).tag1 == TagTombstone
+    ensures invAll(poolOf(t1, g1, v1, TagTombstone, 3, 0)) implies writeLive(poolOf(t1, g1, v1, TagTombstone, 3, 0), slot, g, v).tag1 == TagTombstone
+    ensures invAll(poolOf(t1, g1, v1, TagTombstone, 3, 0)) implies freeSlot(poolOf(t1, g1, v1, TagTombstone, 3, 0), slot, g).tag1 == TagTombstone
+    ensures invAll(poolOf(t1, g1, v1, TagTombstone, 3, 0)) implies lookupHandle(poolOf(t1, g1, v1, TagTombstone, 3, 0), GenHandle(slot: 1, gen: g)) == OpTombstoned
+  end
+
+  law doubleFreeRejected(s: PoolState)
+    ensures invAll(s) and s.tag0 == TagLive implies lookupHandle(freeSlot(s, 0, s.gen0), GenHandle(slot: 0, gen: s.gen0)) != OpOk
+    ensures invAll(s) and s.tag0 == TagLive implies freeSlot(freeSlot(s, 0, s.gen0), 0, s.gen0).tag0 == freeSlot(s, 0, s.gen0).tag0
+    ensures invAll(s) and s.tag0 == TagLive implies freeSlot(freeSlot(s, 0, s.gen0), 0, s.gen0).gen0 == freeSlot(s, 0, s.gen0).gen0
+    ensures invAll(s) and s.tag1 == TagLive implies lookupHandle(freeSlot(s, 1, s.gen1), GenHandle(slot: 1, gen: s.gen1)) != OpOk
+    ensures invAll(s) and s.tag1 == TagLive implies freeSlot(freeSlot(s, 1, s.gen1), 1, s.gen1).tag1 == freeSlot(s, 1, s.gen1).tag1
+    ensures invAll(s) and s.tag1 == TagLive implies freeSlot(freeSlot(s, 1, s.gen1), 1, s.gen1).gen1 == freeSlot(s, 1, s.gen1).gen1
+  end
+
+  law slotIsolation(s: PoolState, g: Int, v: Int)
+    ensures invAll(s) implies keeps1(allocSlot(s, 0, v), s) and keeps0(allocSlot(s, 1, v), s)
+    ensures invAll(s) implies keeps1(writeLive(s, 0, g, v), s) and keeps0(writeLive(s, 1, g, v), s)
+    ensures invAll(s) implies keeps1(freeSlot(s, 0, g), s) and keeps0(freeSlot(s, 1, g), s)
+  end
+
+  test "decision API: lookup/free gate, alloc verdicts, bad slot, full pool" effects none
+  do
+    assert(decideLookup(TagFree, 2, 2) == OpNotLive and decideLookup(TagFree, 2, 1) == OpStaleGen and decideLookup(TagTombstone, 3, 3) == OpTombstoned)
+    assert(decideFree(TagLive, 1, 1) == OpOk and decideFree(TagLive, 3, 4) == OpStaleGen and decideFree(TagFree, 2, 2) == OpNotLive)
+    assert(maxGen() == 3 and decideLookup(TagLive, 2, 2) == OpOk and decideLookup(TagLive, 2, 1) == OpStaleGen and decideAlloc(TagFree) == OpOk)
+    assert(decideAlloc(TagLive) == OpNotFree and decideAlloc(TagTombstone) == OpTombstoned and not slotInv(TagTombstone, 2, 0))
+    let s0 = init()
+    assert(invAll(s0) and decideAllocAny(s0) == OpOk and lookupHandle(s0, GenHandle(slot: 2, gen: 1)) == OpBadSlot and lookupHandle(s0, GenHandle(slot: -1, gen: 1)) == OpBadSlot)
+    let full = allocSlot(allocSlot(s0, 0, 5), 1, 6)
+    assert(decideAllocAny(full) == OpFull and lookupHandle(full, GenHandle(slot: 1, gen: 1)) == OpOk and lookupHandle(s0, GenHandle(slot: 0, gen: 1)) == OpNotLive)
+    assert(not slotInv(TagFree, 1, 4) and not slotInv(TagLive, 0, 0) and slotInv(TagLive, 3, 9))
+  end
+
+  test "pool: reuse, stale rejection, double free, saturation tombstone, slot isolation" effects none
+  do
+    let s0 = init()
+    assert(allocSlot(s0, 2, 9) == s0 and writeLive(s0, 0, 1, 9) == s0 and freeSlot(s0, 0, 1) == s0 and freeSlot(s0, -1, 1) == s0)
+    let a = allocSlot(s0, 0, 10)
+    assert(a.tag0 == TagLive and a.gen0 == 1 and a.val0 == 10 and not a.reused and allocSlot(a, 0, 11) == a)
+    let w = writeLive(a, 0, 1, 20)
+    let st = writeLive(w, 0, 2, 30)
+    assert(w.val0 == 20 and w.gen0 == 1 and w.tag1 == TagFree and not w.staleRejected and st.staleRejected and st.val0 == 20 and st.tag0 == TagLive)
+    let f = freeSlot(w, 0, 1)
+    assert(f.tag0 == TagFree and f.gen0 == 2 and f.val0 == 0 and not f.staleRejected and f.tag1 == TagFree)
+    let df = freeSlot(f, 0, 1)
+    assert(df.staleRejected and df.tag0 == TagFree and df.gen0 == 2 and decideFree(f.tag0, f.gen0, 1) != OpOk and freeSlot(f, 0, 2) == f)
+    let r = allocSlot(f, 0, 40)
+    let g3 = allocSlot(freeSlot(r, 0, 2), 0, 50)
+    assert(r.reused and r.gen0 == 2 and lookupHandle(r, GenHandle(slot: 0, gen: 1)) == OpStaleGen and g3.tag0 == TagLive)
+    let t = freeSlot(g3, 0, 3)
+    assert(g3.gen0 == 3 and g3.val0 == 50 and not g3.tombstoned and t.tag0 == TagTombstone and t.gen0 == 3 and t.val0 == 0 and t.tombstoned)
+    assert(allocSlot(t, 0, 1) == t and writeLive(t, 0, 3, 1) == t and freeSlot(t, 0, 3) == t and freeSlot(t, 0, 1) == t and invAll(t))
+    assert(lookupHandle(t, GenHandle(slot: 0, gen: 3)) == OpTombstoned and decideAllocAny(t) == OpOk and invAll(st))
+    let b = writeLive(allocSlot(t, 1, 60), 1, 1, 61)
+    assert(b.tag0 == TagTombstone and b.gen0 == 3 and b.tag1 == TagLive and b.val1 == 61 and not b.staleRejected and freeSlot(b, 1, 1).gen1 == 2)
+    assert(freeSlot(b, 1, 1).tag1 == TagFree and freeSlot(b, 1, 1).tag0 == TagTombstone and freeSlot(b, 1, 1).gen0 == 3)
+    let p1 = writeLive(allocSlot(allocSlot(s0, 0, 77), 1, 88), 1, 1, 99)
+    assert(p1.tag0 == TagLive and p1.val0 == 77 and p1.tag1 == TagLive and p1.val1 == 99)
+    let p2 = freeSlot(allocSlot(freeSlot(p1, 1, 1), 1, 55), 1, 2)
+    assert(p2.tag0 == TagLive and p2.val0 == 77 and p2.tag1 == TagFree and p2.gen1 == 3 and p2.val1 == 0)
+    let p3 = allocSlot(p2, 1, 66)
+    let t1 = freeSlot(p3, 1, 3)
+    assert(t1.tag0 == TagLive and t1.val0 == 77 and t1.tag1 == TagTombstone and t1.gen1 == 3 and t1.val1 == 0 and t1.tombstoned)
+    assert(allocSlot(t1, 1, 12) == t1 and writeLive(t1, 1, 3, 12) == t1 and freeSlot(t1, 1, 3) == t1 and invAll(t1))
+  end
+end

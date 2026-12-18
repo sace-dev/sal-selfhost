@@ -49,6 +49,12 @@
 - **Why Deferred:** Adding a new target keyword changes host-language parsing before fixed-point bootstrap.
 - **Target `sal2` Seam:** `frontend/parser/` + `backends/caps.sal` + `backends/text/glsl.sal`.
 
+### D8. Signed `Int64` `%` / `/` Literal Reduction in Lean `sal_ok`
+- **Temptation:** Prove signed `Int` modulo/divisibility/alignment properties (`x % 8 == 0`, `result < x + 8`) directly in Lean `sal_ok`.
+- **Stage 0 Behavior:** In Stage 0's Lean extraction, `Int64.toInt` stays opaque to `omega` under `%` and `/` by literals, whereas `UInt64` modulo/division reduces cleanly.
+- **Why Deferred:** Adding signed `Int64.tmod`/`tdiv` simp/omega bridge lemmas in `Tactic.lean` is a prover ergonomics upgrade, not a semantic blocker. During bootstrap, alignment/unsigned-count kernels (`layout.sal`, `scan.sal`) use `UInt64` cleanly.
+- **Target `sal2` Seam:** `backends/formal/lean.sal` + `SAL/Extract/Rt/Tactic.lean`.
+
 ---
 
 ## How to Add a New Entry
