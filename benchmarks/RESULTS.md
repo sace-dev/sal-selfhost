@@ -9,27 +9,29 @@ All environment metadata is strictly sanitized (architecture, CPU class, core co
 |---:|---|---|---|---|---:|---:|---:|---:|
 | #1 | `2026-12-18 20:15 UTC` | `984398f04b08` | macOS 27.2.1 (arm64, Apple M5 Pro, 15c) | `release-llvm-o3-elided` | 87.2 ms | 1376.2 ms | 279.1 ms | **1.465 ns/op** |
 | #2 | `2026-12-18 19:50 UTC` | `984398f04b08` | Ubuntu 24.04.5 LTS (x86_64, 13th Gen Intel(R) Core(TM) i9-13900KF, 32c) | `release-llvm-o3-elided` | 69.3 ms | 1011.4 ms | 251.0 ms | **0.970 ns/op** |
+| #3 | `2026-12-18 20:37 UTC` | `77cee20b27b2` | macOS 27.2.1 (arm64, Apple M5 Pro, 15c) | `release-llvm-o3-elided` | 50.4 ms | 791.6 ms | 185.1 ms | **1.234 ns/op** |
+| #4 | `2026-12-18 20:37 UTC` | `77cee20b27b2` | Ubuntu 24.04.5 LTS (x86_64, 13th Gen Intel(R) Core(TM) i9-13900KF, 32c) | `release-llvm-o3-elided` | 64.4 ms | 1025.6 ms | 242.1 ms | **0.966 ns/op** |
 
-## Latest Cross-Architecture Comparison (`984398f04b08`)
+## Latest Cross-Architecture Comparison (`77cee20b27b2`)
 
 Checksum parity across both architectures: **14/14 IDENTICAL**
 
 | Kernel | Hot Operation | macOS 27.2.1 (arm64) `ns/op` | macOS 27.2.1 (arm64) `M ops/s` | Ubuntu 24.04.5 LTS (x86_64) `ns/op` | Ubuntu 24.04.5 LTS (x86_64) `M ops/s` | Checksum |
 |---|---|---:|---:|---:|---:|---:|
-| `arith` | `addOkI64` | **2.988** | 334.6 | **2.420** | 413.3 | `2561233998` |
-| `cow` | `decideWrite` | **1.514** | 660.6 | **0.888** | 1126.6 | `125714285` |
-| `decimal` | `roundStep10(HalfEven)` | **3.097** | 322.9 | **1.246** | 802.5 | `2226094637` |
-| `effects` | `effCallAllowed` | **1.405** | 712.0 | **0.349** | 2867.0 | `220000007` |
-| `elide` | `decideElide(BodySite)` | **1.228** | 814.1 | **0.805** | 1242.3 | `204999999` |
-| `intern` | `lookup(4-slot)` | **0.352** | 2839.7 | **1.339** | 746.6 | `140000037` |
-| `layout` | `recordFieldStep` | **1.049** | 953.6 | **0.612** | 1634.3 | `20160000000` |
-| `mir_verify` | `verifyLocalAccess` | **1.581** | 632.3 | **1.159** | 862.6 | `189999973` |
-| `mvs` | `accessConflict` | **1.666** | 600.2 | **1.135** | 880.7 | `159999999` |
-| `pool` | `decideLookup` | **1.601** | 624.5 | **1.135** | 880.9 | `160000001` |
-| `scan` | `digitVal(Hex)` | **2.879** | 347.3 | **1.128** | 886.9 | `180000041` |
-| `seq` | `subSlice` | **1.423** | 702.9 | **0.999** | 1001.3 | `1640000095` |
-| `types` | `tyAssignable` | **0.826** | 1211.3 | **0.515** | 1943.1 | `160000001` |
-| `utf8` | `decodeUtf8_3` | **1.652** | 605.3 | **1.215** | 823.1 | `2550000000` |
+| `arith` | `addOkI64` | **2.488** | 402.0 | **2.424** | 412.5 | `2561233998` |
+| `cow` | `decideWrite` | **1.394** | 717.1 | **0.886** | 1129.0 | `125714285` |
+| `decimal` | `roundStep10(HalfEven)` | **2.833** | 353.0 | **1.247** | 802.0 | `2226094637` |
+| `effects` | `effCallAllowed` | **1.309** | 764.0 | **0.367** | 2724.9 | `220000007` |
+| `elide` | `decideElide(BodySite)` | **1.095** | 913.0 | **0.818** | 1221.8 | `204999999` |
+| `intern` | `lookup(4-slot)` | **0.308** | 3251.5 | **1.320** | 757.5 | `140000037` |
+| `layout` | `recordFieldStep` | **0.876** | 1141.8 | **0.615** | 1626.7 | `20160000000` |
+| `mir_verify` | `verifyLocalAccess` | **1.311** | 762.9 | **1.157** | 864.4 | `189999973` |
+| `mvs` | `accessConflict` | **1.328** | 753.3 | **1.138** | 878.8 | `159999999` |
+| `pool` | `decideLookup` | **1.332** | 750.8 | **1.188** | 842.0 | `160000001` |
+| `scan` | `digitVal(Hex)` | **2.127** | 470.1 | **0.993** | 1006.8 | `180000041` |
+| `seq` | `subSlice` | **1.185** | 843.6 | **1.000** | 999.9 | `1640000095` |
+| `types` | `tyAssignable` | **0.655** | 1527.4 | **0.498** | 2007.2 | `160000001` |
+| `utf8` | `decodeUtf8_3` | **1.308** | 764.6 | **1.217** | 821.4 | `2550000000` |
 
 ## Detailed Run Logs
 
@@ -80,3 +82,51 @@ Checksum parity across both architectures: **14/14 IDENTICAL**
 | `seq` | `subSlice` | 19.974 | **0.999** | 1001.31 | `1640000095` |
 | `types` | `tyAssignable` | 10.293 | **0.515** | 1943.09 | `160000001` |
 | `utf8` | `decodeUtf8_3` | 24.298 | **1.215** | 823.12 | `2550000000` |
+
+### Run #3 — `2026-12-18 20:37 UTC` (`macOS 27.2.1` / `arm64`)
+
+- **Commit:** `77cee20b27b287c596985a109e2d1e8ba6368c0b74cf33f9a415e8ab7f0cce46` | **Mode:** `release-llvm-o3-elided` (`20,000,000` iters, best of `7`)
+- **Hardware:** `Apple M5 Pro` (`15` cores, `48` GiB RAM)
+- **Toolchain:** `Apple clang version 21.0.0 (clang-2100.4.1.1)` | `Lean (version 4.37.1, arm64-apple-darwin24.6.0, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)`
+- **Turnaround:** `sal check` (25 core files) = **50.4 ms**, `sal test` = **791.6 ms**, `sal build --release` = **302.5 ms**, warm `sal prove --lean` = **185.1 ms**
+
+| Kernel | Hot Operation | Best ms | `ns/op` | `M ops/s` | Checksum |
+|---|---|---:|---:|---:|---:|
+| `arith` | `addOkI64` | 49.756 | **2.488** | 401.96 | `2561233998` |
+| `cow` | `decideWrite` | 27.888 | **1.394** | 717.15 | `125714285` |
+| `decimal` | `roundStep10(HalfEven)` | 56.660 | **2.833** | 352.98 | `2226094637` |
+| `effects` | `effCallAllowed` | 26.179 | **1.309** | 763.97 | `220000007` |
+| `elide` | `decideElide(BodySite)` | 21.906 | **1.095** | 912.99 | `204999999` |
+| `intern` | `lookup(4-slot)` | 6.151 | **0.308** | 3251.50 | `140000037` |
+| `layout` | `recordFieldStep` | 17.517 | **0.876** | 1141.75 | `20160000000` |
+| `mir_verify` | `verifyLocalAccess` | 26.217 | **1.311** | 762.86 | `189999973` |
+| `mvs` | `accessConflict` | 26.551 | **1.328** | 753.27 | `159999999` |
+| `pool` | `decideLookup` | 26.640 | **1.332** | 750.75 | `160000001` |
+| `scan` | `digitVal(Hex)` | 42.544 | **2.127** | 470.10 | `180000041` |
+| `seq` | `subSlice` | 23.707 | **1.185** | 843.63 | `1640000095` |
+| `types` | `tyAssignable` | 13.094 | **0.655** | 1527.42 | `160000001` |
+| `utf8` | `decodeUtf8_3` | 26.159 | **1.308** | 764.56 | `2550000000` |
+
+### Run #4 — `2026-12-18 20:37 UTC` (`Ubuntu 24.04.5 LTS` / `x86_64`)
+
+- **Commit:** `77cee20b27b287c596985a109e2d1e8ba6368c0b74cf33f9a415e8ab7f0cce46` | **Mode:** `release-llvm-o3-elided` (`20,000,000` iters, best of `7`)
+- **Hardware:** `13th Gen Intel(R) Core(TM) i9-13900KF` (`32` cores, `25` GiB RAM)
+- **Toolchain:** `cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` | `Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)`
+- **Turnaround:** `sal check` (25 core files) = **64.4 ms**, `sal test` = **1025.6 ms**, `sal build --release` = **250.3 ms**, warm `sal prove --lean` = **242.1 ms**
+
+| Kernel | Hot Operation | Best ms | `ns/op` | `M ops/s` | Checksum |
+|---|---|---:|---:|---:|---:|
+| `arith` | `addOkI64` | 48.489 | **2.424** | 412.47 | `2561233998` |
+| `cow` | `decideWrite` | 17.715 | **0.886** | 1128.97 | `125714285` |
+| `decimal` | `roundStep10(HalfEven)` | 24.938 | **1.247** | 801.99 | `2226094637` |
+| `effects` | `effCallAllowed` | 7.340 | **0.367** | 2724.95 | `220000007` |
+| `elide` | `decideElide(BodySite)` | 16.370 | **0.818** | 1221.77 | `204999999` |
+| `intern` | `lookup(4-slot)` | 26.404 | **1.320** | 757.45 | `140000037` |
+| `layout` | `recordFieldStep` | 12.295 | **0.615** | 1626.72 | `20160000000` |
+| `mir_verify` | `verifyLocalAccess` | 23.138 | **1.157** | 864.38 | `189999973` |
+| `mvs` | `accessConflict` | 22.759 | **1.138** | 878.78 | `159999999` |
+| `pool` | `decideLookup` | 23.753 | **1.188** | 842.01 | `160000001` |
+| `scan` | `digitVal(Hex)` | 19.864 | **0.993** | 1006.83 | `180000041` |
+| `seq` | `subSlice` | 20.003 | **1.000** | 999.87 | `1640000095` |
+| `types` | `tyAssignable` | 9.964 | **0.498** | 2007.16 | `160000001` |
+| `utf8` | `decodeUtf8_3` | 24.349 | **1.217** | 821.40 | `2550000000` |
