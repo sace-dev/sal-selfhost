@@ -73,6 +73,24 @@
 - **Why Deferred:** Changing parser syntax or default `sal check` warnings would diverge from Stage 0 during bootstrap. Today `sal-selfhost` enforces the hard `<= 3`-parameter rule mechanically across the entire repository via `tests/oracle/check_style.py` (`sal_style` in `sace.toml`).
 - **Target `sal2` Seam:** `frontend/parser/` (field punning) + `frontend/check/` (optional arity/style lints).
 
+### D12. Post-Bootstrap Compiler Throughput (500k–1M+ lines/sec Parity with Stage 0 Rust)
+- **Temptation:** Redesign `Token`, the AST (`types/ast_expr.sal`, `types/ast_stmt.sal`), and Stage 0's `libsal_rt.a` codegen right now so the self-hosted frontend matches Stage 0 Rust's warm 500k–2.5M lines/sec throughput before Stage 1 compiles itself.
+- **Measured Stage 1 Baseline (`x86_64`, compiled by Stage 0 `sal0`, 2026-12-19):**
+  - Before hot-loop cleanup: combined `lex + parse` **24.9k lines/s** (Cranelift dev) / **27.6k lines/s** (LLVM `-O3`, `0.64 MB/s`); `lex_only` **47.2k lines/s** (`1.60 MB/s`); `parse_only` **38.7k lines/s** (`1.31 MB/s`).
+  - After zero-ABI-change Wave 2 hot-loop cleanup (length/first-byte `lookupKeyword`, tight ASCII `skipTrivia`, single-slice `lexWord`, fast 1-char punctuation, cached `tokenCount`, single `listClone` + lazy `ensureTokensOwned`):
+    - `lex_only` (Cranelift dev): **161.5k lines/s** (**5.81 MB/s**, **~995k tokens/s**, **3.4× speedup**)
+    - `parse_only` (Cranelift dev): **51.4k lines/s** (**1.85 MB/s**, **1.33× speedup**)
+    - Combined `lex + parse`: **46.2k lines/s** (Cranelift dev) / **51.2k lines/s** (LLVM `-O3`, **1.25 MB/s**, **1.9× speedup**)
+  - Diagnostic finding: LLVM `-O3` is only ~10% faster than Cranelift dev (`1,658 ms` vs `1,836 ms`), and **~76% of frontend runtime is now in `parseModule`**. That proves the remaining ceiling is **runtime/representation layout**, not scalar loop codegen.
+- **Exact Deferred Optimizations (Wait Until Post-Bootstrap `sal2`):**
+  1. **Inline `String` / `List` element access + LTO (remove opaque `libsal_rt.a` FFI per byte/element):** Stage 0 lowers `stringByteAt`, `stringSlice`, `stringLength`, `listGet`, and `listPush` to opaque `extern "C"` calls into `libsal_rt.a`, preventing LLVM `-O3` from inlining byte/element loads across the archive boundary. Post-bootstrap, `backends/llvm/` should lower `String`/`List` header `(ptr, len, cap)` loads directly into LLVM IR (with Tier 0 / Lean bounds-elision) or link runtime bitcode under ThinLTO.
+  2. **Zero-copy `Token` slices + interned `SymbolId`:** Today `Token` stores a heap-allocated `text: String` via `stringSlice` for every token (including keywords and 1-char punctuation). Post-bootstrap, `Token` should carry only `(kind, span)` (slicing the source buffer on demand for diagnostics/literals) and intern identifiers once via `kernels/intern.sal` (`SymbolId: UInt32`) so parser/checker name comparisons become 32-bit integer equality instead of string equality.
+  3. **Flat arena-indexed AST (`List<ExpressionNode>` / `List<StatementNode>` + `UInt32` IDs):** Today `types/ast_expr.sal` and `types/ast_stmt.sal` use recursive heap-boxed `Own<Expression>` / `Own<Statement>` cons-lists (`malloc` + CoW refcount per AST node and per list cons cell), accounting for the majority of the remaining `parse_only` cost. Post-bootstrap, switch AST storage to flat contiguous arenas indexed by typed `ExprId`/`StmtId`/`TypeId` handles (eliminating per-node heap allocations and recursive pointer-chasing across parser, checker, and MIR lowering).
+  4. **Zero-clone `parseModule` token view:** Today `frontend/parser/decl.sal::parseModule` must perform one `listClone(tokens)` because Stage 0 MVS rejects `edit parser` holding a `read` `List<Token>` parameter (even though `parser.tokens` is only mutated on nested generic `>>` splits). Once `sal2` adds D1 automatic O(1) CoW or read-only `Slice<Token>` views with side-table `>>` split state, `parseModule` drops to zero clones.
+  5. **Post-bootstrap native throughput benchmark gate:** Add a repeatable native AOT throughput benchmark (`benchmarks/bench_frontend.sal` over the full `sal-selfhost` corpus) tracking `lex`, `parse`, `check`, and end-to-end `lines/sec` and `MB/sec` with a post-bootstrap target of **500k–1M+ lines/sec** (single-threaded LLVM `-O3`, on par with Stage 0 Rust).
+- **Why Deferred:** Items 1–4 either change Stage 0's native ABI/runtime lowering (the compiler we are retiring) or churn the public `Token` and AST types across every Wave 2–5 module before `sal1` reaches fixed-point (`sha256(sal2) == sha256(sal3)`). The current `161k lines/s` lexer and `51k lines/s` combined frontend already parse the entire `sal-selfhost` codebase in ~0.45 s.
+- **Target `sal2` Seam:** `backends/llvm/` (inlined buffer ops / ThinLTO), `types/{token,ast_expr,ast_stmt}.sal` + `kernels/intern.sal` (span-only tokens & arena AST), `frontend/{lexer,parser,check}/`, and `benchmarks/`.
+
 ---
 
 ## How to Add a New Entry
