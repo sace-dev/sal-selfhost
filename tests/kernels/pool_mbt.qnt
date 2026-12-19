@@ -60,9 +60,9 @@ module pool_mbt {
     applyPool(M::kernels__pool__allocSlot(state, slot, initVal)),
   }
 
-  action writeLive(slot: int, reqGen: int, nextVal: int): bool = all {
-    tagOf(slot) == TagLive,
-    applyPool(M::kernels__pool__writeLive(state, slot, reqGen, nextVal)),
+  action writeLive(h: { slot: int, gen: int }, nextVal: int): bool = all {
+    tagOf(h.slot) == TagLive,
+    applyPool(M::kernels__pool__writeLive(state, h, nextVal)),
   }
 
   action freeSlot(slot: int, reqGen: int): bool = all {
@@ -75,7 +75,9 @@ module pool_mbt {
     nondet reqGen = GENS.oneOf()
     nondet initVal = VALUES.oneOf()
     nondet nextVal = VALUES.oneOf()
-    any { allocSlot(slot, initVal), writeLive(slot, reqGen, nextVal), freeSlot(slot, reqGen) }
+    // `writeLive` takes a `GenHandle`; replay binds SAL parameters to picks by name (`h`).
+    nondet h = Set({ slot: slot, gen: reqGen }).oneOf()
+    any { allocSlot(slot, initVal), writeLive(h, nextVal), freeSlot(slot, reqGen) }
   }
 
   val InvAll = M::kernels__pool__invAll(state)

@@ -61,11 +61,23 @@
 - **Why Deferred:** Introduces new host-language types/intrinsics and Lean tactic extensions that are unnecessary for Stage 1 bootstrap parity (`sal0 -> sal1`).
 - **Target `sal2` Seam:** `types/ty.sal`, `backends/llvm/` (LLVM `<N x T>` vector IR), `backends/formal/lean.sal` (`bv_decide` dispatch), `runtime/c_shim/`, and SIMD fast-paths proved equivalent to `kernels/{utf8,scan,intern,arith,decimal}.sal`.
 
+### D10. Conciseness & Language Ergonomics (String Match, Or-Patterns, `if let`, `Map<String, T>`, Tight `sal fmt`)
+- **Temptation:** Add string-literal match patterns (`case "foo"`), or-patterns (`case A | B`), `if let` / `Option::map`, `Map<String, T>` / `Set<String>`, list literals, an `Int -> String` builtin, polymorphic `unreachable()`, default arguments, and tighter `sal fmt` layout (grouping `use` lines without blank lines and keeping short record constructors on one line).
+- **Stage 0 Behavior:** Wave 2 Batch 1 conciseness audits measured that missing string-match/or-patterns/`if let`/`Map<String, T>` and `sal fmt`'s vertical constructor/signature wrapping account for ~7–12% of line count in pure SAL compiler code.
+- **Why Deferred:** Surface syntax, container key types, and formatter changes alter bootstrap parity before `sal1 -> sal2 -> sal3`.
+- **Target `sal2` Seam:** `frontend/parser/`, `frontend/check/`, `pkg/fmt.sal`, `runtime/c_shim/`.
+
+### D11. First-Class `sal check` Arity Warning / Lint & Record-Field Punning
+- **Temptation:** Add a built-in compiler warning/lint in `sal check` for functions exceeding 3 parameters and optional record-field punning (`LitCursor(src, fileId, ...)`).
+- **Stage 0 Behavior:** Stage 0 accepts arbitrary function arity without warning and requires explicit `field: value` syntax in record literals.
+- **Why Deferred:** Changing parser syntax or default `sal check` warnings would diverge from Stage 0 during bootstrap. Today `sal-selfhost` enforces the hard `<= 3`-parameter rule mechanically across the entire repository via `tests/oracle/check_style.py` (`sal_style` in `sace.toml`).
+- **Target `sal2` Seam:** `frontend/parser/` (field punning) + `frontend/check/` (optional arity/style lints).
+
 ---
 
 ## How to Add a New Entry
 When you spot something worth improving in SAL while building `sal1`, append an entry with:
-1. **ID & Title** (`D10. ...`)
+1. **ID & Title** (`D12. ...`)
 2. **Temptation** (what you want to change)
 3. **Stage 0 Behavior** (exact verified behavior in `sal`)
 4. **Why Deferred** (how changing it early would break bootstrap parity)

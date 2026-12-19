@@ -4,16 +4,32 @@
 - Edit and commit directly on SACE `main` via `sgp`. Skip raw disk edits and Git worktrees.
 - Give every agent a distinct `SACE_SGP_SESSION` and use symbol-targeted edits (never full-file overwrites on shared files).
 - Keep every container at or below **450 lines** and every symbol concise (`<= 120` lines).
-- Use `sgp test --wait 900` for verification; all tests run against the prebuilt Stage 0 binary (`/home/admin/.local/bin/sal`) in ~1–2s.
-- **SACE CLI pitfalls (zero friction):** Always read whole docs with `sgp read --no-tx <path> --scope file` (NEVER `path::@sN` — `@sN` handles are standalone, not prefixed by a path). SACE uses branch `main` and full 64-char commit SHAs (NEVER `sgp diff origin-main`, NEVER abbreviated SHAs, and NEVER `sgp status` — use `sgp diff`).
+- Use `sgp test --wait 180` for verification; all tests run against the prebuilt Stage 0 binary (`/home/admin/.local/bin/sal`) in ~1–2s.
+- **SACE CLI pitfalls (zero friction):** Always read whole docs with `sgp read --no-tx <path> --scope file` (NEVER `path::@sN` — `@sN` handles are standalone, not prefixed by a path). To discover sibling commits across split files, use `sgp search <symbol>` or `sgp list --prefix <dir>` (never poll a single filename). `sgp status`, `sgp diff`, `sgp delete-file <path>`, and automatic derived-ref rebinding all work cleanly on `main`.
 - **Source-of-Truth Hierarchy (Stage 0 lookups):** Trust (1) `sal-selfhost/docs/spec/*`, `docs/patterns/*`, and `docs/DEFERRED_TO_SAL2.md`, (2) live `/home/admin/.local/bin/sal` probes via `sgp test`, and (3) Stage 0 Rust source (`sgp --repo sal read crates/...`). You may read `sal/docs/*` for historical design intent (*why*), **never** as proof of current Stage 0 behavior (*what*)—always verify against `sal/crates/` or a live `sal` probe.
 - **Bootstrap Discipline (`docs/DEFERRED_TO_SAL2.md`):** Never change host-language semantics during bootstrap (`sal0 -> sal1`). When tempted to "improve" Stage 0 semantics or prover ergonomics, match Stage 0 today and log the upgrade in `docs/DEFERRED_TO_SAL2.md` for `sal2`.
+
+## Hard Code-Craft & Conciseness Rules (Enforced by `tests/oracle/check_style.py`)
+- **HARD RULE — Max 3 Parameters Per Function (Zero Exceptions, Repo-Wide):** Every `function` across the entire repo (`types/`, `kernels/`, `util/`, `diag/`, `frontend/`, `pkg/`, `ir/`, `prove/`, `backends/`, `runtime/`, `shell/`) MUST take **at most 3 parameters**.
+  - Whenever a function needs **more than 3 inputs**, bundle related arguments into a **typed `record` with named fields** (zero-cost under LLVM `-O3` SROA, eliminates parameter-swap bugs and 6-line wrapped signatures).
+  - **Even at 3 parameters**, use a typed `record` or `choice` whenever parameter types repeat or could be swapped ambiguously (e.g., two `String`s like `(fileName, src)`, two `Bool` flags like `(stopElse, stopCase)`, `(start, end)` byte ranges → `util::text::ByteRange`, or parallel `List`s → `EdgeList`/`AliasTable`).
+  - Verified mechanically by `python3 tests/oracle/check_style.py` (`sal_style` suite in `sace.toml`).
+- **Use `util/text.sal` First:** Never re-implement `byteAt`, `intText`, `natText`, `hexDigitChar`, `repeatText`, `startsWith`, `endsWith`, `containsText`, `hasByte`, `asciiLower`, `splitText`, `joinText`, `words`, `listHas`, `insertSortedUnique`, `sortIdxByText`, `bomWidth`, `utf8Width`, `utf8Step`, `cpAt`, or `cpCountIn` locally.
+- **Idiomatic SAL (Zero Bloat):**
+  - Use `+` on strings (never nested `stringConcat`); use built-in `<` on `String` (never hand-rolled `textLess`).
+  - Use `break` and `continue` to exit loops (never `going` flag loops or `x = x` filler statements).
+  - Use `unwrapOr` and `Option` `==` directly instead of one-line wrapper functions.
+  - Write string→enum / escape tables as compact parallel arrays or `wordIndex`, not 30-line `if`-chains.
+  - Keep hint & diagnostic text in a single source of truth (`diag/hints.sal` or one rules module per domain).
+  - Never recurse on `*Seq` cons-list tails (build reversed in a `while` loop + reverse iteratively so large inputs run in O(1) stack).
+  - Put test helpers in `*_test.sal` (never import test modules from production files, and never write fake toy tokenizers — reuse `frontend::lexer::driver::lexSource`).
 
 ## Architecture Layers (What to Prove vs. Test)
 1. **`types/`** — Phase-scoped pure data shapes (`span`, `diag`, `token`, `ast_expr`, `ast_stmt`, `ty`, `mir`, `fir`, `bc`). Never create a single giant `types.sal` hub.
 2. **`kernels/` (`effects none`)** — ~14 small (~100–300 line) pure mathematical microkernels (`arith`, `decimal`, `utf8`, `layout`, `cow`, `pool`, `mvs`, `effects`, `seq`, `intern`, `scan`, `types`, `elide`, `mir_verify`). **Must be 100% proved by `sal prove --lean`**; stateful lifecycles (`cow`, `pool`, `mvs`) are also extracted via `sal emit quint` + `quint typecheck` and model-checked via a companion `--mbt` `.qnt` driver + multi-trace `sal test --replay`.
-3. **`frontend/`, `ir/`, `diag/`, `prove/`, `backends/`, `pkg/`, `stdlib/` (`effects [alloc]` or pure)** — Delegate all soundness/safety decisions to `kernels/`. Verify safety/bounds with `sal prove` and behavior against the Stage 0 differential oracle.
-4. **`shell/` (`effects [alloc, io, ffi]`) & `runtime/c_shim/`** — CLI, filesystem, external tool runners (`clang`, `z3`, `lean`, `quint`), diagnostic printing, minimal C11 runtime shim. **Tested only (`sal test`), never proved.**
+3. **`util/` (`effects none` or `[alloc]`)** — Compact shared text, UTF-8, and sorted-list helpers wrapping `kernels/`.
+4. **`frontend/`, `ir/`, `diag/`, `prove/`, `backends/`, `pkg/`, `stdlib/` (`effects [alloc]` or pure)** — Delegate all soundness/safety decisions to `kernels/`. Verify safety/bounds with `sal prove` and behavior against the Stage 0 differential oracle.
+5. **`shell/` (`effects [alloc, io, ffi]`) & `runtime/c_shim/`** — CLI, filesystem, external tool runners (`clang`, `z3`, `lean`, `quint`), diagnostic printing, minimal C11 runtime shim. **Tested only (`sal test`), never proved.**
 
 ## Prover Decision Table
 
@@ -48,5 +64,5 @@
 - **Automatic HMAC proof caching:** `SAL_CACHE_DIR=/home/admin/.cache/sal` is active by default across SACE sandboxes (`sal prove --lean` and `check_kernel_prove.py` answer unchanged obligations in ~10 ms warm; pass `--no-cache` only for cold blind audits). Once a microkernel proves 100% at Lean 4 `kernel` (< 90s cold, 0 `sorry`, standard axioms only) and passes all tests, commit—do not burn turns micro-optimizing cold Lean time.
 - **Lean `law` & arithmetic ergonomics:** Both `function` `ensures` and `law`s use modular `$call` lemmas (`sal0` `86a730a1`)—state exact `ensures` on callees and avoid calling helper functions inside `law` `requires` (inline simple field predicates in `requires` instead). For modulo/divisibility/alignment proofs (`%`, `/`), use **`UInt64`** rather than signed `Int` (`Int64.toInt` stays opaque to `omega` under `%`/`/` by literals; logged in `DEFERRED_TO_SAL2.md` D8).
 - **Law `requires` >= 5% hit rate:** `sal test` rejects a `law` whose `requires` filter drops `> 95%` of random inputs. Keep `requires` broad and express tight relational conjunctions as `ensures cond implies prop` (mathematically equivalent to Lean).
-- **Fine-grained `sace.toml` suites (general rule):** Whenever a test/proof suite can be divided cleanly by layer, slice, or stateful kernel, divide it in `sace.toml` so every suite stays slim and `--impacted-only` runs only affected work. Never bundle multiple slow checks (cold Lean + strict Lean + Quint) into a single ad-hoc `sgp test -- bash -c ...` command (60s default ad-hoc cap); use the dedicated named suites (`sal_fmt`, `sal_check`, `sal_test_types`, `sal_test_kernels`, `sal_kernels_prove`, `sal_lean_strict_1a..1d`, `sal_quint_cow/pool/mvs`, `oracle`).
+- **Fine-grained `sace.toml` suites (general rule):** Whenever a test/proof suite can be divided cleanly by layer, slice, or stateful kernel, divide it in `sace.toml` so every suite stays slim and `--impacted-only` runs only affected work. Never bundle multiple slow checks (cold Lean + strict Lean + Quint) into a single ad-hoc `sgp test -- bash -c ...` command (60s default ad-hoc cap); use the dedicated named suites (`sal_fmt`, `sal_check`, `sal_style`, `sal_test_types`, `sal_test_util`, `sal_test_kernels`, `sal_kernels_prove`, `sal_lean_strict_1a..1d`, `sal_quint_cow/pool/mvs`, `oracle`).
 - **Avoid `duplicate_helper` collisions with `docs/patterns/`:** SACE's `duplicate_helpers = true` checks across `docs/patterns/` too; never copy helper bodies verbatim from `docs/patterns/` into `kernels/`—compose fresh domain helpers instead.
