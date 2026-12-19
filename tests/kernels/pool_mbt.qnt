@@ -55,9 +55,9 @@ module pool_mbt {
 
   action init = applyPool(M::kernels__pool__init)
 
-  action allocSlot(slot: int, initVal: int): bool = all {
-    tagOf(slot) == TagFree,
-    applyPool(M::kernels__pool__allocSlot(state, slot, initVal)),
+  action allocSlot(req: { slot: int, initVal: int }): bool = all {
+    tagOf(req.slot) == TagFree,
+    applyPool(M::kernels__pool__allocSlot(state, req)),
   }
 
   action writeLive(h: { slot: int, gen: int }, nextVal: int): bool = all {
@@ -65,9 +65,9 @@ module pool_mbt {
     applyPool(M::kernels__pool__writeLive(state, h, nextVal)),
   }
 
-  action freeSlot(slot: int, reqGen: int): bool = all {
-    tagOf(slot) == TagLive,
-    applySalR(M::kernels__pool__freeSlot(state, slot, reqGen)),
+  action freeSlot(h: { slot: int, gen: int }): bool = all {
+    tagOf(h.slot) == TagLive,
+    applySalR(M::kernels__pool__freeSlot(state, h)),
   }
 
   action step = {
@@ -75,9 +75,11 @@ module pool_mbt {
     nondet reqGen = GENS.oneOf()
     nondet initVal = VALUES.oneOf()
     nondet nextVal = VALUES.oneOf()
-    // `writeLive` takes a `GenHandle`; replay binds SAL parameters to picks by name (`h`).
+    // `writeLive`/`freeSlot` take a `GenHandle`, `allocSlot` a `SlotInit`; replay binds SAL
+    // parameters to picks by name (`h`, `req`).
     nondet h = Set({ slot: slot, gen: reqGen }).oneOf()
-    any { allocSlot(slot, initVal), writeLive(h, nextVal), freeSlot(slot, reqGen) }
+    nondet req = Set({ slot: slot, initVal: initVal }).oneOf()
+    any { allocSlot(req), writeLive(h, nextVal), freeSlot(h) }
   }
 
   val InvAll = M::kernels__pool__invAll(state)

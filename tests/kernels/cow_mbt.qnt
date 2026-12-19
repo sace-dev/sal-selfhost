@@ -54,9 +54,9 @@ module cow_mbt {
     applySalR(M::kernels__cow__share(state, slot)),
   }
 
-  action writeSlot(slot: int, nextVal: int): bool = all {
-    (if (slot == 0) (rc0 >= 1 and (rc0 == 1 or rc1 == 0)) else (rc1 >= 1 and (rc1 == 1 or rc0 == 0))),
-    applySalR(M::kernels__cow__writeSlot(state, slot, nextVal)),
+  action writeSlot(req: { slot: int, nextVal: int }): bool = all {
+    (if (req.slot == 0) (rc0 >= 1 and (rc0 == 1 or rc1 == 0)) else (rc1 >= 1 and (rc1 == 1 or rc0 == 0))),
+    applySalR(M::kernels__cow__writeSlot(state, req)),
   }
 
   action dropSlot(slot: int): bool = all {
@@ -67,7 +67,9 @@ module cow_mbt {
   action step = {
     nondet slot = SLOTS.oneOf()
     nondet nextVal = VALUES.oneOf()
-    any { allocPlain(slot), allocSecret(slot), share(slot), writeSlot(slot, nextVal), dropSlot(slot) }
+    // `writeSlot` takes a `SlotWrite`; replay binds SAL parameters to picks by name (`req`).
+    nondet req = Set({ slot: slot, nextVal: nextVal }).oneOf()
+    any { allocPlain(slot), allocSecret(slot), share(slot), writeSlot(req), dropSlot(slot) }
   }
 
   val InvAll = M::kernels__cow__invAll(state)
