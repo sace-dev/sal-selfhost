@@ -26,7 +26,7 @@ TOKEN_RE = re.compile(
     r"UInt128|UInt64|UInt32|UInt16|UInt8|Int128|Int64|Int32|Int16|Int8|Float64|Float32|"
     r"UTF8|Utf8|SHA256|Sha256|C11|[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+"
 )
-FN_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(?:extern\s+)?(function|law)\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(", re.M)
+FN_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(extern\s+)?(function|law)\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(", re.M)
 TYPE_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(?:must\s+)?(record|choice|interface|unit|type)\s+([A-Za-z0-9_]+)\b", re.M)
 BIND_RE = re.compile(r"^\s*(?:let|var|for)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=|in\b)", re.M)
 CASE_RE = re.compile(r"^\s*case\s+[A-Z][A-Za-z0-9_]*\(([^)]+)\)", re.M)
@@ -74,13 +74,14 @@ def check_file(path: str) -> list[str]:
         why = check_ident(ident)
         if why: errs.append(f"{path}:{text[:off].count(chr(10)) + 1}: {kind}: {why}")
     for m in FN_RE.finditer(text):
-        rep(m.start(), m.group(1), m.group(2))
+        if not (m.group(1) and m.group(2) == "function"):
+            rep(m.start(), m.group(2), m.group(3))
         d, i = 1, m.end()
         while i < len(text) and d > 0:
             d += (text[i] == "(") - (text[i] == ")"); i += 1
         for p in split_csv(text[m.end():i - 1]):
             p2 = re.sub(r"^(?:edit|take|read)\s+", "", p.strip())
-            if ":" in p2: rep(m.start(), f"{m.group(1)} param", p2.split(":", 1)[0].strip())
+            if ":" in p2: rep(m.start(), f"{m.group(2)} param", p2.split(":", 1)[0].strip())
     for m in TYPE_RE.finditer(text): rep(m.start(), m.group(1), m.group(2))
     for m in REC_RE.finditer(text):
         for fm in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:", m.group(1), re.M):
