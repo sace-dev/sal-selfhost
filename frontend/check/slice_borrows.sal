@@ -1,0 +1,286 @@
+namespace frontend.check.slice_borrows
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::mvs_pass
+
+  use frontend::check::expr
+
+  use frontend::check::binary_ops
+
+  use frontend::check::env
+
+  use frontend::check::mvs_defer
+
+  -- Seen accesses are reversed: only the original edit target may overlap a copied read.
+  function allowsSliceCopyOut(state: FunctionCheckState, calleeName: String, prior: CallArgumentCheckSeq) returns Bool
+    effects [alloc]
+  do
+    return match prior
+      case ArgumentCheckNil
+        (calleeName == "sliceSet" or calleeName == "subSliceEdit") and isNone(lookupFunction(state.context.table, calleeName)) and isNone(lookupLocal(state, calleeName))
+      else
+        false
+    end
+  end
+
+  record BoundValue
+    value: Expression
+    span: Span
+    isAssignment: Bool
+  end
+
+  record StorageAccess
+    rootName: String
+    action: String
+    span: Span
+  end
+
+  -- Markers belong to the view's scope, even when assigned inside a nested block.
+  function rememberSliceOrigin(edit state: FunctionCheckState, view: LocalBinding, rootName: String) effects [alloc]
+  do
+    let marker = "$slice_borrow:" + view.name + ":" + rootName
+    let savedDepth = state.scopeDepth
+    state.scopeDepth = view.scopeDepth
+    addBindingMarker(edit state, marker)
+    state.scopeDepth = savedDepth
+  end
+
+  function mergeSliceBorrows(edit state: FunctionCheckState, bindings: LocalBindingSeq) effects [alloc]
+  do
+    var current = bindings
+    while true
+      match current
+        case BindingNil
+          return
+        case BindingCons(head, tail)
+          if startsWith(head.name, "$slice_borrow:") and isNone(lookupBindingAtDepth(state.bindings, head.name, head.scopeDepth))
+            state.bindings = BindingCons(head, own(state.bindings))
+          end
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function checkStorageAccess(edit state: FunctionCheckState, access: StorageAccess) effects [alloc]
+  do
+    var current = state.bindings
+    var blocker = ""
+    while true
+      match current
+        case BindingNil
+          break
+        case BindingCons(head, tail)
+          if startsWith(head.name, "$slice_borrow:")
+            let parts = splitText(head.name, ":")
+            if listLength(parts) == 3 and listGet(parts, 2) == access.rootName
+              let viewName = listGet(parts, 1)
+              match lookupLocal(state, access.rootName)
+                case Some(root)
+                  if root.scopeDepth <= head.scopeDepth and isSome(lookupBindingAtDepth(state.bindings, viewName, head.scopeDepth))
+                    blocker = viewName
+                  end
+                case None
+                  let _ = 0
+              end
+            end
+          end
+          current = unbox(tail)
+      end
+    end
+    if blocker != ""
+      let message = "cannot " + access.action + " `" + access.rootName + "` while slice `" + blocker + "` borrows it"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(access.span, message, "finish using the slice (end its block) before changing `" + access.rootName + "`"))
+    end
+  end
+
+  function collectPlaceOrigins(state: FunctionCheckState, name: String, edit origins: List<String>) effects [alloc]
+  do
+    match lookupLocal(state, name)
+      case None
+        listPush(origins, "temporary array")
+      case Some(binding)
+        if not hasActiveMarker(state, "$slice_local:", name)
+          listPush(origins, name)
+          return
+        end
+        let prefix = "$slice_borrow:" + name + ":"
+        var current = state.bindings
+        while true
+          match current
+            case BindingNil
+              return
+            case BindingCons(head, tail)
+              if head.scopeDepth == binding.scopeDepth and startsWith(head.name, prefix)
+                listPush(origins, stringSlice(head.name, stringLength(prefix), stringLength(head.name)))
+              end
+              current = unbox(tail)
+          end
+        end
+    end
+  end
+
+  -- Follow only the view operand, never the index or bounds of a subslice.
+  function collectSliceOrigins(state: FunctionCheckState, value: Expression, edit origins: List<String>) effects [alloc]
+  do
+    match value
+      case ExpressionIdentifier(name, _)
+        collectPlaceOrigins(state, name, edit origins)
+      case ExpressionCall(callee, _, arguments, _)
+        var source = value
+        var operation = ""
+        match unbox(callee)
+          case ExpressionIdentifier(name, _)
+            if isSome(lookupFunction(state.context.table, name)) or isSome(lookupLocal(state, name))
+              return
+            end
+            operation = name
+            match arguments
+              case ArgumentSeqCons(first, _)
+                source = unbox(first.value)
+              case ArgumentSeqNil
+                return
+            end
+          case ExpressionFieldAccess(receiver, method, _)
+            source = unbox(receiver)
+            operation = method
+            if method == "slice"
+              operation = match arguments
+                case ArgumentSeqNil
+                  "asSlice"
+                else
+                  "subSlice"
+              end
+            end
+          else
+            return
+        end
+        if operation == "asSlice" or operation == "asEditSlice" or operation == "asStrSlice"
+          match extractDottedPlace(source)
+            case Some(place)
+              collectPlaceOrigins(state, place.rootName, edit origins)
+            case None
+              listPush(origins, "temporary array")
+          end
+        else if operation == "subSlice" or operation == "strSubSlice" or operation == "subSliceEdit"
+          collectSliceOrigins(state, source, edit origins)
+        end
+      case ExpressionBlock(_, tailExpression, _)
+        match tailExpression
+          case Some(result)
+            collectSliceOrigins(state, unbox(result), edit origins)
+          case None
+            let _ = 0
+        end
+      case ExpressionIf(_, thenBranch, elseBranch, _)
+        collectSliceOrigins(state, unbox(thenBranch), edit origins)
+        collectSliceOrigins(state, unbox(elseBranch), edit origins)
+      case ExpressionMatch(_, arms, _)
+        var current = arms
+        while true
+          match current
+            case ArmSeqNil
+              return
+            case ArmSeqCons(head, tail)
+              collectSliceOrigins(state, unbox(head.body), edit origins)
+              current = unbox(tail)
+          end
+        end
+      else
+        let _ = 0
+    end
+  end
+
+  function noteSliceValue(edit state: FunctionCheckState, view: LocalBinding, source: BoundValue) effects [alloc]
+  do
+    if source.isAssignment and not hasActiveMarker(state, "$slice_local:", view.name)
+      pushCheckError(edit state.context, source.span, "cannot rebind a slice parameter; use sliceSet to write elements")
+      return
+    end
+    var origins: List<String> = listNew()
+    collectSliceOrigins(state, source.value, edit origins)
+    if not source.isAssignment
+      addBindingMarker(edit state, "$slice_local:" + view.name)
+    end
+    for index in 0..listLength(origins)
+      let rootName = listGet(origins, index)
+      if rootName == "temporary array"
+        pushCheckError(edit state.context, source.span, "a slice binding needs a variable or field, not a temporary value")
+        return
+      end
+      match lookupLocal(state, rootName)
+        case Some(root)
+          if root.scopeDepth > view.scopeDepth
+            let message = "slice `" + view.name + "` cannot borrow `" + rootName + "`: `" + rootName + "` does not live as long as `" + view.name + "`"
+            pushCheckErrorWithHint(edit state.context, CheckHintNote(source.span, message, "declare `" + rootName + "` in the same block as `" + view.name + "` (or an enclosing one)"))
+          else
+            rememberSliceOrigin(edit state, view, rootName)
+          end
+        case None
+          let _ = 0
+      end
+    end
+  end
+
+  function checkSliceAccess(edit state: FunctionCheckState, calleeName: String, argument: CallArgument) effects [alloc]
+  do
+    let value = unbox(argument.value)
+    if argument.mode == ModeRead
+      if calleeName != "asStrSlice" and calleeName != "asSlice" or isSome(lookupFunction(state.context.table, calleeName))
+        return
+      end
+      match extractDottedPlace(value)
+        case Some(place)
+          if isSome(lookupLocal(state, place.rootName))
+            return
+          end
+        case None
+          let _ = 0
+      end
+      if calleeName == "asSlice"
+        var probe = state
+        probe.context.diagnostics = listNew()
+        let sourceType = checkExpression(edit probe, value, None)
+        match peelRefinedAlias(state.context.table, sourceType, 0)
+          case TypeArray(_, _)
+            return
+          else
+            let _ = 0
+        end
+      end
+      let message = "`" + calleeName + "` needs a variable or field to borrow, not a temporary value"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(argument.span, message, "bind the value with `let` first, then borrow the variable"))
+      return
+    end
+    match extractDottedPlace(value)
+      case Some(place)
+        let action = if argument.mode == ModeTake
+          "move (`take`)"
+        else if calleeName == "arraySet"
+          "mutate"
+        else
+          "mutate (`edit`)"
+        end
+        checkStorageAccess(edit state, StorageAccess(place.rootName, action, argument.span))
+        if argument.mode == ModeEdit and hasActiveMarker(state, "$slice_local:", place.rootName)
+          match lookupLocal(state, place.rootName)
+            case Some(binding)
+              if binding.isMutable
+                pushCheckError(edit state.context, argument.span, "only an edit Slice parameter can be reborrowed for mutation")
+              end
+            case None
+              let _ = 0
+          end
+        end
+      case None
+        let _ = 0
+    end
+  end
+end

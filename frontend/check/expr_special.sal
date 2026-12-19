@@ -11,6 +11,8 @@ namespace frontend.check.expr_special
 
   use frontend::check::type_ops
 
+  use frontend::check::builtins
+
   use frontend::check::binary_ops
 
   use frontend::check::ctors
@@ -24,6 +26,10 @@ namespace frontend.check.expr_special
   use frontend::check::effects_pass
 
   use frontend::check::expr
+
+  use frontend::check::expr_branch
+
+  use frontend::check::expr_ops
 
   record FieldAccessInput
     base: Expression
@@ -67,35 +73,63 @@ namespace frontend.check.expr_special
   function checkTryNode(edit state: FunctionCheckState, operand: Expression, span: Span) returns TypeExpression
     effects [alloc]
   do
+    return checkTryWithExpected(edit state, ExpressionTry(own(operand), span), None)
+  end
+
+  function checkTryWithExpected(
+    edit state: FunctionCheckState,
+    expression: Expression,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    let returnType = peelRefinedAlias(state.context.table, state.returnType, 0)
+    let hint: Option<TypeExpression> = match expected
+      case Some(successType)
+        match returnType
+          case TypeResult(_, errorBox)
+            Some(TypeResult(own(successType), errorBox))
+          case TypeOption(_)
+            Some(TypeOption(own(successType)))
+          else
+            None
+        end
+      case None
+        None
+    end
+    let operand = match expression
+      case ExpressionTry(operandBox, _)
+        unbox(operandBox)
+      else
+        return TypeUnit
+    end
+    let span = expressionSpan(expression)
     if state.inContract
       pushCheckError(edit state.context, span, "cannot use `try` inside a `requires`/`ensures` contract clause")
     end
     if state.inDefer
       pushCheckError(edit state.context, span, "cannot use `try` inside a `defer` block")
     end
-    let operandType = match operand
-      case ExpressionIdentifier(name, identifierSpan)
-        let isLinear = match lookupLocal(state, name)
-          case Some(binding)
-            binding.isMust and lookupTypeIsMust(state.context.table, binding.valueType)
-          case None
-            false
-        end
-        let result = checkIdentifierExpression(edit state, IdentifierCheckInput(name, identifierSpan, isLinear, None))
-        if isLinear
-          markBindingConsumed(edit state, name)
-        end
-        result
-      else
-        checkExpression(edit state, operand, None)
+    let operandType = checkValueExpression(edit state, operand, hint)
+
+    if not state.inContract and not state.inDefer
+      checkUnconsumedLinearBindings(edit state, span)
     end
     match peelRefinedAlias(state.context.table, operandType, 0)
+      case TypeOption(payloadBox)
+        match returnType
+          case TypeOption(_)
+            return unbox(payloadBox)
+          else
+            pushCheckError(edit state.context, span, "`try` requires enclosing function to return `Option<_>`, got `" + typeFormat(state.returnType) + "`")
+            return TypeUnit
+        end
       case TypeResult(successBox, errorBox)
         let errorType = unbox(errorBox)
-        match peelRefinedAlias(state.context.table, state.returnType, 0)
+        match returnType
           case TypeResult(_, functionErrorBox)
             let functionError = unbox(functionErrorBox)
-            if not typeAssignable(peelRefinedAlias(state.context.table, functionError, 0), peelRefinedAlias(state.context.table, errorType, 0))
+            if not typeEquals(peelRefinedAlias(state.context.table, functionError, 0), peelRefinedAlias(state.context.table, errorType, 0))
               pushCheckError(edit state.context, span, "`try` error type `" + typeFormat(errorType) + "` does not match enclosing function error type `" + typeFormat(functionError) + "`")
             end
           else
@@ -139,9 +173,8 @@ namespace frontend.check.expr_special
         if not state.inContract
           pushCheckError(edit state.context, span, "quantifiers (`forall`/`exists`) are only allowed inside contracts and laws")
         end
-        let lowerType = checkExpression(edit state, unbox(lowerBox), None)
-        let upperType = checkExpression(edit state, unbox(upperBox), Some(lowerType))
-        let boundType = checkRangeBounds(edit state.context, RangeTypeCheck(lowerType: lowerType, upperType: upperType, span: span))
+        let bounds = checkBinaryOperands(edit state, BinaryOperandInput(unbox(lowerBox), unbox(upperBox), None))
+        let boundType = checkRangeBounds(edit state.context, RangeTypeCheck(bounds.leftType, bounds.rightType, span))
         enterScope(edit state)
         let depth = state.scopeDepth
         bindLocal(edit state, LocalBinding(binder, boundType, false, false, false, false, false, depth, span))
@@ -155,5 +188,95 @@ namespace frontend.check.expr_special
       else
         return TypeBool
     end
+  end
+
+  -- Match the binding span as well as its name so shadowing cannot reuse a handle.
+  function legacyHandleFamily(state: FunctionCheckState, name: String) returns String effects [alloc]
+  do
+    match lookupLocal(state, "$legacy:" + name)
+      case Some(marker)
+        let binding = unwrapOr(lookupLocal(state, name), marker)
+        if binding.name == name and marker.span == binding.span
+          return match marker.valueType
+            case TypeNamed(family, _, _)
+              family
+            else
+              ""
+          end
+        end
+      case None
+        return ""
+    end
+    return ""
+  end
+
+  function withLegacyMarker(bindings: LocalBindingSeq, binding: LocalBinding, family: String) returns LocalBindingSeq
+    effects [alloc]
+  do
+    if family == ""
+      return bindings
+    end
+    let marker = LocalBinding("$legacy:" + binding.name, TypeNamed(family, TypeSeqNil, binding.span), false, false, false, false, false, binding.scopeDepth, binding.span)
+    return BindingCons(marker, own(bindings))
+  end
+
+  function recordLegacyHandle(edit state: FunctionCheckState, name: String, value: Expression) effects [alloc]
+  do
+    match lookupLocal(state, name)
+      case Some(binding)
+        if binding.isMutable or peelRefinedAlias(state.context.table, binding.valueType, 0) != TypeInteger
+          return
+        end
+        let family = match value
+          case ExpressionIdentifier(source, _)
+            legacyHandleFamily(state, source)
+          case ExpressionCall(callee, TypeSeqNil, _, _)
+            match unbox(callee)
+              case ExpressionIdentifier(target, _)
+                if isSome(lookupFunction(state.context.table, target)) or isSome(lookupLocal(state, target))
+                  return
+                end
+                legacyConstructorFamily(target)
+              else
+                ""
+            end
+          else
+            ""
+        end
+        state.bindings = withLegacyMarker(state.bindings, binding, family)
+      case None
+        return
+    end
+  end
+
+  -- Called only when neither explicit arguments nor a typed context selected an overload.
+  function selectContainerSignature(
+    state: FunctionCheckState,
+    builtin: BuiltinSignature,
+    arguments: CallArgumentSeq
+  ) returns BuiltinSignature
+    effects [alloc]
+  do
+    let family = legacyContainerFamily(builtin.name)
+    if family == ""
+      return builtin
+    end
+    if builtin.name == "poolNewBounded" or builtin.parameters == ParameterTypeNil
+      return legacyContainerSignature(builtin)
+    end
+    match arguments
+      case ArgumentSeqCons(first, _)
+        match unbox(first.value)
+          case ExpressionIdentifier(name, _)
+            if legacyHandleFamily(state, name) == family
+              return legacyContainerSignature(builtin)
+            end
+          else
+            return builtin
+        end
+      case ArgumentSeqNil
+        return builtin
+    end
+    return builtin
   end
 end
