@@ -11,21 +11,21 @@ module pool_mbt {
   // while `sal emit quint` mangles namespaced variants (`Kernels__pool__TagFree`).
   type SlotTag = TagFree | TagLive | TagTombstone
 
-  pure def toM(t: SlotTag): M::Kernels__pool__SlotTag = match t {
+  pure def toModel(tag: SlotTag): M::Kernels__pool__SlotTag = match tag {
     | TagFree => M::Kernels__pool__TagFree
     | TagLive => M::Kernels__pool__TagLive
     | TagTombstone => M::Kernels__pool__TagTombstone
   }
 
-  pure def ofM(t: M::Kernels__pool__SlotTag): SlotTag =
-    if (t == M::Kernels__pool__TagFree) TagFree else if (t == M::Kernels__pool__TagLive) TagLive else TagTombstone
+  pure def fromModel(tag: M::Kernels__pool__SlotTag): SlotTag =
+    if (tag == M::Kernels__pool__TagFree) TagFree else if (tag == M::Kernels__pool__TagLive) TagLive else TagTombstone
 
   var tag0: SlotTag
-  var gen0: int
-  var val0: int
+  var generation0: int
+  var value0: int
   var tag1: SlotTag
-  var gen1: int
-  var val1: int
+  var generation1: int
+  var value1: int
   var reused: bool
   var tombstoned: bool
   var staleRejected: bool
@@ -35,54 +35,56 @@ module pool_mbt {
   pure val VALUES = Set(7, 42, 99)
 
   val state: M::Kernels__pool__PoolState = {
-    tag0: toM(tag0), gen0: gen0, val0: val0,
-    tag1: toM(tag1), gen1: gen1, val1: val1,
+    tag0: toModel(tag0), generation0: generation0, value0: value0,
+    tag1: toModel(tag1), generation1: generation1, value1: value1,
     reused: reused, tombstoned: tombstoned, staleRejected: staleRejected,
   }
 
   action applyPool(nxt: M::Kernels__pool__PoolState): bool = all {
-    tag0' = ofM(nxt.tag0), gen0' = nxt.gen0, val0' = nxt.val0,
-    tag1' = ofM(nxt.tag1), gen1' = nxt.gen1, val1' = nxt.val1,
+    tag0' = fromModel(nxt.tag0), generation0' = nxt.generation0, value0' = nxt.value0,
+    tag1' = fromModel(nxt.tag1), generation1' = nxt.generation1, value1' = nxt.value1,
     reused' = nxt.reused, tombstoned' = nxt.tombstoned, staleRejected' = nxt.staleRejected,
   }
 
   action applySalR(res: M::SalR[M::Kernels__pool__PoolState]): bool = match res {
     | SalOk(nxt) => applyPool(nxt)
-    | SalFault(_) => all { false, applyPool(M::kernels__pool__init) }
+    | SalFault(_) => all { false, applyPool(M::kernels__pool__initialState) }
   }
 
   def tagOf(slot: int): SlotTag = if (slot == 0) tag0 else tag1
 
-  action init = applyPool(M::kernels__pool__init)
+  action initialState = applyPool(M::kernels__pool__initialState)
+  // `any` records `initialState` as state 0's `mbt::actionTaken`, the SAL fn replay calls.
+  action init = any { initialState }
 
-  action allocSlot(req: { slot: int, initVal: int }): bool = all {
-    tagOf(req.slot) == TagFree,
-    applyPool(M::kernels__pool__allocSlot(state, req)),
+  action allocateSlot(request: { slot: int, initialValue: int }): bool = all {
+    tagOf(request.slot) == TagFree,
+    applyPool(M::kernels__pool__allocateSlot(state, request)),
   }
 
-  action writeLive(h: { slot: int, gen: int }, nextVal: int): bool = all {
-    tagOf(h.slot) == TagLive,
-    applyPool(M::kernels__pool__writeLive(state, h, nextVal)),
+  action writeLive(handle: { slot: int, generation: int }, nextValue: int): bool = all {
+    tagOf(handle.slot) == TagLive,
+    applyPool(M::kernels__pool__writeLive(state, handle, nextValue)),
   }
 
-  action freeSlot(h: { slot: int, gen: int }): bool = all {
-    tagOf(h.slot) == TagLive,
-    applySalR(M::kernels__pool__freeSlot(state, h)),
+  action freeSlot(handle: { slot: int, generation: int }): bool = all {
+    tagOf(handle.slot) == TagLive,
+    applySalR(M::kernels__pool__freeSlot(state, handle)),
   }
 
   action step = {
     nondet slot = SLOTS.oneOf()
-    nondet reqGen = GENS.oneOf()
-    nondet initVal = VALUES.oneOf()
-    nondet nextVal = VALUES.oneOf()
-    // `writeLive`/`freeSlot` take a `GenHandle`, `allocSlot` a `SlotInit`; replay binds SAL
-    // parameters to picks by name (`h`, `req`).
-    nondet h = Set({ slot: slot, gen: reqGen }).oneOf()
-    nondet req = Set({ slot: slot, initVal: initVal }).oneOf()
-    any { allocSlot(req), writeLive(h, nextVal), freeSlot(h) }
+    nondet requestedGeneration = GENS.oneOf()
+    nondet initialValue = VALUES.oneOf()
+    nondet nextValue = VALUES.oneOf()
+    // `writeLive`/`freeSlot` take a `GenerationHandle`, `allocateSlot` an `AllocationRequest`;
+    // replay binds SAL parameters to picks by name (`handle`, `request`).
+    nondet handle = Set({ slot: slot, generation: requestedGeneration }).oneOf()
+    nondet request = Set({ slot: slot, initialValue: initialValue }).oneOf()
+    any { allocateSlot(request), writeLive(handle, nextValue), freeSlot(handle) }
   }
 
-  val InvAll = M::kernels__pool__invAll(state)
+  val InvAll = M::kernels__pool__invariantAll(state)
   // Exact non-vacuity witnesses (expected violations: generation reuse, saturation, stale reject):
   val NotYetReused = not(reused)
   val NotYetTombstoned = not(tombstoned)

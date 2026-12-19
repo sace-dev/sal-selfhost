@@ -7,13 +7,13 @@
 module cow_mbt {
   import cowModel as M from "./cow_model"
 
-  var rc0: int
-  var val0: int
-  var sec0: bool
+  var referenceCount0: int
+  var value0: int
+  var isSecret0: bool
   var scrub0: bool
-  var rc1: int
-  var val1: int
-  var sec1: bool
+  var referenceCount1: int
+  var value1: int
+  var isSecret1: bool
   var scrub1: bool
   var detached: bool
 
@@ -21,59 +21,65 @@ module cow_mbt {
   pure val VALUES = Set(7, 42, 99)
 
   val state: M::Kernels__cow__CowPool = {
-    rc0: rc0, val0: val0, sec0: sec0, scrub0: scrub0,
-    rc1: rc1, val1: val1, sec1: sec1, scrub1: scrub1,
+    referenceCount0: referenceCount0, value0: value0, isSecret0: isSecret0, scrub0: scrub0,
+    referenceCount1: referenceCount1, value1: value1, isSecret1: isSecret1, scrub1: scrub1,
     detached: detached,
   }
 
   action applyPool(nxt: M::Kernels__cow__CowPool): bool = all {
-    rc0' = nxt.rc0, val0' = nxt.val0, sec0' = nxt.sec0, scrub0' = nxt.scrub0,
-    rc1' = nxt.rc1, val1' = nxt.val1, sec1' = nxt.sec1, scrub1' = nxt.scrub1,
+    referenceCount0' = nxt.referenceCount0, value0' = nxt.value0,
+    isSecret0' = nxt.isSecret0, scrub0' = nxt.scrub0,
+    referenceCount1' = nxt.referenceCount1, value1' = nxt.value1,
+    isSecret1' = nxt.isSecret1, scrub1' = nxt.scrub1,
     detached' = nxt.detached,
   }
 
   action applySalR(res: M::SalR[M::Kernels__cow__CowPool]): bool = match res {
     | SalOk(nxt) => applyPool(nxt)
-    | SalFault(_) => all { false, applyPool(M::kernels__cow__init) }
+    | SalFault(_) => all { false, applyPool(M::kernels__cow__initialState) }
   }
 
-  action init = applyPool(M::kernels__cow__init)
+  action initialState = applyPool(M::kernels__cow__initialState)
+  // `any` records `initialState` as state 0's `mbt::actionTaken`, the SAL fn replay calls.
+  action init = any { initialState }
 
-  action allocPlain(slot: int): bool = all {
-    (if (slot == 0) rc0 == 0 else rc1 == 0),
-    applySalR(M::kernels__cow__allocPlain(state, slot)),
+  action allocatePlain(slot: int): bool = all {
+    (if (slot == 0) referenceCount0 == 0 else referenceCount1 == 0),
+    applySalR(M::kernels__cow__allocatePlain(state, slot)),
   }
 
-  action allocSecret(slot: int): bool = all {
-    (if (slot == 0) rc0 == 0 else rc1 == 0),
-    applySalR(M::kernels__cow__allocSecret(state, slot)),
+  action allocateSecret(slot: int): bool = all {
+    (if (slot == 0) referenceCount0 == 0 else referenceCount1 == 0),
+    applySalR(M::kernels__cow__allocateSecret(state, slot)),
   }
 
   action share(slot: int): bool = all {
-    (if (slot == 0) (rc0 >= 1 and rc0 < 8) else (rc1 >= 1 and rc1 < 8)),
+    (if (slot == 0) (referenceCount0 >= 1 and referenceCount0 < 8)
+     else (referenceCount1 >= 1 and referenceCount1 < 8)),
     applySalR(M::kernels__cow__share(state, slot)),
   }
 
-  action writeSlot(req: { slot: int, nextVal: int }): bool = all {
-    (if (req.slot == 0) (rc0 >= 1 and (rc0 == 1 or rc1 == 0)) else (rc1 >= 1 and (rc1 == 1 or rc0 == 0))),
-    applySalR(M::kernels__cow__writeSlot(state, req)),
+  action writeSlot(request: { slot: int, nextValue: int }): bool = all {
+    (if (request.slot == 0) (referenceCount0 >= 1 and (referenceCount0 == 1 or referenceCount1 == 0))
+     else (referenceCount1 >= 1 and (referenceCount1 == 1 or referenceCount0 == 0))),
+    applySalR(M::kernels__cow__writeSlot(state, request)),
   }
 
   action dropSlot(slot: int): bool = all {
-    (if (slot == 0) rc0 >= 1 else rc1 >= 1),
+    (if (slot == 0) referenceCount0 >= 1 else referenceCount1 >= 1),
     applySalR(M::kernels__cow__dropSlot(state, slot)),
   }
 
   action step = {
     nondet slot = SLOTS.oneOf()
-    nondet nextVal = VALUES.oneOf()
-    // `writeSlot` takes a `SlotWrite`; replay binds SAL parameters to picks by name (`req`).
-    nondet req = Set({ slot: slot, nextVal: nextVal }).oneOf()
-    any { allocPlain(slot), allocSecret(slot), share(slot), writeSlot(req), dropSlot(slot) }
+    nondet nextValue = VALUES.oneOf()
+    // `writeSlot` takes a `SlotWrite`; replay binds SAL parameters to picks by name (`request`).
+    nondet request = Set({ slot: slot, nextValue: nextValue }).oneOf()
+    any { allocatePlain(slot), allocateSecret(slot), share(slot), writeSlot(request), dropSlot(slot) }
   }
 
-  val InvAll = M::kernels__cow__invAll(state)
-  // Exact non-vacuity witnesses (expected violations proving rc >= 2 and a true detach are reachable):
-  val NotYetShared = rc0 <= 1 and rc1 <= 1
+  val InvAll = M::kernels__cow__invariantAll(state)
+  // Exact non-vacuity witnesses (expected violations proving referenceCount >= 2 and a true detach are reachable):
+  val NotYetShared = referenceCount0 <= 1 and referenceCount1 <= 1
   val NotYetDetached = not(detached)
 }

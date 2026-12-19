@@ -25,12 +25,12 @@ module mvs_mbt {
     | Kernels__mvs__BindMoved => BindMoved
   }
 
-  var st0: Bind
-  var must0: bool
-  var rd0: int
-  var st1: Bind
-  var must1: bool
-  var rd1: int
+  var bindState0: Bind
+  var isMust0: bool
+  var readers0: int
+  var bindState1: Bind
+  var isMust1: bool
+  var readers1: int
   var edited: bool
   var consumed: bool
   var blocked: bool
@@ -39,32 +39,34 @@ module mvs_mbt {
   pure val MUSTS = Set(true, false)
 
   val state: M::Kernels__mvs__MvsState = {
-    st0: toModel(st0), must0: must0, rd0: rd0,
-    st1: toModel(st1), must1: must1, rd1: rd1,
+    bindState0: toModel(bindState0), isMust0: isMust0, readers0: readers0,
+    bindState1: toModel(bindState1), isMust1: isMust1, readers1: readers1,
     edited: edited, consumed: consumed, blocked: blocked,
   }
 
   def view(slot: int): M::Kernels__mvs__Slot = M::kernels__mvs__slotOf(state, slot)
 
   def accessEnabled(slot: int, mode: M::Kernels__mvs__AccessMode): bool =
-    M::kernels__mvs__accessStep(view(slot).st, view(slot).rd, mode) != M::Kernels__mvs__StepSkip
+    M::kernels__mvs__accessStep(view(slot).bindState, view(slot).readers, mode) != M::Kernels__mvs__StepSkip
 
   action applyState(nxt: M::Kernels__mvs__MvsState): bool = all {
-    st0' = fromModel(nxt.st0), must0' = nxt.must0, rd0' = nxt.rd0,
-    st1' = fromModel(nxt.st1), must1' = nxt.must1, rd1' = nxt.rd1,
+    bindState0' = fromModel(nxt.bindState0), isMust0' = nxt.isMust0, readers0' = nxt.readers0,
+    bindState1' = fromModel(nxt.bindState1), isMust1' = nxt.isMust1, readers1' = nxt.readers1,
     edited' = nxt.edited, consumed' = nxt.consumed, blocked' = nxt.blocked,
   }
 
   action applySalR(res: M::SalR[M::Kernels__mvs__MvsState]): bool = match res {
     | SalOk(nxt) => applyState(nxt)
-    | SalFault(_) => all { false, applyState(M::kernels__mvs__init) }
+    | SalFault(_) => all { false, applyState(M::kernels__mvs__initialState) }
   }
 
-  action init = applyState(M::kernels__mvs__init)
+  action initialState = applyState(M::kernels__mvs__initialState)
+  // `any` records `initialState` as state 0's `mbt::actionTaken`, the SAL fn replay calls.
+  action init = any { initialState }
 
-  action bindVar(slot: int, isMust: bool): bool = all {
-    M::kernels__mvs__bindStep(view(slot).st, view(slot).isMust) != M::Kernels__mvs__StepSkip,
-    applyState(M::kernels__mvs__bindVar(state, slot, isMust)),
+  action bindVariable(slot: int, isMust: bool): bool = all {
+    M::kernels__mvs__bindStep(view(slot).bindState, view(slot).isMust) != M::Kernels__mvs__StepSkip,
+    applyState(M::kernels__mvs__bindVariable(state, slot, isMust)),
   }
 
   action beginRead(slot: int): bool = all {
@@ -73,7 +75,7 @@ module mvs_mbt {
   }
 
   action endRead(slot: int): bool = all {
-    view(slot).st == M::Kernels__mvs__BindLive and view(slot).rd > 0,
+    view(slot).bindState == M::Kernels__mvs__BindLive and view(slot).readers > 0,
     applySalR(M::kernels__mvs__endRead(state, slot)),
   }
 
@@ -83,7 +85,7 @@ module mvs_mbt {
   }
 
   action endEdit(slot: int): bool = all {
-    view(slot).st == M::Kernels__mvs__BindEdit,
+    view(slot).bindState == M::Kernels__mvs__BindEdit,
     applyState(M::kernels__mvs__endEdit(state, slot)),
   }
 
@@ -95,10 +97,13 @@ module mvs_mbt {
   action step = {
     nondet slot = SLOTS.oneOf()
     nondet isMust = MUSTS.oneOf()
-    any { bindVar(slot, isMust), beginRead(slot), endRead(slot), beginEdit(slot), endEdit(slot), takeMove(slot) }
+    any {
+      bindVariable(slot, isMust), beginRead(slot), endRead(slot),
+      beginEdit(slot), endEdit(slot), takeMove(slot),
+    }
   }
 
-  val InvAll = M::kernels__mvs__invAll(state)
+  val InvAll = M::kernels__mvs__invariantAll(state)
   // Exact non-vacuity witnesses (expected violations): a granted `edit` borrow, a consumed
   // `must` binding, and a rejected aliasing / use-after-move access are all reachable.
   val NotYetEdited = not(edited)
