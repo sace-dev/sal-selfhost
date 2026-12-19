@@ -41,7 +41,7 @@ sal-selfhost/
     token.sal               # TokenKind, Token
     ast_expr.sal            # Expr, BinOp, UnOp, Pattern, Literal
     ast_stmt.sal            # Stmt, ContractClause, FnDecl, TypeDecl, LawDecl, Module
-    ty.sal                  # IntWidth, Mode, EffectSet, RefinedBound, SalType, FnSig
+    ty.sal                  # IntWidth, Mode, EffMask (kernels::effect), RefinedBound, SalType, FnSig
     mir.sal                 # TrapCode, MirOp, MirStmt, MirBlock, MirFn, MirModule
     fir.sal                 # SiteId, SiteKind, SitePart, ObligationSite, FirExpr, FirModule
     bc.sal                  # BcOp, BcChunk, BcModule (Tier 0 Bytecode VM)
