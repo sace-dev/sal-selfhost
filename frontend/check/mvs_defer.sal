@@ -1,0 +1,422 @@
+namespace frontend.check.mvs_defer
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::builtins
+
+  use frontend::check::env
+
+  use frontend::check::mvs_handles
+
+  record ScannedPlace
+    rootName: String
+    fieldPath: String
+    isWholeVariable: Bool
+    mode: ParameterMode
+    span: Span
+  end
+
+  record PlaceScanContext
+    shadowed: List<String>
+    places: List<ScannedPlace>
+    checkDeferControl: Bool
+  end
+
+  function isBindingDeferredUsed(state: FunctionCheckState, name: String) returns Bool effects [alloc]
+  do
+    return hasActiveMarker(state, "$defer_read:", name)
+  end
+
+  function isBindingDeferredConsumed(state: FunctionCheckState, name: String) returns Bool effects [alloc]
+  do
+    return hasActiveMarker(state, "$defer_consume:", name)
+  end
+
+  function extractDottedPlace(expression: Expression) returns Option<ScannedPlace> effects [alloc]
+  do
+    return match expression
+      case ExpressionIdentifier(name, span)
+        Some(ScannedPlace(name, "", true, ModeRead, span))
+      case ExpressionFieldAccess(base, fieldName, span)
+        match extractDottedPlace(unbox(base))
+          case Some(parent)
+            var combined = fieldName
+            if stringLength(parent.fieldPath) > 0
+              combined = parent.fieldPath + "." + fieldName
+            end
+            Some(ScannedPlace(parent.rootName, combined, false, ModeRead, span))
+          case None
+            None
+        end
+      else
+        None
+    end
+  end
+
+  function scanPatternSeqNames(patterns: PatternSeq, edit target: List<String>) effects [alloc]
+  do
+    var current = patterns
+    while true
+      match current
+        case PatternSeqNil
+          return
+        case PatternSeqCons(head, tail)
+          collectPatternNamesInto(unbox(head), edit target)
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function collectPatternNamesInto(pattern: Pattern, edit target: List<String>) effects [alloc]
+  do
+    match pattern
+      case PatternBind(name)
+        if name != "_" and not listHas(target, name)
+          listPush(target, name)
+        end
+      case PatternVariant(_, children)
+        scanPatternSeqNames(children, edit target)
+      case PatternTuple(elements)
+        scanPatternSeqNames(elements, edit target)
+      case PatternRecord(_, fields)
+        var current = fields
+        while true
+          match current
+            case FieldPatternNil
+              return
+            case FieldPatternCons(_, fieldPattern, tail)
+              collectPatternNamesInto(unbox(fieldPattern), edit target)
+              current = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  function recordScannedPlace(edit scan: PlaceScanContext, place: ScannedPlace) effects [alloc]
+  do
+    if not listHas(scan.shadowed, place.rootName)
+      listPush(scan.places, place)
+    end
+  end
+
+  function scanExpressionSeqPlaces(expressions: ExpressionSeq, edit scan: PlaceScanContext) effects [alloc]
+  do
+    var current = expressions
+    while true
+      match current
+        case ExpressionSeqNil
+          return
+        case ExpressionSeqCons(head, tail)
+          scanExpressionPlacesWithShadow(unbox(head), edit scan)
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function scanBlockPlacesWithShadow(block: StatementBlock, edit scan: PlaceScanContext) effects [alloc]
+  do
+    let savedShadowed = listClone(scan.shadowed)
+    var current = block
+    while true
+      match current
+        case BlockNil
+          scan.shadowed = savedShadowed
+          return
+        case BlockCons(headBox, tail)
+          match unbox(headBox)
+            case StatementDefer(body, span)
+              if scan.checkDeferControl
+                listPush(scan.places, ScannedPlace("$defer_nested", "", true, ModeRead, span))
+              else
+                scanBlockPlacesWithShadow(body, edit scan)
+              end
+            case StatementReturn(valueOption, span)
+              if scan.checkDeferControl
+                listPush(scan.places, ScannedPlace("$defer_flow", "", true, ModeRead, span))
+              else if isSome(valueOption)
+                scanExpressionPlacesWithShadow(unwrapOr(valueOption, ExpressionUnit(span)), edit scan)
+              end
+            case StatementBreak(span)
+              if scan.checkDeferControl
+                listPush(scan.places, ScannedPlace("$defer_flow", "", true, ModeRead, span))
+              end
+            case StatementContinue(span)
+              if scan.checkDeferControl
+                listPush(scan.places, ScannedPlace("$defer_flow", "", true, ModeRead, span))
+              end
+            case StatementLet(pattern, _, value, _)
+              scanExpressionPlacesWithShadow(value, edit scan)
+              collectPatternNamesInto(pattern, edit scan.shadowed)
+            case StatementVariable(name, _, value, _)
+              scanExpressionPlacesWithShadow(value, edit scan)
+              if not listHas(scan.shadowed, name)
+                listPush(scan.shadowed, name)
+              end
+            case StatementAssign(place, value, span)
+              match extractDottedPlace(place)
+                case Some(target)
+                  recordScannedPlace(edit scan, ScannedPlace(target.rootName, target.fieldPath, target.isWholeVariable, ModeEdit, span))
+                case None
+                  scanExpressionPlacesWithShadow(place, edit scan)
+              end
+              scanExpressionPlacesWithShadow(value, edit scan)
+            case StatementExpression(value, _)
+              scanExpressionPlacesWithShadow(value, edit scan)
+            case StatementIf(condition, thenBody, elseBody, _)
+              scanExpressionPlacesWithShadow(condition, edit scan)
+              scanBlockPlacesWithShadow(thenBody, edit scan)
+              scanBlockPlacesWithShadow(elseBody, edit scan)
+            case StatementWhile(condition, _, _, body, _)
+              scanExpressionPlacesWithShadow(condition, edit scan)
+              scanBlockPlacesWithShadow(body, edit scan)
+            case StatementFor(binder, sourceExpression, rangeEnd, _, body, span)
+              scanExpressionPlacesWithShadow(sourceExpression, edit scan)
+              if isSome(rangeEnd)
+                scanExpressionPlacesWithShadow(unwrapOr(rangeEnd, ExpressionUnit(span)), edit scan)
+              end
+              let beforeLoop = listClone(scan.shadowed)
+              listPush(scan.shadowed, binder)
+              scanBlockPlacesWithShadow(body, edit scan)
+              scan.shadowed = beforeLoop
+            case StatementMatch(scrutinee, arms, _)
+              scanExpressionPlacesWithShadow(scrutinee, edit scan)
+              var armScan = arms
+              while true
+                match armScan
+                  case StatementArmNil
+                    break
+                  case StatementArmCons(armHead, armTail)
+                    let beforeArm = listClone(scan.shadowed)
+                    collectPatternNamesInto(armHead.pattern, edit scan.shadowed)
+                    scanBlockPlacesWithShadow(armHead.body, edit scan)
+                    scan.shadowed = beforeArm
+                    armScan = unbox(armTail)
+                end
+              end
+          end
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function scanExpressionPlacesWithShadow(expression: Expression, edit scan: PlaceScanContext) effects [alloc]
+  do
+    match extractDottedPlace(expression)
+      case Some(place)
+        recordScannedPlace(edit scan, place)
+        return
+      case None
+        let _ = 0
+    end
+    match expression
+      case ExpressionTry(operand, span)
+        if scan.checkDeferControl
+          listPush(scan.places, ScannedPlace("$defer_try", "", true, ModeRead, span))
+        end
+        scanExpressionPlacesWithShadow(unbox(operand), edit scan)
+      case ExpressionUnary(_, operand, _)
+        scanExpressionPlacesWithShadow(unbox(operand), edit scan)
+      case ExpressionBinary(_, left, right, _)
+        scanExpressionPlacesWithShadow(unbox(left), edit scan)
+        scanExpressionPlacesWithShadow(unbox(right), edit scan)
+      case ExpressionCast(operand, _, _)
+        scanExpressionPlacesWithShadow(unbox(operand), edit scan)
+      case ExpressionUnitWrap(operand, _, _)
+        scanExpressionPlacesWithShadow(unbox(operand), edit scan)
+      case ExpressionOld(operand, _)
+        scanExpressionPlacesWithShadow(unbox(operand), edit scan)
+      case ExpressionFieldAccess(base, _, _)
+        scanExpressionPlacesWithShadow(unbox(base), edit scan)
+      case ExpressionIndex(base, index, _)
+        scanExpressionPlacesWithShadow(unbox(base), edit scan)
+        scanExpressionPlacesWithShadow(unbox(index), edit scan)
+      case ExpressionArrayRepeat(element, _, _)
+        scanExpressionPlacesWithShadow(unbox(element), edit scan)
+      case ExpressionCall(callee, _, arguments, _)
+        scanExpressionPlacesWithShadow(unbox(callee), edit scan)
+        var current = arguments
+        while true
+          match current
+            case ArgumentSeqNil
+              return
+            case ArgumentSeqCons(head, tail)
+              let valueExpression = unbox(head.value)
+              match extractDottedPlace(valueExpression)
+                case Some(place)
+                  recordScannedPlace(edit scan, ScannedPlace(place.rootName, place.fieldPath, place.isWholeVariable, head.mode, head.span))
+                case None
+                  scanExpressionPlacesWithShadow(valueExpression, edit scan)
+              end
+              current = unbox(tail)
+          end
+        end
+      case ExpressionRecord(_, _, initializers, _)
+        var current = initializers
+        while true
+          match current
+            case InitializerSeqNil
+              return
+            case InitializerSeqCons(head, tail)
+              scanExpressionPlacesWithShadow(unbox(head.value), edit scan)
+              current = unbox(tail)
+          end
+        end
+      case ExpressionArray(elements, _)
+        scanExpressionSeqPlaces(elements, edit scan)
+      case ExpressionTuple(elements, _)
+        scanExpressionSeqPlaces(elements, edit scan)
+      case ExpressionIf(condition, thenBranch, elseBranch, _)
+        scanExpressionPlacesWithShadow(unbox(condition), edit scan)
+        scanExpressionPlacesWithShadow(unbox(thenBranch), edit scan)
+        scanExpressionPlacesWithShadow(unbox(elseBranch), edit scan)
+      case ExpressionMatch(scrutinee, arms, _)
+        scanExpressionPlacesWithShadow(unbox(scrutinee), edit scan)
+        var currentArm = arms
+        while true
+          match currentArm
+            case ArmSeqNil
+              return
+            case ArmSeqCons(head, tail)
+              let beforeArm = listClone(scan.shadowed)
+              collectPatternNamesInto(head.pattern, edit scan.shadowed)
+              scanExpressionPlacesWithShadow(unbox(head.body), edit scan)
+              scan.shadowed = beforeArm
+              currentArm = unbox(tail)
+          end
+        end
+      case ExpressionBlock(statements, tailExpression, _)
+        let beforeBlock = listClone(scan.shadowed)
+        scanBlockPlacesWithShadow(statements, edit scan)
+        match tailExpression
+          case Some(tailBox)
+            scanExpressionPlacesWithShadow(unbox(tailBox), edit scan)
+          case None
+            let _ = 0
+        end
+        scan.shadowed = beforeBlock
+      case ExpressionLambda(parameters, _, _, body, _)
+        let beforeLambda = listClone(scan.shadowed)
+        let savedControl = scan.checkDeferControl
+        scan.checkDeferControl = false
+        var parameterScan = parameters
+        while true
+          match parameterScan
+            case LambdaParameterNil
+              break
+            case LambdaParameterCons(name, _, _, _, tail)
+              listPush(scan.shadowed, name)
+              parameterScan = unbox(tail)
+          end
+        end
+        scanExpressionPlacesWithShadow(unbox(body), edit scan)
+        scan.checkDeferControl = savedControl
+        scan.shadowed = beforeLambda
+      else
+        return
+    end
+  end
+
+  function scanExpressionPlaces(expression: Expression) returns List<ScannedPlace> effects [alloc]
+  do
+    var scan = PlaceScanContext(listNew(), listNew(), false)
+    scanExpressionPlacesWithShadow(expression, edit scan)
+    return scan.places
+  end
+
+  function recordDeferTake(edit state: FunctionCheckState, rootName: String, span: Span) effects [alloc]
+  do
+    match lookupLocal(state, rootName)
+      case None
+        return
+      case Some(binding)
+        if binding.isMoved or binding.isConsumed
+          pushCheckError(edit state.context, span, "use of moved value `" + rootName + "` (previously consumed via `take`)")
+        else if isBindingDeferredConsumed(state, rootName)
+          pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "linear `must` value `" + rootName + "` is already scheduled for consumption by `defer`", "remove `" + rootName + "` consumption here or remove the `defer`"))
+        else if state.loopDepth > 0 and binding.scopeDepth < currentLoopEntryDepth(state)
+          var action = "move outer value"
+          if binding.isMust
+            action = "consume outer linear `must` value"
+          end
+          pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot use `defer` inside a loop to " + action + " `" + rootName + "`", "place `defer` where `" + rootName + "` is declared outside the loop"))
+        else
+          addBindingMarker(edit state, "$defer_consume:" + rootName)
+        end
+    end
+  end
+
+  function checkDeferBodySafety(edit state: FunctionCheckState, body: StatementBlock, span: Span) effects [alloc]
+  do
+    if state.inDefer
+      pushCheckError(edit state.context, span, "nested `defer` is not allowed inside `defer`")
+      return
+    end
+    let savedInDefer = state.inDefer
+    state.inDefer = true
+    var scan = PlaceScanContext(listNew(), listNew(), true)
+    scanBlockPlacesWithShadow(body, edit scan)
+    for index in 0..listLength(scan.places)
+      let place = listGet(scan.places, index)
+      if place.rootName == "$defer_nested"
+        pushCheckError(edit state.context, place.span, "nested `defer` is not allowed inside `defer`")
+      else if place.rootName == "$defer_flow"
+        pushCheckError(edit state.context, place.span, "control flow (`return`, `break`, `continue`) is not allowed inside `defer`")
+      else if place.rootName == "$defer_try"
+        pushCheckError(edit state.context, place.span, "`try` is not allowed inside `defer`")
+      else if place.mode == ModeTake
+        recordDeferTake(edit state, place.rootName, place.span)
+      else if isSome(lookupLocal(state, place.rootName))
+        addBindingMarker(edit state, "$defer_read:" + place.rootName)
+      end
+    end
+    state.inDefer = savedInDefer
+  end
+
+  record HandleMutationRequest
+    target: Expression
+    calleeName: String
+    span: Span
+  end
+
+  function reportReadOnlyHandleMutation(edit state: FunctionCheckState, name: String, span: Span) effects [alloc]
+  do
+    match lookupLocal(state, name)
+      case Some(binding)
+        let message = "cannot mutate read-only `" + name + ": " + typeFormat(binding.valueType) + "`: it is (or copies) a `read` parameter or capture, so it shares the caller's storage"
+        pushCheckErrorWithHint(edit state.context, CheckHintNote(span, message, "receive `" + name + "` with `edit` (or `take`), or work on a copy (`listClone`, `mapClone`, ...)"))
+      case None
+        return
+    end
+  end
+
+  function checkHandleMutationAt(edit state: FunctionCheckState, request: HandleMutationRequest) effects [alloc]
+  do
+    if not isBuiltinHandleMutator(request.calleeName)
+      return
+    end
+    var roots: List<String> = listNew()
+    scanCopiedHandleRoots(request.target, edit roots)
+    for index in 0..listLength(roots)
+      let rootName = listGet(roots, index)
+      if readOnlyHandleActive(state, rootName)
+        reportReadOnlyHandleMutation(edit state, rootName, request.span)
+      end
+      if hasActiveMarker(state, "$iter_handle:", rootName)
+        pushCheckErrorWithHint(edit state.context, CheckHintNote(request.span, "cannot mutate `" + rootName + "` while it is actively iterated", "collect updates separately or mutate after the `for` loop"))
+      end
+    end
+  end
+end

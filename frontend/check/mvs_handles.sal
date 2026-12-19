@@ -1,0 +1,419 @@
+namespace frontend.check.mvs_handles
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use kernels::mvs as mvsKernel
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::type_predicates
+
+  use frontend::check::binary_ops
+
+  use frontend::check::builtins
+
+  use frontend::check::env
+
+  use frontend::check::mvs_pass
+
+  use frontend::check::mvs_defer
+
+  function typeHoldsMutableHandleAt(table: SymbolTable, valueType: TypeExpression, depth: Int) returns Bool
+    effects [alloc]
+  do
+    if depth >= 10
+      return false
+    end
+    let peeled = peelRefinedAlias(table, valueType, 0)
+    match unaryShapeOf(peeled)
+      case Some(shape)
+        if shape.kind >= 5 and shape.kind <= 8
+          return true
+        end
+        if shape.kind >= 2 and shape.kind <= 4
+          return typeHoldsMutableHandleAt(table, shape.child, depth + 1)
+        end
+      case None
+        let _ = 0
+    end
+    return match peeled
+      case TypeBytes
+        true
+      case TypeMap(_, _)
+        true
+      case TypeArray(element, _)
+        typeHoldsMutableHandleAt(table, unbox(element), depth + 1)
+      case TypeResult(successBox, errorBox)
+        typeHoldsMutableHandleAt(table, unbox(successBox), depth + 1) or typeHoldsMutableHandleAt(table, unbox(errorBox), depth + 1)
+      case TypeTuple(elements)
+        var scan = elements
+        while true
+          match scan
+            case TypeSeqNil
+              return false
+            case TypeSeqCons(head, tail)
+              if typeHoldsMutableHandleAt(table, unbox(head), depth + 1)
+                return true
+              end
+              scan = unbox(tail)
+          end
+        end
+        false
+      case TypeNamed(path, arguments, _)
+        var argumentScan = arguments
+        while true
+          match argumentScan
+            case TypeSeqNil
+              break
+            case TypeSeqCons(head, tail)
+              if typeHoldsMutableHandleAt(table, unbox(head), depth + 1)
+                return true
+              end
+              argumentScan = unbox(tail)
+          end
+        end
+        match lookupType(table, path)
+          case Some(entry)
+            match entry.declaration
+              case DeclarationRecord(_, _, _, _, fields, _)
+                var fieldScan = fields
+                while true
+                  match fieldScan
+                    case FieldDeclarationNil
+                      return false
+                    case FieldDeclarationCons(field, tail)
+                      if typeHoldsMutableHandleAt(table, field.valueType, depth + 1)
+                        return true
+                      end
+                      fieldScan = unbox(tail)
+                  end
+                end
+                false
+              else
+                false
+            end
+          case None
+            false
+        end
+      else
+        false
+    end
+  end
+
+  function scanCopiedHandleRoots(expression: Expression, edit roots: List<String>) effects [alloc]
+  do
+    let fresh = words(" listNew listClone listGet mapNew mapClone mapGet mapKeyAt mapValAt setNew setClone setGetAt queueNew queueClone queuePeek poolNew poolNewBounded poolGet bytesNew bytesFromString bytesSlice ")
+    match expression
+      case ExpressionCall(calleeBox, _, arguments, _)
+        match unbox(calleeBox)
+          case ExpressionIdentifier(name, _)
+            if listHas(fresh, name)
+              return
+            end
+          else
+            let _ = 0
+        end
+        var current = arguments
+        while true
+          match current
+            case ArgumentSeqNil
+              return
+            case ArgumentSeqCons(head, tail)
+              scanCopiedHandleRoots(unbox(head.value), edit roots)
+              current = unbox(tail)
+          end
+        end
+      case ExpressionFieldAccess(base, _, _)
+        scanCopiedHandleRoots(unbox(base), edit roots)
+      else
+        let places = scanExpressionPlaces(expression)
+        for index in 0..listLength(places)
+          let rootName = listGet(places, index).rootName
+          if not listHas(roots, rootName)
+            listPush(roots, rootName)
+          end
+        end
+    end
+  end
+
+  function readOnlyHandleActive(state: FunctionCheckState, name: String) returns Bool effects [alloc]
+  do
+    if hasActiveMarker(state, "$read_only_handle:", name)
+      return true
+    end
+    return match lookupLocal(state, name)
+      case Some(binding)
+        binding.isReadParameter and not hasActiveMarker(state, "$borrowed_contract:", name) and typeHoldsMutableHandleAt(state.context.table, binding.valueType, 0)
+      case None
+        false
+    end
+  end
+
+  function recordHandleCopy(edit state: FunctionCheckState, targetName: String, value: Expression) effects [alloc]
+  do
+    match lookupLocal(state, targetName)
+      case Some(binding)
+        if not typeHoldsMutableHandleAt(state.context.table, binding.valueType, 0)
+          return
+        end
+      case None
+        return
+    end
+    var roots: List<String> = listNew()
+    scanCopiedHandleRoots(value, edit roots)
+    for index in 0..listLength(roots)
+      if readOnlyHandleActive(state, listGet(roots, index))
+        addBindingMarker(edit state, "$read_only_handle:" + targetName)
+        return
+      end
+    end
+  end
+
+  function reportReadOnlyHandle(edit state: FunctionCheckState, name: String, span: Span) effects [alloc]
+  do
+    match lookupLocal(state, name)
+      case Some(binding)
+        let message = "cannot move (`take`) read-only `" + name + ": " + typeFormat(binding.valueType) + "`: it is (or copies) a `read` parameter or capture, so it shares the caller's storage"
+        pushCheckErrorWithHint(edit state.context, CheckHintNote(span, message, "receive `" + name + "` with `edit` (or `take`), or work on a copy (`listClone`, `mapClone`, ...)"))
+      case None
+        return
+    end
+  end
+
+  function checkHandleMutationTarget(edit state: FunctionCheckState, target: Expression, calleeName: String)
+    effects [alloc]
+  do
+    if not isBuiltinHandleMutator(calleeName)
+      return
+    end
+    let span = expressionSpan(target)
+    var roots: List<String> = listNew()
+    scanCopiedHandleRoots(target, edit roots)
+    for index in 0..listLength(roots)
+      let rootName = listGet(roots, index)
+      if readOnlyHandleActive(state, rootName)
+        reportReadOnlyHandleMutation(edit state, rootName, span)
+      end
+      if hasActiveMarker(state, "$iter_handle:", rootName)
+        pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot mutate `" + rootName + "` while it is actively iterated", "collect updates separately or mutate after the `for` loop"))
+      end
+    end
+  end
+
+  function editCaptureOriginsFor(state: FunctionCheckState, closureName: String) returns List<String> effects [alloc]
+  do
+    var origins: List<String> = listNew()
+    match lookupLocal(state, closureName)
+      case None
+        return origins
+      case Some(entry)
+        let prefix = "$edit_capture:" + closureName + ":"
+        let prefixLength = stringLength(prefix)
+        var current = state.bindings
+        while true
+          match current
+            case BindingNil
+              return origins
+            case BindingCons(head, tail)
+              if head.scopeDepth >= entry.scopeDepth and startsWith(head.name, prefix)
+                let origin = stringSlice(head.name, prefixLength, stringLength(head.name))
+                if not listHas(origins, origin)
+                  listPush(origins, origin)
+                end
+              end
+              current = unbox(tail)
+          end
+        end
+    end
+    return origins
+  end
+
+  function enterLoopScope(edit state: FunctionCheckState) effects [alloc]
+  do
+    enterScope(edit state)
+    state.loopDepth = state.loopDepth + 1
+    addBindingMarker(edit state, "$loop_entry")
+    let seenNames: List<String> = listNew()
+    let movedNames: List<String> = listNew()
+    var current = state.bindings
+    while true
+      match current
+        case BindingNil
+          break
+        case BindingCons(head, tail)
+          if not startsWith(head.name, "$") and not listHas(seenNames, head.name)
+            listPush(seenNames, head.name)
+            if head.isMust and (head.isConsumed or head.isMoved)
+              listPush(movedNames, head.name)
+            end
+          end
+          current = unbox(tail)
+      end
+    end
+    let entryPrefix = "$loop_entry_moved:" + integerText(state.scopeDepth) + ":"
+    for index in 0..listLength(movedNames)
+      addBindingMarker(edit state, entryPrefix + listGet(movedNames, index))
+    end
+  end
+
+  function exitLoopScope(edit state: FunctionCheckState, closingSpan: Span) effects [alloc]
+  do
+    if state.loopDepth > 0
+      state.loopDepth = state.loopDepth - 1
+    end
+    exitScope(edit state, closingSpan)
+  end
+
+  function checkLoopExitOuterMust(edit state: FunctionCheckState, keyword: String, closingSpan: Span) effects [alloc]
+  do
+    let entryDepth = currentLoopEntryDepth(state)
+    let seenNames: List<String> = listNew()
+    var current = state.bindings
+    while true
+      match current
+        case BindingNil
+          return
+        case BindingCons(head, tail)
+          if not startsWith(head.name, "$") and not listHas(seenNames, head.name)
+            listPush(seenNames, head.name)
+            if head.scopeDepth < entryDepth and head.isMust and (head.isConsumed or head.isMoved) and not hasActiveMarker(state, "$loop_entry_moved:" + integerText(entryDepth) + ":", head.name)
+              let message = "cannot consume outer linear `must` value `" + head.name + "` inside a loop before `" + keyword + "`"
+              let hint = "consume `" + head.name + "` outside the loop, or `return` right after consuming it"
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(closingSpan, message, hint))
+            end
+          end
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function internPlaceSegment(edit table: List<String>, name: String) returns Int effects [alloc]
+  do
+    let existing = listIndexOf(table, name)
+    if existing >= 0
+      return existing + 1
+    end
+    listPush(table, name)
+    return listLength(table)
+  end
+
+  function buildKernelAccess(
+    edit table: List<String>,
+    parts: List<String>,
+    mode: ParameterMode
+  ) returns mvsKernel::PlaceAccess
+    effects [alloc]
+  do
+    let count = listLength(parts)
+    let rootIdentifier = internPlaceSegment(edit table, listGet(parts, 0))
+    var firstIdentifier = 0
+    var secondIdentifier = 0
+    var pathLength = 1
+    if count >= 2
+      firstIdentifier = internPlaceSegment(edit table, listGet(parts, 1))
+      pathLength = 2
+    end
+    if count >= 3
+      secondIdentifier = internPlaceSegment(edit table, listGet(parts, 2))
+      pathLength = 3
+    end
+    let kernelMode = match mode
+      case ModeRead
+        mvsKernel::ModeRead
+      case ModeEdit
+        mvsKernel::ModeEdit
+      case ModeTake
+        mvsKernel::ModeTake
+    end
+    return mvsKernel::PlaceAccess(mvsKernel::PlacePath(pathLength, rootIdentifier, firstIdentifier, secondIdentifier), kernelMode)
+  end
+
+  function deeperPartsOverlap(earlierParts: List<String>, laterParts: List<String>) returns Bool
+  do
+    var limit = listLength(earlierParts)
+    if listLength(laterParts) < limit
+      limit = listLength(laterParts)
+    end
+    var index = 3
+    while index < limit
+      if listGet(earlierParts, index) != listGet(laterParts, index)
+        return false
+      end
+      index = index + 1
+    end
+    return true
+  end
+
+  function borrowedLocalRead(edit state: FunctionCheckState, name: String, span: Span) returns Option<TypeExpression>
+    effects [alloc]
+  do
+    return match lookupLocal(state, name)
+      case None
+        None
+      case Some(binding)
+        if binding.isMoved or binding.isConsumed
+          pushCheckError(edit state.context, span, "use of moved value `" + name + "` (previously consumed via `take`)")
+        end
+        Some(binding.valueType)
+    end
+  end
+
+  function checkFieldReadOnBase(edit state: FunctionCheckState, base: Expression, fieldType: TypeExpression)
+    effects [alloc]
+  do
+    if not lookupTypeIsMust(state.context.table, fieldType)
+      return
+    end
+    match base
+      case ExpressionIdentifier(name, baseSpan)
+        if not startsWith(name, "$take")
+          match lookupLocal(state, name)
+            case Some(binding)
+              if binding.isMoved or binding.isConsumed
+                pushCheckError(edit state.context, baseSpan, "use of moved value `" + name + "` (previously consumed via `take`)")
+              else if not state.inContract and not hasActiveMarker(state, "$borrowed_contract:", name)
+                pushCheckError(edit state.context, baseSpan, "cannot copy or read linear `must` value `" + name + ": " + typeFormat(binding.valueType) + "` without `take` or `return`")
+              end
+            case None
+              let _ = 0
+          end
+        end
+      else
+        pushCheckError(edit state.context, expressionSpan(base), "cannot copy linear field; destructure with `take`")
+    end
+  end
+
+  function checkAssignTarget(edit state: FunctionCheckState, place: Option<PlaceTarget>, span: Span) effects [alloc]
+  do
+    if state.inContract
+      pushCheckError(edit state.context, span, "specification expressions must be pure (no effects or edit)")
+      return
+    end
+    match place
+      case None
+        pushCheckError(edit state.context, span, "assignment target must be a mutable variable or field")
+      case Some(target)
+        match lookupLocal(state, target.rootName)
+          case None
+            pushCheckError(edit state.context, span, "assignment target must be a mutable variable or field, got `" + target.rootName + "`")
+          case Some(binding)
+            if binding.isMoved
+              pushCheckError(edit state.context, span, "use of moved value `" + target.rootName + "` (previously consumed via `take`)")
+            else if binding.isReadParameter or not binding.isMutable
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot assign to immutable binding `" + target.rootName + "`", "declare `" + target.rootName + "` as `var` or `edit`"))
+            else if hasActiveMarker(state, "$iter_handle:", target.rootName)
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot mutate `" + target.rootName + "` while it is actively iterated", "collect updates separately or mutate after the `for` loop"))
+            end
+        end
+    end
+  end
+end

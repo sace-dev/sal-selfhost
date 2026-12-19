@@ -1,0 +1,399 @@
+namespace frontend.check.match_exhaust
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use util::text
+
+  use diag::hints
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::ctors
+
+  use frontend::check::match_patterns
+
+  record PatternBinding
+    name: String
+    valueType: TypeExpression
+    span: Span
+  end
+
+  choice PatternBindingSeq
+    PatternBindingNil
+    PatternBindingCons(head: PatternBinding, tail: Own<PatternBindingSeq>)
+  end
+
+  record PatternCheckInput
+    pattern: Pattern
+    expectedType: TypeExpression
+    span: Span
+  end
+
+  record MatchExhaustivenessCheck
+    scrutineeType: TypeExpression
+    patterns: PatternSeq
+    span: Span
+  end
+
+  record SpannedMatchCheck
+    scrutineeType: TypeExpression
+    arms: SpannedPatternSeq
+    span: Span
+  end
+
+  record SubpatternBatch
+    label: String
+    patterns: PatternSeq
+    types: TypeSeq
+    span: Span
+  end
+
+  record BindingCollector
+    seenNames: List<String>
+    bindings: PatternBindingSeq
+  end
+
+  function mergeBindings(edit context: CheckContext, edit output: BindingCollector, incoming: PatternBindingSeq)
+    effects [alloc]
+  do
+    var current = incoming
+    while true
+      match current
+        case PatternBindingNil
+          return
+        case PatternBindingCons(head, tail)
+          if listHas(output.seenNames, head.name)
+            pushCheckError(edit context, head.span, "duplicate binding `" + head.name + "` in pattern")
+          else
+            listPush(output.seenNames, head.name)
+          end
+          output.bindings = PatternBindingCons(head, own(output.bindings))
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function walkSubpatterns(edit context: CheckContext, edit output: BindingCollector, batch: SubpatternBatch) returns Int
+    effects [alloc]
+  do
+    var count = 0
+    var patternScan = batch.patterns
+    var typeScan = batch.types
+    while true
+      match patternScan
+        case PatternSeqNil
+          return count
+        case PatternSeqCons(patternHead, patternTail)
+          match typeScan
+            case TypeSeqNil
+              let _ = 0
+            case TypeSeqCons(typeHead, typeTail)
+              let childBindings = checkPatternBindingsSpanned(edit context, PatternCheckInput(unbox(patternHead), unbox(typeHead), batch.span))
+              mergeBindings(edit context, edit output, childBindings)
+              typeScan = unbox(typeTail)
+          end
+          count = count + 1
+          patternScan = unbox(patternTail)
+      end
+    end
+    return count
+  end
+
+  function checkSubpatternBatch(edit context: CheckContext, edit output: BindingCollector, batch: SubpatternBatch)
+    effects [alloc]
+  do
+    let actualCount = walkSubpatterns(edit context, edit output, batch)
+    let expectedCount = typeSeqLength(batch.types)
+    if actualCount != expectedCount
+      pushCheckError(edit context, batch.span, batch.label + " expects " + integerText(expectedCount) + " binding(s), got " + integerText(actualCount))
+    end
+  end
+
+  function checkVariantPattern(edit context: CheckContext, input: PatternCheckInput) returns PatternBindingSeq
+    effects [alloc]
+  do
+    let span = input.span
+    match input.pattern
+      case PatternVariant(path, children)
+        var output = BindingCollector(listNew(), PatternBindingNil)
+        match peelRefinedAlias(context.table, input.expectedType, 0)
+          case TypeOption(inner)
+            if path == "Some" or path == "None"
+              var expectedTypes: TypeSeq = TypeSeqNil
+              if path == "Some"
+                expectedTypes = TypeSeqCons(inner, own(TypeSeqNil))
+              end
+              checkSubpatternBatch(edit context, edit output, SubpatternBatch("variant `" + path + "`", children, expectedTypes, span))
+            else
+              pushCheckError(edit context, span, "unknown variant `" + path + "` for `Option`")
+            end
+            return output.bindings
+          case TypeResult(successType, errorType)
+            if path == "Ok" or path == "Err"
+              var innerType = errorType
+              if path == "Ok"
+                innerType = successType
+              end
+              checkSubpatternBatch(edit context, edit output, SubpatternBatch("variant `" + path + "`", children, TypeSeqCons(innerType, own(TypeSeqNil)), span))
+            else
+              pushCheckError(edit context, span, "unknown variant `" + path + "` for `Result`")
+            end
+            return output.bindings
+          case TypeNamed(choicePath, typeArguments, _)
+            match lookupChoiceEntry(context, choicePath)
+              case Some(entry)
+                match entry.declaration
+                  case DeclarationChoice(_, _, typeParameters, variants, _)
+                    var matchedVariant = findChoiceVariant(entry, variants, path)
+                    if isNone(matchedVariant) and stringLength(context.currentNamespace) > 0
+                      matchedVariant = findChoiceVariant(entry, variants, context.currentNamespace + "::" + path)
+                    end
+                    match matchedVariant
+                      case Some(variant)
+                        checkSubpatternBatch(edit context, edit output, SubpatternBatch("variant `" + variant.name + "`", children, fieldTypesSubstituted(variant.fields, bindTypeArguments(typeParameters, typeArguments)), span))
+                      case None
+                        pushCheckError(edit context, span, "unknown variant `" + path + "` for choice `" + choicePath + "`")
+                    end
+                    return output.bindings
+                  else
+                    let _ = 0
+                end
+              case None
+                let _ = 0
+            end
+          else
+            let _ = 0
+        end
+        pushCheckError(edit context, span, "variant pattern `" + path + "` does not match scrutinee of type `" + typeFormat(input.expectedType) + "`")
+        return PatternBindingNil
+      else
+        return PatternBindingNil
+    end
+  end
+
+  function checkRecordPattern(edit context: CheckContext, input: PatternCheckInput) returns PatternBindingSeq
+    effects [alloc]
+  do
+    let span = input.span
+    match input.pattern
+      case PatternRecord(path, fields)
+        match peelRefinedAlias(context.table, input.expectedType, 0)
+          case TypeNamed(recordPath, typeArguments, _)
+            match lookupChoiceEntry(context, recordPath)
+              case Some(entry)
+                match entry.declaration
+                  case DeclarationRecord(_, _, _, typeParameters, declaredFields, _)
+                    if stringLength(path) > 0 and path != recordPath and path != entry.shortName and path != unqualifiedTypeName(entry.qualifiedName)
+                      pushCheckError(edit context, span, "record pattern `" + path + "` does not match scrutinee of type `" + recordPath + "`")
+                    end
+                    let bindings = bindTypeArguments(typeParameters, typeArguments)
+                    let seenFields: List<String> = listNew()
+                    var output = BindingCollector(listNew(), PatternBindingNil)
+                    var current = fields
+                    while true
+                      match current
+                        case FieldPatternNil
+                          return output.bindings
+                        case FieldPatternCons(fieldName, fieldPattern, tail)
+                          if listHas(seenFields, fieldName)
+                            pushCheckError(edit context, span, "duplicate field `" + fieldName + "` in record pattern `" + recordPath + "`")
+                          else
+                            listPush(seenFields, fieldName)
+                          end
+                          match findDeclaredField(declaredFields, fieldName, -1)
+                            case Some(declared)
+                              let fieldBindings = checkPatternBindingsSpanned(edit context, PatternCheckInput(unbox(fieldPattern), typeSubstitute(declared.valueType, bindings), span))
+                              mergeBindings(edit context, edit output, fieldBindings)
+                            case None
+                              pushCheckError(edit context, span, "record `" + recordPath + "` has no field `" + fieldName + "`")
+                          end
+                          current = unbox(tail)
+                      end
+                    end
+                    return output.bindings
+                  else
+                    let _ = 0
+                end
+              case None
+                let _ = 0
+            end
+          else
+            let _ = 0
+        end
+        pushCheckError(edit context, span, "record pattern `" + path + "` does not match scrutinee of type `" + typeFormat(input.expectedType) + "`")
+        return PatternBindingNil
+      else
+        return PatternBindingNil
+    end
+  end
+
+  function checkPatternBindingsSpanned(edit context: CheckContext, input: PatternCheckInput) returns PatternBindingSeq
+    effects [alloc]
+  do
+    let span = input.span
+    let peeled = peelRefinedAlias(context.table, input.expectedType, 0)
+    return match input.pattern
+      case PatternWildcard
+        PatternBindingNil
+      case PatternBind(name)
+        if isSome(resolveChoiceVariantNameInNamespace(context, input.expectedType, name))
+          checkVariantPattern(edit context, PatternCheckInput(PatternVariant(name, PatternSeqNil), input.expectedType, span))
+        else if name == "_"
+          PatternBindingNil
+        else
+          PatternBindingCons(PatternBinding(name, input.expectedType, span), own(PatternBindingNil))
+        end
+      case PatternInteger(magnitude, negative)
+        if not typeIsInteger(peeled)
+          pushCheckError(edit context, span, "integer pattern does not match scrutinee of type `" + typeFormat(input.expectedType) + "`")
+        else if not integerPatternFits(peeled, magnitude, negative)
+          pushCheckError(edit context, span, "integer pattern is out of range for `" + typeFormat(input.expectedType) + "`")
+        end
+        PatternBindingNil
+      case PatternBool(_)
+        if peeled != TypeBool
+          pushCheckError(edit context, span, "boolean pattern does not match scrutinee of type `" + typeFormat(input.expectedType) + "`")
+        end
+        PatternBindingNil
+      case PatternString(_)
+        if peeled != TypeString and peeled != TypeStringSlice
+          pushCheckError(edit context, span, "string pattern does not match scrutinee of type `" + typeFormat(input.expectedType) + "`")
+        end
+        PatternBindingNil
+      case PatternTuple(elements)
+        match peeled
+          case TypeTuple(elementTypes)
+            var output = BindingCollector(listNew(), PatternBindingNil)
+            checkSubpatternBatch(edit context, edit output, SubpatternBatch("tuple pattern", elements, elementTypes, span))
+            output.bindings
+          else
+            pushCheckError(edit context, span, "tuple pattern does not match scrutinee of type `" + typeFormat(input.expectedType) + "`")
+            PatternBindingNil
+        end
+      case PatternVariant(_, _)
+        checkVariantPattern(edit context, input)
+      case PatternRecord(_, _)
+        checkRecordPattern(edit context, input)
+    end
+  end
+
+  function checkPatternBindings(
+    edit context: CheckContext,
+    pattern: Pattern,
+    expectedType: TypeExpression
+  ) returns PatternBindingSeq
+    effects [alloc]
+  do
+    return checkPatternBindingsSpanned(edit context, PatternCheckInput(pattern, expectedType, spanOfTypeOrFallback(expectedType, defaultPatternSpan())))
+  end
+
+  function reportMissingVariants(
+    edit context: CheckContext,
+    request: SpannedMatchCheck,
+    covered: List<String>
+  ) returns Bool
+    effects [alloc]
+  do
+    var required: List<String> = listNew()
+    let ownerLabel = collectRequiredVariants(context, request.scrutineeType, edit required)
+    if stringLength(ownerLabel) == 0
+      pushCheckErrorWithHint(edit context, CheckHintNote(request.span, "non-exhaustive `match` on `" + typeFormat(request.scrutineeType) + "`: missing wildcard `else` arm", "add an `else` arm to cover remaining values"))
+      return false
+    end
+    var complete = true
+    for index in 0..listLength(required)
+      let variantName = listGet(required, index)
+      if not listHas(covered, variantName)
+        complete = false
+        pushCheckErrorWithHint(edit context, CheckHintNote(request.span, "non-exhaustive `match` on `" + ownerLabel + "`: missing `" + variantName + "`", "add arm `case " + variantName + "`"))
+      end
+    end
+    return complete
+  end
+
+  function checkMatchExhaustivenessSpanned(edit context: CheckContext, request: SpannedMatchCheck) returns Bool
+    effects [alloc]
+  do
+    if typeIsSecret(peelRefinedAlias(context.table, request.scrutineeType, 0))
+      pushCheckErrorWithHint(edit context, CheckHintNote(request.span, "information-flow violation: cannot match on secret type `" + typeFormat(request.scrutineeType) + "`", secretConditionHint(typeFormat(request.scrutineeType))))
+    end
+    let coveredVariants: List<String> = listNew()
+    let seenKeys: List<String> = listNew()
+    var hasWildcard = false
+    var current = request.arms
+    while true
+      match current
+        case SpannedPatternNil
+          break
+        case SpannedPatternCons(head, tail)
+          if hasWildcard
+            pushCheckErrorWithHint(edit context, CheckHintNote(head.span, "unreachable `match` arm: it follows the wildcard `else` arm, which matches every value", "move this arm before the `else` arm, or remove it"))
+          else
+            var armKey = ""
+            match head.pattern
+              case PatternWildcard
+                hasWildcard = true
+              case PatternRecord(_, _)
+                hasWildcard = true
+              case PatternTuple(_)
+                hasWildcard = true
+              case PatternBool(flag)
+                armKey = "false"
+                if flag
+                  armKey = "true"
+                end
+                listPush(coveredVariants, armKey)
+              case PatternInteger(magnitude, negative)
+                armKey = unsignedText(magnitude)
+                if negative and magnitude > 0
+                  armKey = "-" + armKey
+                end
+              case PatternString(text)
+                armKey = "\"" + text + "\""
+              case PatternBind(name)
+                let resolved = resolveChoiceVariantNameInNamespace(context, request.scrutineeType, name)
+                if isSome(resolved)
+                  armKey = unwrapOr(resolved, name)
+                  listPush(coveredVariants, armKey)
+                else
+                  hasWildcard = true
+                end
+              case PatternVariant(path, _)
+                armKey = unwrapOr(resolveChoiceVariantNameInNamespace(context, request.scrutineeType, path), path)
+                listPush(coveredVariants, armKey)
+            end
+            if stringLength(armKey) > 0
+              if listHas(seenKeys, armKey)
+                pushCheckErrorWithHint(edit context, CheckHintNote(head.span, "duplicate `match` arm `case " + armKey + "`: an earlier arm already matches it, so this one never runs", "remove the duplicate arm"))
+              else
+                listPush(seenKeys, armKey)
+              end
+            end
+          end
+          current = unbox(tail)
+      end
+    end
+    if hasWildcard
+      if lookupTypeIsMust(context.table, request.scrutineeType)
+        pushCheckError(edit context, request.span, "wildcard `else` arm discards linear `must` value of type `" + typeFormat(request.scrutineeType) + "`")
+      end
+      return true
+    end
+    return reportMissingVariants(edit context, request, coveredVariants)
+  end
+
+  function checkMatchExhaustiveness(edit context: CheckContext, request: MatchExhaustivenessCheck) returns Bool
+    effects [alloc]
+  do
+    return checkMatchExhaustivenessSpanned(edit context, SpannedMatchCheck(request.scrutineeType, wrapPatternsWithSpan(request.patterns, request.span), request.span))
+  end
+end

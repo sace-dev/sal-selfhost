@@ -1,0 +1,339 @@
+namespace frontend.check.expr_ops
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::match_patterns
+
+  use frontend::check::env
+
+  use frontend::check::effects_pass
+
+  use frontend::check::expr
+
+  use frontend::check::expr_const_check
+
+  record IntegerLiteralInput
+    magnitude: UInt128
+    negative: Bool
+    span: Span
+    expected: Option<TypeExpression>
+  end
+
+  record BinaryCheckInput
+    operator: BinaryOperator
+    left: Expression
+    right: Expression
+    span: Span
+    expected: Option<TypeExpression>
+  end
+
+  record BinaryOperandInput
+    left: Expression
+    right: Expression
+    expected: Option<TypeExpression>
+  end
+
+  record BinaryOperandPair
+    leftType: TypeExpression
+    rightType: TypeExpression
+  end
+
+  function isNumericLiteralExpression(expression: Expression) returns Bool
+  do
+    return match expression
+      case ExpressionInteger(_, _, _)
+        true
+      case ExpressionFloat(_, _)
+        true
+      case ExpressionUnary(operator, operand, _)
+        operator == UnaryNegate and isNumericLiteralExpression(unbox(operand))
+      case ExpressionBinary(operator, leftBox, rightBox, _)
+        isArithmeticOperator(operator) and isNumericLiteralExpression(unbox(leftBox)) and isNumericLiteralExpression(unbox(rightBox))
+      else
+        false
+    end
+  end
+
+  function isContextualOperandType(valueType: TypeExpression) returns Bool
+  do
+    if typeIsNumeric(valueType)
+      return true
+    end
+    return match valueType
+      case TypeArray(_, _)
+        true
+      case TypeOption(_)
+        true
+      case TypeResult(_, _)
+        true
+      else
+        false
+    end
+  end
+
+  function operandHintPriority(table: SymbolTable, expression: Expression) returns Int effects [alloc]
+  do
+    if isNumericLiteralExpression(expression)
+      return 1
+    end
+    return match expression
+      case ExpressionIdentifier(name, _)
+        if name == "None" or isSome(lookupVariant(table, name))
+          2
+        else
+          0
+        end
+      case ExpressionCall(calleeBox, _, arguments, _)
+        match unbox(calleeBox)
+          case ExpressionIdentifier(calleeName, _)
+            if calleeName == "Some"
+              match arguments
+                case ArgumentSeqCons(head, _)
+                  operandHintPriority(table, unbox(head.value))
+                case ArgumentSeqNil
+                  0
+              end
+            else if calleeName == "None" or calleeName == "Ok" or calleeName == "Err" or isSome(lookupVariant(table, calleeName))
+              2
+            else
+              0
+            end
+          else
+            0
+        end
+      case ExpressionArray(elements, _)
+        match elements
+          case ExpressionSeqNil
+            0
+          case ExpressionSeqCons(firstBox, restBox)
+            var lowest = operandHintPriority(table, unbox(firstBox))
+            var current = unbox(restBox)
+            while true
+              match current
+                case ExpressionSeqNil
+                  return lowest
+                case ExpressionSeqCons(headBox, tailBox)
+                  let priority = operandHintPriority(table, unbox(headBox))
+                  if priority < lowest
+                    lowest = priority
+                  end
+                  current = unbox(tailBox)
+              end
+            end
+            lowest
+        end
+      else
+        0
+    end
+  end
+
+  function checkBinaryOperands(edit state: FunctionCheckState, input: BinaryOperandInput) returns BinaryOperandPair
+    effects [alloc]
+  do
+    let leftPriority = operandHintPriority(state.context.table, input.left)
+    let rightPriority = operandHintPriority(state.context.table, input.right)
+    if isNone(input.expected) and leftPriority > rightPriority
+      let rightType = checkExpression(edit state, input.right, None)
+      let leftHint = Some(peelRefinedAlias(state.context.table, rightType, 0))
+      let leftType = checkExpression(edit state, input.left, leftHint)
+      return BinaryOperandPair(leftType: leftType, rightType: rightType)
+    end
+    let leftType = checkExpression(edit state, input.left, input.expected)
+    let peeledLeft = peelRefinedAlias(state.context.table, leftType, 0)
+    let rightHint: Option<TypeExpression> = if isContextualOperandType(peeledLeft) or rightPriority > 0
+      Some(peeledLeft)
+    else
+      input.expected
+    end
+    let rightType = checkExpression(edit state, input.right, rightHint)
+    return BinaryOperandPair(leftType: leftType, rightType: rightType)
+  end
+
+  function checkIntegerLiteral(edit state: FunctionCheckState, input: IntegerLiteralInput) returns TypeExpression
+    effects [alloc]
+  do
+    let targetType: TypeExpression = match input.expected
+      case Some(expectedType)
+        if typeIsInteger(peelRefinedAlias(state.context.table, expectedType, 0))
+          expectedType
+        else
+          TypeInteger
+        end
+      case None
+        TypeInteger
+    end
+    let baseType = peelRefinedAlias(state.context.table, targetType, 0)
+    if not integerPatternFits(baseType, input.magnitude, input.negative)
+      let renderedValue = if input.negative and input.magnitude > 0
+        "-" + unsignedText(input.magnitude)
+      else
+        unsignedText(input.magnitude)
+      end
+      pushCheckError(edit state.context, input.span, "integer literal `" + renderedValue + "` is out of range for `" + typeFormat(targetType) + "`")
+    end
+    return targetType
+  end
+
+  function checkFloatLiteral(edit state: FunctionCheckState, expected: Option<TypeExpression>) returns TypeExpression
+    effects [alloc]
+  do
+    match expected
+      case Some(expectedType)
+        let peeled = peelRefinedAlias(state.context.table, expectedType, 0)
+        if typeIsFloat(peeled) or peeled == TypeDecimal
+          return expectedType
+        end
+      case None
+        let _ = 0
+    end
+    return TypeFloat64
+  end
+
+  function checkUnaryNode(
+    edit state: FunctionCheckState,
+    expression: Expression,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    match expression
+      case ExpressionUnary(operator, operandBox, span)
+        if operator == UnaryNegate
+          match unbox(operandBox)
+            case ExpressionInteger(magnitude, negative, literalSpan)
+              return checkIntegerLiteral(edit state, IntegerLiteralInput(magnitude, not negative, literalSpan, expected))
+            case ExpressionFloat(_, _)
+              return checkFloatLiteral(edit state, expected)
+            else
+              let _ = 0
+          end
+        end
+        let operandHint: Option<TypeExpression> = if operator == UnaryNot
+          Some(TypeBool)
+        else
+          expected
+        end
+        let operandType = checkExpression(edit state, unbox(operandBox), operandHint)
+        let resultType = checkUnaryOperator(edit state.context, UnaryTypeCheck(operator: operator, operandType: operandType, span: span))
+        if operator == UnaryNegate
+          checkConstantArithmeticForType(edit state, ConstCheckInput(expression: expression, resultType: resultType, span: span))
+        end
+        return resultType
+      else
+        return TypeUnit
+    end
+  end
+
+  function checkBinaryNode(edit state: FunctionCheckState, input: BinaryCheckInput) returns TypeExpression effects [alloc]
+  do
+    let level = binaryOperatorPrecedence(input.operator)
+    let isShift = input.operator == BinaryShiftLeft or input.operator == BinaryShiftRight
+    let pair = if level <= 2
+      let leftBool = checkExpression(edit state, input.left, Some(TypeBool))
+      let rightBool = checkExpression(edit state, input.right, Some(TypeBool))
+      BinaryOperandPair(leftBool, rightBool)
+    else if isShift
+      let shiftLeft = checkExpression(edit state, input.left, input.expected)
+      BinaryOperandPair(shiftLeft, checkExpression(edit state, input.right, Some(shiftLeft)))
+    else
+      let operandExpected: Option<TypeExpression> = if level == 3
+        None
+      else
+        input.expected
+      end
+      checkBinaryOperands(edit state, BinaryOperandInput(input.left, input.right, operandExpected))
+    end
+    let resultType = checkBinaryOperator(edit state.context, BinaryTypeCheck(input.operator, pair.leftType, pair.rightType, input.span))
+    if isArithmeticOperator(input.operator) and typeEquals(peelRefinedAlias(state.context.table, pair.leftType, 0), peelRefinedAlias(state.context.table, pair.rightType, 0))
+      let fullExpression = ExpressionBinary(input.operator, own(input.left), own(input.right), input.span)
+      checkConstantArithmeticForType(edit state, ConstCheckInput(fullExpression, resultType, input.span))
+    end
+    if isShift
+      checkConstantShiftCount(edit state.context, pair.leftType, input.right)
+    end
+    return resultType
+  end
+
+  function checkCastNode(edit state: FunctionCheckState, expression: Expression) returns TypeExpression effects [alloc]
+  do
+    match expression
+      case ExpressionCast(operandBox, targetType, span)
+        let operand = unbox(operandBox)
+        let targetPeeled = peelRefinedAlias(state.context.table, targetType, 0)
+        if typeIsInteger(targetPeeled)
+          match operand
+            case ExpressionInteger(magnitude, negative, literalSpan)
+              return checkIntegerLiteral(edit state, IntegerLiteralInput(magnitude, negative, literalSpan, Some(targetType)))
+            case ExpressionUnary(operator, innerBox, _)
+              if operator == UnaryNegate
+                match unbox(innerBox)
+                  case ExpressionInteger(magnitude, negative, literalSpan)
+                    return checkIntegerLiteral(edit state, IntegerLiteralInput(magnitude, not negative, literalSpan, Some(targetType)))
+                  else
+                    let _ = 0
+                end
+              end
+            else
+              let _ = 0
+          end
+        end
+        if targetPeeled == TypeDecimal or typeIsFloat(targetPeeled)
+          match operand
+            case ExpressionFloat(_, _)
+              return targetType
+            else
+              let _ = 0
+          end
+        end
+        let sourceType = checkExpression(edit state, operand, None)
+        checkSecretDowngrade(edit state, SecretDowngradeCheck(expectedType: targetType, actualType: sourceType, span: span))
+        return checkCastExpression(edit state.context, CastTypeCheck(sourceType: sourceType, targetType: targetType, span: span))
+      else
+        return TypeUnit
+    end
+  end
+
+  function checkUnitWrapNode(edit state: FunctionCheckState, expression: Expression) returns TypeExpression
+    effects [alloc]
+  do
+    match expression
+      case ExpressionUnitWrap(operandBox, unitName, span)
+        let operand = unbox(operandBox)
+        match lookupType(state.context.table, unitName)
+          case Some(entry)
+            match entry.declaration
+              case DeclarationUnit(_, _, baseType, _)
+                let actualType = checkExpression(edit state, operand, Some(baseType))
+                let actualPeeled = peelRefinedAlias(state.context.table, actualType, 0)
+                let basePeeled = peelRefinedAlias(state.context.table, baseType, 0)
+                if not typeAssignable(basePeeled, actualPeeled)
+                  pushCheckError(edit state.context, span, "unit `" + unitName + "` requires base type `" + typeFormat(baseType) + "`, got `" + typeFormat(actualType) + "`")
+                end
+                return TypeNamed(path: entry.qualifiedName, arguments: TypeSeqNil, span: span)
+              else
+                let _ = 0
+            end
+          case None
+            let _ = 0
+        end
+        let _ = checkExpression(edit state, operand, None)
+        pushCheckError(edit state.context, span, "unknown unit `" + unitName + "`")
+        return TypeNamed(path: unitName, arguments: TypeSeqNil, span: span)
+      else
+        return TypeUnit
+    end
+  end
+end

@@ -1,0 +1,407 @@
+namespace frontend.check.mvs_pass
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use kernels::mvs as mvsKernel
+
+  use util::text
+
+  use diag::hints
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::builtins
+
+  use frontend::check::env
+
+  use frontend::check::mvs_defer
+
+  use frontend::check::mvs_handles
+
+  record PlaceTarget
+    rootName: String
+    fieldPath: String
+    isWholeVariable: Bool
+    span: Span
+  end
+
+  choice PlaceTargetSeq
+    PlaceTargetNil
+    PlaceTargetCons(head: PlaceTarget, tail: Own<PlaceTargetSeq>)
+  end
+
+  record CallArgumentCheck
+    place: Option<PlaceTarget>
+    mode: ParameterMode
+    valueType: TypeExpression
+    span: Span
+  end
+
+  choice CallArgumentCheckSeq
+    ArgumentCheckNil
+    ArgumentCheckCons(head: CallArgumentCheck, tail: Own<CallArgumentCheckSeq>)
+  end
+
+  record DropsMustCall
+    builtinName: String
+    argumentTypes: TypeSeq
+    span: Span
+  end
+
+  record AliasBatchCheck
+    calleeName: String
+    seen: CallArgumentCheckSeq
+    batch: CallArgumentCheckSeq
+  end
+
+  function extractPlaceTarget(expression: Expression) returns Option<PlaceTarget> effects [alloc]
+  do
+    return match extractDottedPlace(expression)
+      case Some(place)
+        Some(PlaceTarget(place.rootName, place.fieldPath, place.isWholeVariable, place.span))
+      case None
+        None
+    end
+  end
+
+  function formatPlaceTarget(place: PlaceTarget) returns String effects [alloc]
+  do
+    if stringLength(place.fieldPath) == 0
+      return place.rootName
+    end
+    return place.rootName + "." + place.fieldPath
+  end
+
+  function placesConflict(earlier: CallArgumentCheck, later: CallArgumentCheck) returns Bool effects [alloc]
+  do
+    if earlier.mode == ModeRead and later.mode == ModeRead or isNone(earlier.place) or isNone(later.place)
+      return false
+    end
+    let earlierPlace = unwrapOr(earlier.place, PlaceTarget("", "", true, earlier.span))
+    let laterPlace = unwrapOr(later.place, PlaceTarget("", "", true, later.span))
+    var symbols: List<String> = listNew()
+    let earlierParts = splitText(formatPlaceTarget(earlierPlace), ".")
+    let laterParts = splitText(formatPlaceTarget(laterPlace), ".")
+    let earlierAccess = buildKernelAccess(edit symbols, earlierParts, earlier.mode)
+    let laterAccess = buildKernelAccess(edit symbols, laterParts, later.mode)
+    if not mvsKernel::accessConflict(earlierAccess, laterAccess)
+      return false
+    end
+    return deeperPartsOverlap(earlierParts, laterParts)
+  end
+
+  function aliasingConflictMessage(
+    earlier: CallArgumentCheck,
+    later: CallArgumentCheck,
+    calleeName: String
+  ) returns String
+    effects [alloc]
+  do
+    let prefix = "MVS aliasing violation: `" + formatPlaceTarget(unwrapOr(later.place, PlaceTarget("", "", true, later.span))) + "` "
+    return match later.mode
+      case ModeEdit
+        prefix + "cannot be passed as `edit` while also accessed in the same call to `" + calleeName + "`"
+      case ModeTake
+        prefix + "cannot be moved via `take` while also accessed in the same call"
+      case ModeRead
+        if earlier.mode == ModeTake
+          prefix + "cannot be passed as `read` while moved via `take` in the same call"
+        else
+          prefix + "cannot be passed as `read` while exclusively borrowed via `edit` in the same call"
+        end
+    end
+  end
+
+  function collectExpressionPlaces(expression: Expression) returns PlaceTargetSeq effects [alloc]
+  do
+    let scanned = scanExpressionPlaces(expression)
+    var collected: PlaceTargetSeq = PlaceTargetNil
+    var index = listLength(scanned) - 1
+    while index >= 0
+      let item = listGet(scanned, index)
+      collected = PlaceTargetCons(PlaceTarget(item.rootName, item.fieldPath, item.isWholeVariable, item.span), own(collected))
+      index = index - 1
+    end
+    return collected
+  end
+
+  function collectArgumentPlaces(expression: Expression, mode: ParameterMode, span: Span) returns CallArgumentCheckSeq
+    effects [alloc]
+  do
+    match extractPlaceTarget(expression)
+      case Some(place)
+        return ArgumentCheckCons(CallArgumentCheck(Some(place), mode, TypeUnit, span), own(ArgumentCheckNil))
+      case None
+        let scanned = scanExpressionPlaces(expression)
+        var collected: CallArgumentCheckSeq = ArgumentCheckNil
+        var index = listLength(scanned) - 1
+        while index >= 0
+          let item = listGet(scanned, index)
+          collected = ArgumentCheckCons(CallArgumentCheck(Some(PlaceTarget(item.rootName, item.fieldPath, item.isWholeVariable, item.span)), item.mode, TypeUnit, span), own(collected))
+          index = index - 1
+        end
+        return collected
+    end
+  end
+
+  function checkAndAppendBatch(edit state: FunctionCheckState, request: AliasBatchCheck) returns CallArgumentCheckSeq
+    effects [alloc]
+  do
+    var expanded: CallArgumentCheckSeq = ArgumentCheckNil
+    var scan = request.batch
+    while true
+      match scan
+        case ArgumentCheckNil
+          break
+        case ArgumentCheckCons(head, tail)
+          expanded = ArgumentCheckCons(head, own(expanded))
+          if isSome(head.place)
+            let origins = editCaptureOriginsFor(state, unwrapOr(head.place, PlaceTarget("", "", true, head.span)).rootName)
+            for index in 0..listLength(origins)
+              expanded = ArgumentCheckCons(CallArgumentCheck(Some(PlaceTarget(listGet(origins, index), "", true, head.span)), ModeEdit, TypeUnit, head.span), own(expanded))
+            end
+          end
+          scan = unbox(tail)
+      end
+    end
+    var nextSeen = request.seen
+    var entryScan = expanded
+    while true
+      match entryScan
+        case ArgumentCheckNil
+          return nextSeen
+        case ArgumentCheckCons(entry, entryTail)
+          var prior = request.seen
+          while true
+            match prior
+              case ArgumentCheckNil
+                break
+              case ArgumentCheckCons(earlier, priorTail)
+                if placesConflict(earlier, entry)
+                  pushCheckError(edit state.context, entry.span, aliasingConflictMessage(earlier, entry, request.calleeName))
+                  break
+                end
+                prior = unbox(priorTail)
+            end
+          end
+          nextSeen = ArgumentCheckCons(entry, own(nextSeen))
+          entryScan = unbox(entryTail)
+      end
+    end
+    return nextSeen
+  end
+
+  function checkCallAliasing(edit state: FunctionCheckState, calleeName: String, arguments: CallArgumentCheckSeq)
+    effects [alloc]
+  do
+    var seen: CallArgumentCheckSeq = ArgumentCheckNil
+    var current = arguments
+    while true
+      match current
+        case ArgumentCheckNil
+          return
+        case ArgumentCheckCons(head, tail)
+          seen = checkAndAppendBatch(edit state, AliasBatchCheck(calleeName, seen, ArgumentCheckCons(head, own(ArgumentCheckNil))))
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function checkCallAccesses(edit state: FunctionCheckState, calleeName: String, arguments: CallArgumentSeq)
+    effects [alloc]
+  do
+    var seen: CallArgumentCheckSeq = ArgumentCheckNil
+    var current = arguments
+    while true
+      match current
+        case ArgumentSeqNil
+          return
+        case ArgumentSeqCons(head, tail)
+          seen = checkAndAppendBatch(edit state, AliasBatchCheck(calleeName, seen, collectArgumentPlaces(unbox(head.value), head.mode, head.span)))
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function isBindingReadOnlyHandle(state: FunctionCheckState, name: String) returns Bool effects [alloc]
+  do
+    return readOnlyHandleActive(state, name)
+  end
+
+  function noteHandleCopy(edit state: FunctionCheckState, targetName: String, value: Expression) effects [alloc]
+  do
+    recordHandleCopy(edit state, targetName, value)
+  end
+
+  function checkHandleMutation(edit state: FunctionCheckState, target: Expression, calleeName: String) effects [alloc]
+  do
+    checkHandleMutationTarget(edit state, target, calleeName)
+  end
+
+  function checkHandleMutationCall(edit state: FunctionCheckState, request: HandleMutationRequest) effects [alloc]
+  do
+    checkHandleMutationAt(edit state, request)
+  end
+
+  function checkEditTarget(edit state: FunctionCheckState, place: Option<PlaceTarget>, span: Span) effects [alloc]
+  do
+    if state.inContract
+      pushCheckError(edit state.context, span, "specification expressions must be pure (no effects or edit)")
+      return
+    end
+    match place
+      case None
+        pushCheckError(edit state.context, span, "`edit` argument must be a mutable variable or field")
+      case Some(target)
+        match lookupLocal(state, target.rootName)
+          case None
+            pushCheckError(edit state.context, span, "`edit` argument must be a mutable variable or field, got `" + target.rootName + "`")
+          case Some(binding)
+            if binding.isMoved
+              pushCheckError(edit state.context, span, "use of moved value `" + target.rootName + "` (previously consumed via `take`)")
+            else if binding.isReadParameter or not binding.isMutable
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot pass immutable binding `" + target.rootName + "` as `edit`", "declare `" + target.rootName + "` as `var` or `edit`"))
+            else if readOnlyHandleActive(state, target.rootName)
+              reportReadOnlyHandle(edit state, target.rootName, span)
+            else if hasActiveMarker(state, "$iter_handle:", target.rootName)
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot mutate `" + target.rootName + "` while it is actively iterated", "collect updates separately or mutate after the `for` loop"))
+            end
+        end
+    end
+  end
+
+  function checkTakeArgument(edit state: FunctionCheckState, place: Option<PlaceTarget>, span: Span) effects [alloc]
+  do
+    if state.inContract
+      pushCheckError(edit state.context, span, "cannot move (`take`) a value inside a `requires`/`ensures` contract clause")
+      return
+    end
+    match place
+      case None
+        return
+      case Some(target)
+        if not target.isWholeVariable
+          pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot `take` field path `" + formatPlaceTarget(target) + "`: `take` moves a whole variable", "pass `take " + target.rootName + "` or copy the field with `read`"))
+          return
+        end
+        match lookupLocal(state, target.rootName)
+          case None
+            pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "`take` needs a local variable to move, got `" + target.rootName + "`", "pass `" + target.rootName + "` without `take`"))
+          case Some(binding)
+            if binding.isMoved or binding.isConsumed
+              pushCheckError(edit state.context, span, "use of moved value `" + target.rootName + "` (previously consumed via `take`)")
+            else if readOnlyHandleActive(state, target.rootName)
+              reportReadOnlyHandle(edit state, target.rootName, span)
+            else if hasActiveMarker(state, "$iter_handle:", target.rootName)
+              pushCheckError(edit state.context, span, "cannot move (`take`) `" + target.rootName + "` while it is actively iterated")
+            else if state.inDefer
+              if not isBindingDeferredConsumed(state, target.rootName)
+                recordDeferTake(edit state, target.rootName, span)
+              end
+            else if isBindingDeferredConsumed(state, target.rootName)
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "linear `must` value `" + target.rootName + "` is already scheduled for consumption by `defer`", "remove `" + target.rootName + "` consumption here or remove the `defer`"))
+              markBindingMoved(edit state, target.rootName)
+            else if isBindingDeferredUsed(state, target.rootName)
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot move `" + target.rootName + "` while a live `defer` still uses it", "move `" + target.rootName + "` inside `defer` or remove the `defer` using `" + target.rootName + "`"))
+              markBindingMoved(edit state, target.rootName)
+            else
+              markBindingMoved(edit state, target.rootName)
+            end
+        end
+    end
+  end
+
+  function checkBorrowedLocalRead(edit state: FunctionCheckState, name: String, span: Span) returns Option<TypeExpression>
+    effects [alloc]
+  do
+    return borrowedLocalRead(edit state, name, span)
+  end
+
+  function checkLinearRead(edit state: FunctionCheckState, name: String, span: Span) effects [alloc]
+  do
+    match lookupLocal(state, name)
+      case None
+        return
+      case Some(binding)
+        if binding.isMoved or binding.isConsumed
+          pushCheckError(edit state.context, span, "use of moved value `" + name + "` (previously consumed via `take`)")
+        else if lookupTypeIsMust(state.context.table, binding.valueType)
+          let rendered = typeFormat(binding.valueType)
+          pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot copy or read linear `must` value `" + name + ": " + rendered + "` without `take` or `return`", linearReadHint(LinearReadHintInputs(name, linearTypeKind(binding.valueType), rendered))))
+        end
+    end
+  end
+
+  function checkFieldReadLinearity(edit state: FunctionCheckState, base: Expression, fieldType: TypeExpression)
+    effects [alloc]
+  do
+    checkFieldReadOnBase(edit state, base, fieldType)
+  end
+
+  function checkLinearDiscard(edit state: FunctionCheckState, valueType: TypeExpression, span: Span) effects [alloc]
+  do
+    if lookupTypeIsMust(state.context.table, valueType)
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "linear `must` value of type `" + typeFormat(valueType) + "` cannot be discarded outside a consuming sink", discardHint(linearTypeKind(valueType))))
+    end
+  end
+
+  function reportDroppedMust(edit state: FunctionCheckState, call: DropsMustCall, droppedType: TypeExpression)
+    effects [alloc]
+  do
+    if lookupTypeIsMust(state.context.table, droppedType)
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(call.span, "`" + call.builtinName + "` would silently drop a linear `must` value of type `" + typeFormat(droppedType) + "`", "`match` on the value and consume every linear payload explicitly"))
+    end
+  end
+
+  function checkDropsMustCall(edit state: FunctionCheckState, call: DropsMustCall) effects [alloc]
+  do
+    if not isBuiltinDropsMust(call.builtinName)
+      return
+    end
+    match call.argumentTypes
+      case TypeSeqNil
+        return
+      case TypeSeqCons(firstBox, firstTail)
+        let firstType = unbox(firstBox)
+        let secondType = match unbox(firstTail)
+          case TypeSeqNil
+            TypeUnit
+          case TypeSeqCons(secondBox, _)
+            unbox(secondBox)
+        end
+        if call.builtinName == "unwrapOr" or call.builtinName == "unwrapOrResult"
+          match firstType
+            case TypeOption(inner)
+              reportDroppedMust(edit state, call, unbox(inner))
+            case TypeResult(valueBox, errorBox)
+              reportDroppedMust(edit state, call, unbox(valueBox))
+              reportDroppedMust(edit state, call, unbox(errorBox))
+            else
+              reportDroppedMust(edit state, call, secondType)
+          end
+        else if call.builtinName == "okOr"
+          reportDroppedMust(edit state, call, secondType)
+        else if call.builtinName == "withContext"
+          match firstType
+            case TypeResult(_, errorBox)
+              reportDroppedMust(edit state, call, unbox(errorBox))
+            else
+              let _ = 0
+          end
+          reportDroppedMust(edit state, call, secondType)
+        end
+    end
+  end
+
+  function checkDeferSafety(edit state: FunctionCheckState, body: StatementBlock, span: Span) effects [alloc]
+  do
+    checkDeferBodySafety(edit state, body, span)
+  end
+end

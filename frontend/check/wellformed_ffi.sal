@@ -1,0 +1,397 @@
+namespace frontend.check.wellformed_ffi
+  use types::span
+
+  use types::ty
+
+  use types::ast_stmt
+
+  use kernels::effect
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_format
+
+  use frontend::check::wellformed_traits
+
+  use frontend::check::wellformed_std_ffi
+
+  choice StdParameterVerdict
+    StdParameterSafe
+    StdParameterUnsafe(badType: TypeExpression)
+    StdParameterSecret
+  end
+
+  function isReservedForeignKeyword(name: String) returns Bool effects [alloc]
+  do
+    let keywords = " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false nullptr alignas alignof static_assert thread_local typeof "
+    return listHas(words(keywords), name)
+  end
+
+  function isValidTargetOverrideName(targetName: String) returns Bool effects [alloc]
+  do
+    return listHas(words(" native wasm c rust swift kotlin js wgsl st "), targetName)
+  end
+
+  function checkTargetOverrides(declaration: FunctionDeclaration, qualifiedName: String, edit context: CheckContext)
+    effects [alloc]
+  do
+    let seen: List<String> = listNew()
+    var current = declaration.overrides
+    while true
+      match current
+        case OverrideNil
+          break
+        case OverrideCons(head, tail)
+          if declaration.isExtern
+            pushCheckError(edit context, head.span, "`extern` function `" + qualifiedName + "` cannot have `target(...)` overrides")
+          end
+          if not isValidTargetOverrideName(head.targetName)
+            pushCheckError(edit context, head.span, "unknown `target(" + head.targetName + ")` override on function `" + qualifiedName + "`")
+          else if listHas(seen, head.targetName)
+            pushCheckErrorWithHint(edit context, CheckHintNote(head.span, "duplicate `target(" + head.targetName + ")` override on function `" + qualifiedName + "`", "remove the duplicate `target(" + head.targetName + ")` block"))
+          else
+            listPush(seen, head.targetName)
+          end
+
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function isFfiIntegerCode(valueType: TypeExpression) returns Bool
+  do
+    let width = typeIntegerBitWidth(valueType)
+    return width > 0 and width <= 64
+  end
+
+  function isNarrowResultStatus(valueType: TypeExpression) returns Bool
+  do
+    let width = typeIntegerBitWidth(valueType)
+    return width > 0 and width <= 64 and (not typeIsSignedInteger(valueType) or width < 32)
+  end
+
+  function isFfiPlainFields(table: SymbolTable, fields: FieldDeclarationSeq, depth: Int) returns Bool effects [alloc]
+  do
+    var current = fields
+    while true
+      match current
+        case FieldDeclarationNil
+          return true
+        case FieldDeclarationCons(head, tail)
+          if not isFfiPlainType(table, head.valueType, depth + 1)
+            return false
+          end
+          current = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function choiceVariantsPayloadFree(variants: VariantSeq) returns Bool
+  do
+    return match variants
+      case VariantNil
+        true
+      case VariantCons(head, tail)
+        match head.fields
+          case FieldDeclarationNil
+            choiceVariantsPayloadFree(unbox(tail))
+          else
+            false
+        end
+    end
+  end
+
+  function isFfiPlainType(table: SymbolTable, valueType: TypeExpression, depth: Int) returns Bool effects [alloc]
+  do
+    if depth > 32
+      return false
+    end
+    let peeled = peelAliasOrUnit(table, valueType, 0)
+    if isFfiIntegerCode(peeled) or isFloatType(peeled)
+      return true
+    end
+    return match peeled
+      case TypeBool
+        true
+      case TypeArray(element, _)
+        isFfiPlainType(table, unbox(element), depth + 1)
+      case TypeNamed(path, arguments, _)
+        if typeSeqLength(arguments) > 0
+          false
+        else
+          match lookupType(table, path)
+            case Some(entry)
+              match entry.declaration
+                case DeclarationRecord(_, _, _, typeParameters, fields, _)
+                  nameSeqLength(typeParameters) == 0 and isFfiPlainFields(table, fields, depth + 1)
+                case DeclarationChoice(_, _, typeParameters, variants, _)
+                  nameSeqLength(typeParameters) == 0 and choiceVariantsPayloadFree(variants)
+                else
+                  false
+              end
+            case None
+              false
+          end
+        end
+      else
+        false
+    end
+  end
+
+  function isFfiParameterSafe(table: SymbolTable, parameter: ParameterDeclaration) returns Bool effects [alloc]
+  do
+    let peeled = peelAliasOrUnit(table, parameter.valueType, 0)
+    return match peeled
+      case TypeStringSlice
+        parameter.mode != ModeEdit
+      case TypeSlice(element)
+        parameter.mode != ModeEdit and isFfiPlainType(table, unbox(element), 1)
+      else
+        isFfiPlainType(table, peeled, 0)
+    end
+  end
+
+  function isFfiReturnSafe(table: SymbolTable, returnType: TypeExpression) returns Bool effects [alloc]
+  do
+    let peeled = peelAliasOrUnit(table, returnType, 0)
+    return match peeled
+      case TypeUnit
+        true
+      case TypeOption(inner)
+        isFfiPlainType(table, unbox(inner), 1)
+      case TypeResult(innerValue, errorType)
+        isFfiPlainType(table, unbox(innerValue), 1) and isFfiIntegerCode(peelAliasOrUnit(table, unbox(errorType), 0))
+      else
+        isFfiPlainType(table, peeled, 1)
+    end
+  end
+
+  function runtimeOneParameterMatches(parameters: ParameterSeq, expectedType: TypeExpression) returns Bool
+  do
+    return match parameters
+      case ParameterCons(head, tail)
+        head.mode == ModeRead and head.valueType == expectedType and (match unbox(tail)
+          case ParameterNil
+            true
+          else
+            false
+        end)
+      case ParameterNil
+        false
+    end
+  end
+
+  function runtimeTwoParametersMatch(
+    parameters: ParameterSeq,
+    firstType: TypeExpression,
+    secondType: TypeExpression
+  ) returns Bool
+  do
+    return match parameters
+      case ParameterCons(firstHead, firstTail)
+        firstHead.mode == ModeRead and firstHead.valueType == firstType and runtimeOneParameterMatches(unbox(firstTail), secondType)
+      case ParameterNil
+        false
+    end
+  end
+
+  function isAllowedRuntimeExtern(shortName: String, declaration: FunctionDeclaration) returns Bool
+  do
+    let count = parameterSeqLength(declaration.parameters)
+    if shortName == "sal_rt_live_allocations"
+      return count == 0 and declaration.returnType == TypeInteger
+    end
+    if shortName == "sal_rt_pool_drop"
+      return count == 1 and runtimeOneParameterMatches(declaration.parameters, TypeInteger) and declaration.returnType == TypeInteger and declaration.effectMask.allocate
+    end
+    if shortName == "sal_rt_bytes_drop"
+      return count == 1 and runtimeOneParameterMatches(declaration.parameters, TypeBytes) and declaration.returnType == TypeInteger and declaration.effectMask.allocate
+    end
+    if shortName == "sal_rt_hash_init"
+      return count == 0 and declaration.returnType == TypeUInt64
+    end
+    if shortName == "sal_rt_hash_mix"
+      return count == 2 and runtimeTwoParametersMatch(declaration.parameters, TypeUInt64, TypeInteger) and declaration.returnType == TypeUInt64
+    end
+    if shortName == "sal_rt_dec_hash"
+      return count == 2 and runtimeTwoParametersMatch(declaration.parameters, TypeUInt64, TypeDecimal) and declaration.returnType == TypeUInt64
+    end
+    return false
+  end
+
+  function classifyStdParameter(table: SymbolTable, parameter: ParameterDeclaration) returns StdParameterVerdict
+    effects [alloc]
+  do
+    let peeled = peelAliasOrUnit(table, parameter.valueType, 0)
+    if peeled == TypeString or peeled == TypeBytes
+      return if parameter.mode == ModeEdit
+        StdParameterUnsafe(parameter.valueType)
+      else
+        StdParameterSafe
+      end
+    end
+    return match peeled
+      case TypeSecret(inner)
+        if peelAliasOrUnit(table, unbox(inner), 0) == TypeBytes
+          if parameter.mode == ModeEdit
+            StdParameterUnsafe(parameter.valueType)
+          else
+            StdParameterSecret
+          end
+        else if isFfiPlainType(table, unbox(inner), 1)
+          StdParameterSecret
+        else
+          StdParameterUnsafe(parameter.valueType)
+        end
+      else
+        if isFfiParameterSafe(table, parameter)
+          StdParameterSafe
+        else
+          StdParameterUnsafe(parameter.valueType)
+        end
+    end
+  end
+
+  function isStdReturnPayloadSafe(table: SymbolTable, valueType: TypeExpression) returns Bool effects [alloc]
+  do
+    let peeled = peelAliasOrUnit(table, valueType, 0)
+    return match peeled
+      case TypeString
+        true
+      case TypeBytes
+        true
+      case TypeSecret(inner)
+        peelAliasOrUnit(table, unbox(inner), 0) == TypeBytes
+      else
+        isFfiPlainType(table, peeled, 1)
+    end
+  end
+
+  function isStdReturnSafe(table: SymbolTable, returnType: TypeExpression) returns Bool effects [alloc]
+  do
+    let peeled = peelAliasOrUnit(table, returnType, 0)
+    return match peeled
+      case TypeUnit
+        true
+      case TypeOption(inner)
+        isStdReturnPayloadSafe(table, unbox(inner))
+      case TypeResult(innerValue, errorType)
+        isStdReturnPayloadSafe(table, unbox(innerValue)) and isFfiIntegerCode(peelAliasOrUnit(table, unbox(errorType), 0))
+      else
+        isStdReturnPayloadSafe(table, peeled)
+    end
+  end
+
+  function checkNarrowResultStatus(declaration: FunctionDeclaration, qualifiedName: String, edit context: CheckContext)
+    effects [alloc]
+  do
+    let peeledReturn = peelAliasOrUnit(context.table, declaration.returnType, 0)
+    match peeledReturn
+      case TypeResult(_, errorType)
+        let peeledError = peelAliasOrUnit(context.table, unbox(errorType), 0)
+        if isNarrowResultStatus(peeledError)
+          pushCheckErrorWithHint(edit context, CheckHintNote(declaration.span, "`Result` error type `" + renderTypeExpression(peeledError) + "` of extern function `" + qualifiedName + "` cannot hold its C `int32_t` status", "declare the error type as `Int32` (or `Int64` / `Int`)"))
+        end
+      else
+        let _ = 0
+    end
+  end
+
+  function checkStdExternFunction(declaration: FunctionDeclaration, qualifiedName: String, edit context: CheckContext)
+    effects [alloc]
+  do
+    if not namespaceContains(context.currentNamespace, "stdlib")
+      pushCheckError(edit context, declaration.span, "extern function names starting with `sal_std_` are reserved for `namespace stdlib.*`: `" + qualifiedName + "`")
+      return
+    end
+    let allowsSecrets = match checkStdPolicy(declaration, qualifiedName, edit context)
+      case Some(allowed)
+        allowed
+      case None
+        return
+    end
+    let secretSink = allowsSecrets and effectMaskHasSecretSink(declaration.effectMask)
+    var current = declaration.parameters
+    while true
+      match current
+        case ParameterNil
+          break
+        case ParameterCons(head, tail)
+          match classifyStdParameter(context.table, head)
+            case StdParameterSafe
+              let _ = 0
+            case StdParameterUnsafe(badType)
+              pushCheckError(edit context, head.span, "type `" + renderTypeExpression(badType) + "` is not C-ABI safe in extern `" + qualifiedName + "`")
+            case StdParameterSecret
+              if secretSink
+                let message = "information-flow violation: extern function `" + qualifiedName + "` with effects " + renderEffectMask(declaration.effectMask) + " cannot take `" + renderTypeExpression(head.valueType) + "`"
+                let hint = "only a standard-library extern without `io` / `log` / `net` / `hw` / `ffi` effects may take a `Secret<T>`"
+                pushCheckErrorWithHint(edit context, CheckHintNote(head.span, message, hint))
+              end
+          end
+          current = unbox(tail)
+      end
+    end
+    if not isStdReturnSafe(context.table, declaration.returnType)
+      pushCheckError(edit context, declaration.span, "type `" + renderTypeExpression(declaration.returnType) + "` is not C-ABI safe in extern `" + qualifiedName + "`")
+    end
+    checkNarrowResultStatus(declaration, qualifiedName, edit context)
+  end
+
+  function checkExternParameters(parameters: ParameterSeq, qualifiedName: String, edit context: CheckContext)
+    effects [alloc]
+  do
+    var current = parameters
+    while true
+      match current
+        case ParameterNil
+          break
+        case ParameterCons(head, tail)
+          if not isFfiParameterSafe(context.table, head)
+            pushCheckError(edit context, head.span, "type `" + renderTypeExpression(head.valueType) + "` is not C-ABI safe in extern `" + qualifiedName + "`")
+          end
+          current = unbox(tail)
+      end
+    end
+  end
+
+  function checkExternFunction(declaration: FunctionDeclaration, qualifiedName: String, edit context: CheckContext)
+    effects [alloc]
+  do
+    match declaration.body
+      case BlockNil
+        let _ = 0
+      else
+        pushCheckError(edit context, declaration.span, "`extern` function `" + qualifiedName + "` cannot have a body")
+    end
+    if nameSeqLength(declaration.typeParameters) > 0
+      pushCheckErrorWithHint(edit context, CheckHintNote(declaration.span, "`extern` functions cannot be generic (type parameters `" + nameSeqJoin(declaration.typeParameters, ", ") + "`)", "use concrete types in the signature"))
+    end
+    let segments = splitText(qualifiedName, "::")
+    let shortName = listGet(segments, listLength(segments) - 1)
+    if startsWith(shortName, "sal_rt_")
+      if not isAllowedRuntimeExtern(shortName, declaration)
+        pushCheckError(edit context, declaration.span, "extern function names starting with `sal_rt_` are reserved for the SAL runtime: `" + qualifiedName + "`")
+      end
+      return
+    end
+    if startsWith(shortName, "sal_std_")
+      checkStdExternFunction(declaration, qualifiedName, edit context)
+      return
+    end
+    if isReservedForeignKeyword(shortName)
+      pushCheckErrorWithHint(edit context, CheckHintNote(declaration.span, "extern function name `" + shortName + "` is a C keyword", "rename it: a C header must escape the keyword, so its prototype could not name the linked symbol"))
+    end
+    if not declaration.effectMask.ffi
+      pushCheckErrorWithHint(edit context, CheckHintNote(declaration.span, "extern function `" + qualifiedName + "` must declare effects [ffi]", "add `effects [ffi]` to the extern (its callers need `ffi` in their effects too)"))
+    end
+    checkExternParameters(declaration.parameters, qualifiedName, edit context)
+    if not isFfiReturnSafe(context.table, declaration.returnType)
+      pushCheckError(edit context, declaration.span, "type `" + renderTypeExpression(declaration.returnType) + "` is not C-ABI safe in extern `" + qualifiedName + "`")
+    end
+    checkNarrowResultStatus(declaration, qualifiedName, edit context)
+  end
+end

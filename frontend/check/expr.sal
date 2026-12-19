@@ -1,0 +1,299 @@
+namespace frontend.check.expr
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::ctors
+
+  use frontend::check::env
+
+  use frontend::check::mvs_pass
+
+  use frontend::check::effects_pass
+
+  use frontend::check::generic_calls
+
+  use frontend::check::expr_ops
+
+  use frontend::check::expr_ctors
+
+  use frontend::check::expr_calls
+
+  use frontend::check::expr_branch
+
+  use frontend::check::expr_closures
+
+  use frontend::check::expr_special
+
+  record IdentifierCheckInput
+    name: String
+    span: Span
+    allowLinearMove: Bool
+    expected: Option<TypeExpression>
+  end
+
+  function checkDepthLimit() returns Int
+  do
+    return 128
+  end
+
+  function checkIdentifierExpression(edit state: FunctionCheckState, input: IdentifierCheckInput) returns TypeExpression
+    effects [alloc]
+  do
+    match lookupLocal(state, input.name)
+      case Some(binding)
+        if binding.isMoved or binding.isConsumed
+          pushCheckError(edit state.context, input.span, "use of moved value `" + input.name + "` (previously consumed via `take`)")
+        else if not input.allowLinearMove
+          checkLinearRead(edit state, input.name, input.span)
+        end
+        return binding.valueType
+      case None
+        let _ = 0
+    end
+    if input.name == "Unit"
+      return TypeUnit
+    end
+    if input.name == "None"
+      let request = ConstructorCheck(typeName: "None", typeArguments: TypeSeqNil, fields: FieldValueNil, span: input.span)
+      return checkVariantConstructorWithExpected(edit state.context, request, input.expected)
+    end
+    if input.name == "Some" or input.name == "Ok" or input.name == "Err"
+      pushCheckError(edit state.context, input.span, "variant `" + input.name + "` requires 1 argument (write `" + input.name + "(...)`)")
+      return TypeUnit
+    end
+    match lookupVariantInNamespace(state.context, input.name)
+      case Some(variant)
+        let request = ConstructorCheck(typeName: variant.ownerQualified, typeArguments: TypeSeqNil, fields: FieldValueNil, span: input.span)
+        return checkVariantConstructorWithExpected(edit state.context, request, input.expected)
+      case None
+        let _ = 0
+    end
+    var functionFound = lookupFunction(state.context.table, input.name)
+    if isNone(functionFound) and stringLength(state.context.currentNamespace) > 0
+      functionFound = lookupFunction(state.context.table, qualifyName(state.context.currentNamespace, input.name))
+    end
+    match functionFound
+      case Some(entry)
+        if not isVisibleFrom(state.context.currentNamespace, entry.namespacePath, entry.declaration.visibility)
+          pushCheckError(edit state.context, input.span, "function `" + entry.qualifiedName + "` is private to namespace `" + entry.namespacePath + "`")
+        end
+        return TypeFunction(parametersToTypeSeq(entry.declaration.parameters), own(entry.declaration.returnType), entry.declaration.effectMask, false)
+      case None
+        let _ = 0
+    end
+    if not startsWith(input.name, "$")
+      pushCheckError(edit state.context, input.span, "unknown identifier `" + input.name + "`")
+    end
+    return TypeUnit
+  end
+
+  function checkArrayNode(
+    edit state: FunctionCheckState,
+    expression: Expression,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    var expectedElement: Option<TypeExpression> = None
+    match expected
+      case Some(expectedType)
+        match peelRefinedAlias(state.context.table, expectedType, 0)
+          case TypeArray(elementBox, _)
+            expectedElement = Some(unbox(elementBox))
+          else
+            let _ = 0
+        end
+      case None
+        let _ = 0
+    end
+    match expression
+      case ExpressionArray(elements, span)
+        var inferredElement: Option<TypeExpression> = expectedElement
+        var count: UInt64 = 0
+        var current = elements
+        while true
+          match current
+            case ExpressionSeqNil
+              break
+            case ExpressionSeqCons(headBox, tailBox)
+              let elementType = checkExpression(edit state, unbox(headBox), inferredElement)
+              match inferredElement
+                case None
+                  inferredElement = Some(elementType)
+                case Some(wantType)
+                  let wantPeeled = peelRefinedAlias(state.context.table, wantType, 0)
+                  let gotPeeled = peelRefinedAlias(state.context.table, elementType, 0)
+                  if not typeAssignable(wantPeeled, gotPeeled)
+                    pushCheckError(edit state.context, expressionSpan(unbox(headBox)), "array element expects `" + typeFormat(wantType) + "`, got `" + typeFormat(elementType) + "`")
+                  end
+                  checkSecretDowngrade(edit state, SecretDowngradeCheck(expectedType: wantType, actualType: elementType, span: expressionSpan(unbox(headBox))))
+              end
+              count = count + 1
+              current = unbox(tailBox)
+          end
+        end
+        return match inferredElement
+          case Some(finalElement)
+            TypeArray(element: own(finalElement), size: count)
+          case None
+            pushCheckError(edit state.context, span, "cannot infer element type of empty array literal")
+            TypeArray(element: own(TypeUnit), size: 0)
+        end
+      case ExpressionArrayRepeat(elementBox, count, span)
+        let elementType = checkExpression(edit state, unbox(elementBox), expectedElement)
+        let countExpression = ExpressionInteger(magnitude: count as UInt128, negative: false, span: span)
+        return checkArrayRepeat(edit state.context, elementType, countExpression)
+      else
+        return TypeUnit
+    end
+  end
+
+  function checkTupleElements(
+    edit state: FunctionCheckState,
+    elements: ExpressionSeq,
+    expectedElements: TypeSeq
+  ) returns TypeSeq
+    effects [alloc]
+  do
+    var reversed: TypeSeq = TypeSeqNil
+    var currentExpressions = elements
+    var currentExpected = expectedElements
+    while true
+      match currentExpressions
+        case ExpressionSeqNil
+          break
+        case ExpressionSeqCons(headBox, tailBox)
+          var elementExpected: Option<TypeExpression> = None
+          match currentExpected
+            case TypeSeqCons(expectedHead, expectedTail)
+              elementExpected = Some(unbox(expectedHead))
+              currentExpected = unbox(expectedTail)
+            case TypeSeqNil
+              let _ = 0
+          end
+          let headType = checkExpression(edit state, unbox(headBox), elementExpected)
+          reversed = TypeSeqCons(head: own(headType), tail: own(reversed))
+          currentExpressions = unbox(tailBox)
+      end
+    end
+    var ordered: TypeSeq = TypeSeqNil
+    var remaining = reversed
+    while true
+      match remaining
+        case TypeSeqNil
+          return ordered
+        case TypeSeqCons(headBox, tailBox)
+          ordered = TypeSeqCons(head: headBox, tail: own(ordered))
+          remaining = unbox(tailBox)
+      end
+    end
+    return ordered
+  end
+
+  function checkExpressionInner(
+    edit state: FunctionCheckState,
+    expression: Expression,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    return match expression
+      case ExpressionInteger(magnitude, negative, span)
+        checkIntegerLiteral(edit state, IntegerLiteralInput(magnitude, negative, span, expected))
+      case ExpressionFloat(_, _)
+        checkFloatLiteral(edit state, expected)
+      case ExpressionDecimal(_, _)
+        TypeDecimal
+      case ExpressionBool(_, _)
+        TypeBool
+      case ExpressionString(_, _)
+        TypeString
+      case ExpressionUnit(_)
+        TypeUnit
+      case ExpressionIdentifier(name, span)
+        checkIdentifierExpression(edit state, IdentifierCheckInput(name, span, false, expected))
+      case ExpressionPath(path, span)
+        checkIdentifierExpression(edit state, IdentifierCheckInput(path, span, false, expected))
+      case ExpressionUnary(_, _, _)
+        checkUnaryNode(edit state, expression, expected)
+      case ExpressionBinary(operator, leftBox, rightBox, span)
+        checkBinaryNode(edit state, BinaryCheckInput(operator, unbox(leftBox), unbox(rightBox), span, expected))
+      case ExpressionCast(_, _, _)
+        checkCastNode(edit state, expression)
+      case ExpressionUnitWrap(_, _, _)
+        checkUnitWrapNode(edit state, expression)
+      case ExpressionCall(calleeBox, typeArguments, arguments, span)
+        checkCallExpression(edit state, CallExpressionInput(unbox(calleeBox), typeArguments, arguments, span), expected)
+      case ExpressionIndex(baseBox, indexBox, span)
+        let containerType = checkExpression(edit state, unbox(baseBox), None)
+        let indexType = checkExpression(edit state, unbox(indexBox), Some(TypeInteger))
+        checkSecretIndexInTable(edit state, indexType, span)
+        checkIndexExpression(edit state.context, IndexTypeCheck(containerType: containerType, indexType: indexType, span: span))
+      case ExpressionFieldAccess(baseBox, fieldName, span)
+        checkFieldAccessNode(edit state, FieldAccessInput(unbox(baseBox), fieldName, span))
+      case ExpressionRecord(typeName, typeArguments, initializers, span)
+        checkRecordExpression(edit state, RecordExpressionInput(typeName, typeArguments, initializers, span))
+      case ExpressionArray(_, _)
+        checkArrayNode(edit state, expression, expected)
+      case ExpressionArrayRepeat(_, _, _)
+        checkArrayNode(edit state, expression, expected)
+      case ExpressionTuple(elements, _)
+        let expectedItems: TypeSeq = match expected
+          case Some(expectedType)
+            match peelRefinedAlias(state.context.table, expectedType, 0)
+              case TypeTuple(items)
+                items
+              else
+                TypeSeqNil
+            end
+          case None
+            TypeSeqNil
+        end
+        TypeTuple(elements: checkTupleElements(edit state, elements, expectedItems))
+      case ExpressionIf(conditionBox, thenBox, elseBox, span)
+        checkIfExpression(edit state, IfExpressionInput(unbox(conditionBox), unbox(thenBox), unbox(elseBox), span), expected)
+      case ExpressionMatch(scrutineeBox, arms, span)
+        checkMatchExpression(edit state, MatchExpressionInput(unbox(scrutineeBox), arms, span), expected)
+      case ExpressionTry(operandBox, span)
+        checkTryNode(edit state, unbox(operandBox), span)
+      case ExpressionOld(operandBox, span)
+        checkOldNode(edit state, OldCheckInput(unbox(operandBox), span, expected))
+      case ExpressionQuantifier(_, _, _, _, _, _)
+        checkQuantifierNode(edit state, expression)
+      case ExpressionLambda(parameters, returnType, effectMask, bodyBox, span)
+        checkLambdaExpression(edit state, LambdaExpressionInput(parameters, returnType, effectMask, unbox(bodyBox), span))
+      case ExpressionBlock(statements, tailExpression, span)
+        checkBlockExpression(edit state, BlockExpressionInput(statements, tailExpression, span), expected)
+    end
+  end
+
+  function checkExpression(
+    edit state: FunctionCheckState,
+    expression: Expression,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    if state.context.depth >= checkDepthLimit()
+      pushCheckError(edit state.context, expressionSpan(expression), "maximum nesting depth (128) exceeded")
+      return TypeUnit
+    end
+    state.context.depth = state.context.depth + 1
+    let result = checkExpressionInner(edit state, expression, expected)
+    state.context.depth = state.context.depth - 1
+    return result
+  end
+end

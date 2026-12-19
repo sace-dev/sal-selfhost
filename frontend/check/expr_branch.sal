@@ -1,0 +1,340 @@
+namespace frontend.check.expr_branch
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use diag::hints
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::match_patterns
+
+  use frontend::check::match_exhaust
+
+  use frontend::check::env
+
+  use frontend::check::mvs_defer
+
+  use frontend::check::effects_pass
+
+  use frontend::check::expr
+
+  use frontend::check::stmt
+
+  record BlockExpressionInput
+    statements: StatementBlock
+    tailExpression: Option<Own<Expression>>
+    span: Span
+  end
+
+  record IfExpressionInput
+    condition: Expression
+    thenBranch: Expression
+    elseBranch: Expression
+    span: Span
+  end
+
+  record MatchExpressionInput
+    scrutinee: Expression
+    arms: MatchArmSeq
+    span: Span
+  end
+
+  record BranchTypeJoin
+    firstType: TypeExpression
+    secondType: TypeExpression
+    keyword: String
+    span: Span
+  end
+
+  record ConditionCheck
+    keyword: String
+    conditionType: TypeExpression
+    span: Span
+  end
+
+  function neverType(span: Span) returns TypeExpression
+  do
+    return TypeNamed(path: "Never", arguments: TypeSeqNil, span: span)
+  end
+
+  function checkBooleanCondition(edit state: FunctionCheckState, check: ConditionCheck) effects [alloc]
+  do
+    let peeled = peelRefinedAlias(state.context.table, check.conditionType, 0)
+    if peeled != TypeBool
+      let rendered = typeFormat(check.conditionType)
+      let message = "`" + check.keyword + "` condition must be `Bool`, got `" + rendered + "`"
+      if typeContainsSecretInTable(state.context.table, check.conditionType)
+        pushCheckErrorWithHint(edit state.context, CheckHintNote(check.span, message, secretConditionHint(rendered)))
+      else
+        pushCheckError(edit state.context, check.span, message)
+      end
+    end
+  end
+
+  function bindPatternBindings(edit state: FunctionCheckState, bindings: PatternBindingSeq, span: Span) effects [alloc]
+  do
+    var current = bindings
+    while true
+      match current
+        case PatternBindingNil
+          return
+        case PatternBindingCons(head, tailBox)
+          let isMust = lookupTypeIsMust(state.context.table, head.valueType)
+          let depth = state.scopeDepth
+          let bindingSpan = if head.span.line == 0 as UInt32
+            span
+          else
+            head.span
+          end
+          bindLocal(edit state, LocalBinding(head.name, head.valueType, false, false, isMust, false, false, depth, bindingSpan))
+          current = unbox(tailBox)
+      end
+    end
+  end
+
+  function consumeLinearLocal(edit state: FunctionCheckState, name: String, span: Span) effects [alloc]
+  do
+    if state.inDefer
+      if not isBindingDeferredConsumed(state, name)
+        recordDeferTake(edit state, name, span)
+      end
+      return
+    end
+    if isBindingDeferredConsumed(state, name)
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "linear `must` value `" + name + "` is already scheduled for consumption by `defer`", "remove `" + name + "` consumption here or remove the `defer`"))
+    else if isBindingDeferredUsed(state, name)
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(span, "cannot move `" + name + "` while a live `defer` still uses it", "move `" + name + "` inside `defer` or remove the `defer` using `" + name + "`"))
+    end
+    markBindingConsumed(edit state, name)
+  end
+
+  function checkMatchScrutinee(edit state: FunctionCheckState, scrutinee: Expression) returns TypeExpression
+    effects [alloc]
+  do
+    return match scrutinee
+      case ExpressionIdentifier(name, span)
+        let isLinear = match lookupLocal(state, name)
+          case Some(binding)
+            binding.isMust and lookupTypeIsMust(state.context.table, binding.valueType)
+          case None
+            false
+        end
+        let resultType = checkIdentifierExpression(edit state, IdentifierCheckInput(name, span, isLinear, None))
+        if isLinear and not state.inContract and lookupTypeIsMust(state.context.table, resultType)
+          consumeLinearLocal(edit state, name, span)
+        end
+        resultType
+      else
+        checkExpression(edit state, scrutinee, None)
+    end
+  end
+
+  function checkValueExpression(
+    edit state: FunctionCheckState,
+    expression: Expression,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    return match expression
+      case ExpressionIdentifier(name, span)
+        let isLinear = match lookupLocal(state, name)
+          case Some(binding)
+            binding.isMust and lookupTypeIsMust(state.context.table, binding.valueType)
+          case None
+            false
+        end
+        let resultType = checkIdentifierExpression(edit state, IdentifierCheckInput(name, span, isLinear, expected))
+        if isLinear and not state.inContract and lookupTypeIsMust(state.context.table, resultType)
+          consumeLinearLocal(edit state, name, span)
+        end
+        resultType
+      else
+        checkExpression(edit state, expression, expected)
+    end
+  end
+
+  function unifyBranchTypes(edit state: FunctionCheckState, joinInput: BranchTypeJoin) returns TypeExpression
+    effects [alloc]
+  do
+    if typeIsNever(joinInput.firstType)
+      return joinInput.secondType
+    end
+    if typeIsNever(joinInput.secondType)
+      return joinInput.firstType
+    end
+    let firstPeeled = peelRefinedAlias(state.context.table, joinInput.firstType, 0)
+    let secondPeeled = peelRefinedAlias(state.context.table, joinInput.secondType, 0)
+    if typeAssignable(firstPeeled, secondPeeled)
+      checkSecretDowngrade(edit state, SecretDowngradeCheck(expectedType: joinInput.firstType, actualType: joinInput.secondType, span: joinInput.span))
+      return joinInput.firstType
+    end
+    if typeAssignable(secondPeeled, firstPeeled)
+      checkSecretDowngrade(edit state, SecretDowngradeCheck(expectedType: joinInput.secondType, actualType: joinInput.firstType, span: joinInput.span))
+      return joinInput.secondType
+    end
+    pushCheckError(edit state.context, joinInput.span, "`" + joinInput.keyword + "` branches have incompatible types `" + typeFormat(joinInput.firstType) + "` and `" + typeFormat(joinInput.secondType) + "`")
+    return joinInput.firstType
+  end
+
+  function checkBlockExpression(
+    edit state: FunctionCheckState,
+    input: BlockExpressionInput,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    enterScope(edit state)
+    let savedReturned = state.hasReturned
+    state.hasReturned = false
+    checkStatementBlock(edit state, input.statements)
+    var resultType: TypeExpression = TypeUnit
+    if state.hasReturned
+      resultType = neverType(input.span)
+    else
+      match input.tailExpression
+        case Some(tailBox)
+          resultType = checkValueExpression(edit state, unbox(tailBox), expected)
+        case None
+          resultType = TypeUnit
+      end
+    end
+    exitScope(edit state, input.span)
+    if not state.hasReturned
+      state.hasReturned = savedReturned
+    end
+    return resultType
+  end
+
+  function checkIfExpression(
+    edit state: FunctionCheckState,
+    input: IfExpressionInput,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    let conditionType = checkExpression(edit state, input.condition, Some(TypeBool))
+    checkBooleanCondition(edit state, ConditionCheck("if", conditionType, input.span))
+    let before = snapshotBindings(state)
+    let savedReturned = state.hasReturned
+    state.hasReturned = false
+    enterScope(edit state)
+    let thenType = checkValueExpression(edit state, input.thenBranch, expected)
+    let thenReturned = state.hasReturned or typeIsNever(thenType)
+    exitScope(edit state, input.span)
+    let afterThen = snapshotBindings(state)
+
+    restoreBindings(edit state, before)
+    state.hasReturned = false
+    let elseExpected: Option<TypeExpression> = if isSome(expected)
+      expected
+    else if not typeIsNever(thenType)
+      Some(thenType)
+    else
+      None
+    end
+    enterScope(edit state)
+    let elseType = checkValueExpression(edit state, input.elseBranch, elseExpected)
+    let elseReturned = state.hasReturned or typeIsNever(elseType)
+    exitScope(edit state, input.span)
+    let afterElse = snapshotBindings(state)
+
+    state.hasReturned = savedReturned
+    joinBranchLinearStates(edit state, BranchLinearJoin(before, afterThen, afterElse, thenReturned, elseReturned, "if", input.span))
+    if thenReturned and elseReturned
+      return neverType(input.span)
+    end
+    if thenReturned
+      return elseType
+    end
+    if elseReturned
+      return thenType
+    end
+    return unifyBranchTypes(edit state, BranchTypeJoin(thenType, elseType, "if", input.span))
+  end
+
+  function checkMatchExpression(
+    edit state: FunctionCheckState,
+    input: MatchExpressionInput,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    let scrutineeType = checkMatchScrutinee(edit state, input.scrutinee)
+    let spannedArms = collectSpannedMatchArms(input.arms)
+    let exhaustive = checkMatchExhaustivenessSpanned(edit state.context, SpannedMatchCheck(scrutineeType, spannedArms, input.span))
+    let before = snapshotBindings(state)
+    let savedReturned = state.hasReturned
+    var resultType: Option<TypeExpression> = None
+    var mergedBindings: Option<LocalBindingSeq> = None
+    var current = input.arms
+    while true
+      match current
+        case ArmSeqNil
+          break
+        case ArmSeqCons(arm, tailBox)
+          restoreBindings(edit state, before)
+          state.hasReturned = false
+          enterScope(edit state)
+          let patternBindings = checkPatternBindingsSpanned(edit state.context, PatternCheckInput(arm.pattern, scrutineeType, arm.span))
+          bindPatternBindings(edit state, patternBindings, arm.span)
+          let armExpected: Option<TypeExpression> = if isSome(expected)
+            expected
+          else
+            resultType
+          end
+          let armType = checkValueExpression(edit state, unbox(arm.body), armExpected)
+          let armReturned = state.hasReturned or typeIsNever(armType)
+          exitScope(edit state, arm.span)
+          if not armReturned
+            let afterArm = snapshotBindings(state)
+            match mergedBindings
+              case None
+                mergedBindings = Some(afterArm)
+              case Some(previousBindings)
+                joinBranchLinearStates(edit state, BranchLinearJoin(before, previousBindings, afterArm, false, false, "match", input.span))
+                mergedBindings = Some(snapshotBindings(state))
+            end
+            match resultType
+              case None
+                resultType = Some(armType)
+              case Some(previousType)
+                resultType = Some(unifyBranchTypes(edit state, BranchTypeJoin(previousType, armType, "match", arm.span)))
+            end
+          end
+          current = unbox(tailBox)
+      end
+    end
+    if not exhaustive
+      match mergedBindings
+        case Some(previousBindings)
+          joinBranchLinearStates(edit state, BranchLinearJoin(before, previousBindings, before, false, false, "match", input.span))
+          mergedBindings = Some(snapshotBindings(state))
+        case None
+          mergedBindings = Some(before)
+      end
+    end
+    match mergedBindings
+      case Some(finalBindings)
+        restoreBindings(edit state, finalBindings)
+        state.hasReturned = savedReturned
+      case None
+        restoreBindings(edit state, before)
+        if exhaustive and matchArmSeqLength(input.arms) > 0
+          state.hasReturned = true
+          return neverType(input.span)
+        end
+        state.hasReturned = savedReturned
+    end
+    return unwrapOr(resultType, TypeUnit)
+  end
+end

@@ -1,0 +1,295 @@
+namespace frontend.check.effects_pass
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use kernels::effect
+
+  use diag::hints
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::env
+
+  use frontend::check::secret_pass
+
+  record EffectCallCheck
+    calleeName: String
+    calleeEffects: EffectMask
+    span: Span
+  end
+
+  record SecretComparisonCheck
+    operatorText: String
+    leftType: TypeExpression
+    rightType: TypeExpression
+    span: Span
+  end
+
+  record SecretSinkCheck
+    calleeName: String
+    calleeEffects: EffectMask
+    argumentType: TypeExpression
+    span: Span
+  end
+
+  record SecretDowngradeCheck
+    expectedType: TypeExpression
+    actualType: TypeExpression
+    span: Span
+  end
+
+  record ClosureEffectCheck
+    calleeName: String
+    calleeEffects: EffectMask
+    callbackEffects: EffectMask
+    span: Span
+  end
+
+  record HigherOrderCallbackCheck
+    calleeName: String
+    calleeEffects: EffectMask
+    parameterMode: ParameterMode
+    expectedType: TypeExpression
+    actualType: TypeExpression
+    span: Span
+  end
+
+  record ClosureCaptureSecretCheck
+    parameters: LambdaParameterSeq
+    returnType: TypeExpression
+    body: Expression
+    span: Span
+  end
+
+  function effectDifference(callerMask: EffectMask, calleeMask: EffectMask) returns EffectMask
+  do
+    return EffectMask(
+      allocate: calleeMask.allocate and not callerMask.allocate,
+      io: calleeMask.io and not callerMask.io,
+      log: calleeMask.log and not callerMask.log,
+      network: calleeMask.network and not callerMask.network,
+      hardware: calleeMask.hardware and not callerMask.hardware,
+      ffi: calleeMask.ffi and not callerMask.ffi,
+    )
+  end
+
+  function effectIntersection(first: EffectMask, second: EffectMask) returns EffectMask
+  do
+    return EffectMask(
+      allocate: first.allocate and second.allocate,
+      io: first.io and second.io,
+      log: first.log and second.log,
+      network: first.network and second.network,
+      hardware: first.hardware and second.hardware,
+      ffi: first.ffi and second.ffi,
+    )
+  end
+
+  function callerLabel(state: FunctionCheckState) returns String
+  do
+    if stringLength(state.context.currentSymbol) > 0
+      return state.context.currentSymbol
+    end
+    return "<anonymous>"
+  end
+
+  function maskHasSecretSinkEffect(mask: EffectMask) returns Bool
+  do
+    let ioSink = effectHas(mask, EffectIo) and effectIsSecretSink(EffectIo)
+    let logSink = effectHas(mask, EffectLog) and effectIsSecretSink(EffectLog)
+    let networkSink = effectHas(mask, EffectNetwork) and effectIsSecretSink(EffectNetwork)
+    let hardwareSink = effectHas(mask, EffectHardware) and effectIsSecretSink(EffectHardware)
+    let ffiSink = effectHas(mask, EffectFfi) and effectIsSecretSink(EffectFfi)
+    return ioSink or logSink or networkSink or hardwareSink or ffiSink
+  end
+
+  function isHigherOrderParameter(mode: ParameterMode, parameterType: TypeExpression) returns Bool
+  do
+    return match parameterType
+      case TypeFunction(_, _, _, once)
+        mode == ModeRead or mode == ModeTake and once
+      else
+        false
+    end
+  end
+
+  function clampCallbackEffects(actual: TypeExpression, pattern: TypeExpression) returns TypeExpression effects [alloc]
+  do
+    return match actual
+      case TypeFunction(parameters, returnType, actualEffects, once)
+        match pattern
+          case TypeFunction(_, _, allowedEffects, _)
+            TypeFunction(parameters, returnType, effectIntersection(actualEffects, allowedEffects), once)
+          else
+            actual
+        end
+      else
+        actual
+    end
+  end
+
+  function sameFunctionShape(table: SymbolTable, actual: TypeExpression, expected: TypeExpression) returns Bool
+    effects [alloc]
+  do
+    return match peelRefinedAlias(table, actual, 0)
+      case TypeFunction(actualParameters, actualReturn, _, _)
+        match peelRefinedAlias(table, expected, 0)
+          case TypeFunction(expectedParameters, expectedReturn, _, _)
+            if not typeEquals(peelRefinedAlias(table, unbox(actualReturn), 0), peelRefinedAlias(table, unbox(expectedReturn), 0))
+              return false
+            end
+            var leftScan = actualParameters
+            var rightScan = expectedParameters
+            while true
+              match leftScan
+                case ParameterTypeNil
+                  return parameterTypeSeqLength(rightScan) == 0
+                case ParameterTypeCons(leftMode, leftBox, leftTail)
+                  match rightScan
+                    case ParameterTypeNil
+                      return false
+                    case ParameterTypeCons(rightMode, rightBox, rightTail)
+                      if leftMode != rightMode or not typeEquals(peelRefinedAlias(table, unbox(leftBox), 0), peelRefinedAlias(table, unbox(rightBox), 0))
+                        return false
+                      end
+                      leftScan = unbox(leftTail)
+                      rightScan = unbox(rightTail)
+                  end
+              end
+            end
+            false
+          else
+            false
+        end
+      else
+        false
+    end
+  end
+
+  function checkCallEffects(edit state: FunctionCheckState, call: EffectCallCheck) effects [alloc]
+  do
+    let contractAllowed = if isSome(lookupLocal(state, "$in_old_snapshot"))
+      effectSingle(EffectAllocate)
+    else
+      effectNone()
+    end
+    if state.inContract and not effectSubset(call.calleeEffects, contractAllowed)
+      pushCheckError(edit state.context, call.span, "specification expressions must be pure (no effects or edit)")
+    end
+    if not effectSubset(call.calleeEffects, state.allowedEffects)
+      let missing = effectDifference(state.allowedEffects, call.calleeEffects)
+      let combined = effectUnion(state.allowedEffects, missing)
+      let callerName = callerLabel(state)
+      let declaredText = formatEffectMask(state.allowedEffects)
+      let calleeText = formatEffectMask(call.calleeEffects)
+      let missingText = formatEffectMask(missing)
+      let combinedText = formatEffectMask(combined)
+      let message = "effect violation: `" + callerName + "` (effects " + declaredText + ") cannot call `" + call.calleeName + "` (effects " + calleeText + "); missing effects " + missingText
+      let hintText = effectsHint(EffectHintInputs(callerName, declaredText, combinedText, missingText))
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(call.span, message, hintText))
+    end
+  end
+
+  function checkSecretCondition(edit state: FunctionCheckState, conditionType: TypeExpression, span: Span) effects [alloc]
+  do
+    if typeIsSecret(conditionType) or typeContainsSecret(conditionType)
+      let rendered = typeFormat(conditionType)
+      let message = "information-flow violation: cannot branch on secret type `" + rendered + "`"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(span, message, secretConditionHint(rendered)))
+    end
+  end
+
+  function checkSecretComparison(edit state: FunctionCheckState, comparison: SecretComparisonCheck) effects [alloc]
+  do
+    if typeContainsSecret(comparison.leftType) or typeContainsSecret(comparison.rightType)
+      let message = "information-flow violation: cannot compare secret-containing values `" + typeFormat(comparison.leftType) + "` and `" + typeFormat(comparison.rightType) + "` with `" + comparison.operatorText + "`"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(comparison.span, message, secretCompareHint()))
+    end
+  end
+
+  function checkSecretIndex(edit state: FunctionCheckState, indexType: TypeExpression, span: Span) effects [alloc]
+  do
+    if typeContainsSecret(indexType)
+      let message = "information-flow violation: cannot index with secret-containing value of type `" + typeFormat(indexType) + "`"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(span, message, "indexing by a secret leaks it through memory access timing: index with a public integer instead"))
+    end
+  end
+
+  function checkSecretSinkCall(edit state: FunctionCheckState, call: SecretSinkCheck) effects [alloc]
+  do
+    if typeContainsSecret(call.argumentType) and maskHasSecretSinkEffect(call.calleeEffects)
+      let message = "information-flow violation: cannot pass `" + typeFormat(call.argumentType) + "` into `" + call.calleeName + "` with effects " + formatEffectMask(call.calleeEffects)
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(call.span, message, secretSinkHint()))
+    end
+  end
+
+  function checkSecretDowngrade(edit state: FunctionCheckState, downgrade: SecretDowngradeCheck) effects [alloc]
+  do
+    if typeContainsSecret(downgrade.actualType) and not typeContainsSecret(downgrade.expectedType)
+      let actualText = typeFormat(downgrade.actualType)
+      let expectedText = typeFormat(downgrade.expectedType)
+      let message = "information-flow violation: cannot implicitly convert `" + actualText + "` to non-secret `" + expectedText + "`"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(downgrade.span, message, secretDowngradeHint(TypeMismatch(actualText, expectedText))))
+    end
+  end
+
+  function checkClosureEffects(edit state: FunctionCheckState, check: ClosureEffectCheck) effects [alloc]
+  do
+    let instantiated = effectUnion(check.calleeEffects, check.callbackEffects)
+    if state.inContract and not effectIsPure(instantiated)
+      pushCheckError(edit state.context, check.span, "specification expressions must be pure (no effects or edit)")
+    end
+    let budget = effectUnion(state.allowedEffects, check.calleeEffects)
+    if not effectSubset(instantiated, budget)
+      let missing = effectDifference(budget, instantiated)
+      let combined = effectUnion(state.allowedEffects, missing)
+      let callerName = callerLabel(state)
+      let declaredText = formatEffectMask(state.allowedEffects)
+      let callbackText = formatEffectMask(check.callbackEffects)
+      let instantiatedText = formatEffectMask(instantiated)
+      let missingText = formatEffectMask(missing)
+      let combinedText = formatEffectMask(combined)
+      let message = "higher-order effect violation: `" + callerName + "` (effects " + declaredText + ") passes a callback with effects " + callbackText + " to `" + check.calleeName + "`, so the call has effects " + instantiatedText + "; missing effects " + missingText
+      let hintText = effectsHint(EffectHintInputs(callerName, declaredText, combinedText, missingText))
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(check.span, message, hintText))
+    end
+  end
+
+  function checkHigherOrderCallbackEffects(edit state: FunctionCheckState, check: HigherOrderCallbackCheck) returns Bool
+    effects [alloc]
+  do
+    if not isHigherOrderParameter(check.parameterMode, check.expectedType)
+      return false
+    end
+    let actualPeeled = peelRefinedAlias(state.context.table, check.actualType, 0)
+    let expectedPeeled = peelRefinedAlias(state.context.table, check.expectedType, 0)
+    match actualPeeled
+      case TypeFunction(_, _, callbackEffects, actualOnce)
+        match expectedPeeled
+          case TypeFunction(_, _, _, expectedOnce)
+            if actualOnce and not expectedOnce or not sameFunctionShape(state.context.table, actualPeeled, expectedPeeled)
+              return false
+            end
+            checkClosureEffects(edit state, ClosureEffectCheck(check.calleeName, check.calleeEffects, callbackEffects, check.span))
+            return true
+          else
+            return false
+        end
+      else
+        return false
+    end
+  end
+
+  function checkClosureCaptureSecret(edit state: FunctionCheckState, closure: ClosureCaptureSecretCheck) effects [alloc]
+  do
+    let request = ClosureCaptureRequest(closure.parameters, closure.returnType, closure.body, closure.span)
+    checkClosureSecretTaint(edit state, request)
+  end
+end

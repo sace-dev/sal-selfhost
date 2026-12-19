@@ -1,0 +1,388 @@
+namespace frontend.check.expr_ctors
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::ctors
+
+  use frontend::check::env
+
+  use frontend::check::mvs_pass
+
+  use frontend::check::effects_pass
+
+  use frontend::check::expr
+
+  use frontend::check::expr_special
+
+  record RecordExpressionInput
+    typeName: String
+    typeArguments: TypeSeq
+    initializers: FieldInitializerSeq
+    span: Span
+  end
+
+  record ConstructorCallInput
+    typeName: String
+    typeArguments: TypeSeq
+    arguments: CallArgumentSeq
+    span: Span
+  end
+
+  record FieldCollectInput
+    declaredFields: FieldDeclarationSeq
+    bindings: TypeBindingSeq
+    arguments: CallArgumentSeq
+    position: Int
+  end
+
+  record InitializerCollectInput
+    declaredFields: FieldDeclarationSeq
+    bindings: TypeBindingSeq
+    initializers: FieldInitializerSeq
+    position: Int
+  end
+
+  function reverseFieldValues(values: FieldValueTypeSeq) returns FieldValueTypeSeq effects [alloc]
+  do
+    var ordered: FieldValueTypeSeq = FieldValueNil
+    var current = values
+    while true
+      match current
+        case FieldValueNil
+          return ordered
+        case FieldValueCons(head, tailBox)
+          ordered = FieldValueCons(head, own(ordered))
+          current = unbox(tailBox)
+      end
+    end
+    return ordered
+  end
+
+  function lookupTypeInNamespace(context: CheckContext, name: String) returns Option<TypeEntry> effects [alloc]
+  do
+    let direct = lookupType(context.table, name)
+    if isSome(direct) or stringLength(context.currentNamespace) == 0
+      return direct
+    end
+    return lookupType(context.table, qualifyName(context.currentNamespace, name))
+  end
+
+  function lookupVariantInNamespace(context: CheckContext, name: String) returns Option<VariantEntry> effects [alloc]
+  do
+    let direct = lookupVariant(context.table, name)
+    if isSome(direct) or stringLength(context.currentNamespace) == 0
+      return direct
+    end
+    return lookupVariant(context.table, qualifyName(context.currentNamespace, name))
+  end
+
+  function checkPlaceExpressionType(edit state: FunctionCheckState, expression: Expression) returns TypeExpression
+    effects [alloc]
+  do
+    return match expression
+      case ExpressionIdentifier(name, span)
+        checkIdentifierExpression(edit state, IdentifierCheckInput(name, span, true, None))
+      case ExpressionFieldAccess(baseBox, fieldName, span)
+        let baseType = checkPlaceExpressionType(edit state, unbox(baseBox))
+        checkFieldAccess(edit state.context, FieldAccessCheck(targetType: baseType, fieldName: fieldName, span: span))
+      case ExpressionIndex(baseBox, indexBox, span)
+        let containerType = checkPlaceExpressionType(edit state, unbox(baseBox))
+        let indexType = checkExpression(edit state, unbox(indexBox), Some(TypeInteger))
+        checkSecretIndexInTable(edit state, indexType, span)
+        checkIndexExpression(edit state.context, IndexTypeCheck(containerType: containerType, indexType: indexType, span: span))
+      else
+        checkExpression(edit state, expression, None)
+    end
+  end
+
+  function checkTakeValueType(edit state: FunctionCheckState, expression: Expression, span: Span) returns TypeExpression
+    effects [alloc]
+  do
+    let place = extractPlaceTarget(expression)
+    checkTakeArgument(edit state, place, span)
+    match place
+      case Some(target)
+        if target.isWholeVariable
+          match lookupLocal(state, target.rootName)
+            case Some(binding)
+              return binding.valueType
+            case None
+              return TypeUnit
+          end
+        end
+        return checkPlaceExpressionType(edit state, expression)
+      case None
+        return checkExpression(edit state, expression, None)
+    end
+  end
+
+  function checkConstructorArgument(
+    edit state: FunctionCheckState,
+    argument: CallArgument,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    let valueExpression = unbox(argument.value)
+    if argument.mode == ModeEdit
+      pushCheckError(edit state.context, argument.span, "cannot pass `edit` argument to constructor")
+      return checkPlaceExpressionType(edit state, valueExpression)
+    end
+    let actualType = if argument.mode == ModeTake
+      checkTakeValueType(edit state, valueExpression, argument.span)
+    else
+      checkExpression(edit state, valueExpression, expected)
+    end
+    match expected
+      case Some(expectedType)
+        checkSecretDowngrade(edit state, SecretDowngradeCheck(expectedType: expectedType, actualType: actualType, span: argument.span))
+      case None
+        let _ = 0
+    end
+    return actualType
+  end
+
+  function expectedFieldType(
+    declaredFields: FieldDeclarationSeq,
+    bindings: TypeBindingSeq,
+    fieldName: String
+  ) returns Option<TypeExpression>
+    effects [alloc]
+  do
+    match findDeclaredField(declaredFields, fieldName, -1)
+      case Some(field)
+        return Some(typeSubstitute(field.valueType, bindings))
+      case None
+        return None
+    end
+  end
+
+  function expectedPositionalFieldType(
+    declaredFields: FieldDeclarationSeq,
+    bindings: TypeBindingSeq,
+    position: Int
+  ) returns Option<TypeExpression>
+    effects [alloc]
+  do
+    match findDeclaredField(declaredFields, "", position)
+      case Some(field)
+        return Some(typeSubstitute(field.valueType, bindings))
+      case None
+        return None
+    end
+  end
+
+  function collectCallFieldValues(edit state: FunctionCheckState, input: FieldCollectInput) returns FieldValueTypeSeq
+    effects [alloc]
+  do
+    var collected: FieldValueTypeSeq = FieldValueNil
+    var nextBindings = input.bindings
+    var position = input.position
+    var current = input.arguments
+    while true
+      match current
+        case ArgumentSeqNil
+          return reverseFieldValues(collected)
+        case ArgumentSeqCons(head, tailBox)
+          let fieldName = unwrapOr(head.name, "")
+          let expected = if stringLength(fieldName) > 0
+            expectedFieldType(input.declaredFields, nextBindings, fieldName)
+          else
+            expectedPositionalFieldType(input.declaredFields, nextBindings, position)
+          end
+          let actualType = checkConstructorArgument(edit state, head, expected)
+          match expected
+            case Some(expectedType)
+              let unified = typeUnify(peelRefinedAlias(state.context.table, expectedType, 0), peelRefinedAlias(state.context.table, actualType, 0), nextBindings)
+              if unified.matched
+                nextBindings = unified.bindings
+              end
+            case None
+              let _ = 0
+          end
+          collected = FieldValueCons(FieldValueType(fieldName, actualType, head.span), own(collected))
+          position = position + 1
+          current = unbox(tailBox)
+      end
+    end
+    return reverseFieldValues(collected)
+  end
+
+  function collectInitializerFieldValues(
+    edit state: FunctionCheckState,
+    input: InitializerCollectInput
+  ) returns FieldValueTypeSeq
+    effects [alloc]
+  do
+    var collected: FieldValueTypeSeq = FieldValueNil
+    var nextBindings = input.bindings
+    var position = input.position
+    var current = input.initializers
+    while true
+      match current
+        case InitializerSeqNil
+          return reverseFieldValues(collected)
+        case InitializerSeqCons(head, tailBox)
+          let expected = if stringLength(head.fieldName) > 0
+            expectedFieldType(input.declaredFields, nextBindings, head.fieldName)
+          else
+            expectedPositionalFieldType(input.declaredFields, nextBindings, position)
+          end
+          let actualType = checkExpression(edit state, unbox(head.value), expected)
+          match expected
+            case Some(expectedType)
+              checkSecretDowngrade(edit state, SecretDowngradeCheck(expectedType: expectedType, actualType: actualType, span: head.span))
+              let unified = typeUnify(peelRefinedAlias(state.context.table, expectedType, 0), peelRefinedAlias(state.context.table, actualType, 0), nextBindings)
+              if unified.matched
+                nextBindings = unified.bindings
+              end
+            case None
+              let _ = 0
+          end
+          collected = FieldValueCons(FieldValueType(head.fieldName, actualType, head.span), own(collected))
+          position = position + 1
+          current = unbox(tailBox)
+      end
+    end
+    return reverseFieldValues(collected)
+  end
+
+  function checkRecordExpression(edit state: FunctionCheckState, input: RecordExpressionInput) returns TypeExpression
+    effects [alloc]
+  do
+    var declaredFields: FieldDeclarationSeq = FieldDeclarationNil
+    var bindings: TypeBindingSeq = BindingSeqNil
+    match lookupTypeInNamespace(state.context, input.typeName)
+      case Some(entry)
+        match entry.declaration
+          case DeclarationRecord(_, _, _, typeParameters, fields, _)
+            declaredFields = fields
+            bindings = bindTypeArguments(typeParameters, input.typeArguments)
+          else
+            let _ = 0
+        end
+      case None
+        let _ = 0
+    end
+    let collectInput = InitializerCollectInput(declaredFields, bindings, input.initializers, 0)
+    let fieldValues = collectInitializerFieldValues(edit state, collectInput)
+    return checkRecordConstructor(edit state.context, ConstructorCheck(input.typeName, input.typeArguments, fieldValues, input.span))
+  end
+
+  function checkRecordCallConstructor(edit state: FunctionCheckState, input: ConstructorCallInput) returns TypeExpression
+    effects [alloc]
+  do
+    var declaredFields: FieldDeclarationSeq = FieldDeclarationNil
+    var bindings: TypeBindingSeq = BindingSeqNil
+    match lookupTypeInNamespace(state.context, input.typeName)
+      case Some(entry)
+        match entry.declaration
+          case DeclarationRecord(_, _, _, typeParameters, fields, _)
+            declaredFields = fields
+            bindings = bindTypeArguments(typeParameters, input.typeArguments)
+          else
+            let _ = 0
+        end
+      case None
+        let _ = 0
+    end
+    let fieldValues = collectCallFieldValues(edit state, FieldCollectInput(declaredFields, bindings, input.arguments, 0))
+    return checkRecordConstructor(edit state.context, ConstructorCheck(input.typeName, input.typeArguments, fieldValues, input.span))
+  end
+
+  function builtinVariantFields(
+    table: SymbolTable,
+    input: ConstructorCallInput,
+    expected: Option<TypeExpression>
+  ) returns FieldDeclarationSeq
+    effects [alloc]
+  do
+    let span = input.span
+    let variantName = input.typeName
+    match expected
+      case Some(expectedType)
+        let peeled = peelRefinedAlias(table, expectedType, 0)
+        if variantName == "Some"
+          return match peeled
+            case TypeOption(innerBox)
+              FieldDeclarationCons(FieldDeclaration("value", unbox(innerBox), span), own(FieldDeclarationNil))
+            else
+              FieldDeclarationNil
+          end
+        end
+        if variantName == "Ok" or variantName == "Err"
+          return match peeled
+            case TypeResult(successBox, errorBox)
+              if variantName == "Ok"
+                FieldDeclarationCons(FieldDeclaration("value", unbox(successBox), span), own(FieldDeclarationNil))
+              else
+                FieldDeclarationCons(FieldDeclaration("error", unbox(errorBox), span), own(FieldDeclarationNil))
+              end
+            else
+              FieldDeclarationNil
+          end
+        end
+        return FieldDeclarationNil
+      case None
+        return FieldDeclarationNil
+    end
+  end
+
+  function checkVariantCallConstructor(
+    edit state: FunctionCheckState,
+    input: ConstructorCallInput,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    var declaredFields: FieldDeclarationSeq = FieldDeclarationNil
+    var bindings: TypeBindingSeq = BindingSeqNil
+    if input.typeName == "Some" or input.typeName == "None" or input.typeName == "Ok" or input.typeName == "Err"
+      declaredFields = builtinVariantFields(state.context.table, input, expected)
+    else
+      match lookupVariantInNamespace(state.context, input.typeName)
+        case Some(variant)
+          declaredFields = variant.fields
+          match lookupType(state.context.table, variant.ownerChoice)
+            case Some(ownerEntry)
+              match ownerEntry.declaration
+                case DeclarationChoice(_, _, typeParameters, _, _)
+                  bindings = bindTypeArguments(typeParameters, input.typeArguments)
+                  if isSome(expected) and typeSeqLength(input.typeArguments) == 0
+                    match peelRefinedAlias(state.context.table, unwrapOr(expected, TypeUnit), 0)
+                      case TypeNamed(expectedPath, expectedArguments, _)
+                        if expectedPath == variant.ownerChoice
+                          bindings = bindTypeArguments(typeParameters, expectedArguments)
+                        end
+                      else
+                        let _ = 0
+                    end
+                  end
+                else
+                  let _ = 0
+              end
+            case None
+              let _ = 0
+          end
+        case None
+          let _ = 0
+      end
+    end
+    let fieldValues = collectCallFieldValues(edit state, FieldCollectInput(declaredFields, bindings, input.arguments, 0))
+    let request = ConstructorCheck(input.typeName, input.typeArguments, fieldValues, input.span)
+    return checkVariantConstructorWithExpected(edit state.context, request, expected)
+  end
+end

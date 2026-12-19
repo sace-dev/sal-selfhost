@@ -1,0 +1,159 @@
+namespace frontend.check.expr_special
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use kernels::effect
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::binary_ops
+
+  use frontend::check::ctors
+
+  use frontend::check::env
+
+  use frontend::check::mvs_pass
+
+  use frontend::check::mvs_defer
+
+  use frontend::check::effects_pass
+
+  use frontend::check::expr
+
+  record FieldAccessInput
+    base: Expression
+    fieldName: String
+    span: Span
+  end
+
+  record OldCheckInput
+    operand: Expression
+    span: Span
+    expected: Option<TypeExpression>
+  end
+
+  function checkSecretIndexInTable(edit state: FunctionCheckState, indexType: TypeExpression, span: Span) effects [alloc]
+  do
+    if typeContainsSecretInTable(state.context.table, indexType)
+      let message = "information-flow violation: cannot index with secret-containing value of type `" + typeFormat(indexType) + "`"
+      pushCheckErrorWithHint(edit state.context, CheckHintNote(span, message, "indexing by a secret leaks it through memory access timing: index with a public integer instead"))
+    end
+  end
+
+  function checkFieldAccessNode(edit state: FunctionCheckState, input: FieldAccessInput) returns TypeExpression
+    effects [alloc]
+  do
+    let targetType = match input.base
+      case ExpressionIdentifier(name, baseSpan)
+        match checkBorrowedLocalRead(edit state, name, baseSpan)
+          case Some(borrowedType)
+            borrowedType
+          case None
+            checkExpression(edit state, input.base, None)
+        end
+      else
+        checkExpression(edit state, input.base, None)
+    end
+    let fieldType = checkFieldAccess(edit state.context, FieldAccessCheck(targetType: targetType, fieldName: input.fieldName, span: input.span))
+    checkFieldReadLinearity(edit state, input.base, fieldType)
+    return fieldType
+  end
+
+  function checkTryNode(edit state: FunctionCheckState, operand: Expression, span: Span) returns TypeExpression
+    effects [alloc]
+  do
+    if state.inContract
+      pushCheckError(edit state.context, span, "cannot use `try` inside a `requires`/`ensures` contract clause")
+    end
+    if state.inDefer
+      pushCheckError(edit state.context, span, "cannot use `try` inside a `defer` block")
+    end
+    let operandType = match operand
+      case ExpressionIdentifier(name, identifierSpan)
+        let isLinear = match lookupLocal(state, name)
+          case Some(binding)
+            binding.isMust and lookupTypeIsMust(state.context.table, binding.valueType)
+          case None
+            false
+        end
+        let result = checkIdentifierExpression(edit state, IdentifierCheckInput(name, identifierSpan, isLinear, None))
+        if isLinear
+          markBindingConsumed(edit state, name)
+        end
+        result
+      else
+        checkExpression(edit state, operand, None)
+    end
+    match peelRefinedAlias(state.context.table, operandType, 0)
+      case TypeResult(successBox, errorBox)
+        let errorType = unbox(errorBox)
+        match peelRefinedAlias(state.context.table, state.returnType, 0)
+          case TypeResult(_, functionErrorBox)
+            let functionError = unbox(functionErrorBox)
+            if not typeAssignable(peelRefinedAlias(state.context.table, functionError, 0), peelRefinedAlias(state.context.table, errorType, 0))
+              pushCheckError(edit state.context, span, "`try` error type `" + typeFormat(errorType) + "` does not match enclosing function error type `" + typeFormat(functionError) + "`")
+            end
+          else
+            pushCheckError(edit state.context, span, "`try` requires enclosing function to return `Result<_, E>`, got `" + typeFormat(state.returnType) + "`")
+        end
+        return unbox(successBox)
+      else
+        pushCheckError(edit state.context, span, "`try` requires a `Result<T, E>` operand, got `" + typeFormat(operandType) + "`")
+        return TypeUnit
+    end
+  end
+
+  function checkOldNode(edit state: FunctionCheckState, input: OldCheckInput) returns TypeExpression effects [alloc]
+  do
+    if isSome(lookupLocal(state, "$in_old_snapshot"))
+      pushCheckError(edit state.context, input.span, "nested `old(...)` is not allowed (`old(...)` is only allowed directly inside `ensures`)")
+    else if not state.inContract or isNone(lookupLocal(state, "$ensures")) and isNone(lookupLocal(state, "$in_ensures"))
+      pushCheckError(edit state.context, input.span, "`old(...)` is only allowed inside `ensures` postconditions")
+    end
+    if isNone(lookupBindingAtDepth(state.bindings, "result", 0))
+      let scannedPlaces = scanExpressionPlaces(input.operand)
+      for index in 0..listLength(scannedPlaces)
+        if listGet(scannedPlaces, index).rootName == "result"
+          pushCheckError(edit state.context, input.span, "cannot reference `result` inside `old(...)` because `old(...)` is evaluated at function entry")
+          return TypeUnit
+        end
+      end
+    end
+    enterScope(edit state)
+    addBindingMarker(edit state, "$in_old_snapshot")
+    let snapshotType = checkExpression(edit state, input.operand, input.expected)
+    exitScope(edit state, input.span)
+    return snapshotType
+  end
+
+  function checkQuantifierNode(edit state: FunctionCheckState, expression: Expression) returns TypeExpression
+    effects [alloc]
+  do
+    match expression
+      case ExpressionQuantifier(_, binder, lowerBox, upperBox, predicateBox, span)
+        if not state.inContract
+          pushCheckError(edit state.context, span, "quantifiers (`forall`/`exists`) are only allowed inside contracts and laws")
+        end
+        let lowerType = checkExpression(edit state, unbox(lowerBox), None)
+        let upperType = checkExpression(edit state, unbox(upperBox), Some(lowerType))
+        let boundType = checkRangeBounds(edit state.context, RangeTypeCheck(lowerType: lowerType, upperType: upperType, span: span))
+        enterScope(edit state)
+        let depth = state.scopeDepth
+        bindLocal(edit state, LocalBinding(binder, boundType, false, false, false, false, false, depth, span))
+        let predicateType = checkExpression(edit state, unbox(predicateBox), Some(TypeBool))
+        checkSecretCondition(edit state, predicateType, span)
+        if peelRefinedAlias(state.context.table, predicateType, 0) != TypeBool
+          pushCheckError(edit state.context, span, "quantifier body must evaluate to `Bool`, got `" + typeFormat(predicateType) + "`")
+        end
+        exitScope(edit state, span)
+        return TypeBool
+      else
+        return TypeBool
+    end
+  end
+end
