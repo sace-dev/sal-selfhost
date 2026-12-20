@@ -13,7 +13,10 @@ def main() -> int:
     ap.add_argument("--compiler", default="sal0", help="Compiler binary or 'sal0' (default: sal0)")
     ap.add_argument("--baseline", default="sal0", help="Baseline compiler for --diff (default: sal0)")
     ap.add_argument("--diff", action="store_true", help="Compare --compiler against --baseline")
-    ap.add_argument("--mode", choices=["all", "check"], default="all", help="all (default) or check-only")
+    ap.add_argument(
+        "--mode", choices=["all", "full", "run", "check"], default="all",
+        help="check: diagnostics; run: also values and traps; all/full (default): also wasm and proofs",
+    )
     ap.add_argument("--filter", default="", help="Only run fixtures containing substring")
     args = ap.parse_args()
 

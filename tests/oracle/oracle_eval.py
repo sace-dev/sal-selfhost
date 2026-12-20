@@ -107,7 +107,7 @@ def evaluate_fixture(compiler: str, path: str, dirs: dict, mode: str) -> list:
             errs.extend(e)
         if applied == 0:
             return [f"fixture has zero applicable `-- EXPECT:` directives for mode `{mode}`"]
-        if mode != "check" and not errs:
+        if mode in ("all", "full") and not errs:
             if "wasm" in dirs["cross_check"]:
                 errs.extend(check_wasm_cross(compiler, sal_path, run_checks, trap_checks))
             errs.extend(check_prove_directives(compiler, sal_path, dirs["prove"]))

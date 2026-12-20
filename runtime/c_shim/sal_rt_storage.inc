@@ -31,8 +31,10 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
         --slots[index].aliases;
         return 1;
     }
-    slots[index] = (Slot){.next = first_free};
-    first_free = index;
+    uint32_t generation = slots[index].generation;
+    slots[index] = (Slot){.generation = generation, .next = first_free};
+    // Never wrap an exhausted slot back onto a stale handle.
+    if (generation < INT32_MAX) first_free = index;
     strings -= block->kind == STRING;
     if (!--block->references) {
         if (block->kind == MAP) release_keys(block);
@@ -43,6 +45,7 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
         free(slots);
         slots = NULL;
         capacity = first_free = 0;
+        generation_floor = highest_generation;
     }
     return 1;
 }

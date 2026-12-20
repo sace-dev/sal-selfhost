@@ -9,7 +9,10 @@ typedef struct {
 
 static Slot *slots;
 static size_t capacity;
-static uint32_t first_free, generation;
+static uint32_t first_free;
+// A generation belongs to a slot, not an allocation anywhere in the arena.
+// After freeing the table, restart above every generation it issued.
+static uint32_t generation_floor, highest_generation;
 static int64_t pending, live, strings;
 
 int64_t sal_rt_set_trap(int64_t code) {
@@ -37,7 +40,7 @@ int64_t sal_rt_live_allocations(void) { return live; }
 int64_t sal_rt_live_strings(void) { return strings; }
 
 static int64_t bind_block(Block *block) {
-    if (generation == INT32_MAX) return sal_rt_set_trap(1);
+    if (generation_floor == INT32_MAX) return sal_rt_set_trap(1);
     if (!first_free) {
         size_t count = capacity ? capacity * 2 : 32;
         if (count > UINT32_MAX || count > SIZE_MAX / sizeof(Slot))
@@ -46,14 +49,16 @@ static int64_t bind_block(Block *block) {
         if (!grown) return sal_rt_set_trap(1);
         slots = grown;
         for (size_t index = count - 1; index > 0 && index >= capacity; --index) {
-            slots[index] = (Slot){.next = first_free};
+            slots[index] = (Slot){.generation = generation_floor, .next = first_free};
             first_free = (uint32_t)index;
         }
         capacity = count;
     }
     uint32_t index = first_free;
     first_free = slots[index].next;
-    slots[index] = (Slot){.block = block, .generation = ++generation};
+    uint32_t generation = slots[index].generation + 1;
+    if (generation > highest_generation) highest_generation = generation;
+    slots[index] = (Slot){.block = block, .generation = generation};
     ++block->references;
     ++live;
     strings += block->kind == STRING;

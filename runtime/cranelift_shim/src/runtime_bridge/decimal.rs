@@ -1,10 +1,12 @@
-//! Decimal values have a signed coefficient of at most 28 digits and scale 0..=28.
+//! Decimal values have a signed coefficient of at most 34 digits and scale 0..=28.
 use super::{HEAP, Object, insert, mix, overflow, set_trap};
 mod conversions;
+mod wide;
 pub(crate) use conversions::{from_f64, from_int, mantissa, parse, scale, scaled, to_f64, to_int};
-const LIMIT: i128 = 10_i128.pow(28);
+const LIMIT: i128 = 10_i128.pow(34);
+const MAX_SCALE: u32 = 28;
 fn make(v: i128, s: u32) -> i64 {
-    if s > 28 || v.unsigned_abs() >= LIMIT.cast_unsigned() {
+    if s > MAX_SCALE || v.unsigned_abs() >= LIMIT.cast_unsigned() {
         return overflow();
     }
     insert(Object::Decimal(v, s))
@@ -19,23 +21,14 @@ fn read(h: i64) -> Option<(i128, u32)> {
         }
     })
 }
-fn combine(a: i64, b: i64, subtract: bool) -> Option<i64> {
-    let (x, sx) = read(a)?;
-    let (y, sy) = read(b)?;
-    let scale = sx.max(sy);
-    let left = x.checked_mul(10_i128.pow(scale - sx))?;
-    let right = y.checked_mul(10_i128.pow(scale - sy))?;
-    Some(make(left.checked_add(if subtract { -right } else { right })?, scale))
-}
 pub(super) extern "C" fn add(a: i64, b: i64) -> i64 {
-    combine(a, b, false).unwrap_or_else(|| overflow())
+    wide::combine(a, b, false)
 }
 pub(super) extern "C" fn sub(a: i64, b: i64) -> i64 {
-    combine(a, b, true).unwrap_or_else(|| overflow())
+    wide::combine(a, b, true)
 }
 pub(super) extern "C" fn mul(a: i64, b: i64) -> i64 {
-    let (Some((x, sx)), Some((y, sy))) = (read(a), read(b)) else { return 0 };
-    x.checked_mul(y).map_or_else(|| overflow(), |v| make(v, sx + sy))
+    wide::product(a, b)
 }
 pub(super) extern "C" fn neg(h: i64) -> i64 {
     read(h).map_or(0, |(v, s)| make(-v, s))

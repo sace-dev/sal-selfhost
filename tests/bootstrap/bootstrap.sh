@@ -53,6 +53,11 @@ fi
 export SAL_BIN="${SAL_BIN:-$(command -v sal || echo /home/admin/.local/bin/sal)}"
 command -v "$SAL_BIN" >/dev/null || die "cannot find Stage 0: $SAL_BIN"
 command -v clang >/dev/null || die "clang is required"
+# Non-interactive build hosts may not source rustup's shell profile.
+if ! command -v rustc >/dev/null && [[ -x $HOME/.cargo/bin/rustc ]]; then
+    export PATH="$PATH:$HOME/.cargo/bin"
+fi
+host_triple=$(clang -dumpmachine)
 shopt -s nullglob
 runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
 bridge=tests/bootstrap/sal1_main.c
@@ -64,7 +69,7 @@ mkdir -p build
 work=$(mktemp -d build/bootstrap.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 if ! $standalone; then
-    rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{.o,.ll}
+    rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{,.o,.ll} build/probe{2,3}.o
 fi
 
 load_sources() {
@@ -86,7 +91,7 @@ build_sal1() {
 
     # Only the bridge uses C shim handles. Keep its sal_rt_* definitions
     # local so compiled Stage 0 code uses its own runtime (including Own).
-    clang -std=c11 -O2 -nostdlib -r "$bridge" "${runtime[@]}" -o "$work/bridge.o"
+    clang -std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r "$bridge" "${runtime[@]}" -o "$work/bridge.o"
     objcopy --wildcard --localize-symbol='sal_rt_*' "$work/bridge.o"
     clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
         -lutil -lrt -lpthread -lm -ldl -o "$work/sal1"
@@ -95,16 +100,16 @@ build_sal1() {
 }
 
 link_stage() {
-    clang -std=c11 -O2 -DSAL_SELFHOST "$bridge" "build/$1.o" "${runtime[@]}" -lm -o "build/$1"
+    clang -std=c11 -Wall -Wextra -Werror -O2 -DSAL_SELFHOST "$bridge" "build/$1.o" "${runtime[@]}" -lm -o "build/$1"
 }
 
 emit_object() {
     echo "$1 -> build/$2.ll"
-    "$1" emit llvm "${sources[@]}" > "$work/module.ll"
+    "$1" emit llvm --triple "$host_triple" "${sources[@]}" > "$work/module.ll"
     python3 "$auditor" --check-ll "$work/module.ll"
     mv "$work/module.ll" "build/$2.ll"
     # A common stdin module name avoids embedding the stage number in objects.
-    clang -O2 -x ir -c - -o "build/$2.o" < "build/$2.ll"
+    clang -Wall -Wextra -Werror -O2 -x ir -c - -o "build/$2.o" < "build/$2.ll"
 }
 
 load_sources 4
@@ -117,6 +122,7 @@ for level in "${ladder[@]}"; do
     load_sources "$level"
     if ((level < 4)); then
         emit_object ./build/sal1 "rung$level"
+        bash tests/bootstrap/probe_rung.sh "$level"
     else
         emit_object ./build/sal1 sal2
         link_stage sal2
@@ -132,5 +138,35 @@ if [[ $rung == full ]]; then
     else
         shasum -a 256 build/sal{2,3}{.ll,}
     fi
-    bash tests/oracle/run_oracle.sh --compiler ./build/sal2 --diff
+    SAL2=./build/sal2
+    # A match result starts as an empty slot, not a live list to drop.
+    cat > "$work/list_match.sal" <<'SAL'
+choice Payload
+  Numbers(items: List<Int>)
+  Empty
+end
+
+function selectNumbers(payload: Payload) returns List<Int> effects [alloc]
+do
+  return match payload
+    case Numbers(items)
+      items
+    case Empty
+      listNew()
+  end
+end
+
+function listMatchProbe() returns Int effects [alloc]
+do
+  let items: List<Int> = listNew()
+  listPush(items, 42)
+  let selected = selectNumbers(Numbers(items))
+  return listGet(selected, 0) - 42
+end
+SAL
+    "$SAL2" emit llvm --triple "$host_triple" --entry listMatchProbe "$work/list_match.sal" -o "$work/list_match.ll"
+    clang -std=c11 -Wall -Wextra -Werror -O2 "$work/list_match.ll" "${runtime[@]}" -lm -o "$work/list_match"
+    "$work/list_match" || die "LLVM match result lost its list or trapped"
+    echo "LLVM -O2 list match probe passed"
+    bash tests/oracle/run_oracle.sh --mode run --compiler "$SAL2" --diff
 fi

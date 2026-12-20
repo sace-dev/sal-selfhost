@@ -48,9 +48,15 @@ working compiler or C shim. Rungs are cumulative:
 
 A live run first builds sal1 from the full compiler with Stage 0 and links
 the CLI bridge and runtime sources (excluding the C tests). Rungs 1–3 use sal1 to produce
-audited LLVM and objects; rung 4 links sal2. The default, `full`, runs all
+audited LLVM and objects. Each object is linked and executed: checked addition
+on rung 1, then parsing and checking the arithmetic oracle on rungs 2 and 3.
+Rerun a probe with `bash tests/bootstrap/probe_rung.sh 2` after building
+its object. Rung 4 links sal2. The default, `full`, runs all
 four, uses sal2 to build sal3, compares both IR and binaries, then runs the
-oracle with sal2 against Stage 0. Use a single writer: each live invocation
+oracle with sal2 against Stage 0. Wave 5 uses `--mode run` for every check,
+error, return value and trap expectation. Wave 6 adds Wasm cross-checks and
+proofs via `--mode full` (the default `all` mode).
+Use a single writer: each live invocation
 replaces prior stage and rung outputs in `build/`. Compare on the same host
 with an unchanged compiler toolchain.
 

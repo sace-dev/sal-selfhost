@@ -5,7 +5,7 @@ import re
 import subprocess
 import tempfile
 
-from probes import CASES
+from probes import AUDIT, CASES
 
 ROOT = Path(__file__).resolve().parents[3]
 SHIM = ROOT / "runtime/cranelift_shim"
@@ -32,6 +32,10 @@ def cases(tmp):
         for spec in specs:
             entry, *args = spec.split(", ")
             yield path, entry, args
+    for name, source in AUDIT.items():
+        path = tmp / f"{name}.sal"
+        path.write_text(source)
+        yield path, "entry", ["9"]
     for name, source in CASES.items():
         path = tmp / f"{name}.sal"
         path.write_text(source)

@@ -65,6 +65,29 @@ sal_clif_finalize
 }
 
 #[test]
+fn float_storage_preserves_negative_zero_and_nan_payloads() {
+    for (wide, bits) in [
+        (0, 0x8000_0000_i64),
+        (0, 0x7fc0_0001),
+        (1, i64::MIN),
+        (1, 0x7ff8_0000_0000_0001),
+    ] {
+        let stream = format!(
+            "entry bits
+sal_clif_fn_begin_typed bits 1 1
+sal_clif_fn_param 0 0
+sal_clif_float_op 1 24 {wide} 0 -1
+sal_clif_float_op 2 23 {wide} 1 -1
+sal_clif_return 1 2
+sal_clif_fn_end
+sal_clif_finalize
+"
+        );
+        assert_eq!(run(&stream, &[bits]), Ok((bits, 0)));
+    }
+}
+
+#[test]
 fn smallest_subnormal_survives_round_trip() {
     let stream = "entry tiny
 sal_clif_fn_begin_typed tiny 2

@@ -7,6 +7,20 @@ impl Body {
             1 => types::F64,
             _ => return Err(BAD),
         };
+        if matches!(op, 23 | 24) {
+            use cranelift_codegen::ir::MemFlagsData;
+            let integer = if wide == 1 { types::I64 } else { types::I32 };
+            let input = self.value(left)?;
+            let result = if op == 23 {
+                let float = self.convert(input, ty)?;
+                let bits = self.cursor().ins().bitcast(integer, MemFlagsData::new(), float);
+                self.convert(bits, types::I64)?
+            } else {
+                let bits = self.convert(input, integer)?;
+                self.cursor().ins().bitcast(ty, MemFlagsData::new(), bits)
+            };
+            return self.save(result);
+        }
         if (19..=22).contains(&op) {
             let bits = if wide == 1 { -64 } else { -32 };
             let s = i64::from(op % 2 == 1);

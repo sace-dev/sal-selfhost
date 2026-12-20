@@ -163,7 +163,8 @@ clang -O2 build/sal2.o runtime/c_shim/*.c -o build/sal2
 clang -O2 build/sal3.o runtime/c_shim/*.c -o build/sal3
 # Fixed-point identity check:
 test "$(sha256sum build/sal2 | awk '{print $1}')" = "$(sha256sum build/sal3 | awk '{print $1}')"
-bash tests/oracle/run_oracle.sh --compiler ./build/sal2 --diff
+# Wave 5: check, error, run and trap parity. Wave 6 adds Wasm and proofs with --mode full.
+bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal2 --diff
 ```
 **Blind Red-Team Audit Gate:** Audit emitted `.ll` and binaries for determinism (canonical sorted map iteration, repo-relative paths, zero timestamps/PIDs/scratch paths) and verify `runtime/c_shim/` passes ASan/UBSan with zero leaks.
 
