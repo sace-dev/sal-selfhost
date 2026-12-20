@@ -2,14 +2,19 @@
 // stale releases. Copies name the same slot; clones share only its block.
 typedef struct {
     Block *block;
-    uint32_t generation, next;
-    // Aliases share a mutable slot; only distinct slots contribute to CoW.
-    size_t aliases;
+    uint32_t generation;
+    union { uint32_t next, aliases; };
 } Slot;
+_Static_assert(sizeof(Slot) == 16, "slot table stride");
 
-static Slot *slots;
-static size_t capacity;
-static uint32_t first_free;
+enum { PAGE_SIZE = 65536 };
+static Slot *pages[PAGE_SIZE];
+static uint32_t first_free, last_slot;
+
+static Slot *slot_at(uint32_t index) {
+    return &pages[index / PAGE_SIZE][index % PAGE_SIZE];
+}
+
 // A generation belongs to a slot, not an allocation anywhere in the arena.
 // After freeing the table, restart above every generation it issued.
 static uint32_t generation_floor, highest_generation;
@@ -41,24 +46,25 @@ int64_t sal_rt_live_strings(void) { return strings; }
 
 static int64_t bind_block(Block *block) {
     if (generation_floor == INT32_MAX) return sal_rt_set_trap(1);
-    if (!first_free) {
-        size_t count = capacity ? capacity * 2 : 32;
-        if (count > UINT32_MAX || count > SIZE_MAX / sizeof(Slot))
-            return sal_rt_set_trap(1);
-        Slot *grown = realloc(slots, count * sizeof(Slot));
-        if (!grown) return sal_rt_set_trap(1);
-        slots = grown;
-        for (size_t index = count - 1; index > 0 && index >= capacity; --index) {
-            slots[index] = (Slot){.generation = generation_floor, .next = first_free};
-            first_free = (uint32_t)index;
-        }
-        capacity = count;
-    }
     uint32_t index = first_free;
-    first_free = slots[index].next;
-    uint32_t generation = slots[index].generation + 1;
+    uint32_t generation;
+    if (index) {
+        Slot *slot = slot_at(index);
+        first_free = slot->next;
+        generation = slot->generation + 1;
+    } else {
+        if (last_slot == UINT32_MAX) return sal_rt_set_trap(1);
+        index = last_slot + 1;
+        Slot **page = &pages[index / PAGE_SIZE];
+        if (!*page) {
+            *page = malloc(PAGE_SIZE * sizeof(Slot));
+            if (!*page) return sal_rt_set_trap(1);
+        }
+        last_slot = index;
+        generation = generation_floor + 1;
+    }
     if (generation > highest_generation) highest_generation = generation;
-    slots[index] = (Slot){.block = block, .generation = generation};
+    *slot_at(index) = (Slot){.block = block, .generation = generation, .aliases = 0};
     ++block->references;
     ++live;
     strings += block->kind == STRING;
@@ -67,9 +73,9 @@ static int64_t bind_block(Block *block) {
 
 Block *lookup(int64_t handle) {
     uint32_t index = (uint32_t)handle;
-    if (!index || index >= capacity || slots[index].generation != (uint64_t)handle >> 32)
-        return NULL;
-    return slots[index].block;
+    if (!index || index > last_slot) return NULL;
+    Slot *slot = slot_at(index);
+    return slot->generation == (uint64_t)handle >> 32 ? slot->block : NULL;
 }
 
 Block *require_block(int64_t handle, Kind kind) {
@@ -79,20 +85,21 @@ Block *require_block(int64_t handle, Kind kind) {
     return NULL;
 }
 
-int64_t new_block(Kind kind, size_t width) {
-    Block *block = calloc(1, sizeof(Block));
-    if (!block) return sal_rt_set_trap(1);
-    block->kind = kind;
-    block->width = width;
+static int64_t bind_new(Block *block) {
+    if (!block) return 0;
     int64_t handle = bind_block(block);
-    if (!handle) free(block);
+    if (!handle) recycle(block);
     return handle;
+}
+
+int64_t new_block(Kind kind, size_t width) {
+    return bind_new(allocate_block(kind, width, 0));
 }
 
 int64_t retain_alias(int64_t handle, Kind kind) {
     if (!require_block(handle, kind)) return 0;
-    Slot *slot = &slots[(uint32_t)handle];
-    if (slot->aliases == SIZE_MAX) return sal_rt_set_trap(1);
+    Slot *slot = slot_at((uint32_t)handle);
+    if (slot->aliases == UINT32_MAX) return sal_rt_set_trap(1);
     ++slot->aliases;
     return handle;
 }
@@ -100,17 +107,4 @@ int64_t retain_alias(int64_t handle, Kind kind) {
 int64_t clone_block(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
     return block ? bind_block(block) : 0;
-}
-
-bool reserve(Block *block, size_t count) {
-    if (count <= block->capacity) return true;
-    size_t limit = PTRDIFF_MAX / block->width;
-    if (count > limit) return sal_rt_set_trap(1);
-    size_t target = block->capacity <= limit / 2 ? block->capacity * 2 : limit;
-    if (target < count) target = count;
-    void *data = realloc(block->data, target * block->width);
-    if (!data) return sal_rt_set_trap(1);
-    block->data = data;
-    block->capacity = target;
-    return true;
 }

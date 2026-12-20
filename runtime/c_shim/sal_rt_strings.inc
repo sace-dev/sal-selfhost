@@ -56,21 +56,19 @@ int64_t sal_rt_str_concat(int64_t left, int64_t right) {
     Block *first = require_block(left, STRING);
     Block *second = require_block(right, STRING);
     if (!first || !second) return 0;
-    int64_t handle = copy_buffer(STRING, first->data, first->length);
+    int64_t handle = new_buffer(STRING, first->length + second->length);
     Block *result = lookup(handle);
-    size_t length = first->length + second->length;
-    if (!result || !reserve(result, length + 1)) {
-        sal_rt_handle_release(handle, 0);
-        return 0;
-    }
-    memcpy((char *)result->data + first->length, second->data, second->length + 1);
-    result->length = length;
+    if (!result) return 0;
+    memcpy(result->data, first->data, first->length);
+    memcpy((char *)result->data + first->length, second->data, second->length);
     return handle;
 }
 
 int64_t sal_rt_str_eq(int64_t left, int64_t right) {
+    if (left == right) return require_block(left, STRING) != NULL;
     Block *first = require_block(left, STRING);
     Block *second = require_block(right, STRING);
+    if (first && first == second) return 1;
     return first && second && first->length == second->length &&
            !memcmp(first->data, second->data, first->length);
 }

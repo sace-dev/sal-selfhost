@@ -45,12 +45,7 @@ static bool equal_key(Entry entry, int64_t key) {
     return first->length == second->length && !memcmp(first->data, second->data, first->length);
 }
 
-static size_t find_key(Block *map, int64_t key) {
-    Entry *entries = map->data;
-    for (size_t index = 0; index < map->length; ++index)
-        if (equal_key(entries[index], key)) return index;
-    return map->length;
-}
+#include "sal_rt_map_index.inc"
 
 int64_t sal_rt_map_new(void) { return new_block(MAP, sizeof(Entry)); }
 int64_t sal_rt_map_clone(int64_t handle) { return clone_block(handle, MAP); }
@@ -69,6 +64,7 @@ int64_t sal_rt_map_set(int64_t handle, int64_t key, int64_t value) {
         Entry entry = {key, value, managed_key(key)};
         if (!copy_key(&entry)) return 0;
         ((Entry *)map->data)[map->length++] = entry;
+        index_last(map);
     } else {
         ((Entry *)map->data)[index].value = value;
     }
@@ -97,6 +93,7 @@ int64_t sal_rt_map_remove(int64_t handle, int64_t key) {
     if (!map) return 0;
     Entry *entry = (Entry *)map->data + index;
     if (entry->managed) sal_rt_handle_release(entry->key, 0);
+    discard_index(map);
     memmove(entry, entry + 1, (--map->length - index) * sizeof(Entry));
     return 1;
 }

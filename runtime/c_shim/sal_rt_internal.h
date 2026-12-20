@@ -8,12 +8,23 @@
 
 typedef enum { STRING, LIST, MAP, BYTES, OWN, DECIMAL, POOL } Kind;
 typedef struct {
-    Kind kind;
-    int64_t references;
-    size_t length, capacity, width;
     void *data;
+    size_t length, width;
+    uint32_t references;
+    uint8_t kind, group;
 } Block;
+_Static_assert(sizeof(Block) == 32, "slab cell header");
 
+typedef struct Buffer {
+    struct Buffer *previous, *next;
+    size_t capacity;
+    void *index;
+} Buffer;
+
+void free_data(Block *block);
+
+extern uint64_t key_epoch;
+Block *detach_shared(int64_t handle, Block *block);
 Block *lookup(int64_t handle);
 Block *require_block(int64_t handle, Kind kind);
 Block *detach(int64_t handle, Kind kind);

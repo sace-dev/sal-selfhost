@@ -58,7 +58,17 @@ error, return value and trap expectation. Wave 6 adds Wasm cross-checks and
 proofs via `--mode full` (the default `all` mode).
 Use a single writer: each live invocation
 replaces prior stage and rung outputs in `build/`. Compare on the same host
-with an unchanged compiler toolchain.
+with an unchanged compiler toolchain. Compiler stages use full LTO when
+a clang link probe succeeds, falling back to ordinary -O2 otherwise.
+
+For development, `--skip-rungs` builds sal1 and compares sal2 with sal3
+without the smaller probes or final oracle. With `--from-sal2 build/sal2`
+the driver skips Stage 0 and sal1, builds sal3 and sal4, and checks both
+IR and binaries for identity. The seed must already emit the current IR
+format. If code generation changed, a mismatch is expected on the first
+run. Rerun with the newly built sal3 as the seed. Both flags are compatible
+with each other and excluded from explicit `--rung` and `--build-sal1` runs.
+Use `--rung full` for release verification.
 
 ## Determinism
 

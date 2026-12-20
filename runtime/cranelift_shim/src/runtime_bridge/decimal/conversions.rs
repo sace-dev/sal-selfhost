@@ -6,21 +6,31 @@ fn parts(text: &str) -> Option<(i128, u32)> {
     };
     let unsigned = digits.strip_prefix(['+', '-']).unwrap_or(digits);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let joined = [whole, fraction].concat();
-    if !joined.bytes().all(|c| c.is_ascii_digit()) {
+    if whole.is_empty() && fraction.is_empty() {
         return None;
     }
-    let value = joined.parse::<i128>().ok()?;
-    let scale = i32::try_from(fraction.len()).ok()?.checked_sub(exp)?;
-    let value = if scale < 0 {
-        value.checked_mul(10_i128.checked_pow(scale.unsigned_abs())?)?
-    } else {
-        value
-    };
+    if !whole.bytes().chain(fraction.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = fraction.trim_end_matches('0');
+    let joined = [whole, trimmed].concat();
+    let mut value = if joined.is_empty() { 0 } else { joined.parse::<i128>().ok()? };
+    let mut scale = i32::try_from(trimmed.len()).ok()?.checked_sub(exp)?;
+    if value == 0 {
+        return Some((0, 0));
+    }
+    while scale > 0 && value % 10 == 0 {
+        value /= 10;
+        scale -= 1;
+    }
+    if scale < 0 {
+        value = value.checked_mul(10_i128.checked_pow(scale.unsigned_abs())?)?;
+        scale = 0;
+    }
     if value >= LIMIT || scale > 28 {
         return None;
     }
-    Some((if digits.starts_with('-') { -value } else { value }, scale.max(0).cast_unsigned()))
+    Some((if digits.starts_with('-') { -value } else { value }, scale.cast_unsigned()))
 }
 pub(crate) fn parse(bytes: &[u8]) -> i64 {
     std::str::from_utf8(bytes).ok().and_then(parts).map_or_else(|| set_trap(3), |(v, s)| make(v, s))

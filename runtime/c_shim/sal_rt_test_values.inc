@@ -49,7 +49,7 @@ static void decimals(void) {
     int64_t difference = sal_rt_dec_sub(one, half);
     int64_t product = sal_rt_dec_mul(half, half);
     assert(sal_rt_dec_equals(sum, half) && sal_rt_dec_eq(sum, difference));
-    assert(sal_rt_dec_mantissa(product) == 2500 && sal_rt_dec_scale(product) == 4);
+    assert(sal_rt_dec_mantissa(product) == 25 && sal_rt_dec_scale(product) == 2);
     assert(sal_rt_dec_less_than(parsed, product) && sal_rt_dec_lt(product, sum));
     int64_t seed = sal_rt_hash_init();
     assert(sal_rt_hash_mix(seed, 1) != sal_rt_hash_mix(seed, 2));
@@ -60,7 +60,7 @@ static void decimals(void) {
     fault(3);
     assert(!sal_rt_dec_from_scaled(1, 29));
     fault(3);
-    int64_t large = sal_rt_dec_from_str("9999999999999999999999999999", 28);
+    int64_t large = sal_rt_dec_from_str("9999999999999999999999999999999999", 34);
     int64_t small = sal_rt_dec_from_scaled(1, 28);
     assert(large && small && sal_rt_dec_less_than(small, large));
     assert(!sal_rt_dec_mul(large, large));
@@ -71,6 +71,43 @@ static void decimals(void) {
     fault(1);
     assert(!sal_rt_dec_mantissa(large));
     fault(1);
+    assert(!sal_rt_dec_from_str("1e34", 4));
+    fault(3);
+    assert(sal_rt_dec_to_f64(large) == 1e34);
+    assert(sal_rt_dec_mantissa(half) == 50 && sal_rt_dec_scale(half) == 2);
+    int64_t tenth = sal_rt_dec_from_scaled(1, 1);
+    int64_t fraction = sal_rt_dec_from_str("999999999999999999999999999999999.9", 35);
+    int64_t rounded = sal_rt_dec_add(fraction, tenth);
+    int64_t power = sal_rt_dec_from_str("1e33", 4);
+    assert(sal_rt_dec_eq(rounded, power) && sal_rt_dec_scale(rounded) == 0);
+    int64_t negative = sal_rt_dec_sub(fraction, power);
+    assert(sal_rt_dec_mantissa(negative) == -1 && sal_rt_dec_scale(negative) == 1);
+    int64_t zero = sal_rt_dec_add(negative, tenth);
+    assert(sal_rt_dec_mantissa(zero) == 0 && sal_rt_dec_scale(zero) == 0);
+
+    // 68 digits at scale 56, representable only after removing trailing zeros.
+    const char *literal = "-900000.0000000000000000000000000000";
+    int64_t factor = sal_rt_dec_from_str(literal, strlen(literal));
+    assert(sal_rt_dec_to_f64(factor) == -900000.0);
+    int64_t square = sal_rt_dec_mul(factor, factor);
+    assert(sal_rt_dec_mantissa(square) == 810000000000 && sal_rt_dec_scale(square) == 0);
+    assert(!sal_rt_dec_mul(small, small));
+    fault(1);
+    int64_t shifted = sal_rt_dec_from_str("0.00000000000000000000000000001e1", 33);
+    assert(sal_rt_dec_eq(shifted, small));
+    int64_t wide_dot = sal_rt_dec_from_str("1000000000000000000000000000000000.0", 36);
+    int64_t norm_one = sal_rt_dec_from_str("1.0", 3);
+    int64_t norm_frac = sal_rt_dec_from_str("1.2300", 6);
+    int64_t many_zeros = sal_rt_dec_from_str("1.00000000000000000000000000000", 31);
+    assert(wide_dot && sal_rt_dec_scale(wide_dot) == 0 && sal_rt_dec_eq(wide_dot, power));
+    assert(sal_rt_dec_scale(norm_one) == 0 && sal_rt_dec_mantissa(norm_one) == 1);
+    assert(sal_rt_dec_scale(norm_frac) == 2 && sal_rt_dec_mantissa(norm_frac) == 123);
+    assert(sal_rt_dec_scale(many_zeros) == 0 && sal_rt_dec_mantissa(many_zeros) == 1);
+    assert(sal_rt_dec_drop(wide_dot) && sal_rt_dec_drop(norm_one));
+    assert(sal_rt_dec_drop(norm_frac) && sal_rt_dec_drop(many_zeros));
+    int64_t wide[] = {tenth, fraction, rounded, power, negative, zero, factor, square, shifted};
+    for (size_t index = 0; index < sizeof(wide) / sizeof(*wide); ++index)
+        assert(sal_rt_dec_drop(wide[index]));
     int64_t handles[] = {one, half, parsed, sum, difference, product, floating, large, small};
     for (size_t index = 0; index < sizeof(handles) / sizeof(*handles); ++index)
         assert(sal_rt_dec_drop(handles[index]));
