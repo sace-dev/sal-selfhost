@@ -2,6 +2,14 @@ static bool continuation(uint8_t byte) { return (byte & 0xc0) == 0x80; }
 
 static bool valid_utf8(const uint8_t *data, size_t size) {
     for (size_t index = 0; index < size;) {
+        if (size - index >= sizeof(uint64_t)) {
+            uint64_t word;
+            memcpy(&word, data + index, sizeof(word));
+            if (!(word & UINT64_C(0x8080808080808080))) {
+                index += sizeof(word);
+                continue;
+            }
+        }
         uint8_t lead = data[index++];
         if (lead < 0x80) continue;
         if (lead < 0xc2 || lead > 0xf4) return false;
@@ -56,21 +64,24 @@ int64_t sal_rt_str_concat(int64_t left, int64_t right) {
     Block *first = require_block(left, STRING);
     Block *second = require_block(right, STRING);
     if (!first || !second) return 0;
-    int64_t handle = new_buffer(STRING, first->length + second->length);
-    Block *result = lookup(handle);
+    Block *result = new_buffer(STRING, first->length + second->length);
     if (!result) return 0;
     memcpy(result->data, first->data, first->length);
     memcpy((char *)result->data + first->length, second->data, second->length);
-    return handle;
+    return bind_new(result);
 }
 
 int64_t sal_rt_str_eq(int64_t left, int64_t right) {
     if (left == right) return require_block(left, STRING) != NULL;
     Block *first = require_block(left, STRING);
     Block *second = require_block(right, STRING);
-    if (first && first == second) return 1;
-    return first && second && first->length == second->length &&
-           !memcmp(first->data, second->data, first->length);
+    if (!first || !second) return 0;
+    if (first == second) return 1;
+    size_t size = first->length;
+    if (size != second->length) return 0;
+    if (!size) return 1;
+    const uint8_t *left_bytes = first->data, *right_bytes = second->data;
+    return *left_bytes == *right_bytes && (size == 1 || !memcmp(left_bytes, right_bytes, size));
 }
 
 int64_t sal_rt_str_equals(int64_t left, int64_t right) {

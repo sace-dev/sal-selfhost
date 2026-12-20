@@ -1,11 +1,3 @@
-// Buckets contain dense entry offsets plus one. The entry buffer owns the
-// index, so realloc preserves it and both drop and bulk reset reclaim it.
-typedef struct {
-    uint64_t epoch;
-    size_t mask;
-    uint32_t buckets[];
-} MapIndex;
-
 static uint64_t key_hash(int64_t key, bool managed) {
     int64_t seed = sal_rt_hash_init();
     Block *block = managed ? lookup(key) : NULL;
@@ -28,7 +20,7 @@ static void add_bucket(MapIndex *table, Block *map, size_t index) {
 static void discard_index(Block *map) {
     if (!map->data) return;
     Buffer *buffer = (Buffer *)map->data - 1;
-    free(buffer->index);
+    if (buffer->index) return_index(buffer->index);
     buffer->index = NULL;
 }
 
@@ -40,9 +32,8 @@ static MapIndex *map_index(Block *map) {
     discard_index(map);
     size_t count = 32;
     while (count < 2 * map->length) count *= 2;
-    table = calloc(1, sizeof(MapIndex) + count * sizeof(uint32_t));
-    if (!table) return NULL; // The ordered entries still allow a linear lookup.
-    table->mask = count - 1;
+    table = take_index(count);
+    if (!table) return NULL; // Ordered entries still allow a linear lookup.
     table->epoch = key_epoch;
     for (size_t index = 0; index < map->length; ++index) add_bucket(table, map, index);
     buffer->index = table;

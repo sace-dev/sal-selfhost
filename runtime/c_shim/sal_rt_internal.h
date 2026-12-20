@@ -15,25 +15,75 @@ typedef struct {
 } Block;
 _Static_assert(sizeof(Block) == 32, "slab cell header");
 
+// Buckets contain dense entry offsets plus one. The entry buffer owns the
+// index, so growth transfers it and both drop and bulk reset reclaim it.
+typedef struct {
+    uint64_t epoch;
+    size_t mask;
+    uint32_t buckets[];
+} MapIndex;
+
 typedef struct Buffer {
-    struct Buffer *previous, *next;
     size_t capacity;
-    void *index;
+    MapIndex *index;
 } Buffer;
 
 void free_data(Block *block);
+MapIndex *take_index(size_t count);
+void return_index(MapIndex *table);
+
+// Single-threaded bootstrap runtime. A generation protects reused slots from
+// stale releases. Copies name the same slot; clones share only its block.
+typedef struct {
+    Block *block;
+    uint32_t generation;
+    union { uint32_t next, aliases; };
+} Slot;
+_Static_assert(sizeof(Slot) == 16, "slot table stride");
+
+enum { PAGE_SHIFT = 16, PAGE_SIZE = 1 << PAGE_SHIFT };
+extern Slot *sal_slot_pages[PAGE_SIZE];
+extern uint32_t sal_last_slot;
+
+static inline Slot *slot_at(uint32_t index) {
+    return &sal_slot_pages[index >> PAGE_SHIFT][index & (PAGE_SIZE - 1)];
+}
+
+static inline Block *lookup(int64_t handle) {
+    uint32_t index = (uint32_t)handle;
+    if (!index || index > sal_last_slot) return NULL;
+    Slot *slot = slot_at(index);
+    return slot->generation == (uint64_t)handle >> 32 ? slot->block : NULL;
+}
+
+static inline Block *require_block(int64_t handle, Kind kind) {
+    Block *block = lookup(handle);
+    if (block && block->kind == kind) return block;
+    sal_rt_set_trap(1);
+    return NULL;
+}
 
 extern uint64_t key_epoch;
 Block *detach_shared(int64_t handle, Block *block);
-Block *lookup(int64_t handle);
-Block *require_block(int64_t handle, Kind kind);
 Block *detach(int64_t handle, Kind kind);
 int64_t new_block(Kind kind, size_t width);
 int64_t copy_buffer(Kind kind, const void *source, int64_t size);
 int64_t retain_alias(int64_t handle, Kind kind);
 int64_t clone_block(int64_t handle, Kind kind);
 int64_t drop_block(int64_t handle, Kind kind);
-bool reserve(Block *block, size_t count);
+extern const size_t inline_bytes[];
+bool grow_buffer(Block *block, size_t count);
+
+static inline bool reserve(Block *block, size_t count) {
+    if (block->data == block + 1) {
+        // Only byte-width values use inline storage.
+        if (count <= inline_bytes[block->group]) return true;
+    } else if (block->data && count <= ((Buffer *)block->data - 1)->capacity) {
+        return true;
+    }
+    return !count || grow_buffer(block, count);
+}
+
 bool in_bounds(Block *block, int64_t index);
 bool valid_range(Block *block, int64_t start, int64_t end);
 void release_keys(Block *map);

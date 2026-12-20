@@ -1,19 +1,7 @@
-// Single-threaded bootstrap runtime. A generation protects reused slots from
-// stale releases. Copies name the same slot; clones share only its block.
-typedef struct {
-    Block *block;
-    uint32_t generation;
-    union { uint32_t next, aliases; };
-} Slot;
-_Static_assert(sizeof(Slot) == 16, "slot table stride");
-
-enum { PAGE_SIZE = 65536 };
-static Slot *pages[PAGE_SIZE];
-static uint32_t first_free, last_slot;
-
-static Slot *slot_at(uint32_t index) {
-    return &pages[index / PAGE_SIZE][index % PAGE_SIZE];
-}
+Slot *sal_slot_pages[PAGE_SIZE];
+uint32_t sal_last_slot;
+static uint32_t first_free;
+static Slot *bump_current, *bump_end;
 
 // A generation belongs to a slot, not an allocation anywhere in the arena.
 // After freeing the table, restart above every generation it issued.
@@ -44,45 +32,37 @@ void sal_rt_abort_on_trap(void) {
 int64_t sal_rt_live_allocations(void) { return live; }
 int64_t sal_rt_live_strings(void) { return strings; }
 
-static int64_t bind_block(Block *block) {
-    if (generation_floor == INT32_MAX) return sal_rt_set_trap(1);
+static bool add_slot_page(void) {
+    if (sal_last_slot == UINT32_MAX || generation_floor == INT32_MAX)
+        return sal_rt_set_trap(1);
+    uint32_t page = (sal_last_slot + 1) >> PAGE_SHIFT;
+    Slot *start = malloc(PAGE_SIZE * sizeof(Slot));
+    if (!start) return sal_rt_set_trap(1);
+    sal_slot_pages[page] = start;
+    bump_current = start + (page == 0); // Slot zero is never issued.
+    bump_end = start + PAGE_SIZE;
+    return true;
+}
+
+static inline int64_t bind_block(Block *block) {
     uint32_t index = first_free;
     uint32_t generation;
+    Slot *slot;
     if (index) {
-        Slot *slot = slot_at(index);
+        slot = slot_at(index);
         first_free = slot->next;
         generation = slot->generation + 1;
     } else {
-        if (last_slot == UINT32_MAX) return sal_rt_set_trap(1);
-        index = last_slot + 1;
-        Slot **page = &pages[index / PAGE_SIZE];
-        if (!*page) {
-            *page = malloc(PAGE_SIZE * sizeof(Slot));
-            if (!*page) return sal_rt_set_trap(1);
-        }
-        last_slot = index;
+        if (bump_current == bump_end && !add_slot_page()) return 0;
+        slot = bump_current++;
+        index = ++sal_last_slot;
         generation = generation_floor + 1;
     }
-    if (generation > highest_generation) highest_generation = generation;
-    *slot_at(index) = (Slot){.block = block, .generation = generation, .aliases = 0};
-    ++block->references;
+    highest_generation = generation > highest_generation ? generation : highest_generation;
+    *slot = (Slot){.block = block, .generation = generation, .aliases = 0};
     ++live;
     strings += block->kind == STRING;
     return ((int64_t)generation << 32) | index;
-}
-
-Block *lookup(int64_t handle) {
-    uint32_t index = (uint32_t)handle;
-    if (!index || index > last_slot) return NULL;
-    Slot *slot = slot_at(index);
-    return slot->generation == (uint64_t)handle >> 32 ? slot->block : NULL;
-}
-
-Block *require_block(int64_t handle, Kind kind) {
-    Block *block = lookup(handle);
-    if (block && block->kind == kind) return block;
-    sal_rt_set_trap(1);
-    return NULL;
 }
 
 static int64_t bind_new(Block *block) {
@@ -106,5 +86,8 @@ int64_t retain_alias(int64_t handle, Kind kind) {
 
 int64_t clone_block(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
-    return block ? bind_block(block) : 0;
+    if (!block) return 0;
+    int64_t clone = bind_block(block);
+    if (clone) ++block->references;
+    return clone;
 }

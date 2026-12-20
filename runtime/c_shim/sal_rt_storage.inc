@@ -13,7 +13,6 @@ Block *detach_shared(int64_t handle, Block *block) {
         recycle(copy);
         return NULL;
     }
-    copy->references = 1;
     copy->length = block->length;
     if (kind == OWN) ((uint8_t *)copy->data)[block->length] = 0;
     if (copy->length) memcpy(copy->data, block->data, copy->length * copy->width);
@@ -27,17 +26,18 @@ Block *detach_shared(int64_t handle, Block *block) {
 }
 
 static void clear_storage(void) {
-    for (size_t page = 0; page <= last_slot / PAGE_SIZE; ++page) {
-        free(pages[page]);
-        pages[page] = NULL;
+    for (size_t page = 0; page <= (sal_last_slot >> PAGE_SHIFT); ++page) {
+        free(sal_slot_pages[page]);
+        sal_slot_pages[page] = NULL;
     }
     free_arenas();
-    last_slot = first_free = 0;
+    bump_current = bump_end = NULL;
+    sal_last_slot = first_free = 0;
     generation_floor = highest_generation;
 }
 
 int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
-    if (handle == keep) return 0;
+    if (!handle || handle == keep) return 0;
     Block *block = lookup(handle);
     if (!block) return 0;
     uint32_t index = (uint32_t)handle;
@@ -50,11 +50,10 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
     slot->next = first_free;
     if (slot->generation < INT32_MAX) first_free = index;
     strings -= block->kind == STRING;
-    if (!--block->references) {
-        if (block->kind == MAP) release_keys(block);
-        recycle(block);
-    }
-    if (!--live) clear_storage();
+    --live;
+    if (--block->references) return 1;
+    if (block->kind == MAP) release_keys(block);
+    recycle(block);
     return 1;
 }
 
@@ -77,21 +76,23 @@ bool valid_range(Block *block, int64_t start, int64_t end) {
     return sal_rt_set_trap(5);
 }
 
-static int64_t new_buffer(Kind kind, size_t size) {
-    Block *block = allocate_block(kind, 1, size + 1);
-    if (!block) return 0;
-    if (!reserve(block, size + 1)) {
+static inline Block *new_buffer(Kind kind, size_t size) {
+    size_t bytes = size + 1;
+    if (kind == BYTES && bytes < 32) bytes = 32;
+    Block *block = allocate_block(kind, 1, bytes);
+    if (!block) return NULL;
+    if (!block->group && !grow_buffer(block, bytes)) {
         recycle(block);
-        return 0;
+        return NULL;
     }
     ((uint8_t *)block->data)[size] = 0;
     block->length = size;
-    return bind_new(block);
+    return block;
 }
 
 int64_t copy_buffer(Kind kind, const void *source, int64_t size) {
     if (size < 0 || (size && !source)) return sal_rt_set_trap(5);
-    int64_t handle = new_buffer(kind, size);
-    if (handle && size) memcpy(lookup(handle)->data, source, size);
-    return handle;
+    Block *block = new_buffer(kind, size);
+    if (block && size) memcpy(block->data, source, size);
+    return bind_new(block);
 }
