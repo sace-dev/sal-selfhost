@@ -27,6 +27,8 @@ namespace frontend.check.expr_calls
 
   use frontend::check::expr_special
 
+  use frontend::check::expr_closures
+
   use frontend::check::mvs_pass
 
   use frontend::check::effects_pass
@@ -132,12 +134,202 @@ namespace frontend.check.expr_calls
   ) returns ArgumentPassOutput
     effects [alloc]
   do
+    var bindings = input.bindings
+    return checkBoundArguments(edit state, input, edit bindings)
+  end
+
+  function checkFunctionValueCall(edit state: FunctionCheckState, input: FunctionValueCallInput) returns TypeExpression
+    effects [alloc]
+  do
+    match peelRefinedAlias(state.context.table, input.signatureType, 0)
+      case TypeFunction(parameters, returnBox, effectMask, _)
+        checkCallEffects(edit state, EffectCallCheck(input.calleeName, effectMask, input.span))
+        let passInput = ArgumentPassInput(input.calleeName, parameters, NameNil, NameNil, BindingSeqNil, input.arguments, effectMask, input.span)
+        let output = checkArgumentsAgainstParameters(edit state, passInput)
+        let aliasArguments = if isSome(lookupLocal(state, input.calleeName))
+          ArgumentSeqCons(CallArgument(ModeRead, None, own(ExpressionIdentifier(input.calleeName, input.span)), input.span), own(input.arguments))
+        else
+          input.arguments
+        end
+        checkCallAccesses(edit state, input.calleeName, aliasArguments)
+        var bindings: TypeBindingSeq = BindingSeqNil
+        checkCallArguments(edit state.context, edit bindings, CallArgumentsCheck(input.calleeName, parameters, output.argumentTypes, input.span, false))
+        return unbox(returnBox)
+      else
+        pushCheckError(edit state.context, input.span, "cannot call a value of non-function type `" + typeFormat(input.signatureType) + "`")
+        return TypeUnit
+    end
+  end
+
+  function checkUserOrBuiltinCall(edit state: FunctionCheckState, input: NamedCallInput) returns Option<TypeExpression>
+    effects [alloc]
+  do
+    let calleeName = input.calleeName
+    let call = input.call
+    match lookupFunction(state.context.table, calleeName)
+      case Some(entry)
+        if not isVisibleFrom(state.context.currentNamespace, entry.namespacePath, entry.declaration.visibility)
+          pushCheckError(edit state.context, call.span, "function `" + entry.qualifiedName + "` is private to namespace `" + entry.namespacePath + "`")
+        end
+        let parameterTypes = parametersToTypeSeq(entry.declaration.parameters)
+        checkCallEffects(edit state, EffectCallCheck(entry.qualifiedName, entry.declaration.effectMask, call.span))
+        var bindings = bindTypeArguments(entry.declaration.typeParameters, call.typeArguments)
+        if typeSeqLength(call.typeArguments) == 0 and nameSeqLength(entry.declaration.typeParameters) > 0
+          bindings = seedResultBindings(entry.declaration.returnType, input.expected, bindings)
+        end
+        let parameterNames = parametersToNameSeq(entry.declaration.parameters)
+        let passInput = ArgumentPassInput(entry.qualifiedName, parameterTypes, parameterNames, entry.declaration.typeParameters, bindings, call.arguments, entry.declaration.effectMask, call.span)
+        let output = checkBoundArguments(edit state, passInput, edit bindings)
+        checkCallAccesses(edit state, entry.qualifiedName, call.arguments)
+        let types = frontend::check::ctors_helpers::completeTypeArguments(passInput.typeParameters, bindings, call.typeArguments)
+        let request = CallInstantiateRequest(entry.qualifiedName, types, output.argumentTypes, call.span)
+        let resolved = finishUserCall(edit state.context, entry.declaration, request)
+        return Some(resolved.returnType)
+      case None
+        let _ = 0
+    end
+    let specialResult = checkSpecialArrayOrSecretCall(edit state, calleeName, call)
+    if isSome(specialResult)
+      return specialResult
+    end
+    match lookupBuiltinSignature(calleeName)
+      case Some(initialBuiltin)
+        var builtin = initialBuiltin
+        var explicitTypes = call.typeArguments
+        if typeSeqLength(explicitTypes) == 0
+          explicitTypes = inferContainerTypeArguments(state.context.table, calleeName, input.expected)
+        end
+        if typeSeqLength(explicitTypes) == 0
+          builtin = selectContainerSignature(state, builtin, call.arguments)
+        end
+        if calleeName == "unwrapOr"
+          return Some(checkUnwrapOrBuiltinCall(edit state, UnwrapOrCallInput(builtin, explicitTypes, call, input.expected)))
+        end
+        builtin = prepareBuiltinForCall(edit state, builtin, call)
+        checkCallEffects(edit state, EffectCallCheck(builtin.name, builtin.effectMask, call.span))
+        var bindings = if typeSeqLength(explicitTypes) == 0
+          let rotation = seedRotateBindings(state.context.table, calleeName, input.expected)
+          seedResultBindings(builtin.returnType, input.expected, rotation)
+        else
+          bindTypeArguments(builtin.typeParameters, explicitTypes)
+        end
+        let builtinNames = builtinParameterNames(builtin.name)
+        let passInput = ArgumentPassInput(builtin.name, builtin.parameters, builtinNames, builtin.typeParameters, bindings, call.arguments, builtin.effectMask, call.span)
+        let output = checkBoundArguments(edit state, passInput, edit bindings)
+        checkCallAccesses(edit state, builtin.name, call.arguments)
+        builtin = adaptSliceIndexParameter(state.context.table, builtin, output.argumentTypes)
+        let types = frontend::check::ctors_helpers::completeTypeArguments(passInput.typeParameters, bindings, explicitTypes)
+        let request = CallInstantiateRequest(builtin.name, types, output.argumentTypes, call.span)
+        let resolved = instantiateCheckedBuiltinCall(edit state.context, builtin, request)
+        checkRotateSpannedArguments(edit state.context, resolved, call)
+        checkDropsMustCall(edit state, DropsMustCall(builtin.name, output.argumentTypes, call.span))
+        return Some(resolved.returnType)
+      case None
+        return None
+    end
+  end
+
+  function checkNamedCall(edit state: FunctionCheckState, input: NamedCallInput) returns TypeExpression effects [alloc]
+  do
+    let name = input.calleeName
+    let call = input.call
+    match lookupLocal(state, name)
+      case Some(binding)
+        match peelRefinedAlias(state.context.table, binding.valueType, 0)
+          case TypeFunction(_, _, _, once)
+            if inContractContext(state)
+              pushCheckErrorWithHint(edit state.context, CheckHintNote(call.span, "specification cannot call or pass callback parameter `" + name + "`: a caller may supply an effectful or state-mutating closure", "compute the value in the body instead"))
+            end
+            let singleUse = once or hasActiveMarker(state, "$single_use:", name)
+            if binding.isMoved or binding.isConsumed
+              pushCheckError(edit state.context, call.span, "use of moved value `" + name + "` (a single-use `FnOnce` is consumed by its first call)")
+            end
+            if typeSeqLength(call.typeArguments) > 0
+              pushCheckError(edit state.context, call.span, "function value `" + name + "` takes no type arguments")
+            end
+            let resultType = checkFunctionValueCall(edit state, FunctionValueCallInput(name, binding.valueType, call.arguments, call.span))
+            if singleUse and not inContractContext(state)
+              markBindingMoved(edit state, name)
+            end
+            return resultType
+          else
+            let _ = 0
+        end
+      case None
+        let _ = 0
+    end
+    let constructorInput = ConstructorCallInput(name, call.typeArguments, call.arguments, call.span)
+    match lookupType(state.context.table, name)
+      case Some(entry)
+        match entry.declaration
+          case DeclarationRecord(_, _, _, _, _, _)
+            let arguments = contextualRecordArguments(entry.qualifiedName, call.typeArguments, input.expected)
+            return checkRecordCallConstructor(edit state, ConstructorCallInput(name, arguments, call.arguments, call.span))
+          else
+            let _ = 0
+        end
+      case None
+        let _ = 0
+    end
+    if name == "Some" or name == "None" or name == "Ok" or name == "Err" or isSome(lookupVariant(state.context.table, name))
+      return checkVariantCallConstructor(edit state, constructorInput, input.expected)
+    end
+    match checkUserOrBuiltinCall(edit state, input)
+      case Some(returnType)
+        return returnType
+      case None
+        let qualified = qualifyName(state.context.currentNamespace, name)
+        if qualified != name
+          match checkUserOrBuiltinCall(edit state, NamedCallInput(qualified, call, input.expected))
+            case Some(returnType)
+              return returnType
+            case None
+              let _ = 0
+          end
+        end
+    end
+    let _ = checkArgumentsAgainstParameters(edit state, ArgumentPassInput(name, ParameterTypeNil, NameNil, NameNil, BindingSeqNil, call.arguments, effectNone(), call.span))
+    pushCheckError(edit state.context, call.span, "unknown function `" + name + "`")
+    return TypeUnit
+  end
+
+  function checkCallExpression(
+    edit state: FunctionCheckState,
+    input: CallExpressionInput,
+    expected: Option<TypeExpression>
+  ) returns TypeExpression
+    effects [alloc]
+  do
+    return match input.callee
+      case ExpressionIdentifier(name, _)
+        checkNamedCall(edit state, NamedCallInput(name, input, expected))
+      case ExpressionPath(path, _)
+        checkNamedCall(edit state, NamedCallInput(path, input, expected))
+      case ExpressionFieldAccess(baseBox, fieldName, _)
+        checkMethodCallExpression(edit state, MethodCallInput(unbox(baseBox), fieldName, input))
+      else
+        if inContractContext(state)
+          pushCheckError(edit state.context, input.span, "specification must be pure: no edit, take, try or closures")
+        end
+        let calleeType = checkExpression(edit state, input.callee, None)
+        checkFunctionValueCall(edit state, FunctionValueCallInput("closure value", calleeType, input.arguments, input.span))
+    end
+  end
+
+  use frontend::check::expr_const_check
+
+  function checkBoundArguments(
+    edit state: FunctionCheckState,
+    input: ArgumentPassInput,
+    edit currentBindings: TypeBindingSeq
+  ) returns ArgumentPassOutput
+    effects [alloc]
+  do
     let isDeclaredFunction = isSome(lookupFunction(state.context.table, input.calleeName))
     let storesArguments = isBuiltinStoringArguments(input.calleeName) and not isDeclaredFunction
     let isRvalueBuiltin = isBuiltinRvalueSink(input.calleeName) and not isDeclaredFunction
     var currentParameters = input.parameters
     var currentNames = input.parameterNames
-    var currentBindings = input.bindings
     var currentArguments = input.arguments
     var position = 1
     var reversedTypes: TypeSeq = TypeSeqNil
@@ -149,6 +341,7 @@ namespace frontend.check.expr_calls
         case ArgumentSeqCons(head, tailBox)
           let parameterMode = firstParameterMode(currentParameters)
           let parameterName = firstNameOf(currentNames)
+          checkClosureArgumentEscape(edit state, head, ClosureArgumentSite(input.calleeName, parameterName, currentParameters, input.typeParameters, isDeclaredFunction, storesArguments))
           let substitutedParameter: Option<TypeExpression> = match currentParameters
             case ParameterTypeCons(_, parameterBox, _)
               Some(typeSubstitute(unbox(parameterBox), currentBindings))
@@ -207,177 +400,4 @@ namespace frontend.check.expr_calls
     end
     return ArgumentPassOutput(reverseTypeSeq(reversedTypes), reverseArgumentCheckSeq(reversedChecks))
   end
-
-  function checkFunctionValueCall(edit state: FunctionCheckState, input: FunctionValueCallInput) returns TypeExpression
-    effects [alloc]
-  do
-    match peelRefinedAlias(state.context.table, input.signatureType, 0)
-      case TypeFunction(parameters, returnBox, effectMask, _)
-        checkCallEffects(edit state, EffectCallCheck(input.calleeName, effectMask, input.span))
-        let passInput = ArgumentPassInput(input.calleeName, parameters, NameNil, NameNil, BindingSeqNil, input.arguments, effectMask, input.span)
-        let output = checkArgumentsAgainstParameters(edit state, passInput)
-        let aliasArguments = if isSome(lookupLocal(state, input.calleeName))
-          ArgumentSeqCons(CallArgument(ModeRead, None, own(ExpressionIdentifier(input.calleeName, input.span)), input.span), own(input.arguments))
-        else
-          input.arguments
-        end
-        checkCallAccesses(edit state, input.calleeName, aliasArguments)
-        var bindings: TypeBindingSeq = BindingSeqNil
-        checkCallArguments(edit state.context, edit bindings, CallArgumentsCheck(input.calleeName, parameters, output.argumentTypes, input.span, false))
-        return unbox(returnBox)
-      else
-        pushCheckError(edit state.context, input.span, "cannot call a value of non-function type `" + typeFormat(input.signatureType) + "`")
-        return TypeUnit
-    end
-  end
-
-  function checkUserOrBuiltinCall(edit state: FunctionCheckState, input: NamedCallInput) returns Option<TypeExpression>
-    effects [alloc]
-  do
-    let calleeName = input.calleeName
-    let call = input.call
-    match lookupFunction(state.context.table, calleeName)
-      case Some(entry)
-        if not isVisibleFrom(state.context.currentNamespace, entry.namespacePath, entry.declaration.visibility)
-          pushCheckError(edit state.context, call.span, "function `" + entry.qualifiedName + "` is private to namespace `" + entry.namespacePath + "`")
-        end
-        let parameterTypes = parametersToTypeSeq(entry.declaration.parameters)
-        checkCallEffects(edit state, EffectCallCheck(entry.qualifiedName, entry.declaration.effectMask, call.span))
-        let initialBindings = bindTypeArguments(entry.declaration.typeParameters, call.typeArguments)
-        let parameterNames = parametersToNameSeq(entry.declaration.parameters)
-        let passInput = ArgumentPassInput(entry.qualifiedName, parameterTypes, parameterNames, entry.declaration.typeParameters, initialBindings, call.arguments, entry.declaration.effectMask, call.span)
-        let output = checkArgumentsAgainstParameters(edit state, passInput)
-        checkCallAccesses(edit state, entry.qualifiedName, call.arguments)
-        let request = CallInstantiateRequest(entry.qualifiedName, call.typeArguments, output.argumentTypes, call.span)
-        let resolved = finishUserCall(edit state.context, entry.declaration, request)
-        return Some(resolved.returnType)
-      case None
-        let _ = 0
-    end
-    let specialResult = checkSpecialArrayOrSecretCall(edit state, calleeName, call)
-    if isSome(specialResult)
-      return specialResult
-    end
-    match lookupBuiltinSignature(calleeName)
-      case Some(initialBuiltin)
-        var builtin = initialBuiltin
-        var explicitTypes = call.typeArguments
-        if typeSeqLength(explicitTypes) == 0
-          explicitTypes = inferContainerTypeArguments(state.context.table, calleeName, input.expected)
-        end
-        if typeSeqLength(explicitTypes) == 0
-          builtin = selectContainerSignature(state, builtin, call.arguments)
-        end
-        if calleeName == "unwrapOr"
-          return Some(checkUnwrapOrBuiltinCall(edit state, UnwrapOrCallInput(builtin, explicitTypes, call, input.expected)))
-        end
-        builtin = prepareBuiltinForCall(edit state, builtin, call)
-        checkCallEffects(edit state, EffectCallCheck(builtin.name, builtin.effectMask, call.span))
-        let initialBindings = if typeSeqLength(explicitTypes) == 0
-          seedRotateBindings(state.context.table, calleeName, input.expected)
-        else
-          bindTypeArguments(builtin.typeParameters, explicitTypes)
-        end
-        let builtinNames = builtinParameterNames(builtin.name)
-        let passInput = ArgumentPassInput(builtin.name, builtin.parameters, builtinNames, builtin.typeParameters, initialBindings, call.arguments, builtin.effectMask, call.span)
-        let output = checkArgumentsAgainstParameters(edit state, passInput)
-        checkCallAccesses(edit state, builtin.name, call.arguments)
-        builtin = adaptSliceIndexParameter(state.context.table, builtin, output.argumentTypes)
-        let request = CallInstantiateRequest(builtin.name, explicitTypes, output.argumentTypes, call.span)
-        let resolved = instantiateCheckedBuiltinCall(edit state.context, builtin, request)
-        checkRotateSpannedArguments(edit state.context, resolved, call)
-        checkDropsMustCall(edit state, DropsMustCall(builtin.name, output.argumentTypes, call.span))
-        return Some(resolved.returnType)
-      case None
-        return None
-    end
-  end
-
-  function checkNamedCall(edit state: FunctionCheckState, input: NamedCallInput) returns TypeExpression effects [alloc]
-  do
-    let name = input.calleeName
-    let call = input.call
-    match lookupLocal(state, name)
-      case Some(binding)
-        match peelRefinedAlias(state.context.table, binding.valueType, 0)
-          case TypeFunction(_, _, _, once)
-            if inContractContext(state)
-              pushCheckErrorWithHint(edit state.context, CheckHintNote(call.span, "specification cannot call or pass callback parameter `" + name + "`: a caller may supply an effectful or state-mutating closure", "compute the value in the body instead"))
-            end
-            let singleUse = once or hasActiveMarker(state, "$single_use:", name)
-            if binding.isMoved or binding.isConsumed
-              pushCheckError(edit state.context, call.span, "use of moved value `" + name + "` (a single-use `FnOnce` is consumed by its first call)")
-            end
-            if typeSeqLength(call.typeArguments) > 0
-              pushCheckError(edit state.context, call.span, "function value `" + name + "` takes no type arguments")
-            end
-            let resultType = checkFunctionValueCall(edit state, FunctionValueCallInput(name, binding.valueType, call.arguments, call.span))
-            if singleUse and not inContractContext(state)
-              markBindingMoved(edit state, name)
-            end
-            return resultType
-          else
-            let _ = 0
-        end
-      case None
-        let _ = 0
-    end
-    let constructorInput = ConstructorCallInput(name, call.typeArguments, call.arguments, call.span)
-    match lookupType(state.context.table, name)
-      case Some(entry)
-        match entry.declaration
-          case DeclarationRecord(_, _, _, _, _, _)
-            return checkRecordCallConstructor(edit state, constructorInput)
-          else
-            let _ = 0
-        end
-      case None
-        let _ = 0
-    end
-    if name == "Some" or name == "None" or name == "Ok" or name == "Err" or isSome(lookupVariant(state.context.table, name))
-      return checkVariantCallConstructor(edit state, constructorInput, input.expected)
-    end
-    match checkUserOrBuiltinCall(edit state, input)
-      case Some(returnType)
-        return returnType
-      case None
-        let qualified = qualifyName(state.context.currentNamespace, name)
-        if qualified != name
-          match checkUserOrBuiltinCall(edit state, NamedCallInput(qualified, call, input.expected))
-            case Some(returnType)
-              return returnType
-            case None
-              let _ = 0
-          end
-        end
-    end
-    let _ = checkArgumentsAgainstParameters(edit state, ArgumentPassInput(name, ParameterTypeNil, NameNil, NameNil, BindingSeqNil, call.arguments, effectNone(), call.span))
-    pushCheckError(edit state.context, call.span, "unknown function `" + name + "`")
-    return TypeUnit
-  end
-
-  function checkCallExpression(
-    edit state: FunctionCheckState,
-    input: CallExpressionInput,
-    expected: Option<TypeExpression>
-  ) returns TypeExpression
-    effects [alloc]
-  do
-    return match input.callee
-      case ExpressionIdentifier(name, _)
-        checkNamedCall(edit state, NamedCallInput(name, input, expected))
-      case ExpressionPath(path, _)
-        checkNamedCall(edit state, NamedCallInput(path, input, expected))
-      case ExpressionFieldAccess(baseBox, fieldName, _)
-        checkMethodCallExpression(edit state, MethodCallInput(unbox(baseBox), fieldName, input))
-      else
-        if inContractContext(state)
-          pushCheckError(edit state.context, input.span, "specification must be pure: no edit, take, try or closures")
-        end
-        let calleeType = checkExpression(edit state, input.callee, None)
-        checkFunctionValueCall(edit state, FunctionValueCallInput("closure value", calleeType, input.arguments, input.span))
-    end
-  end
-
-  use frontend::check::expr_const_check
 end

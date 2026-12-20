@@ -124,7 +124,7 @@ namespace frontend.check.expr_closures
     let origins: List<String> = listNew()
     match value
       case ExpressionLambda(parameters, _, _, bodyBox, _)
-        let places = scanClosureFreePlaces(parameters, unbox(bodyBox))
+        let places = closureCapturePlaces(state, parameters, unbox(bodyBox))
         for index in 0..listLength(places)
           let place = listGet(places, index)
           if isSome(lookupLocal(state, place.rootName))
@@ -202,40 +202,27 @@ namespace frontend.check.expr_closures
   function scanLambdaCaptures(edit state: FunctionCheckState, input: LambdaExpressionInput) returns ClosureCaptureSummary
     effects [alloc]
   do
-    let places = scanClosureFreePlaces(input.parameters, input.body)
-    let captureNames: List<String> = listNew()
-    let captureModes: List<ParameterMode> = listNew()
-    for index in 0..listLength(places)
-      let place = listGet(places, index)
-      match lookupLocal(state, place.rootName)
-        case None
-          let _ = 0
-        case Some(binding)
-          var mode = place.mode
-          if lookupTypeIsMust(state.context.table, binding.valueType)
-            mode = ModeTake
-          end
-          let existing = listIndexOf(captureNames, place.rootName)
-          if existing < 0
-            listPush(captureNames, place.rootName)
-            listPush(captureModes, mode)
-          else
-            listSet(captureModes, existing, strongerCaptureMode(listGet(captureModes, existing), mode))
-          end
-      end
-    end
+    let captures = closureCapturePlaces(state, input.parameters, input.body)
     var childBindings: LocalBindingSeq = BindingNil
     var isOnce = false
-    for index in 0..listLength(captureNames)
-      let name = listGet(captureNames, index)
-      let mode = listGet(captureModes, index)
-      if mode == ModeTake
+    for index in 0..listLength(captures)
+      let capturedPlace = listGet(captures, index)
+      let name = capturedPlace.rootName
+      if capturedPlace.mode == ModeTake
         isOnce = true
       end
-      let capturedPlace = ScannedPlace(name, "", true, mode, input.span)
       match buildCapturedBinding(edit state, capturedPlace, input.span)
         case Some(childEntry)
           childBindings = BindingCons(childEntry, own(childBindings))
+          match lookupLocal(state, name)
+            case Some(outerBinding)
+              if listLength(closureOrigins(state, outerBinding)) > 0
+                let marker = "$slice_borrow:" + name + ":" + name
+                childBindings = BindingCons(LocalBinding(marker, TypeUnit, false, false, false, false, false, 0, childEntry.span), own(childBindings))
+              end
+            case None
+              let _ = 0
+          end
           childBindings = withLegacyMarker(childBindings, childEntry, legacyHandleFamily(state, name))
         case None
           let _ = 0
@@ -295,4 +282,121 @@ namespace frontend.check.expr_closures
       once: summary.isOnce,
     )
   end
+
+  use frontend::check::closure_escape
+
+  function noteClosureBinding(edit state: FunctionCheckState, binding: LocalBinding, value: Expression) effects [alloc]
+  do
+    if not containsCapturePayload(state.context.table, binding.valueType, HeldFunction)
+      return
+    end
+    var borrow = ClosureBorrow("", listNew())
+    collectClosureBorrows(state, value, edit borrow)
+    for index in 0..listLength(borrow.origins)
+      rememberSliceOrigin(edit state, binding, listGet(borrow.origins, index))
+    end
+    let editOrigins = collectClosureEditOrigins(state, value)
+    for index in 0..listLength(editOrigins)
+      let originName = listGet(editOrigins, index)
+      if originName != binding.name
+        addBindingMarker(edit state, "$edit_capture:" + binding.name + ":" + originName)
+      end
+    end
+  end
+
+  use frontend::check::slice_borrows
+
+  function closureAssignmentEscapes(
+    edit state: FunctionCheckState,
+    target: Option<PlaceTarget>,
+    value: Expression
+  ) returns Bool
+    effects [alloc]
+  do
+    match target
+      case None
+        return true
+      case Some(place)
+        if not place.isWholeVariable
+          return true
+        end
+        match lookupLocal(state, place.rootName)
+          case None
+            return true
+          case Some(binding)
+            if containsCapturePayload(state.context.table, binding.valueType, HeldFunction)
+              let held = editCaptureOriginsFor(state, binding.name)
+              let incoming = collectClosureEditOrigins(state, value)
+              if listLength(held) > 0
+                let name = listGet(held, 0)
+                let message = "cannot re-assign `" + binding.name + "`: it holds a closure capturing `" + name + "` by `edit`, which cannot become a first-class `Fn` value"
+                pushCheckErrorWithHint(edit state.context, CheckHintNote(place.span, message, "bind each closure with its own `let`, or capture `" + name + "` by value"))
+              else if listLength(incoming) > 0
+                let message = "a closure capturing `" + listGet(incoming, 0) + "` by `edit` cannot be assigned to a variable (a re-assigned closure is a first-class value)"
+                pushCheckErrorWithHint(edit state.context, CheckHintNote(expressionSpan(value), message, "call the chosen closure inside each branch, or bind each closure with its own `let`"))
+              end
+            end
+            return binding.scopeDepth < state.scopeDepth
+        end
+    end
+  end
+
+  use frontend::check::generic_adapt
+
+  record ClosureArgumentSite
+    calleeName: String
+    parameterName: String
+    parameters: ParameterTypeSeq
+    typeParameters: NameSeq
+    isDeclared: Bool
+    storesArguments: Bool
+  end
+
+  function checkClosureArgumentEscape(edit state: FunctionCheckState, argument: CallArgument, site: ClosureArgumentSite)
+    effects [alloc]
+  do
+    let parameter = match site.parameters
+      case ParameterTypeCons(_, head, _)
+        unbox(head)
+      case ParameterTypeNil
+        TypeUnit
+    end
+    let declared = site.isDeclared and isNone(lookupLocal(state, site.calleeName))
+    if argument.mode == ModeTake and not (declared and isHigherOrderParameter(ModeTake, parameter))
+      checkClosureEscape(edit state, unbox(argument.value), "is moved (`take`) into a callee that may keep it")
+    else if site.storesArguments
+      checkClosureEscape(edit state, unbox(argument.value), "is stored in a record, choice or container")
+    else if declared and not isHigherOrderParameter(ModeRead, parameter) and typeHasUnbound(parameter, site.typeParameters)
+      let label = "is passed as opaque `" + site.parameterName + ": " + typeFormat(parameter) + "` to generic `" + site.calleeName + "`, which may store it"
+      checkClosureEscape(edit state, unbox(argument.value), label)
+    end
+  end
+
+  -- A polymorphic take FnOnce is consumed, but may still borrow its caller's stack.
+  function isBorrowedOnceParameter(state: FunctionCheckState, binding: LocalBinding) returns Bool effects [alloc]
+  do
+    if binding.scopeDepth != 0 or not isHigherOrderParameter(ModeTake, binding.valueType)
+      return false
+    end
+    match lookupFunction(state.context.table, state.context.currentSymbol)
+      case Some(entry)
+        var parameters = entry.declaration.parameters
+        while true
+          match parameters
+            case ParameterNil
+              return false
+            case ParameterCons(parameter, tail)
+              if parameter.name == binding.name and parameter.span == binding.span
+                return true
+              end
+              parameters = unbox(tail)
+          end
+        end
+      case None
+        return false
+    end
+    return false
+  end
+
+  use types::ast_stmt
 end

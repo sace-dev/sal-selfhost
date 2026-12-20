@@ -1,0 +1,375 @@
+namespace frontend.check.closure_escape
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use kernels::effect
+
+  use util::text
+
+  use frontend::check::table
+
+  use frontend::check::type_graph
+
+  use frontend::check::type_ops
+
+  use frontend::check::env
+
+  use frontend::check::mvs_defer
+
+  use frontend::check::expr_closures
+
+  use frontend::check::builtins
+
+  use frontend::check::expr
+
+  use frontend::check::generic_calls
+
+  use frontend::check::ctors_helpers
+
+  use frontend::check::expr_ctors
+
+  choice CapturePayload
+    BorrowedView
+    HeldFunction
+    PossibleFunction
+    SameFamily(signature: TypeExpression)
+  end
+
+  -- Function parameters are not payloads. Only a returned view can outlive its call.
+  function containsCapturePayload(table: SymbolTable, valueType: TypeExpression, query: CapturePayload) returns Bool
+    effects [alloc]
+  do
+    var pending = TypeSeqCons(own(valueType), own(TypeSeqNil))
+    let visited: List<String> = listNew()
+    while true
+      match pending
+        case TypeSeqNil
+          return false
+        case TypeSeqCons(head, tail)
+          let current = unbox(head)
+          pending = unbox(tail)
+          match current
+            case TypeFunction(parameters, result, _, _)
+              match query
+                case PossibleFunction
+                  return true
+                case HeldFunction
+                  return true
+                case SameFamily(signature)
+                  if typeEquals(signature, TypeFunction(parameters, result, effectNone(), false))
+                    return true
+                  end
+                case BorrowedView
+                  pending = TypeSeqCons(result, own(pending))
+              end
+              continue
+            case TypeSlice(_)
+              if query == BorrowedView
+                return true
+              end
+            case TypeStringSlice
+              if query == BorrowedView
+                return true
+              end
+            case TypeOwn(_)
+              if query != BorrowedView and query != HeldFunction and query != PossibleFunction
+                continue
+              end
+            case TypeNamed(_, arguments, _)
+              if query == PossibleFunction and typeIsTypeParameter(current)
+                return true
+              end
+              let key = typeFormat(current)
+              if listHas(visited, key)
+                continue
+              end
+              if listLength(visited) >= 128
+                return true
+              end
+              listPush(visited, key)
+              pending = prependTypeSeq(arguments, pending)
+            else
+              let _ = 0
+          end
+          pending = pushContainedChildren(table, current, pending)
+      end
+    end
+    return false
+  end
+
+  -- Use the same strongest free-place mode for child bindings and escape checks.
+  function closureCapturePlaces(
+    state: FunctionCheckState,
+    parameters: LambdaParameterSeq,
+    body: Expression
+  ) returns List<ScannedPlace>
+    effects [alloc]
+  do
+    let places = scanClosureFreePlaces(parameters, body)
+    let names: List<String> = listNew()
+    let captures: List<ScannedPlace> = listNew()
+    for index in 0..listLength(places)
+      let place = listGet(places, index)
+      match lookupLocal(state, place.rootName)
+        case None
+          continue
+        case Some(binding)
+          var mode = place.mode
+          if lookupTypeIsMust(state.context.table, binding.valueType)
+            mode = ModeTake
+          end
+          let existing = listIndexOf(names, place.rootName)
+          if existing < 0
+            listPush(names, place.rootName)
+            listPush(captures, ScannedPlace(place.rootName, "", true, mode, place.span))
+          else
+            let strongest = strongerCaptureMode(listGet(captures, existing).mode, mode)
+            listSet(captures, existing, ScannedPlace(place.rootName, "", true, strongest, place.span))
+          end
+      end
+    end
+    return captures
+  end
+
+  -- Closure and slice origins share scope expiry, shadow removal and branch joining.
+  function closureOrigins(state: FunctionCheckState, binding: LocalBinding) returns List<String> effects [alloc]
+  do
+    let origins: List<String> = listNew()
+    let prefix = "$slice_borrow:" + binding.name + ":"
+    var current = state.bindings
+    while true
+      match current
+        case BindingNil
+          return origins
+        case BindingCons(head, tail)
+          if head.scopeDepth == binding.scopeDepth and startsWith(head.name, prefix)
+            listPush(origins, stringSlice(head.name, stringLength(prefix), stringLength(head.name)))
+          end
+          current = unbox(tail)
+      end
+    end
+    return origins
+  end
+
+  function captureReason(state: FunctionCheckState, place: ScannedPlace, signature: TypeExpression) returns String
+    effects [alloc]
+  do
+    let name = place.rootName
+    match lookupLocal(state, name)
+      case None
+        return ""
+      case Some(binding)
+        let valueType = binding.valueType
+        if place.mode == ModeEdit
+          return "captures `" + name + "` by `edit` borrow (a dangling stack mutable borrow once it escapes)"
+        end
+        if containsCapturePayload(state.context.table, valueType, BorrowedView)
+          return "captures borrowed view `" + name + ": " + typeFormat(valueType) + "` (a non-escaping `Slice` / `StrSlice`)"
+        end
+        if listLength(closureOrigins(state, binding)) > 0
+          return "captures non-escaping closure `" + name + "`"
+        end
+        if (borrowedParameter(state, binding) or isBorrowedOnceParameter(state, binding)) and containsCapturePayload(state.context.table, valueType, HeldFunction)
+          return "captures borrowed function parameter `" + name + "` (it may capture its caller's storage)"
+        end
+        if containsCapturePayload(state.context.table, valueType, SameFamily(signature))
+          return "captures `" + name + ": " + typeFormat(valueType) + "`, which holds a closure of its own type (a self-referential closure is never a first-class value)"
+        end
+        return ""
+    end
+  end
+
+  record ClosureBorrow
+    reason: String
+    origins: List<String>
+  end
+
+  function includeClosureOrigins(edit borrow: ClosureBorrow, reason: String, origins: List<String>) effects [alloc]
+  do
+    if borrow.reason == ""
+      borrow.reason = reason
+    end
+    for index in 0..listLength(origins)
+      let origin = listGet(origins, index)
+      if not listHas(borrow.origins, origin)
+        listPush(borrow.origins, origin)
+      end
+    end
+  end
+
+  function collectClosureBorrows(state: FunctionCheckState, value: Expression, edit borrow: ClosureBorrow) effects [alloc]
+  do
+    match value
+      case ExpressionLambda(parameters, returnType, _, body, _)
+        let signature = TypeFunction(lambdaParameterTypes(parameters), own(returnType), effectNone(), false)
+        let places = closureCapturePlaces(state, parameters, unbox(body))
+        for index in 0..listLength(places)
+          let place = listGet(places, index)
+          let reason = captureReason(state, place, signature)
+          if reason == ""
+            continue
+          end
+          match lookupLocal(state, place.rootName)
+            case Some(binding)
+              let origins = closureOrigins(state, binding)
+              if place.mode == ModeEdit or listLength(origins) == 0
+                includeClosureOrigins(edit borrow, reason, words(place.rootName))
+              else
+                includeClosureOrigins(edit borrow, reason, origins)
+              end
+            case None
+              continue
+          end
+        end
+      case ExpressionIdentifier(name, _)
+        match lookupLocal(state, name)
+          case Some(binding)
+            if not containsCapturePayload(state.context.table, binding.valueType, HeldFunction)
+              return
+            end
+            let origins = closureOrigins(state, binding)
+            if listLength(origins) > 0
+              includeClosureOrigins(edit borrow, "borrows local storage through an `edit` or borrowed-view capture", origins)
+            else if borrowedParameter(state, binding) or isBorrowedOnceParameter(state, binding)
+              includeClosureOrigins(edit borrow, "is a borrowed function parameter (it may capture its caller's storage)", words(name))
+            end
+          case None
+            return
+        end
+      case ExpressionFieldAccess(base, _, _)
+        if containsCapturePayload(state.context.table, closureFlowType(state, value), HeldFunction)
+          collectClosureBorrows(state, unbox(base), edit borrow)
+        end
+      case ExpressionCall(_, _, arguments, _)
+        let result = closureFlowType(state, value)
+        if not containsCapturePayload(state.context.table, result, PossibleFunction)
+          return
+        end
+        var remaining = arguments
+        while true
+          match remaining
+            case ArgumentSeqNil
+              return
+            case ArgumentSeqCons(head, tail)
+              collectClosureBorrows(state, unbox(head.value), edit borrow)
+              remaining = unbox(tail)
+          end
+        end
+      case ExpressionBlock(_, tailExpression, _)
+        match tailExpression
+          case Some(result)
+            collectClosureBorrows(state, unbox(result), edit borrow)
+          case None
+            return
+        end
+      case ExpressionIf(_, thenBranch, elseBranch, _)
+        collectClosureBorrows(state, unbox(thenBranch), edit borrow)
+        collectClosureBorrows(state, unbox(elseBranch), edit borrow)
+      case ExpressionMatch(_, arms, _)
+        var current = arms
+        while true
+          match current
+            case ArmSeqNil
+              return
+            case ArmSeqCons(head, tail)
+              collectClosureBorrows(state, unbox(head.body), edit borrow)
+              current = unbox(tail)
+          end
+        end
+      case ExpressionTry(inner, _)
+        collectClosureBorrows(state, unbox(inner), edit borrow)
+      else
+        return
+    end
+  end
+
+  function checkClosureEscape(edit state: FunctionCheckState, valueExpression: Expression, contextLabel: String)
+    effects [alloc]
+  do
+    var borrow = ClosureBorrow("", listNew())
+    collectClosureBorrows(state, valueExpression, edit borrow)
+    if borrow.reason == ""
+      return
+    end
+    let shown = match valueExpression
+      case ExpressionLambda(parameters, returnType, effectMask, _, _)
+        typeFormat(TypeFunction(lambdaParameterTypes(parameters), own(returnType), effectMask, false))
+      case ExpressionIdentifier(name, _)
+        name
+      case ExpressionCall(_, _, _, _)
+        "call result"
+      case ExpressionFieldAccess(_, field, _)
+        "." + field
+      case ExpressionTry(_, _)
+        "`try` value"
+      else
+        "branch value"
+    end
+    let message = "escaping closure `" + shown + "` " + contextLabel + ", but it " + borrow.reason
+    let hint = "capture by value (`read`) or move with `take` (a callee that keeps a callback takes it with `take`), or only call the closure locally"
+    pushCheckErrorWithHint(edit state.context, CheckHintNote(expressionSpan(valueExpression), message, hint))
+  end
+
+  -- Resolve only the declaration; re-checking the expression would move linear arguments twice.
+  function closureFlowType(state: FunctionCheckState, value: Expression) returns TypeExpression effects [alloc]
+  do
+    match value
+      case ExpressionIdentifier(name, _)
+        match lookupLocal(state, name)
+          case Some(binding)
+            return binding.valueType
+          case None
+            let _ = 0
+        end
+        var declaration = lookupFunction(state.context.table, name)
+        if isNone(declaration) and state.context.currentNamespace != ""
+          declaration = lookupFunction(state.context.table, qualifyName(state.context.currentNamespace, name))
+        end
+        match declaration
+          case Some(entry)
+            return TypeFunction(parametersToTypeSeq(entry.declaration.parameters), own(entry.declaration.returnType), entry.declaration.effectMask, false)
+          case None
+            match lookupBuiltinSignature(name)
+              case Some(signature)
+                return TypeFunction(signature.parameters, own(signature.returnType), signature.effectMask, false)
+              case None
+                return TypeUnit
+            end
+        end
+      case ExpressionLambda(parameters, returnType, effectMask, _, _)
+        return TypeFunction(lambdaParameterTypes(parameters), own(returnType), effectMask, false)
+      case ExpressionCall(callee, _, _, _)
+        match closureFlowType(state, unbox(callee))
+          case TypeFunction(_, result, _, _)
+            return unbox(result)
+          else
+            return TypeUnit
+        end
+      case ExpressionFieldAccess(base, field, _)
+        match closureFlowType(state, unbox(base))
+          case TypeTuple(elements)
+            return unwrapOr(lookupTupleElement(elements, parseTupleFieldIndex(field)), TypeUnit)
+          case TypeNamed(path, arguments, _)
+            match lookupType(state.context.table, path)
+              case Some(entry)
+                match entry.declaration
+                  case DeclarationRecord(_, _, _, parameters, fields, _)
+                    let bindings = bindDeclarationParameters(parameters, arguments)
+                    return unwrapOr(expectedFieldType(fields, bindings, field), TypeUnit)
+                  else
+                    return TypeUnit
+                end
+              case None
+                return TypeUnit
+            end
+          else
+            return TypeUnit
+        end
+      else
+        return TypeUnit
+    end
+  end
+end
