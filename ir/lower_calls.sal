@@ -89,7 +89,12 @@ namespace ir.lower_calls
         end
         call.arguments = ArgumentSeqCons(CallArgument(mode, None, base, span), own(input.arguments))
       else
-        let _ = failedLowering(edit state, "indirect invocation")
+        -- Evaluate a computed callee once, before evaluating its arguments.
+        let signature = inferredType(edit state, callee, None)
+        let value = lowerExpression(edit state, callee, Some(signature))
+        call.name = freshSlot(edit state, "callback")
+        let slot = bindSlot(edit state, call.name, signature)
+        emitStatement(edit state, MirLet(slot, value.valueType, value))
     end
     return call
   end
@@ -125,7 +130,7 @@ namespace ir.lower_calls
   function lowerInvocation(edit state: BodyState, input: CallInput, expected: ExpectedValue) returns MirExpression
     effects [alloc]
   do
-    let closure = findClosure(state.scope, input.name)
+    let closure = ir::mono_dispatch::callable(state, input.name)
     let target = lookupFunction(state.run.types.table, input.name)
     if isNone(target) and isSome(constructorShape(state.run.types.table, expected.source, input.name))
       return lowerConstructor(edit state, input, expected)
@@ -162,7 +167,7 @@ namespace ir.lower_calls
     var arguments: MirSeq<MirArgument> = MirNil
     match closure
       case Some(lifted)
-        parameters = parametersToTypeSeq(lifted.parameters)
+        parameters = lifted.parameters
         arguments = lifted.captures
       case None
         let _ = 0
@@ -196,7 +201,9 @@ namespace ir.lower_calls
           end
           let value = lowerExpression(edit state, unbox(argument.value), hint)
           var saved = value
-          if mode == ModeEdit or input.name == "arraySet" and index == 0
+          if index == 0 and (input.name == "subSliceEdit" or input.name == "asEditSlice")
+            arguments = MirCons(own(MirArgumentValue(value)), own(arguments))
+          else if mode == ModeEdit or index == 0 and (input.name == "arraySet" or input.name == "sliceSet")
             saved = editableArgument(edit state, value, edit writebacks)
             arguments = MirCons(own(MirArgumentPlace(concretePlace(saved))), own(arguments))
           else
@@ -234,7 +241,8 @@ namespace ir.lower_calls
           let initial = MirExpression(MirExpressionRuntime("sal_rt_hash_init", MirNil, false), derivedType(Hashing))
           return derivedCall(edit state, Hashing, StructuralPair(initial, argumentAt(builtin.arguments, 0)))
         end
-        return lowerBuiltin(edit state, builtin, expected.output)
+        let invocation = lowerBuiltin(edit state, builtin, expected.output)
+        return finishInvocation(edit state, invocation, writebacks)
     end
   end
 
@@ -264,8 +272,8 @@ namespace ir.lower_calls
     return ordered
   end
 
-  -- Edit arguments must name real storage. A view is an expression, and
-  -- value-based targets return its updated contents in the edit result.
+  -- Preserve the chain until the consuming edit call. Bounds have already
+  -- been evaluated into locals, so summing their starts cannot replay effects.
   function editableArgument(
     edit state: BodyState,
     value: MirExpression,
@@ -273,32 +281,46 @@ namespace ir.lower_calls
   ) returns MirExpression
     effects [alloc]
   do
-    match value.kind
-      case MirExpressionView(operation, arguments)
-        if operation != MirViewAsSlice
-          return value
-        end
-        let base = argumentAt(arguments, 0)
-        match base.valueType
-          case MirTypeArray(element, length)
-            let saved = snapshotValue(edit state, value)
-            let word = MirTypeInteger(MirInt64)
-            let name = freshSlot(edit state, "writeback")
-            let index = MirExpression(MirExpressionLocal(name), word)
-            let operands: MirSeq<MirExpression> = MirCons(own(saved), own(MirCons(own(index), own(MirNil))))
-            let item = MirExpression(MirExpressionView(MirViewSliceGet, operands), unbox(element))
-            let store = MirArraySet(concretePlace(base), index, item)
-            let start = MirExpression(MirExpressionInteger(0), word)
-            let finish = MirExpression(MirExpressionInteger(length as Int128), word)
-            let loop = MirForRange(name, word, start, finish, MirCons(own(store), own(MirNil)))
-            writebacks = MirCons(own(loop), own(writebacks))
-            return saved
-          else
-            return value
-        end
-      else
-        return value
+    let word = MirTypeInteger(MirInt64)
+    let zero = MirExpression(MirExpressionInteger(0), word)
+    var root = value
+    var offset = zero
+    var view = false
+    while true
+      match root.kind
+        case MirExpressionView(operation, arguments)
+          if operation == MirViewSubslice
+            let start = argumentAt(arguments, 1)
+            offset = MirExpression(MirExpressionBinary(MirOperatorAdd, own(offset), own(start)), word)
+          else if operation != MirViewAsSlice
+            break
+          end
+          view = true
+          root = argumentAt(arguments, 0)
+        else
+          break
+      end
     end
+    if not view
+      return value
+    end
+    let element = match value.valueType
+      case MirTypeSlice(inner)
+        unbox(inner)
+      else
+        MirTypeUnit
+    end
+    let saved = snapshotValue(edit state, value)
+    let name = freshSlot(edit state, "writeback")
+    let index = MirExpression(MirExpressionLocal(name), word)
+    let operands: MirSeq<MirExpression> = MirCons(own(saved), own(MirCons(own(index), own(MirNil))))
+    let item = MirExpression(MirExpressionView(MirViewSliceGet, operands), element)
+    let destination = MirExpression(MirExpressionBinary(MirOperatorAdd, own(offset), own(index)), word)
+    let store = MirArraySet(concretePlace(root), destination, item)
+    let length = MirExpression(MirExpressionView(MirViewSliceLength, MirCons(own(saved), own(MirNil))), word)
+    let loop = MirForRange(name, word, zero, length, MirCons(own(store), own(MirNil)))
+    writebacks = MirCons(own(loop), own(writebacks))
+    return saved
   end
 
   function finishInvocation(
