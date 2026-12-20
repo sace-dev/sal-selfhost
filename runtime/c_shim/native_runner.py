@@ -1,0 +1,108 @@
+"""Compile LLVM plus a full-width C ABI probe against the production shim."""
+import re
+import tempfile
+from pathlib import Path
+
+from native_oracle import Outcome, invoke
+
+
+# Stage 0's internal noreturn helper discards the fault number at abort().
+# Observe it at that boundary, not by guessing from a signal or the fixture.
+ABORT = re.compile(
+    r"(^define internal void @\.sal\.trap\(i32 %code\)[^{]*\{\s*entry:\s*)"
+    r"call void @abort\(\)", re.MULTILINE)
+
+
+def entry_driver(case, options):
+    stage = options.stage
+    symbol = 'sal_fn_' + case.entry.replace('_', '_5f') if stage else case.entry
+    parameters = ", ".join(["int64_t"] * len(case.arguments)) or "void"
+    arguments = ", ".join(case.arguments)
+    cleanup = f"""
+        extern int64_t sal_rt_live_allocations(void);
+        extern void sal_rt_reset_runtime(void);
+        {"if (sal_rt_live_allocations()) return 5;" if stage and options.check_balance else ""}
+        // Match llvmMain: take the fault before draining the runtime arena.
+        sal_rt_reset_runtime();
+        if (sal_rt_live_allocations()) return 3;
+    """ if stage else ""
+    if stage and case.scrub:
+        cleanup += """
+        extern int sal_test_scrubbed;
+        if (!sal_test_scrubbed) return 4;
+        """
+    return f"""
+#include <stdint.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int64_t {symbol}({parameters});
+#ifdef __APPLE__
+extern int64_t sal_rt_take_arith_error(void) __attribute__((weak_import));
+#else
+extern int64_t sal_rt_take_arith_error(void) __attribute__((weak));
+#endif
+_Noreturn void report_sal_fault(int32_t code) {{
+    fprintf(stderr, "trap: %d\\n", (int)code);
+    exit(1);
+}}
+int main(void) {{
+    int64_t result = {symbol}({arguments});
+    if (sal_rt_take_arith_error) {{
+        int64_t fault = sal_rt_take_arith_error();
+        {cleanup}
+        if (fault < 0 || fault > 6) return 2;
+        if (fault) report_sal_fault((int32_t)fault);
+    }}
+    printf("{case.entry}([{arguments}]) = %" PRId64 "\\n", result);
+    return 0;
+}}
+"""
+
+
+def compile_run(directory, sources, sanitize):
+    binary = directory / "native"
+    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if sanitize else []
+    invoke(["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-override-module", *flags, *sources, "-lm", "-o", binary])
+    process = invoke([binary], check=False)
+    trap = 0
+    if process.stderr:
+        match = re.fullmatch(rb"trap: ([1-6])\n", process.stderr)
+        if not match:
+            raise ValueError(f"unexpected native stderr: {process.stderr!r}")
+        trap = int(match[1])
+    return Outcome(process.returncode, process.stdout, trap)
+
+
+def native(options, module, case):
+    with tempfile.TemporaryDirectory(prefix="sal-native-") as temporary:
+        directory = Path(temporary)
+        driver = directory / "main.c"
+        driver.write_text(entry_driver(case, options), encoding="utf-8")
+        module, changed = ABORT.subn(r"\1call void @report_sal_fault(i32 %code)", module)
+        if changed:
+            module += "\ndeclare void @report_sal_fault(i32) noreturn\n"
+        llvm = directory / "program.ll"
+        llvm.write_text(module, encoding="utf-8")
+        return compile_run(directory, [llvm, driver, *options.shims], options.asan)
+
+
+def build_runtime(options, directory):
+    for name in ("core", "collections", "values", "os"):
+        source = options.runtime / f"sal_rt_{name}.c"
+        target = directory / f"{name}.o"
+        flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if options.asan else []
+        invoke(["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-DSAL_TEST_SCRUB", *flags, "-c", source, "-o", target])
+        options.shims.append(target)
+
+
+def report(jobs, failures, directory):
+    for generated, label in ((False, "fixtures"), (True, "feature probes")):
+        group = [source for source, _ in jobs if (source.parent == directory) == generated]
+        if group:
+            failed = [source for source in failures if source in group]
+            total = len(set(group))
+            print(f"{total - len(set(failed))}/{total} {label}; "
+                  f"{len(group) - len(failed)}/{len(group)} cases; {len(failed)} failures")

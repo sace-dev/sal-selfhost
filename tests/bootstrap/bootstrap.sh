@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Stage 0 builds the driver. Stage 1+ emit LLVM; clang only assembles and links.
+set -euo pipefail
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0
+cd "$(dirname "$0")/../.."
+
+die() { echo "bootstrap: $*" >&2; exit 1; }
+usage() { echo "usage: bash tests/bootstrap/bootstrap.sh [--build-sal1] [--dry-run] [--rung 1|2|3|4|full]"; }
+
+rung=full
+dry=false
+standalone=false
+while (($#)); do
+    case $1 in
+        --build-sal1) standalone=true ;;
+        --dry-run) dry=true ;;
+        --rung) (($# >= 2)) || { usage >&2; exit 2; }; shift; rung=$1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+case $rung in
+    1|2|3|4) ladder=("$rung") ;;
+    full) ladder=(1 2 3 4) ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+# Each rung includes its dependencies. Keep compiler tests in the source set,
+# just like tests/oracle/check_stage1_oracle.py; exclude standalone fixtures.
+sources_for() {
+    local roots=(kernels) folder listing
+    if (($1 >= 2)); then roots+=(types util diag frontend/lexer frontend/parser); fi
+    if (($1 >= 3)); then roots+=(frontend/check pkg); fi
+    if (($1 >= 4)); then roots+=(ir backends runtime shell); fi
+    for folder in "${roots[@]}"; do
+        [[ -d $folder ]] || die "missing $folder/"
+        listing=$(find "$folder" -type f -name '*.sal')
+        [[ -n $listing ]] || die "no SAL sources under $folder/"
+        printf '%s\n' "$listing"
+    done | sort
+}
+
+if $standalone; then ladder=(4); fi
+if $dry; then
+    for level in "${ladder[@]}"; do
+        echo "=== rung $level ==="
+        sources_for "$level"
+    done
+    exit 0
+fi
+
+export SAL_BIN="${SAL_BIN:-$(command -v sal || echo /home/admin/.local/bin/sal)}"
+command -v "$SAL_BIN" >/dev/null || die "cannot find Stage 0: $SAL_BIN"
+command -v clang >/dev/null || die "clang is required"
+shopt -s nullglob
+runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
+bridge=tests/bootstrap/sal1_main.c
+auditor=tests/bootstrap/verify_determinism.py
+
+# Do not purge unrelated build products or reuse stale stages on a failed run.
+[[ ! -L build ]] || die "refusing symlinked build directory"
+mkdir -p build
+work=$(mktemp -d build/bootstrap.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+if ! $standalone; then
+    rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{.o,.ll}
+fi
+
+load_sources() {
+    sources_for "$1" > "$work/sources"
+    sources=()
+    while IFS= read -r path; do
+        sources+=("$path")
+    done < "$work/sources"
+}
+
+build_sal1() {
+    command -v objcopy >/dev/null || die "Stage 0 requires objcopy"
+    # Stage 0's parallel Cranelift path cannot import sinf. Use its LLVM
+    # backend without the long optimization passes (30s child-tool limit).
+    SAL_CLANG="$(command -v clang)" CCC_OVERRIDE_OPTIONS="+-O0 +-Xclang +-disable-llvm-passes" \
+        "$SAL_BIN" build --target native --release --entry nativeCliMain \
+        "${sources[@]}" -o "$work/sal1.o"
+    [[ -f $work/libsal_rt.a ]] || die "Stage 0 did not produce libsal_rt.a"
+
+    # Only the bridge uses C shim handles. Keep its sal_rt_* definitions
+    # local so compiled Stage 0 code uses its own runtime (including Own).
+    clang -std=c11 -O2 -nostdlib -r "$bridge" "${runtime[@]}" -o "$work/bridge.o"
+    objcopy --wildcard --localize-symbol='sal_rt_*' "$work/bridge.o"
+    clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
+        -lutil -lrt -lpthread -lm -ldl -o "$work/sal1"
+    mv "$work/sal1" "$1"
+    echo "Built $1"
+}
+
+link_stage() {
+    clang -std=c11 -O2 -DSAL_SELFHOST "$bridge" "build/$1.o" "${runtime[@]}" -lm -o "build/$1"
+}
+
+emit_object() {
+    echo "$1 -> build/$2.ll"
+    "$1" emit llvm "${sources[@]}" > "$work/module.ll"
+    python3 "$auditor" --check-ll "$work/module.ll"
+    mv "$work/module.ll" "build/$2.ll"
+    # A common stdin module name avoids embedding the stage number in objects.
+    clang -O2 -x ir -c - -o "build/$2.o" < "build/$2.ll"
+}
+
+load_sources 4
+if $standalone; then
+    build_sal1 "${SAL1_OUT:-build/sal1}"
+    exit 0
+fi
+build_sal1 build/sal1
+for level in "${ladder[@]}"; do
+    load_sources "$level"
+    if ((level < 4)); then
+        emit_object ./build/sal1 "rung$level"
+    else
+        emit_object ./build/sal1 sal2
+        link_stage sal2
+    fi
+done
+if [[ $rung == full ]]; then
+    emit_object ./build/sal2 sal3
+    link_stage sal3
+    python3 "$auditor" --compare build/sal2.ll build/sal3.ll
+    python3 "$auditor" --compare build/sal2 build/sal3
+    if command -v sha256sum >/dev/null; then
+        sha256sum build/sal{2,3}{.ll,}
+    else
+        shasum -a 256 build/sal{2,3}{.ll,}
+    fi
+    bash tests/oracle/run_oracle.sh --compiler ./build/sal2 --diff
+fi

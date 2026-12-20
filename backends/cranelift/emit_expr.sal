@@ -1,0 +1,381 @@
+namespace backends.cranelift.emit_expr
+  use backends::cranelift::abi
+
+  use types::mir
+
+  use backends::cranelift::state
+
+  use backends::cranelift::operations
+
+  use backends::cranelift::storage
+
+  use backends::cranelift::views
+
+  use util::text
+
+  function emitElements(edit emitter: CommandEmitter, elements: MirSeq<MirExpression>) returns List<Int> effects [alloc]
+  do
+    let values: List<Int> = listNew()
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = emitExpression(edit emitter, unbox(head))
+          listPush(values, value)
+          cursor = unbox(tail)
+      end
+    end
+    return values
+  end
+
+  private function emitAggregate(edit emitter: CommandEmitter, expression: MirExpression, tag: Int) returns Int effects [alloc]
+  do
+    var fields: MirSeq<MirFieldInitializer> = MirNil
+    var prefix = 0
+    match expression.kind
+      case MirExpressionRecord(_, initializers)
+        fields = initializers
+      case MirExpressionVariant(_, _, initializers)
+        fields = initializers
+        prefix = 1
+      else
+        return rejectCommand(edit emitter, "Not an aggregate")
+    end
+    let names = storageFields(emitter.layouts, expression.valueType, tag)
+    let handle = newStorage(edit emitter, listLength(names) + prefix)
+    if prefix == 1
+      let literal = wordConstant(edit emitter, tag)
+      writeWord(edit emitter, WordLocation(handle, 0), literal)
+    end
+    while true
+      match fields
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let index = fieldPosition(edit emitter, names, field.name)
+          let value = emitExpression(edit emitter, field.value)
+          writeWord(edit emitter, WordLocation(handle, prefix + index), value)
+          fields = unbox(tail)
+      end
+    end
+    return handle
+  end
+
+  private function emitCall(edit emitter: CommandEmitter, expression: MirExpression) returns Int effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(name, arguments)
+        let inputs: List<Int> = listNew()
+        let handles: List<Int> = listNew()
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(argument)
+                  let value = emitExpression(edit emitter, argument)
+                  listPush(inputs, value)
+                case MirArgumentPlace(place)
+                  let value = readPlace(edit emitter, place)
+                  let handle = boxValue(edit emitter, value)
+                  listPush(handles, handle)
+                  listPush(inputs, handle)
+              end
+              cursor = unbox(tail)
+          end
+        end
+        if startsWith(name, "sal_rt_")
+          return emitRuntime(edit emitter, name, inputs)
+        end
+        var output = -1
+        if expression.valueType != MirTypeUnit
+          output = newValue(edit emitter)
+        end
+        command(edit emitter, CallFunction(output, craneliftSymbol(name), inputs))
+        cursor = arguments
+        var index = 0
+        while index < listLength(handles)
+          match cursor
+            case MirNil
+              return rejectCommand(edit emitter, "Missing edit argument")
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentPlace(place)
+                  let handle = listGet(handles, index)
+                  let updated = readWord(edit emitter, handle, 0)
+                  writePlace(edit emitter, place, updated)
+                  let _ = emitRuntime(edit emitter, "sal_rt_own_drop", singleValue(handle))
+                  index = index + 1
+                else
+                  let _ = head
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return output
+      else
+        return rejectCommand(edit emitter, "Not a call")
+    end
+  end
+
+  private function emitLogical(edit emitter: CommandEmitter, operator: MirBinaryOperator, pair: MirExpression) returns Int
+    effects [alloc]
+  do
+    match pair.kind
+      case MirExpressionBinary(_, left, right)
+        let first = emitExpression(edit emitter, unbox(left))
+        let slot = allocateSlot(edit emitter, "", NativeBool)
+        let fallback = emitFlag(edit emitter, operator != MirOperatorAnd)
+        command(edit emitter, StoreSlot(slot, fallback))
+        let evaluate = newBlock(edit emitter)
+        let finish = newBlock(edit emitter)
+        if operator == MirOperatorOr
+          command(edit emitter, BranchIf(first, finish, evaluate))
+        else
+          command(edit emitter, BranchIf(first, evaluate, finish))
+        end
+        enterBlock(edit emitter, evaluate)
+        let second = emitExpression(edit emitter, unbox(right))
+        command(edit emitter, StoreSlot(slot, second))
+        jump(edit emitter, finish)
+        enterBlock(edit emitter, finish)
+        return loadSlotValue(edit emitter, slot)
+      else
+        return rejectCommand(edit emitter, "Invalid logical operands")
+    end
+  end
+
+  private function emitBinaryValue(edit emitter: CommandEmitter, expression: MirExpression) returns Int effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(operator, left, right)
+        if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+          return emitLogical(edit emitter, operator, expression)
+        end
+        let valueType = unbox(left).valueType
+        let kind = craneliftType(valueType)
+        let first = emitExpression(edit emitter, unbox(left))
+        let second = emitExpression(edit emitter, unbox(right))
+        let pair = CommandPair(first, second)
+        if nativeFloat(kind)
+          return floatValue(edit emitter, CraneliftFloatOperation(floatTag(operator), kind), pair)
+        end
+        let tag = integerTag(operator)
+        if valueType == MirTypeString
+          if tag == 1
+            return emitRuntime(edit emitter, "sal_rt_str_concat", twoValues(first, second))
+          end
+          if tag != 16 and tag != 17
+            return rejectCommand(edit emitter, "Unsupported string ordering")
+          end
+          let equal = emitRuntime(edit emitter, "sal_rt_str_eq", twoValues(first, second))
+          let zero = wordConstant(edit emitter, 0)
+          return wordBinary(edit emitter, 33 - tag, CommandPair(equal, zero))
+        end
+        if valueType == MirTypeDecimal
+          if tag >= 16
+            let comparison = emitRuntime(edit emitter, "sal_rt_dec_cmp", twoValues(first, second))
+            let zero = wordConstant(edit emitter, 0)
+            return wordBinary(edit emitter, tag, CommandPair(comparison, zero))
+          end
+          if tag == 1
+            return emitRuntime(edit emitter, "sal_rt_dec_add", twoValues(first, second))
+          end
+          if tag == 2
+            return emitRuntime(edit emitter, "sal_rt_dec_sub", twoValues(first, second))
+          end
+          if tag == 3
+            return emitRuntime(edit emitter, "sal_rt_dec_mul", twoValues(first, second))
+          end
+          return rejectCommand(edit emitter, "Unsupported decimal operation")
+        end
+        return binaryValue(edit emitter, integerShape(valueType, tag), pair)
+      else
+        return rejectCommand(edit emitter, "Expected binary expression")
+    end
+  end
+
+  private function emitMath(edit emitter: CommandEmitter, expression: MirExpression) returns Int effects [alloc]
+  do
+    let kind = craneliftType(expression.valueType)
+    match expression.kind
+      case MirExpressionUnary(operator, operand)
+        let value = emitExpression(edit emitter, unbox(operand))
+        if nativeFloat(kind)
+          return floatValue(edit emitter, CraneliftFloatOperation(5, kind), CommandPair(value, -1))
+        end
+        if expression.valueType == MirTypeDecimal
+          return emitRuntime(edit emitter, "sal_rt_dec_neg", singleValue(value))
+        end
+        return unaryValue(edit emitter, integerShape(expression.valueType, unaryTag(operator)), value)
+      case MirExpressionBinary(_, _, _)
+        return emitBinaryValue(edit emitter, expression)
+      case MirExpressionCast(operand)
+        let value = emitExpression(edit emitter, unbox(operand))
+        let source = unbox(operand).valueType
+        if expression.valueType == MirTypeDecimal
+          if craneliftType(source) == NativeFloat64
+            return emitRuntime(edit emitter, "sal_rt_dec_from_f64", singleValue(value))
+          end
+          return emitRuntime(edit emitter, "sal_rt_dec_from_int", singleValue(value))
+        end
+        if source == MirTypeDecimal
+          if kind == NativeFloat64
+            return emitRuntime(edit emitter, "sal_rt_dec_to_f64", singleValue(value))
+          end
+          return emitRuntime(edit emitter, "sal_rt_dec_to_int", singleValue(value))
+        end
+        let output = newValue(edit emitter)
+        command(edit emitter, IntegerCast(output, integerShape(source, 0), integerShape(expression.valueType, 0), value))
+        return output
+      case MirExpressionRotate(rotateLeft, operand, count)
+        let value = emitExpression(edit emitter, unbox(operand))
+        let amount = emitExpression(edit emitter, unbox(count))
+        var tag = 15
+        if rotateLeft
+          tag = 14
+        end
+        return binaryValue(edit emitter, integerShape(expression.valueType, tag), CommandPair(value, amount))
+      case MirExpressionBitCount(operator, operand)
+        let value = emitExpression(edit emitter, unbox(operand))
+        let shape = integerShape(unbox(operand).valueType, countTag(operator))
+        let counted = unaryValue(edit emitter, shape, value)
+        if craneliftType(unbox(operand).valueType) == kind
+          return counted
+        end
+        let output = newValue(edit emitter)
+        command(edit emitter, IntegerCast(output, shape, integerShape(expression.valueType, 0), counted))
+        return output
+      case MirExpressionWrapping(operator, left, right)
+        let first = emitExpression(edit emitter, unbox(left))
+        let second = emitExpression(edit emitter, unbox(right))
+        return binaryValue(edit emitter, integerShape(expression.valueType, wrappingTag(operator)), CommandPair(first, second))
+      case MirExpressionFloatMath(operator, arguments)
+        let values = emitElements(edit emitter, arguments)
+        let operation = CraneliftFloatOperation(mathTag(operator), kind)
+        var second = -1
+        if listLength(values) == 2
+          second = listGet(values, 1)
+        else if listLength(values) != 1
+          return rejectCommand(edit emitter, "Unexpected float arity")
+        end
+        return floatValue(edit emitter, operation, CommandPair(listGet(values, 0), second))
+      else
+        return rejectCommand(edit emitter, "Unsupported MIR expression")
+    end
+  end
+
+  function emitExpression(edit emitter: CommandEmitter, expression: MirExpression) returns Int effects [alloc]
+  do
+    let kind = craneliftType(expression.valueType)
+    if kind == UnsupportedType
+      return rejectCommand(edit emitter, "Unsupported native type")
+    end
+    match expression.kind
+      case MirExpressionInteger(value)
+        return emitNumber(edit emitter, value, kind)
+      case MirExpressionBool(flag)
+        return emitFlag(edit emitter, flag)
+      case MirExpressionFloat(value)
+        let output = newValue(edit emitter)
+        command(edit emitter, ConstantFloat(output, value, kind))
+        return output
+      case MirExpressionString(text)
+        return emitText(edit emitter, text)
+      case MirExpressionDecimalLiteral(text)
+        let handle = emitText(edit emitter, text)
+        let address = emitRuntime(edit emitter, "sal_rt_str_data", singleValue(handle))
+        let length = wordConstant(edit emitter, stringLength(text))
+        let decimal = emitRuntime(edit emitter, "sal_rt_dec_from_str", twoValues(address, length))
+        let _ = emitRuntime(edit emitter, "sal_rt_str_drop", singleValue(handle))
+        return decimal
+      case MirExpressionZero
+        return emitZero(edit emitter, kind)
+      case MirExpressionLocal(name)
+        let slot = findSlot(edit emitter, name)
+        return loadSlotValue(edit emitter, slot)
+      case MirExpressionField(base, field)
+        let handle = emitExpression(edit emitter, unbox(base))
+        let names = storageFields(emitter.layouts, unbox(base).valueType, 0)
+        let index = fieldPosition(edit emitter, names, field)
+        return readWord(edit emitter, handle, index)
+      case MirExpressionRecord(_, _)
+        return emitAggregate(edit emitter, expression, 0)
+      case MirExpressionVariant(_, tag, _)
+        return emitAggregate(edit emitter, expression, tag)
+      case MirExpressionArrayLiteral(elements)
+        let values = emitElements(edit emitter, elements)
+        let handle = emitRuntime(edit emitter, "sal_rt_list_new", listNew())
+        for index in 0..listLength(values)
+          let _ = emitRuntime(edit emitter, "sal_rt_list_push", twoValues(handle, listGet(values, index)))
+        end
+        return handle
+      case MirExpressionArrayGet(array, index)
+        let handle = emitExpression(edit emitter, unbox(array))
+        let position = emitExpression(edit emitter, unbox(index))
+        return emitRuntime(edit emitter, "sal_rt_list_get", twoValues(handle, position))
+      case MirExpressionView(operator, arguments)
+        let values = emitElements(edit emitter, arguments)
+        return emitView(edit emitter, operator, values)
+      case MirExpressionOwnNew(operand)
+        let value = emitExpression(edit emitter, unbox(operand))
+        return boxValue(edit emitter, value)
+      case MirExpressionUnbox(boxed, consume)
+        let handle = emitExpression(edit emitter, unbox(boxed))
+        let value = readWord(edit emitter, handle, 0)
+        if consume
+          let _ = emitRuntime(edit emitter, "sal_rt_own_drop", singleValue(handle))
+        end
+        return value
+      case MirExpressionDeepClone(operand)
+        let value = emitExpression(edit emitter, unbox(operand))
+        var storageType = expression.valueType
+        match storageType
+          case MirTypeSecret(inner)
+            storageType = unbox(inner)
+          else
+            let _ = value
+        end
+        if storageType == MirTypeString or storageType == MirTypeBytes
+          var prefix = "sal_rt_str_"
+          if storageType == MirTypeBytes
+            prefix = "sal_rt_bytes_"
+          end
+          let size = emitRuntime(edit emitter, prefix + "len", singleValue(value))
+          let inputs = twoValues(value, wordConstant(edit emitter, 0))
+          listPush(inputs, size)
+          return emitRuntime(edit emitter, prefix + "slice", inputs)
+        end
+        match storageType
+          case MirTypeArray(_, _)
+            return emitRuntime(edit emitter, "sal_rt_list_clone", singleValue(value))
+          else
+            let duplicate = emitRuntime(edit emitter, "sal_rt_own_clone", singleValue(value))
+            return emitRuntime(edit emitter, "sal_rt_own_make_unique", singleValue(duplicate))
+        end
+      case MirExpressionRuntime(symbol, arguments, checked)
+        let values = emitElements(edit emitter, arguments)
+        if symbol == "sal_rt_slice_set"
+          return sliceSetValue(edit emitter, values)
+        end
+        let resultValue = emitRuntime(edit emitter, symbol, values)
+        if checked
+          checkRuntimeFlag(edit emitter)
+        end
+        if kind == NativeBool
+          let zero = wordConstant(edit emitter, 0)
+          return wordBinary(edit emitter, 17, CommandPair(resultValue, zero))
+        end
+        return resultValue
+      case MirExpressionCall(_, _)
+        return emitCall(edit emitter, expression)
+      else
+        return emitMath(edit emitter, expression)
+    end
+  end
+end

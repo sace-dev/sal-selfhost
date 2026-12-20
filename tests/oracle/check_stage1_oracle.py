@@ -100,7 +100,7 @@ def main() -> None:
 
     tests = [fixture_test(path) for path in fixtures]
     print(f"Stage 0: verified all {len(tests)} fixtures via sal check", flush=True)
-    sources = sorted(str(path) for folder in ("types", "kernels", "util", "diag", "frontend", "pkg", "ir", "backends")
+    sources = sorted(str(path) for folder in ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
                      for path in Path(folder).rglob("*.sal"))
     with tempfile.TemporaryDirectory(prefix="sal_stage1_", dir="/tmp") as directory:
         harness = Path(directory) / "oracle.sal"

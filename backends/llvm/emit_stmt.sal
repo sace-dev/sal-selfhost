@@ -1,0 +1,253 @@
+namespace backends.llvm.emit_stmt
+  use types::mir
+
+  use util::text
+
+  use types::span
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_ops
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  record LoopLabels
+    advance: String
+    finish: String
+  end
+
+  function localValue(edit builder: LlvmBuilder, name: String, value: LlvmValue) returns String effects [alloc]
+  do
+    let address = allocateSlot(edit builder, llvmType(value.valueType))
+    bindSlot(edit builder, name, address)
+    storeValue(edit builder, address, value)
+    return address
+  end
+
+  function leaveScope(edit builder: LlvmBuilder, floorIndex: Int) effects [alloc]
+  do
+    var index = floorIndex
+    while index < listLength(builder.locals)
+      listSet(builder.locals, index, "")
+      index = index + 1
+    end
+  end
+
+  function emitStatements(edit builder: LlvmBuilder, statements: MirSeq<MirStatement>, loop: LoopLabels) effects [alloc]
+  do
+    let floorIndex = listLength(builder.locals)
+    var cursor = statements
+    while not builder.terminated
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          emitStatement(edit builder, unbox(head), loop)
+          cursor = unbox(tail)
+      end
+    end
+    leaveScope(edit builder, floorIndex)
+  end
+
+  function emitRange(edit builder: LlvmBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(name, valueType, start, finish, body)
+        let floorIndex = listLength(builder.locals)
+        let initial = expressionValue(edit builder, start)
+        let limit = expressionValue(edit builder, finish)
+        let address = localValue(edit builder, name, initial)
+        let header = freshName(edit builder)
+        let inside = freshName(edit builder)
+        let advance = freshName(edit builder)
+        let after = freshName(edit builder)
+        jumpTo(edit builder, header)
+        openBlock(edit builder, header)
+        let slot = LlvmValue(valueType, address)
+        let current = loadValue(edit builder, slot)
+        let comparison = LlvmPair(LlvmValue(valueType, current), limit)
+        let more = emitBinary(edit builder, MirOperatorLess, comparison)
+        finishBlock(edit builder, "br i1 " + more + ", label %" + inside + ", label %" + after)
+        openBlock(edit builder, inside)
+        emitStatements(edit builder, body, LoopLabels(advance, after))
+        jumpTo(edit builder, advance)
+        openBlock(edit builder, advance)
+        let previous = loadValue(edit builder, slot)
+        let increment = LlvmPair(LlvmValue(valueType, previous), LlvmValue(valueType, "1"))
+        let next = checkedArithmetic(edit builder, "add", increment)
+        storeValue(edit builder, address, LlvmValue(valueType, next))
+        jumpTo(edit builder, header)
+        openBlock(edit builder, after)
+        leaveScope(edit builder, floorIndex)
+      else
+        return
+    end
+  end
+
+  function armCondition(edit builder: LlvmBuilder, value: LlvmValue, pattern: MirPattern) returns String effects [alloc]
+  do
+    match pattern
+      case MirPatternWildcard
+        return "true"
+      case MirPatternInteger(number)
+        return registerValue(edit builder, "icmp eq " + typed(value) + ", " + llvmInteger(number))
+      case MirPatternBool(flag)
+        if flag
+          return value.operand
+        end
+        return registerValue(edit builder, "xor i1 " + value.operand + ", true")
+      case MirPatternVariant(_, tag, _)
+        let discriminant = registerValue(edit builder, "extractvalue " + typed(value) + ", 0")
+        return registerValue(edit builder, "icmp eq i64 " + discriminant + ", " + integerText(tag))
+    end
+  end
+
+  function bindPattern(edit builder: LlvmBuilder, value: LlvmValue, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, tag, bindings)
+        let payload = llvmPayload(builder.module, value.valueType, tag)
+        var cursor = bindings
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              let position = llvmFieldIndex(payload.fields, binding.field)
+              if position < 0 or payload.position < 0
+                let _ = llvmError(edit builder, "invalid payload field " + binding.field)
+                return
+              end
+              let path = integerText(payload.position) + ", " + integerText(position)
+              let field = registerValue(edit builder, "extractvalue " + typed(value) + ", " + path)
+              var bound = LlvmValue(binding.valueType, field)
+              if handleGroup(binding.valueType) == "own"
+                bound = LlvmValue(binding.valueType, cloneValue(edit builder, bound))
+              end
+              let _ = localValue(edit builder, binding.local, bound)
+              cursor = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  function emitMatch(edit builder: LlvmBuilder, statement: MirStatement, loop: LoopLabels) effects [alloc]
+  do
+    match statement
+      case MirMatch(scrutinee, arms)
+        let value = expressionValue(edit builder, scrutinee)
+        let finish = freshName(edit builder)
+        var cursor = arms
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let arm = unbox(head)
+              let selected = freshName(edit builder)
+              let next = freshName(edit builder)
+              let condition = armCondition(edit builder, value, arm.pattern)
+              finishBlock(edit builder, "br i1 " + condition + ", label %" + selected + ", label %" + next)
+              openBlock(edit builder, selected)
+              let floorIndex = listLength(builder.locals)
+              bindPattern(edit builder, value, arm.pattern)
+              emitStatements(edit builder, arm.body, loop)
+              leaveScope(edit builder, floorIndex)
+              jumpTo(edit builder, finish)
+              openBlock(edit builder, next)
+              cursor = unbox(tail)
+          end
+        end
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, finish)
+      else
+        return
+    end
+  end
+
+  function emitStatement(edit builder: LlvmBuilder, statement: MirStatement, loop: LoopLabels) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, expression)
+        let value = emitOperand(edit builder, expression)
+        if valueType != MirTypeUnit
+          let _ = localValue(edit builder, name, LlvmValue(valueType, value))
+        end
+      case MirAssign(place, expression)
+        let address = placeAddress(edit builder, place)
+        let value = expressionValue(edit builder, expression)
+        storeValue(edit builder, address.operand, value)
+      case MirArraySet(place, index, expression)
+        let address = placeAddress(edit builder, place)
+        let parts = sequenceParts(edit builder, address)
+        let offset = expressionValue(edit builder, index)
+        let value = expressionValue(edit builder, expression)
+        let element = elementAddress(edit builder, parts, offset)
+        storeValue(edit builder, element.operand, value)
+      case MirIf(condition, thenBody, elseBody)
+        let flag = emitOperand(edit builder, condition)
+        let yes = freshName(edit builder)
+        let no = freshName(edit builder)
+        let finish = freshName(edit builder)
+        finishBlock(edit builder, "br i1 " + flag + ", label %" + yes + ", label %" + no)
+        openBlock(edit builder, yes)
+        emitStatements(edit builder, thenBody, loop)
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, no)
+        emitStatements(edit builder, elseBody, loop)
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, finish)
+      case MirWhile(condition, body)
+        let header = freshName(edit builder)
+        let inside = freshName(edit builder)
+        let finish = freshName(edit builder)
+        jumpTo(edit builder, header)
+        openBlock(edit builder, header)
+        let flag = emitOperand(edit builder, condition)
+        finishBlock(edit builder, "br i1 " + flag + ", label %" + inside + ", label %" + finish)
+        openBlock(edit builder, inside)
+        emitStatements(edit builder, body, LoopLabels(header, finish))
+        jumpTo(edit builder, header)
+        openBlock(edit builder, finish)
+      case MirForRange(_, _, _, _, _)
+        emitRange(edit builder, statement)
+      case MirBreak
+        jumpTo(edit builder, loop.finish)
+      case MirContinue
+        jumpTo(edit builder, loop.advance)
+      case MirMatch(_, _)
+        emitMatch(edit builder, statement, loop)
+      case MirReturn(returned)
+        match returned
+          case Some(expression)
+            let value = expressionValue(edit builder, expression)
+            if value.valueType == MirTypeUnit
+              finishBlock(edit builder, "ret void")
+            else
+              finishBlock(edit builder, "ret " + typed(value))
+            end
+          case None
+            finishBlock(edit builder, "ret void")
+        end
+      case MirExpressionStatement(expression)
+        let _ = emitOperand(edit builder, expression)
+      case MirTrapIf(condition, code)
+        let flag = emitOperand(edit builder, condition)
+        trapWhen(edit builder, flag, trapCodeNumber(code) as Int)
+      case MirDrop(place)
+        let address = placeAddress(edit builder, place)
+        dropAddress(edit builder, address)
+    end
+  end
+end

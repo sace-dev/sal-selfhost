@@ -1,0 +1,167 @@
+namespace backends.llvm.storage
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  use backends::llvm::conversion
+
+  use backends::llvm::runtime_decls
+
+  function globalBytes(edit builder: LlvmBuilder, text: String, decimal: Bool) returns String effects [alloc]
+  do
+    let length = integerText(stringLength(text))
+    let symbol = "@.str." + integerText(builder.serial)
+    builder.serial = builder.serial + 1
+    var escaped = ""
+    var index = 0
+    while index < stringLength(text)
+      let byte = stringByteAt(text, index)
+      escaped = escaped + "\\" + hexDigitChar(byte / 16) + hexDigitChar(byte)
+      index = index + 1
+    end
+    builder.globals = builder.globals + symbol + " = private unnamed_addr constant [" + length + " x i8] c\"" + escaped + "\"\n"
+    var constructor = "sal_rt_str_from_utf8"
+    if decimal
+      constructor = "sal_rt_dec_from_str"
+    end
+    var argument = "i64 ptrtoint (ptr " + symbol + " to i64)"
+    if decimal
+      argument = "ptr " + symbol
+    end
+    let result = emitInvocation(edit builder, "i64", constructor + "(" + argument + ", i64 " + length + ")")
+    if decimal
+      checkSticky(edit builder)
+    end
+    return result
+  end
+
+  function wordOperand(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    if floating(value.valueType)
+      let converted = numericCast(edit builder, value, MirTypeFloat64)
+      return registerValue(edit builder, "bitcast double " + converted + " to i64")
+    end
+    return integerResize(edit builder, value, MirTypeInteger(MirInt64))
+  end
+
+  function runtimeOperand(edit builder: LlvmBuilder, value: LlvmValue, pointer: Bool) returns String effects [alloc]
+  do
+    if pointer
+      if llvmType(value.valueType) != "i64"
+        return "ptr " + spillValue(edit builder, value)
+      end
+      return "ptr " + registerValue(edit builder, "inttoptr " + typed(value) + " to ptr")
+    end
+    return "i64 " + wordOperand(edit builder, value)
+  end
+
+  function fromWord(edit builder: LlvmBuilder, operand: String, target: MirType) returns String effects [alloc]
+  do
+    if floating(target)
+      let converted = registerValue(edit builder, "bitcast i64 " + operand + " to double")
+      return numericCast(edit builder, LlvmValue(MirTypeFloat64, converted), target)
+    end
+    return integerResize(edit builder, LlvmValue(MirTypeInteger(MirInt64), operand), target)
+  end
+
+  function llvmSize(valueType: MirType) returns String effects [alloc]
+  do
+    return "ptrtoint (ptr getelementptr (" + llvmType(valueType) + ", ptr null, i64 1) to i64)"
+  end
+
+  -- The bootstrap shim boxes a byte span. Only LLVM computes aggregate
+  -- sizes; no host-side guess about alignment or variant padding is needed.
+  function boxValue(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    if llvmType(value.valueType) == "i64"
+      return emitInvocation(edit builder, "i64", "sal_rt_own_new(" + typed(value) + ")")
+    end
+    let address = spillValue(edit builder, value)
+    let pointer = registerValue(edit builder, "ptrtoint ptr " + address + " to i64")
+    return emitInvocation(edit builder, "i64", "sal_rt_own_new_bytes(i64 " + pointer + ", i64 " + llvmSize(value.valueType) + ")")
+  end
+
+  function unboxValue(edit builder: LlvmBuilder, value: LlvmValue, consume: Bool) returns String effects [alloc]
+  do
+    match value.valueType
+      case MirTypeOwn(inner)
+        let data = emitInvocation(edit builder, "i64", "sal_rt_own_data(" + typed(value) + ")")
+        checkSticky(edit builder)
+        let address = registerValue(edit builder, "inttoptr i64 " + data + " to ptr")
+        let result = registerValue(edit builder, "load " + llvmType(unbox(inner)) + ", ptr " + address + ", align 1")
+        if consume
+          instruction(edit builder, "call i64 @sal_rt_own_drop(" + typed(value) + ")")
+        end
+        return result
+      else
+        return llvmError(edit builder, "unbox requires Own")
+    end
+  end
+
+  function handleGroup(valueType: MirType) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeContainer(name, _)
+        return asciiLower(name)
+      case MirTypeBytes
+        return "bytes"
+      case MirTypeString
+        return "str"
+      case MirTypeOwn(_)
+        return "own"
+      case MirTypeDecimal
+        return "dec"
+      case MirTypeSecret(inner)
+        return handleGroup(unbox(inner))
+      else
+        return ""
+    end
+  end
+
+  function cloneValue(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let group = handleGroup(value.valueType)
+    if group == "map"
+      return emitInvocation(edit builder, "i64", "sal_rt_map_retain(" + typed(value) + ")")
+    end
+    if group == "bytes"
+      let length = emitInvocation(edit builder, "i64", "sal_rt_bytes_len(" + typed(value) + ")")
+      return emitInvocation(edit builder, "i64", "sal_rt_bytes_slice(" + typed(value) + ", i64 0, i64 " + length + ")")
+    end
+    if group == "" or group == "dec"
+      return value.operand
+    end
+    return emitInvocation(edit builder, "i64", "sal_rt_" + group + "_clone(" + typed(value) + ")")
+  end
+
+  function dropAddress(edit builder: LlvmBuilder, address: LlvmValue) effects [alloc]
+  do
+    let group = handleGroup(address.valueType)
+    let value = loadValue(edit builder, address)
+    let arguments = "(i64 " + value + ")"
+    match address.valueType
+      case MirTypeSecret(_)
+        if group == "bytes" or group == "str"
+          instruction(edit builder, "call void @sal_rt_secret_scrub_" + group + arguments)
+        end
+        if group == "own"
+          instruction(edit builder, "call void @sal_rt_own_scrub" + arguments)
+        end
+        let pointer = registerValue(edit builder, "ptrtoint ptr " + address.operand + " to i64")
+        instruction(edit builder, "call void @sal_rt_zeroize_mem(i64 " + pointer + ", i64 " + llvmSize(address.valueType) + ")")
+      else
+        if group == ""
+          return
+        end
+    end
+    if group == "str"
+      instruction(edit builder, "call i64 @sal_rt_handle_release(i64 " + value + ", i64 0)")
+    else if group != ""
+      instruction(edit builder, "call i64 @sal_rt_" + group + "_drop" + arguments)
+    end
+  end
+end

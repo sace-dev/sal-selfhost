@@ -1,0 +1,284 @@
+namespace backends.llvm.emit_expr
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_ops
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  use backends::llvm::calls
+
+  function expressionValue(edit builder: LlvmBuilder, expression: MirExpression) returns LlvmValue effects [alloc]
+  do
+    let operand = emitOperand(edit builder, expression)
+    return LlvmValue(expression.valueType, operand)
+  end
+
+  function expressionPair(edit builder: LlvmBuilder, left: MirExpression, right: MirExpression) returns LlvmPair
+    effects [alloc]
+  do
+    let first = expressionValue(edit builder, left)
+    let second = expressionValue(edit builder, right)
+    return LlvmPair(first, second)
+  end
+
+  function expressionAddress(edit builder: LlvmBuilder, expression: MirExpression) returns LlvmValue effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        return LlvmValue(expression.valueType, localAddress(edit builder, name))
+      case MirExpressionField(base, field)
+        let parent = expressionAddress(edit builder, unbox(base))
+        let index = llvmFieldIndex(llvmRecordFields(builder.module, parent.valueType), field)
+        let address = registerValue(edit builder, "getelementptr " + llvmType(parent.valueType) + ", ptr " + parent.operand + ", i32 0, i32 " + integerText(index))
+        return LlvmValue(expression.valueType, address)
+      else
+        let value = expressionValue(edit builder, expression)
+        return LlvmValue(value.valueType, spillValue(edit builder, value))
+    end
+  end
+
+  function emitShortCircuit(
+    edit builder: LlvmBuilder,
+    operator: MirBinaryOperator,
+    expression: MirExpression
+  ) returns String
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(_, left, right)
+        let first = emitOperand(edit builder, unbox(left))
+        let slot = allocateSlot(edit builder, "i1")
+        let evaluate = freshName(edit builder)
+        let finish = freshName(edit builder)
+        var fallback = "true"
+        if operator == MirOperatorAnd
+          fallback = "false"
+        end
+        instruction(edit builder, "store i1 " + fallback + ", ptr " + slot)
+        if operator == MirOperatorOr
+          finishBlock(edit builder, "br i1 " + first + ", label %" + finish + ", label %" + evaluate)
+        else
+          finishBlock(edit builder, "br i1 " + first + ", label %" + evaluate + ", label %" + finish)
+        end
+        openBlock(edit builder, evaluate)
+        let second = expressionValue(edit builder, unbox(right))
+        storeValue(edit builder, slot, second)
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, finish)
+        return registerValue(edit builder, "load i1, ptr " + slot)
+      else
+        return llvmError(edit builder, "expected logical operator")
+    end
+  end
+
+  function emitArray(edit builder: LlvmBuilder, elements: MirSeq<MirExpression>, valueType: MirType) returns String
+    effects [alloc]
+  do
+    var cursor = elements
+    var result = "zeroinitializer"
+    var index = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let element = expressionValue(edit builder, unbox(head))
+          result = registerValue(edit builder, "insertvalue " + llvmType(valueType) + " " + result + ", " + typed(element) + ", " + integerText(index))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return result
+  end
+
+  function emitAggregate(
+    edit builder: LlvmBuilder,
+    expression: MirExpression,
+    initializers: MirSeq<MirFieldInitializer>
+  ) returns String
+    effects [alloc]
+  do
+    let spelling = llvmType(expression.valueType)
+    var result = "zeroinitializer"
+    var fields = llvmRecordFields(builder.module, expression.valueType)
+    var prefix = ""
+    match expression.kind
+      case MirExpressionVariant(_, tag, _)
+        let payload = llvmPayload(builder.module, expression.valueType, tag)
+        if payload.position < 0
+          return llvmError(edit builder, "unknown variant for " + spelling)
+        end
+        fields = payload.fields
+        prefix = integerText(payload.position) + ", "
+        result = registerValue(edit builder, "insertvalue " + spelling + " zeroinitializer, i64 " + integerText(tag) + ", 0")
+      else
+        prefix = ""
+    end
+    var cursor = initializers
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let index = llvmFieldIndex(fields, field.name)
+          if index < 0
+            return llvmError(edit builder, "unknown field " + field.name)
+          end
+          let value = expressionValue(edit builder, field.value)
+          result = registerValue(edit builder, "insertvalue " + spelling + " " + result + ", " + typed(value) + ", " + prefix + integerText(index))
+          cursor = unbox(tail)
+      end
+    end
+    return result
+  end
+
+  function arrayRead(edit builder: LlvmBuilder, array: MirExpression, index: MirExpression) returns String effects [alloc]
+  do
+    let address = expressionAddress(edit builder, array)
+    let parts = sequenceParts(edit builder, address)
+    let offset = expressionValue(edit builder, index)
+    let element = elementAddress(edit builder, parts, offset)
+    let loaded = loadValue(edit builder, element)
+    if array.valueType == MirTypeStringSlice
+      return registerValue(edit builder, "zext i8 " + loaded + " to i64")
+    end
+    return loaded
+  end
+
+  function emitView(
+    edit builder: LlvmBuilder,
+    operator: MirViewOperation,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        if operator == MirViewAsSlice
+          let address = expressionAddress(edit builder, first)
+          let parts = sequenceParts(edit builder, address)
+          return makeSlice(edit builder, parts)
+        end
+        let value = expressionValue(edit builder, first)
+        if operator == MirViewAsStringSlice
+          return stringView(edit builder, value)
+        end
+        return registerValue(edit builder, "extractvalue " + typed(value) + ", 1")
+      case TwoOperands(first, second)
+        if operator == MirViewStringEquals
+          let pair = expressionPair(edit builder, first, second)
+          return viewEquals(edit builder, pair)
+        end
+        return arrayRead(edit builder, first, second)
+      case ThreeOperands(first, second, third)
+        let source = expressionValue(edit builder, first)
+        let parts = sliceParts(edit builder, source)
+        let limits = expressionPair(edit builder, second, third)
+        return subslice(edit builder, parts, limits)
+      case InvalidArity
+        return llvmError(edit builder, "invalid view arguments")
+    end
+  end
+
+  function emitOperand(edit builder: LlvmBuilder, expression: MirExpression) returns String effects [alloc]
+  do
+    let target = expression.valueType
+    match expression.kind
+      case MirExpressionInteger(value)
+        return llvmInteger(value)
+      case MirExpressionBool(value)
+        if value
+          return "true"
+        end
+        return "false"
+      case MirExpressionFloat(value)
+        if target == MirTypeFloat32
+          return registerValue(edit builder, "fptrunc double " + llvmDouble(value) + " to float")
+        end
+        return llvmDouble(value)
+      case MirExpressionZero
+        return "zeroinitializer"
+      case MirExpressionString(value)
+        return globalBytes(edit builder, value, false)
+      case MirExpressionDecimalLiteral(text)
+        return globalBytes(edit builder, text, true)
+      case MirExpressionLocal(name)
+        let address = localAddress(edit builder, name)
+        return loadValue(edit builder, LlvmValue(target, address))
+      case MirExpressionField(base, field)
+        let parent = expressionValue(edit builder, unbox(base))
+        let position = llvmFieldIndex(llvmRecordFields(builder.module, parent.valueType), field)
+        if position < 0
+          return llvmError(edit builder, "missing field " + field)
+        end
+        return registerValue(edit builder, "extractvalue " + typed(parent) + ", " + integerText(position))
+      case MirExpressionArrayLiteral(elements)
+        return emitArray(edit builder, elements, target)
+      case MirExpressionArrayGet(array, index)
+        return arrayRead(edit builder, unbox(array), unbox(index))
+      case MirExpressionRecord(_, fields)
+        return emitAggregate(edit builder, expression, fields)
+      case MirExpressionVariant(_, _, fields)
+        return emitAggregate(edit builder, expression, fields)
+      case MirExpressionUnary(operator, operand)
+        let value = expressionValue(edit builder, unbox(operand))
+        return emitUnary(edit builder, operator, value)
+      case MirExpressionBinary(operator, left, right)
+        if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+          return emitShortCircuit(edit builder, operator, expression)
+        end
+        let pair = expressionPair(edit builder, unbox(left), unbox(right))
+        return emitBinary(edit builder, operator, pair)
+      case MirExpressionCast(operand)
+        let value = expressionValue(edit builder, unbox(operand))
+        return llvmCast(edit builder, value, target)
+      case MirExpressionWrapping(operator, left, right)
+        let pair = expressionPair(edit builder, unbox(left), unbox(right))
+        return emitWrapping(edit builder, operator, pair)
+      case MirExpressionRotate(rotateLeft, value, count)
+        let pair = expressionPair(edit builder, unbox(value), unbox(count))
+        if rotateLeft
+          return checkedShift(edit builder, "fshl", pair)
+        end
+        return checkedShift(edit builder, "fshr", pair)
+      case MirExpressionBitCount(kind, operand)
+        let value = expressionValue(edit builder, unbox(operand))
+        let count = emitCount(edit builder, kind, value)
+        return integerResize(edit builder, LlvmValue(value.valueType, count), target)
+      case MirExpressionFloatMath(operator, arguments)
+        let symbol = floatSymbol(operator, target)
+        if symbol == ""
+          return llvmError(edit builder, "texture sampling requires a device target")
+        end
+        return emitMath(edit builder, LlvmValue(target, symbol), arguments)
+      case MirExpressionView(operator, arguments)
+        return emitView(edit builder, operator, arguments)
+      case MirExpressionOwnNew(value)
+        let inner = expressionValue(edit builder, unbox(value))
+        return boxValue(edit builder, inner)
+      case MirExpressionUnbox(boxed, consume)
+        let value = expressionValue(edit builder, unbox(boxed))
+        return unboxValue(edit builder, value, consume)
+      case MirExpressionDeepClone(value)
+        let source = expressionValue(edit builder, unbox(value))
+        return cloneValue(edit builder, source)
+      case MirExpressionCall(callee, arguments)
+        return emitCall(edit builder, LlvmValue(target, callee), arguments)
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        return emitRuntime(edit builder, RuntimeCall(symbol, target, checkError), arguments)
+    end
+  end
+end

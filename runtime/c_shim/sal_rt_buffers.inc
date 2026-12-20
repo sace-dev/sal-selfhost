@@ -1,0 +1,75 @@
+int64_t sal_rt_bytes_new(void) { return copy_buffer(BYTES, NULL, 0); }
+int64_t sal_rt_bytes_drop(int64_t handle) { return drop_block(handle, BYTES); }
+int64_t sal_rt_bytes_len(int64_t handle) { return length_of(handle, BYTES); }
+
+int64_t sal_rt_bytes_data(int64_t handle) {
+    Block *block = require_block(handle, BYTES);
+    return block ? (intptr_t)block->data : 0;
+}
+
+int64_t sal_rt_bytes_from_slice(const char *source, int64_t size) {
+    return copy_buffer(BYTES, source, size);
+}
+
+int64_t sal_rt_bytes_from_str(int64_t handle) {
+    Block *block = require_block(handle, STRING);
+    return block ? copy_buffer(BYTES, block->data, block->length) : 0;
+}
+
+int64_t sal_rt_bytes_to_str(int64_t handle) {
+    Block *block = require_block(handle, BYTES);
+    return block ? sal_rt_str_from_utf8((intptr_t)block->data, block->length) : 0;
+}
+
+int64_t sal_rt_bytes_get(int64_t handle, int64_t index) {
+    Block *block = require_block(handle, BYTES);
+    return in_bounds(block, index) ? ((uint8_t *)block->data)[index] : 0;
+}
+
+int64_t sal_rt_bytes_set(int64_t handle, int64_t index, int64_t byte) {
+    Block *block = require_block(handle, BYTES);
+    if (!in_bounds(block, index)) return 0;
+    if ((uint64_t)byte > UINT8_MAX) return sal_rt_set_trap(3);
+    ((uint8_t *)block->data)[index] = (uint8_t)byte;
+    return 1;
+}
+
+int64_t sal_rt_bytes_push(int64_t handle, int64_t byte) {
+    Block *block = require_block(handle, BYTES);
+    if ((uint64_t)byte > UINT8_MAX) return sal_rt_set_trap(3);
+    if (!block || !reserve(block, block->length + 1)) return 0;
+    ((uint8_t *)block->data)[block->length++] = (uint8_t)byte;
+    return (int64_t)block->length;
+}
+
+int64_t sal_rt_bytes_slice(int64_t handle, int64_t start, int64_t end) {
+    Block *block = require_block(handle, BYTES);
+    if (!valid_range(block, start, end)) return 0;
+    return copy_buffer(BYTES, (char *)block->data + start, end - start);
+}
+
+int64_t sal_rt_bytes_append(int64_t destination, int64_t source) {
+    Block *first = require_block(destination, BYTES);
+    Block *second = require_block(source, BYTES);
+    if (!first || !second || !reserve(first, first->length + second->length)) return 0;
+    memcpy((char *)first->data + first->length, second->data, second->length);
+    first->length += second->length;
+    return (int64_t)first->length;
+}
+
+int64_t sal_rt_own_new(int64_t word) { return copy_buffer(OWN, &word, sizeof(word)); }
+int64_t sal_rt_own_clone(int64_t handle) { return clone_block(handle, OWN); }
+int64_t sal_rt_own_drop(int64_t handle) { return drop_block(handle, OWN); }
+
+int64_t sal_rt_own_new_bytes(int64_t pointer, int64_t size) {
+    return copy_buffer(OWN, (const void *)(intptr_t)pointer, size);
+}
+
+int64_t sal_rt_own_data(int64_t handle) {
+    Block *block = require_block(handle, OWN);
+    return block ? (intptr_t)block->data : 0;
+}
+
+int64_t sal_rt_own_make_unique(int64_t handle) {
+    return detach(handle, OWN) ? handle : 0;
+}

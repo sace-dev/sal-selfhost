@@ -1,0 +1,218 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_ops
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  use backends::llvm::runtime_decls
+
+  record RuntimeCall
+    symbol: String
+    target: MirType
+    checkError: Bool
+  end
+
+  function emitMath(edit builder: LlvmBuilder, callee: LlvmValue, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    var cursor = arguments
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = expressionValue(edit builder, unbox(head))
+          listPush(parts, typed(value))
+          cursor = unbox(tail)
+      end
+    end
+    return emitInvocation(edit builder, llvmType(callee.valueType), callee.operand + "(" + joinText(parts, ", ") + ")")
+  end
+
+  function rawExpression(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == rawSpelling(RawSubslice)
+      return emitView(edit builder, MirViewSubslice, arguments)
+    end
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        let value = expressionValue(edit builder, first)
+        return llvmCast(edit builder, value, request.target)
+      case TwoOperands(first, second)
+        if symbol == rawSpelling(RawArrayGet) or symbol == rawSpelling(RawViewGet)
+          return arrayRead(edit builder, first, second)
+        end
+        let pair = expressionPair(edit builder, first, second)
+        if symbol == rawSpelling(RawCastOutOfRange)
+          if floating(first.valueType) and not floating(second.valueType) and second.valueType != MirTypeDecimal
+            return floatRangeFailure(edit builder, pair.left, second.valueType)
+          end
+          return "false"
+        end
+        if symbol == rawSpelling(RawDivide)
+          return checkedDivision(edit builder, "div", pair)
+        end
+        if symbol == rawSpelling(RawRemainder)
+          return checkedDivision(edit builder, "rem", pair)
+        end
+        if symbol == rawSpelling(RawRotateLeft)
+          return checkedShift(edit builder, "fshl", pair)
+        end
+        if symbol == rawSpelling(RawRotateRight)
+          return checkedShift(edit builder, "fshr", pair)
+        end
+        if symbol == rawSpelling(RawShiftLeft)
+          return checkedShift(edit builder, "shl", pair)
+        end
+        return checkedShift(edit builder, "lshr", pair)
+      else
+        return llvmError(edit builder, "invalid intrinsic " + symbol)
+    end
+  end
+
+  function emitRuntime(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == "sal_rt_slice_set"
+      match fixedOperands(arguments)
+        case ThreeOperands(first, second, third)
+          let source = expressionValue(edit builder, first)
+          let parts = sliceParts(edit builder, source)
+          let pair = expressionPair(edit builder, second, third)
+          let address = elementAddress(edit builder, parts, pair.left)
+          storeValue(edit builder, address.operand, pair.right)
+          return source.operand
+        else
+          return llvmError(edit builder, "invalid slice assignment")
+      end
+    end
+    if classifyRaw(symbol) != None
+      return rawExpression(edit builder, request, arguments)
+    end
+    var cursor = arguments
+    var types: List<String> = listNew()
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = expressionValue(edit builder, unbox(head))
+          if symbol == "sal_rt_dec_from_f64"
+            let converted = numericCast(edit builder, value, MirTypeFloat64)
+            listPush(parts, "double " + converted)
+            listPush(types, "double")
+          else if symbol == "sal_rt_cli_init" and listLength(parts) == 0
+            let count = integerResize(edit builder, value, MirTypeInteger(MirInt32))
+            listPush(parts, "i32 " + count)
+            listPush(types, "i32")
+          else
+            let pointer = llvmPointerSlot(symbol, listLength(parts)) or symbol == "sal_rt_cli_init"
+            if pointer
+              listPush(types, "ptr")
+            else
+              listPush(types, "i64")
+            end
+            let operand = runtimeOperand(edit builder, value, pointer)
+            listPush(parts, operand)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let spelling = llvmRuntimeResult(symbol)
+    let signature = "declare " + spelling + " @" + symbol + "(" + joinText(types, ", ") + ")"
+    if not containsText(builder.declarations, signature)
+      return llvmError(edit builder, "unsupported runtime signature: " + signature)
+    end
+    let result = emitInvocation(edit builder, spelling, symbol + "(" + joinText(parts, ", ") + ")")
+    if request.checkError
+      checkSticky(edit builder)
+    end
+    if spelling == "void" or request.target == MirTypeUnit
+      return ""
+    end
+    if spelling == "double"
+      return numericCast(edit builder, LlvmValue(MirTypeFloat64, result), request.target)
+    end
+    return fromWord(edit builder, result, request.target)
+  end
+
+  function llvmCallee(module: MirModule, name: String) returns String effects [alloc]
+  do
+    if startsWith(name, "sal_rt_")
+      return name
+    end
+    var cursor = module.externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let external = unbox(head)
+          if external.name == name
+            return name
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return "sal_fn_" + llvmName(name)
+  end
+
+  function emitCall(edit builder: LlvmBuilder, callee: LlvmValue, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    let symbol = llvmCallee(builder.module, callee.operand)
+    let rawStore = callee.operand == rawSpelling(RawStore)
+    var cursor = arguments
+    var parts: List<String> = listNew()
+    var destination = LlvmValue(MirTypeUnit, "")
+    var offset = LlvmValue(MirTypeUnit, "")
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(place)
+              destination = placeAddress(edit builder, place)
+              listPush(parts, "ptr " + destination.operand)
+            case MirArgumentValue(expression)
+              let value = expressionValue(edit builder, expression)
+              if rawStore
+                if listLength(parts) == 2
+                  let sequence = sequenceParts(edit builder, destination)
+                  let address = elementAddress(edit builder, sequence, offset)
+                  storeValue(edit builder, address.operand, value)
+                  return ""
+                end
+                offset = value
+              end
+              listPush(parts, typed(value))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let result = emitInvocation(edit builder, llvmType(callee.valueType), symbol + "(" + joinText(parts, ", ") + ")")
+    checkSticky(edit builder)
+    return result
+  end
+end
