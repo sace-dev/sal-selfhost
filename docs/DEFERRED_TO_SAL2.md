@@ -91,6 +91,31 @@
 - **Why Deferred:** Items 1–4 either change Stage 0's native ABI/runtime lowering (the compiler we are retiring) or churn the public `Token` and AST types across every Wave 2–5 module before `sal1` reaches fixed-point (`sha256(sal2) == sha256(sal3)`). The current `161k lines/s` lexer and `51k lines/s` combined frontend already parse the entire `sal-selfhost` codebase in ~0.45 s.
 - **Target `sal2` Seam:** `backends/llvm/` (inlined buffer ops / ThinLTO), `types/{token,ast_expr,ast_stmt}.sal` + `kernels/intern.sal` (span-only tokens & arena AST), `frontend/{lexer,parser,check}/`, and `benchmarks/`.
 
+### D13. Post-Bootstrap Structural Refactors, Graph Scaling & Kernel Integration (Wave 3 Bloat Audit Backlog)
+- **Temptation:** Immediately perform deeper cross-layer refactors identified during the 4-way Wave 3 bloat audit (2026-12-20) that carry higher parity risk or depend on post-bootstrap language features (`sal2`).
+- **Deferred Items (Parked Until Post-Bootstrap `sal2`):**
+  1. **Unified use-expansion & name-resolution traversal (`frontend/check/{uses,uses_rewrite,resolve,resolve_walk}.sal`, ~120–220 lines):** Parallel AST sequence walkers share structure but carry distinct scope transitions, visibility rules, and diagnostic ownership; revisit once `sal2` supports lightweight zero-allocation visitor callbacks or arena ASTs (`D12`).
+  2. **Checker scaling beyond P0 hot paths (`frontend/check/`):**
+     - Indexed must-cache fixed-point worklist (`table.sal::computeMustCacheNames`, `driver.sal::functionMustNames`),
+     - Collision-checked structural type-graph fingerprints instead of repeated `typeFormat` string keys (`typeHoldsOwnBox`, `containsCapturePayload`, `graphContainsPayload`, `sequenceHasMust`, `structuralTraitViolation`),
+     - Positional/indexed constructor field lookup for large records (`ctors.sal::findDeclaredField`, `checkFieldValues`),
+     - Session-cached audited stdlib extern allowlist (`wellformed_std_audited.sal`),
+     - Shared candidate discovery between `generic_calls.sal::resolveMethodCall` and `expr_methods.sal::checkMethodCallExpression`, and selective `type_ops.sal` facade trimming.
+  3. **Frontend & package scaling (`frontend/lexer/`, `pkg/`, `diag/`, `util/`):**
+     - Validation-only interpolation lexing pass (`interp_lit.sal::scanInterpolationParts` currently builds and discards parts before parser re-scans),
+     - Per-source line-start offset index for batch diagnostic rendering (`diag/render.sal::lineStartOffset`) and buffered string builder for `util/text.sal::{repeatText, joinText}`,
+     - Iterative linear-time Tarjan/Kosaraju SCC discovery (`pkg/resolve_scc.sal` is currently `O(V * (V + E))`, fine at ~230 files, profile at 1,000+ files),
+     - Shared single-byte punctuation classifier between `lexer/driver.sal` and `lexer/keywords.sal` (benchmark-gated),
+     - Merging `string_lit.sal`+`interp_lit.sal` / `expr_block.sal`+`expr_interp.sal` (impacts pinned 24-module ordering fixture),
+     - Unifying `shell/fs_io.sal::sourceModuleNode` `ItemUse` scan with `pkg/resolve_path.sal` alias expansion.
+  4. **IR & execution polish (`ir/`, `backends/vm/`, `shell/`, `kernels/`):**
+     - Generic static declaration-name sorting extractor to replace the 4 `sortMir*` adapters in `ir/lower_ast.sal`,
+     - Optional folding of thin documented pass entry-point files (`ir/cow_lower.sal`, `ir/check_lower.sal`) and one-off projection records (`RoutineSet`, `ProofDeclarations`) once backend seams freeze,
+     - Integrating the remaining two unused Wave 1 proved kernels into production (`kernels/intern.sal` via `D12` `SymbolId` interning, `kernels/pool.sal` for generational runtime handles in `runtime/c_shim/` / `backends/vm/`),
+     - Typed validated ITF envelope shared between `shell/replay_plan.sal` and `shell/itf_replay.sal`, and trimming `SourceArchive.ordered` once the real Wave 5/6 filesystem adapter lands.
+- **Why Deferred:** None of these are required for Wave 4/5 correctness or `sal1 -> sal2 -> sal3` fixed-point determinism; tackling them prematurely risks subtle Stage 0 diagnostic/ordering churn or depends on `D1`/`D12` post-bootstrap representation upgrades.
+- **Target `sal2` Seam:** `frontend/check/`, `frontend/lexer/`, `pkg/`, `diag/`, `util/`, `ir/`, `backends/vm/`, `shell/`, and `kernels/{intern,pool}.sal`.
+
 ---
 
 ## How to Add a New Entry
