@@ -1,0 +1,412 @@
+namespace ir.verify
+  use types::mir
+
+  use ir::verify_calls
+
+  use types::span
+
+  use kernels::mir_verify
+
+  use backends::caps
+
+  use ir::verify_state
+
+  use ir::verify_raw
+
+  use ir::verify_expression
+
+  -- Every continuing predecessor must agree on the lifetime of outer bindings.
+  -- In particular a loop has a zero-trip edge and a back edge to the same header.
+  function requireSameLifetime(edit checks: Verification, expected: List<Bool>, actual: List<Bool>) effects [alloc]
+  do
+    var index = 0
+    while index < listLength(expected)
+      if listGet(expected, index) != listGet(actual, index)
+        recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(index, listLength(expected), false, true, false, false)))
+      end
+      index = index + 1
+    end
+  end
+
+  function forkPath(path: LivePath) returns LivePath effects [alloc]
+  do
+    return LivePath(path.slots, listClone(path.dropped), path.reachable, path.loopEntry, path.excluded)
+  end
+
+  function joinPaths(edit checks: Verification, edit joined: LivePath, incoming: LivePath) effects [alloc]
+  do
+    if incoming.reachable
+      if joined.reachable
+        requireSameLifetime(edit checks, joined.dropped, incoming.dropped)
+      else
+        var index = 0
+        while index < listLength(joined.dropped)
+          listSet(joined.dropped, index, listGet(incoming.dropped, index))
+          index = index + 1
+        end
+        joined.reachable = true
+      end
+    end
+  end
+
+  function checkTrap(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirTrapIf(condition, code)
+        checkExpression(edit checks, path, condition)
+        checkSite(edit checks, SiteTrapCondition, condition.valueType == MirTypeBool)
+        var remaining = path.slots
+        var index = listLength(path.dropped)
+        var liveSecret = false
+        while index > 0
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              index = index - 1
+              let slot = unbox(head)
+              if not listGet(path.dropped, index) and slot.mode == MirModeTake
+                if secretStorage(slot.valueType)
+                  liveSecret = true
+                else
+                  checkObligation(edit checks, slot, true)
+                end
+              end
+              remaining = unbox(tail)
+          end
+        end
+        let enforce = enforceScrub(checks)
+        recordVerdict(edit checks, verifyRawTrap(trapCodeNumber(code) as Int, liveSecret and enforce))
+        if condition.kind == MirExpressionBool(true)
+          path.reachable = false
+        end
+      else
+        return
+    end
+  end
+
+  function checkReturn(edit checks: Verification, edit path: LivePath, returned: Option<MirExpression>) effects [alloc]
+  do
+    let expected = checks.returnType
+    path.reachable = false
+    match returned
+      case None
+        checkSite(edit checks, SiteReturn, expected == MirTypeUnit)
+      case Some(value)
+        checkExpression(edit checks, path, value)
+        checkSite(edit checks, SiteReturn, expected == value.valueType)
+
+        match value.kind
+          case MirExpressionLocal(name)
+            let found = lookupStorage(path, name)
+            if found.index >= 0 and found.slot.mode == MirModeTake
+              listSet(path.dropped, found.index, true)
+            end
+          else
+            checkLeaving(edit checks, path, 0)
+            return
+        end
+    end
+    checkLeaving(edit checks, path, 0)
+  end
+
+  function checkStore(edit checks: Verification, edit path: LivePath, place: MirPlace) effects [alloc]
+  do
+    let root = storageRoot(place)
+    checkAccess(edit checks, path, root)
+    match place
+      case PlaceLocal(name, _)
+        let found = lookupStorage(path, name)
+        if found.index >= 0
+          if not found.dropped
+            checkObligation(edit checks, found.slot, false)
+          end
+          listSet(path.dropped, found.index, false)
+        end
+      case PlaceField(_, _, _)
+        checkAccess(edit checks, path, Storage(root.name, root.valueType, MirModeRead))
+    end
+  end
+
+  function checkLoopExit(edit checks: Verification, edit path: LivePath) effects [alloc]
+  do
+    match path.loopEntry
+      case Some(entry)
+        checkLeaving(edit checks, path, listLength(entry))
+        requireSameLifetime(edit checks, entry, path.dropped)
+      case None
+        recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(-1, 0, false, false, false, false)))
+    end
+    path.reachable = false
+  end
+
+  function checkBlock(edit checks: Verification, edit path: LivePath, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var remaining = body
+    while path.reachable
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checks.statementIndex = checks.statementIndex + 1
+          let statement = unbox(head)
+          remaining = unbox(tail)
+          checkStatement(edit checks, edit path, statement)
+
+          match statement
+            case MirTrapIf(condition, _)
+              excludeCondition(edit path, condition)
+            case MirIf(_, _, _)
+              continue
+            else
+              path.excluded = MirNil
+          end
+      end
+    end
+  end
+
+  function checkStatement(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    let floor = listLength(path.dropped)
+    match statement
+      case MirLet(name, valueType, value)
+        checkTargetType(edit checks, valueType, false)
+        checkExpression(edit checks, path, value)
+        checkSite(edit checks, SiteLet, valueType == value.valueType)
+        bindStorage(edit path, Storage(name, valueType, MirModeTake))
+      case MirAssign(place, value)
+        checkExpression(edit checks, path, value)
+        checkSite(edit checks, SiteAssign, storageType(place) == value.valueType)
+        checkStore(edit checks, edit path, place)
+      case MirArraySet(place, index, value)
+        let root = storageRoot(place)
+        checkAccess(edit checks, path, Storage(root.name, root.valueType, MirModeRead))
+        checkAccess(edit checks, path, root)
+        checkExpression(edit checks, path, index)
+        checkExpression(edit checks, path, value)
+        checkTargetType(edit checks, storageType(place), true)
+        match storageType(place)
+          case MirTypeArray(element, _)
+            checkSite(edit checks, SiteAssign, unbox(element) == value.valueType)
+          case MirTypeSlice(element)
+            checkSite(edit checks, SiteAssign, unbox(element) == value.valueType)
+          else
+            checkSite(edit checks, SiteAssign, false)
+        end
+      case MirIf(condition, thenBody, elseBody)
+        checkExpression(edit checks, path, condition)
+        checkSite(edit checks, SiteIfCondition, condition.valueType == MirTypeBool)
+        var positive = forkPath(path)
+        var negative = forkPath(path)
+        assumeBranch(edit positive, edit negative, condition)
+        checkBlock(edit checks, edit positive, thenBody)
+        checkBlock(edit checks, edit negative, elseBody)
+        if positive.reachable
+          checkLeaving(edit checks, positive, floor)
+        end
+        if negative.reachable
+          checkLeaving(edit checks, negative, floor)
+        end
+        path.reachable = false
+        joinPaths(edit checks, edit path, positive)
+        joinPaths(edit checks, edit path, negative)
+        let empty: MirSeq<MirStatement> = MirNil
+        if not positive.reachable and elseBody == empty
+          path.excluded = negative.excluded
+        else
+          path.excluded = MirNil
+        end
+      case MirMatch(scrutinee, arms)
+        checkExpression(edit checks, path, scrutinee)
+        if not completeMatch(scrutinee.valueType, arms, checks.choices)
+          var missing = forkPath(path)
+          let always = mirExpressionOf(MirExpressionBool(true), MirTypeBool)
+          checkTrap(edit checks, edit missing, MirTrapIf(always, Contract))
+        end
+        let entry = forkPath(path)
+        path.reachable = false
+        var remaining = arms
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let arm = unbox(head)
+              var branch = forkPath(entry)
+              bindPattern(edit branch, arm.pattern)
+              checkBlock(edit checks, edit branch, arm.body)
+              if branch.reachable
+                checkLeaving(edit checks, branch, floor)
+              end
+              joinPaths(edit checks, edit path, branch)
+              remaining = unbox(tail)
+          end
+        end
+      case MirWhile(condition, body)
+        checkExpression(edit checks, path, condition)
+        checkSite(edit checks, SiteIfCondition, condition.valueType == MirTypeBool)
+        var loop = forkPath(path)
+        loop.excluded = MirNil
+        loop.loopEntry = Some(path.dropped)
+        checkBlock(edit checks, edit loop, body)
+        if loop.reachable
+          checkLoopExit(edit checks, edit loop)
+        end
+      case MirForRange(name, valueType, lower, upper, body)
+        checkExpression(edit checks, path, lower)
+        checkExpression(edit checks, path, upper)
+        checkSite(edit checks, SiteLet, valueType == lower.valueType and valueType == upper.valueType)
+        var loop = forkPath(path)
+        loop.excluded = MirNil
+        loop.loopEntry = Some(path.dropped)
+        bindStorage(edit loop, Storage(name, valueType, MirModeRead))
+        checkBlock(edit checks, edit loop, body)
+        if loop.reachable
+          checkLoopExit(edit checks, edit loop)
+        end
+      case MirBreak
+        checkLoopExit(edit checks, edit path)
+      case MirContinue
+        checkLoopExit(edit checks, edit path)
+      case MirReturn(returned)
+        checkReturn(edit checks, edit path, returned)
+      case MirExpressionStatement(value)
+        checkExpression(edit checks, path, value)
+      case MirTrapIf(_, _)
+        checkTrap(edit checks, edit path, statement)
+      case MirDrop(place)
+        checkRelease(edit checks, edit path, place)
+    end
+  end
+
+  function verifyFunctions(routines: RoutineSet, stage: VerifyStage, target: TargetCapabilities) returns MirVerifyReport
+    effects [alloc]
+  do
+    var report = MirVerifyReport(listNew())
+    let signatures = callableSignatures(routines.functions, routines.externs)
+    var declarations = routines.externs
+    while true
+      match declarations
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let external = unbox(head)
+          var checks = Verification(stage, target, external.name, None, external.returnType, 0, signatures, routines.choices, report)
+          checkSignature(edit checks, parameterPath(external.parameters))
+          report = checks.report
+          declarations = unbox(tail)
+      end
+    end
+    var remaining = routines.functions
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          var checks = Verification(stage, target, routine.name, routine.span, routine.returnType, 0, signatures, routines.choices, report)
+          var path = parameterPath(routine.parameters)
+          checkSignature(edit checks, path)
+          checkBlock(edit checks, edit path, routine.body)
+          if path.reachable
+            checkSite(edit checks, SiteReturn, routine.returnType == MirTypeUnit)
+            checkLeaving(edit checks, path, 0)
+          end
+          report = checks.report
+          remaining = unbox(tail)
+      end
+    end
+    return report
+  end
+
+  function verifyMirModule(program: MirModule, stage: VerifyStage, target: TargetCapabilities) returns MirVerifyReport
+    effects [alloc]
+  do
+    return verifyFunctions(RoutineSet(program.functions, program.externs, program.choices), stage, target)
+  end
+
+  function checkSignature(edit checks: Verification, path: LivePath) effects [alloc]
+  do
+    let result = checks.returnType
+    checkTargetType(edit checks, result, false)
+    var slots = path.slots
+    while true
+      match slots
+        case MirNil
+          break
+        case MirCons(first, rest)
+          checkTargetType(edit checks, unbox(first).valueType, false)
+          slots = unbox(rest)
+      end
+    end
+  end
+
+  function coversVariants(variants: MirSeq<MirVariantDeclaration>, arms: MirSeq<MirArm>) returns Bool effects [alloc]
+  do
+    var remaining = variants
+    var covered = false
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          var cursor = arms
+          covered = false
+          while not covered
+            match cursor
+              case MirNil
+                return false
+              case MirCons(first, rest)
+                match unbox(first).pattern
+                  case MirPatternVariant(name, tag, _)
+                    covered = name == variant.name and tag == variant.tag
+                  else
+                    covered = false
+                end
+                cursor = unbox(rest)
+            end
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return covered
+  end
+
+  -- Unmatched values trap before any arm bindings come into scope.
+  function completeMatch(subject: MirType, arms: MirSeq<MirArm>, choices: MirSeq<MirChoiceDeclaration>) returns Bool
+    effects [alloc]
+  do
+    var remaining = arms
+    var positive = false
+    var negative = false
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let pattern = unbox(head).pattern
+          if pattern == MirPatternWildcard
+            return true
+          end
+          positive = positive or pattern == MirPatternBool(true)
+          negative = negative or pattern == MirPatternBool(false)
+          remaining = unbox(tail)
+      end
+    end
+    var cursor = choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if subject == MirTypeChoice(declaration.name)
+            return coversVariants(declaration.variants, arms)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return subject == MirTypeBool and positive and negative
+  end
+end

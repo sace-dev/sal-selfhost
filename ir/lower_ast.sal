@@ -1,0 +1,372 @@
+namespace ir.lower_ast
+  use types::ty
+
+  use types::span
+
+  use types::ast_stmt
+
+  use types::ast_expr
+
+  use types::mir
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::env
+
+  use ir::mono
+
+  use ir::lower_types
+
+  use util::text
+
+  use ir::lower_state
+
+  use ir::lower_operators
+
+  use frontend::check::ctors
+
+  use ir::lower_expression
+
+  use ir::lower_statements
+
+  use frontend::check::driver
+
+  use types::diag
+
+  use kernels::effect
+
+  function lowerParameters(edit state: BodyState, parameters: ParameterSeq) returns MirSeq<MirParameter> effects [alloc]
+  do
+    var cursor = parameters
+    var reverse: MirSeq<MirParameter> = MirNil
+    while true
+      match cursor
+        case ParameterNil
+          break
+        case ParameterCons(parameter, tail)
+          let source = typeSubstitute(parameter.valueType, state.instance.bindings)
+          let name = bindSlot(edit state, parameter.name, source)
+          let mode = match parameter.mode
+            case ModeRead
+              MirModeRead
+            case ModeTake
+              MirModeTake
+            case ModeEdit
+              MirModeEdit
+          end
+          let concrete = MirParameter(name, lowerType(edit state.run.types, source), mode)
+          reverse = MirCons(own(concrete), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function lowerContracts(edit state: BodyState, declaration: FunctionDeclaration) effects [alloc]
+  do
+    var cursor = declaration.contracts
+    var predicates: MirSeq<PredicateBody> = MirNil
+    var before: MirSeq<MirStatement> = MirNil
+    var after: MirSeq<MirStatement> = MirNil
+    let proof = state.run.request.mode == ProofMir
+    let original = state.scope
+    state.checker.inContract = true
+    while true
+      match cursor
+        case ContractNil
+          break
+        case ContractCons(clause, tail)
+          state.scope = original
+          state.reverse = MirNil
+          if clause.kind == ClauseEnsures
+            let binding = LocalBinding("result", state.returnType, false, false, false, false, false, 0, clause.span)
+            state.scope.bindings = BindingCons(binding, own(original.bindings))
+            if not proof
+              state.reverse = after
+            end
+          else if not proof
+            state.reverse = before
+          end
+          let value = lowerExpression(edit state, clause.condition, Some(TypeBool))
+          if proof
+            emitStatement(edit state, MirReturn(Some(value)))
+            let body = orderedMir(state.reverse)
+            state.reverse = state.captures
+            state.captures = MirNil
+            appendBody(edit state, body)
+            let predicate = PredicateBody(clause.kind, orderedMir(state.reverse), clause.span)
+            predicates = MirCons(own(predicate), own(predicates))
+          else
+            let detail = if clause.kind == ClauseRequires
+              "requires"
+            else
+              "ensures"
+            end
+            let site = TrapSite(state.instance.name, clause.span, Contract, detail)
+            checkedCondition(edit state, value, site)
+            if clause.kind == ClauseRequires
+              before = state.reverse
+            else
+              after = state.reverse
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    state.scope = original
+    state.checker.inContract = false
+    state.reverse = before
+    let captures = orderedMir(state.captures)
+    appendBody(edit state, captures)
+    state.postconditions = orderedMir(after)
+    if proof
+      let input = ProofInput(state.instance.name, orderedMir(predicates), declaration.overrides != OverrideNil)
+      state.run.output.contracts = MirCons(own(input), own(state.run.output.contracts))
+    end
+  end
+
+  function lowerInstance(edit run: LowerRun, instance: FunctionInstance) effects [alloc]
+  do
+    let declaration = instance.entry.declaration
+    let context = CheckContext(run.types.table, listNew(), false, instance.entry.namespacePath, instance.name, 0)
+    let checker = newFunctionState(context, declaration)
+    let scope = LocalScope(MirNil, MirNil, BindingNil, MirNil, 0, 0)
+    let source = typeSubstitute(declaration.returnType, instance.bindings)
+    var state = BodyState(run, instance, checker, scope, 0, MirNil, MirNil, MirNil, source)
+    let parameters = lowerParameters(edit state, declaration.parameters)
+    let output = lowerType(edit state.run.types, source)
+    if declaration.isExtern
+      let external = MirExtern(instance.name, parameters, output)
+      state.run.output.module.externs = MirCons(own(external), own(state.run.output.module.externs))
+    else
+      lowerContracts(edit state, declaration)
+      let body = selectedBody(declaration, state.run.request.target)
+      lowerStatements(edit state, body)
+      if output == MirTypeUnit and not terminated(state.reverse)
+        emitExit(edit state, None)
+      end
+      let pure = if state.run.request.mode == ProofMir
+        effectSubset(declaration.effectMask, effectSingle(EffectAllocate))
+      else
+        declaration.effectMask == effectNone()
+      end
+      let concrete = MirFunction(instance.name, parameters, output, pure, orderedMir(state.reverse), Some(declaration.span))
+      state.run.output.module.functions = MirCons(own(concrete), own(state.run.output.module.functions))
+    end
+    run = state.run
+  end
+
+  function seedEntries(edit run: LowerRun, modules: ModuleSeq) effects [alloc]
+  do
+    let table = run.types.table
+    let entries = run.request.entries
+    if listLength(entries) > 0
+      for index in 0..listLength(entries)
+        let name = listGet(entries, index)
+        match lookupFunction(table, name)
+          case Some(entry)
+            if entry.declaration.typeParameters == NameNil
+              let _ = requestInstance(edit run.work, entry, BindingSeqNil)
+            else
+              listPush(run.output.errors, "unbound generic entry " + name)
+            end
+          case None
+            listPush(run.output.errors, "unknown entry " + name)
+        end
+      end
+      return
+    end
+    var remaining = modules
+    while true
+      match remaining
+        case ModuleSeqNil
+          break
+        case ModuleSeqCons(sourceModule, tail)
+          var cursor = sourceModule.items
+          while true
+            match cursor
+              case ItemNil
+                break
+              case ItemCons(path, item, rest)
+                match item
+                  case ItemFunction(declaration)
+                    if declaration.typeParameters == NameNil
+                      let name = qualifyName(nameSeqJoin(path, "::"), declaration.name)
+                      match lookupFunction(table, name)
+                        case Some(entry)
+                          let _ = requestInstance(edit run.work, entry, BindingSeqNil)
+                        case None
+                          listPush(run.output.errors, "missing declaration " + name)
+                      end
+                    end
+                  else
+                    let _ = 0
+                end
+                cursor = unbox(rest)
+            end
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  record NamedItem<item>
+    name: String
+    value: item
+  end
+
+  function sortedItems<item>(items: MirSeq<NamedItem<item>>) returns MirSeq<item> effects [alloc]
+  do
+    var cursor = items
+    var sorted: MirSeq<NamedItem<item>> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var prefix: MirSeq<NamedItem<item>> = MirNil
+          while true
+            match sorted
+              case MirNil
+                break
+              case MirCons(first, rest)
+                if unbox(first).name < unbox(head).name
+                  break
+                end
+                prefix = MirCons(first, own(prefix))
+                sorted = unbox(rest)
+            end
+          end
+          sorted = MirCons(head, own(sorted))
+          while true
+            match prefix
+              case MirNil
+                break
+              case MirCons(first, rest)
+                sorted = MirCons(first, own(sorted))
+                prefix = unbox(rest)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var result: MirSeq<item> = MirNil
+    while true
+      match sorted
+        case MirNil
+          break
+        case MirCons(head, tail)
+          result = MirCons(own(unbox(head).value), own(result))
+          sorted = unbox(tail)
+      end
+    end
+    return result
+  end
+
+  function sortMirFunction(items: MirSeq<MirFunction>) returns MirSeq<MirFunction> effects [alloc]
+  do
+    var cursor = items
+    var named: MirSeq<NamedItem<MirFunction>> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          named = MirCons(own(NamedItem(item.name, item)), own(named))
+          cursor = unbox(tail)
+      end
+    end
+    return sortedItems(named)
+  end
+
+  function sortMirExtern(items: MirSeq<MirExtern>) returns MirSeq<MirExtern> effects [alloc]
+  do
+    var cursor = items
+    var named: MirSeq<NamedItem<MirExtern>> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          named = MirCons(own(NamedItem(item.name, item)), own(named))
+          cursor = unbox(tail)
+      end
+    end
+    return sortedItems(named)
+  end
+
+  function sortMirRecordDeclaration(items: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration>
+    effects [alloc]
+  do
+    var cursor = items
+    var named: MirSeq<NamedItem<MirRecordDeclaration>> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          named = MirCons(own(NamedItem(item.name, item)), own(named))
+          cursor = unbox(tail)
+      end
+    end
+    return sortedItems(named)
+  end
+
+  function sortMirChoiceDeclaration(items: MirSeq<MirChoiceDeclaration>) returns MirSeq<MirChoiceDeclaration>
+    effects [alloc]
+  do
+    var cursor = items
+    var named: MirSeq<NamedItem<MirChoiceDeclaration>> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          named = MirCons(own(NamedItem(item.name, item)), own(named))
+          cursor = unbox(tail)
+      end
+    end
+    return sortedItems(named)
+  end
+
+  function initialRun(program: CheckedProgram, request: LowerRequest) returns LowerRun effects [alloc]
+  do
+    let empty = MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    let types = ConcreteTypes(program.table, listNew(), MirNil, MirNil)
+    let selection = LowerRequest(listClone(request.entries), request.target, request.mode)
+    return LowerRun(selection, types, InstanceWork(listNew(), MirNil), LoweredProgram(empty, MirNil, listNew()))
+  end
+
+  function lowerProgram(edit program: CheckedProgram, take request: LowerRequest) returns LoweredProgram effects [alloc]
+  do
+    var run = initialRun(program, request)
+    for index in 0..listLength(program.diagnostics)
+      if isErrorDiagnostic(listGet(program.diagnostics, index))
+        listPush(run.output.errors, "cannot lower a program with checker errors")
+        return run.output
+      end
+    end
+    seedEntries(edit run, program.resolvedModules)
+    while true
+      match run.work.pending
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let instance = unbox(head)
+          run.work.pending = unbox(tail)
+          lowerInstance(edit run, instance)
+      end
+    end
+    run.output.module.records = sortMirRecordDeclaration(run.types.records)
+    run.output.module.choices = sortMirChoiceDeclaration(run.types.choices)
+    run.output.module.externs = sortMirExtern(run.output.module.externs)
+    run.output.module.functions = sortMirFunction(run.output.module.functions)
+    return run.output
+  end
+end

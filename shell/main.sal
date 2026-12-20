@@ -1,0 +1,375 @@
+namespace shell.main
+  use types::span
+
+  use types::diag
+
+  use types::bc
+
+  use util::text
+
+  use diag::render
+
+  use frontend::check::driver
+
+  use shell::test_plan
+
+  use ir::elide_apply
+
+  use ir::pipeline
+
+  use ir::verify_state
+
+  use backends::caps
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::compile_bc
+
+  use backends::vm::interp
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::proc
+
+  use shell::itf_replay
+
+  use shell::replay_plan
+
+  record ShellOutcome
+    exitCode: Int
+    outputLines: List<String>
+    errorLines: List<String>
+  end
+
+  private function shellLine(message: String, status: Int) returns ShellOutcome effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    listPush(lines, message)
+    if status == 0
+      return ShellOutcome(0, lines, listNew())
+    end
+    return ShellOutcome(status, listNew(), lines)
+  end
+
+  private function shellDiagnostics(archive: SourceArchive, diagnostics: List<Diagnostic>, outputJson: Bool) returns ShellOutcome
+    effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    for index in 0..listLength(diagnostics)
+      listPush(lines, renderArchiveDiagnostic(archive, listGet(diagnostics, index), outputJson))
+    end
+    return ShellOutcome(1, listNew(), lines)
+  end
+
+  private function shellTarget(name: String) returns Option<TargetId>
+  do
+    if name == "" or name == "vm"
+      return Some(TargetVm)
+    else if name == "cranelift"
+      return Some(TargetCranelift)
+    else if name == "llvm"
+      return Some(TargetLlvm)
+    else if name == "glsl"
+      return Some(TargetGlsl)
+    else if name == "c11"
+      return Some(TargetC11)
+    else if name == "javascript"
+      return Some(TargetJavaScript)
+    end
+    let targets: Array<TargetId, 9> = [TargetCranelift, TargetWasm, TargetC11, TargetRust, TargetSwift, TargetKotlin, TargetJavaScript, TargetStructuredText, TargetWgsl]
+    for index in 0..9
+      let target = arrayGet(targets, index)
+      if targetOverrideName(target) == name
+        return Some(target)
+      end
+    end
+    return None
+  end
+
+  private function shellTrap(message: String, location: Option<TrapSite>) returns ShellOutcome effects [alloc]
+  do
+    match location
+      case None
+        return shellLine(message, 1)
+      case Some(site)
+        let span = site.span
+        let position = integerText(span.file as Int) + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int)
+        let offsets = integerText(span.startOffset as Int) + ".." + integerText(span.endOffset as Int)
+        return shellLine(message + " at " + site.functionName + " " + position + " [" + offsets + "] " + site.detail, 1)
+    end
+  end
+
+  private function numberSign(negative: Bool) returns String
+  do
+    if negative
+      return "-"
+    end
+    return ""
+  end
+
+  -- Use an exact binary exponent when a finite float cannot be rendered as an integer.
+  private function shellFloat(number: Float64) returns String effects [alloc]
+  do
+    if number != number
+      return "NaN"
+    end
+    let sign = numberSign(number < 0.0)
+    var magnitude = f64Abs(number)
+    if magnitude > 0.0 and magnitude == magnitude / 2.0
+      return sign + "Infinity"
+    end
+    var exponent = 0
+    while magnitude >= 9007199254740992.0
+      magnitude = magnitude / 2.0
+      exponent = exponent + 1
+    end
+    while magnitude != f64Floor(magnitude)
+      magnitude = magnitude * 2.0
+      exponent = exponent - 1
+    end
+    let digits = sign + integerText(magnitude as Int)
+    if exponent == 0
+      return digits + ".0"
+    end
+    return digits + " * 2^" + integerText(exponent)
+  end
+
+  private function shellValue(value: VmValue) returns String effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    match value
+      case VmInteger(_, _)
+        return numberSign(vmNegative(value)) + unsignedText(vmMagnitude(value))
+      case VmFloat(number, _)
+        return shellFloat(number)
+      case VmDecimal(number)
+        var digits = ""
+        for index in 0..listLength(number.digits)
+          digits = integerText(listGet(number.digits, index)) + digits
+        end
+        while stringLength(digits) <= number.scale
+          digits = "0" + digits
+        end
+        if number.scale > 0
+          let split = stringLength(digits) - number.scale
+          digits = stringSlice(digits, 0, split) + "." + stringSlice(digits, split, stringLength(digits))
+        end
+        return numberSign(number.negative) + digits
+      case VmBool(flag)
+        return if flag
+          "true"
+        else
+          "false"
+        end
+      case VmString(text)
+        return text
+      case VmStringSlice(text, offset, length)
+        return stringSlice(text, offset, offset + length)
+      case VmUnit
+        return "()"
+      case VmSecret(_)
+        return "<secret>"
+      case VmBytes(data)
+        for index in 0..listLength(data)
+          listPush(parts, integerText(listGet(data, index) as Int))
+        end
+      case VmMap(keys, values)
+        for index in 0..listLength(keys)
+          listPush(parts, shellValue(listGet(keys, index)) + ": " + shellValue(listGet(values, index)))
+        end
+        return "{" + joinText(parts, ", ") + "}"
+      case VmSlice(items, offset, length)
+        for index in 0..length
+          listPush(parts, shellValue(listGet(items, offset + index)))
+        end
+      else
+        let fields = vmFields(value)
+        for index in 0..listLength(fields)
+          listPush(parts, shellValue(listGet(fields, index)))
+        end
+        match value
+          case VmRecord(name, _)
+            return name + "(" + joinText(parts, ", ") + ")"
+          case VmChoice(name, tag, _)
+            return name + "#" + integerText(tag) + "(" + joinText(parts, ", ") + ")"
+          case VmOwn(_)
+            return "own(" + joinText(parts, ", ") + ")"
+          else
+            let _ = 0
+        end
+    end
+    return "[" + joinText(parts, ", ") + "]"
+  end
+
+  private function shellExecute(module: BytecodeModule, entries: List<String>, testing: Bool) returns ShellOutcome effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    for index in 0..listLength(entries)
+      let name = listGet(entries, index)
+      let outcome = if testing
+        executeFunction(module, name, listNew())
+      else
+        executeBytecode(module, listNew())
+      end
+      match outcome
+        case VmSuccess(value)
+          if not testing
+            return shellLine(shellValue(value), 0)
+          end
+          listPush(lines, "PASS " + joinText(splitText(name, "$test:"), ""))
+        case VmTrapped(fault)
+          let code = integerText(trapCodeNumber(fault.code) as Int)
+          return shellTrap(name + ": trap " + code + ": " + fault.message, fault.site)
+      end
+    end
+    return ShellOutcome(0, lines, listNew())
+  end
+
+  private function pipelineFailure(stage: VerifyStage, errors: PipelineErrors) returns ShellOutcome effects [alloc]
+  do
+    let label = match stage
+      case StageLowered
+        "lowered"
+      case StageElided
+        "elided"
+      case StageSecretLowered
+        "secret lowered"
+      case StageCowLowered
+        "ownership lowered"
+      case StageOptimized
+        "optimized"
+      case StageChecked
+        "checked"
+    end
+    match errors
+      case LoweringErrors(messages)
+        return ShellOutcome(1, listNew(), messages)
+      case FirErrors(messages)
+        return ShellOutcome(1, listNew(), messages)
+      else
+        return shellLine("MIR verification failed: " + label, 1)
+    end
+  end
+
+  private function checkedCommand(take command: ShellCommand, take archive: SourceArchive, target: TargetId) returns ShellOutcome
+    effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    var modules = archive.modules
+    let testing = command.kind == CommandTest
+    if testing and command.replayPath == "" and command.entryName == ""
+      modules = testModules(modules, command.filterPattern, edit entries)
+    else if command.entryName != ""
+      listPush(entries, command.entryName)
+    else if command.kind == CommandRun
+      listPush(entries, "main")
+    end
+    var program = checkProgramFull(modules, true)
+    if listLength(program.diagnostics) > 0
+      return shellDiagnostics(archive, program.diagnostics, command.outputJson)
+    end
+    if command.kind == CommandCheck
+      return shellLine(if command.outputJson
+        "[]"
+      else
+        "OK"
+      end, 0)
+    end
+    if testing and command.replayPath == "" and listLength(entries) == 0
+      return shellLine("no matching tests", 1)
+    end
+    var replay: Option<PreparedReplay> = None
+    if command.replayPath != ""
+      let position = sourceIndex(archive.files, command.replayPath)
+      if position < 0
+        return shellLine("trace not found: " + command.replayPath, 1)
+      end
+      match prepareReplay(program.table, listGet(archive.files, position).text, edit entries)
+        case Err(message)
+          return shellLine(message, 1)
+        case Ok(prepared)
+          replay = Some(prepared)
+      end
+    end
+    let request = PipelineRequest(entries, capabilitiesFor(target), noProvedFacts())
+    if command.kind == CommandProve
+      match compileCheckedToFir(edit program, take request)
+        case FirFailed(stage, errors)
+          return pipelineFailure(stage, errors)
+        case FirReady(_, hashes)
+          let lines: List<String> = listNew()
+          for index in 0..listLength(hashes)
+            let item = listGet(hashes, index)
+            listPush(lines, item.name + " " + item.value)
+          end
+          listPush(lines, joinText(planInvocation(ToolZ3, "proof.smt2", "").command, " "))
+          listPush(lines, joinText(planInvocation(ToolLean, "Proof.lean", "").command, " "))
+          return ShellOutcome(0, lines, listNew())
+      end
+    end
+    match compileCheckedToMir(edit program, take request)
+      case MirFailed(stage, errors)
+        return pipelineFailure(stage, errors)
+      case MirReady(module)
+        if command.kind == CommandEmit
+          return shellLine(command.targetName + ": verified MIR: lowered, elided, secret lowered, ownership lowered, optimized, checked", 0)
+        end
+        match replay
+          case None
+            return shellExecute(compileMirToBytecode(module, listGet(entries, 0)), entries, testing)
+          case Some(prepared)
+            let report = replayDocument(compileMirToBytecode(module, ""), prepared.document, prepared.plan)
+            if not report.passed
+              return shellTrap(report.mismatchDetail, report.trappedSite)
+            end
+            return shellLine("replayed " + integerText(report.stepsExecuted) + " steps", 0)
+        end
+    end
+  end
+
+  function executeShellCommand(arguments: List<String>, files: List<SourceFile>) returns ShellOutcome effects [alloc]
+  do
+    match parseCommandLine(listClone(arguments))
+      case Err(message)
+        return shellLine(message, 2)
+      case Ok(command)
+        if command.kind == CommandHelp
+          return shellLine("usage: sal check|run|test|prove|emit [--json] [--entry NAME] [--replay TRACE] FILE...", 0)
+        end
+        if command.kind == CommandBuild or command.kind == CommandFormat
+          return shellLine("unsupported command: " + listGet(arguments, 0), 2)
+        end
+        if listLength(command.inputPaths) == 0
+          return shellLine("missing source path", 2)
+        end
+        if command.entryName != "" and (command.replayPath != "" or command.filterPattern != "")
+          return shellLine("--entry conflicts with --filter or --replay", 2)
+        end
+        match shellTarget(command.targetName)
+          case None
+            return shellLine("unknown target: " + command.targetName, 2)
+          case Some(target)
+            if target != TargetVm and (command.kind == CommandRun or command.kind == CommandTest)
+              return shellLine("execution requires the vm target", 2)
+            end
+            let archive = loadSourceArchive(listClone(files), command.inputPaths)
+            if listLength(archive.diagnostics) > 0
+              return shellDiagnostics(archive, archive.diagnostics, command.outputJson)
+            end
+            return checkedCommand(take command, take archive, target)
+        end
+    end
+  end
+
+  function runShellAndPrint(arguments: List<String>, files: List<SourceFile>) returns Int effects [alloc, io]
+  do
+    let outcome = executeShellCommand(arguments, files)
+    emitOutputLines(outcome.outputLines)
+    emitOutputLines(outcome.errorLines)
+    return outcome.exitCode
+  end
+end

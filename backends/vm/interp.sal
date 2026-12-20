@@ -1,0 +1,293 @@
+namespace backends.vm.interp
+  use backends::vm::value
+
+  use backends::vm::lists
+
+  use backends::vm::stack
+
+  use backends::vm::scalar
+
+  use types::bc
+
+  use types::span
+
+  function vmEnter(edit machine: VmMachine, target: Int, callee: BytecodeFunction) effects [alloc]
+  do
+    if machine.depth == listLength(machine.callers)
+      listPush(machine.callers, machine.frame)
+    else
+      listSet(machine.callers, machine.depth, machine.frame)
+    end
+    machine.depth = machine.depth + 1
+    let base = machine.height - callee.arity as Int
+    machine.frame = VmFrame(target, 0, base)
+    while machine.height < machine.frame.base + callee.localCount as Int
+      vmPush(edit machine, VmUnit)
+    end
+  end
+
+  function vmLocal(edit machine: VmMachine, operation: BytecodeOperation, slot: Int) effects [alloc]
+  do
+    let index = machine.frame.base + slot
+    match operation
+      case BytecodeLoad(_)
+        let value = listGet(machine.slots, index)
+        vmPush(edit machine, value)
+      case BytecodeStore(_)
+        let value = vmPop(edit machine)
+        vmRelease(edit machine, index)
+        listSet(machine.slots, index, value)
+      else
+        vmRelease(edit machine, index)
+    end
+  end
+
+  function vmSlot(operation: BytecodeOperation) returns Int
+  do
+    return match operation
+      case BytecodeLoad(index)
+        index as Int
+      case BytecodeStore(index)
+        index as Int
+      case BytecodeDrop(index)
+        index as Int
+      case BytecodeScrub(index)
+        index as Int
+      else
+        -1
+    end
+  end
+
+  function vmCompute(edit machine: VmMachine, operation: BytecodeOperation, names: List<String>) returns VmResult
+    effects [alloc]
+  do
+    let count = vmArity(operation)
+    if count == 2
+      let right = listGet(machine.slots, machine.height - 1)
+      let left = listGet(machine.slots, machine.height - 2)
+      if vmNumeric(left) and vmBinaryScalar(operation)
+        let _ = vmPop(edit machine)
+        let _ = vmPop(edit machine)
+        return vmScalar(operation, left, right)
+      end
+    end
+    let items = vmTake(edit machine, count)
+    match operation
+      case BytecodeCallRuntime(symbol, _, _)
+        if symbol == "vm.outputs" and count > 0
+          if machine.depth == 1
+            return VmSuccess(listGet(items, 0))
+          end
+          return VmSuccess(VmArray(items))
+        end
+      else
+        let _ = count
+    end
+    let outcome = match vmListOperation(edit machine.lists, operation, items)
+      case Some(resultValue)
+        resultValue
+      case None
+        vmEvaluate(operation, items, names)
+    end
+    match operation
+      case BytecodeCallRuntime(_, _, checkError)
+        match outcome
+          case VmTrapped(fault)
+            if not checkError and fault.code != Contract
+              machine.pending = Some(fault.code)
+              return VmSuccess(VmUnit)
+            end
+          case VmSuccess(_)
+            if checkError
+              match machine.pending
+                case Some(code)
+                  return vmFault(code)
+                case None
+                  return outcome
+              end
+            end
+        end
+      else
+        return outcome
+    end
+    return outcome
+  end
+
+  function vmNumeric(value: VmValue) returns Bool
+  do
+    return match value
+      case VmInteger(_, _)
+        true
+      case VmFloat(_, _)
+        true
+      case VmDecimal(_)
+        true
+      else
+        false
+    end
+  end
+
+  function vmStep(edit machine: VmMachine, module: BytecodeModule, operation: BytecodeOperation) returns Option<VmResult>
+    effects [alloc]
+  do
+    let current = listGet(module.functions, machine.frame.functionIndex)
+    let available = machine.height - machine.frame.base - current.localCount as Int
+    if available < vmArity(operation)
+      return Some(vmFault(Contract))
+    end
+    machine.frame.address = machine.frame.address + 1
+    let slot = vmSlot(operation)
+    if slot >= 0
+      if slot >= current.localCount as Int
+        return Some(vmFault(Contract))
+      end
+      vmLocal(edit machine, operation, slot)
+      return None
+    end
+    match operation
+      case BytecodeJump(target)
+        machine.frame.address = target as Int
+      case BytecodeBranchIfFalse(target)
+        if not vmTruth(vmPop(edit machine))
+          machine.frame.address = target as Int
+        end
+      case BytecodeDuplicate
+        let value = listGet(machine.slots, machine.height - 1)
+        vmPush(edit machine, value)
+      case BytecodePop
+        let index = machine.height - 1
+        vmUnwind(edit machine, index)
+      case BytecodeTrap(code)
+        return Some(vmFault(code))
+      case BytecodeTrapIf(code)
+        if vmTruth(vmPop(edit machine))
+          return Some(vmFault(code))
+        end
+      case BytecodeCall(target, count)
+        if machine.depth >= 512 or target as Int >= listLength(module.functions)
+          return Some(vmFault(Contract))
+        end
+        let callee = listGet(module.functions, target as Int)
+        if callee.arity != count or callee.localCount < count or callee.localCount > 1000000
+          return Some(vmFault(Contract))
+        end
+        vmEnter(edit machine, target as Int, callee)
+      case BytecodeReturn
+        let value = vmPop(edit machine)
+        let base = machine.frame.base
+        vmUnwind(edit machine, base)
+        if machine.depth == 1
+          return Some(VmSuccess(vmExportValue(machine.lists, value)))
+        end
+        machine.depth = machine.depth - 1
+        machine.frame = listGet(machine.callers, machine.depth)
+        vmPush(edit machine, value)
+      else
+        match vmCompute(edit machine, operation, module.typeNames)
+          case VmSuccess(value)
+            vmPush(edit machine, value)
+          case VmTrapped(fault)
+            return Some(VmTrapped(fault))
+        end
+    end
+    return None
+  end
+
+  function vmRun(edit machine: VmMachine, module: BytecodeModule, budget: Int) returns VmResult effects [alloc]
+  do
+    var remaining = budget
+    while remaining > 0
+      let current = listGet(module.functions, machine.frame.functionIndex)
+      let address = machine.frame.address
+      if address >= listLength(current.code)
+        return vmFault(Contract)
+      end
+      let instruction = listGet(current.code, address)
+      match vmStep(edit machine, module, instruction.operation)
+        case Some(outcome)
+          match outcome
+            case VmSuccess(_)
+              return outcome
+            case VmTrapped(fault)
+              let site = bytecodeResolveTrap(current, instruction, fault.code)
+              return VmTrapped(VmTrap(fault.code, site, fault.message))
+          end
+        case None
+          remaining = remaining - 1
+      end
+    end
+    return VmTrapped(VmTrap(Contract, None, "VM step budget exhausted"))
+  end
+
+  record VmExecution
+    outcome: VmResult
+    scrubs: Int
+  end
+
+  function vmExecute(module: BytecodeModule, arguments: List<VmValue>, budget: Int) returns VmExecution effects [alloc]
+  do
+    match module.entry
+      case Some(index)
+        if index as Int >= listLength(module.functions)
+          return VmExecution(vmFault(Contract), 0)
+        end
+        let entry = listGet(module.functions, index as Int)
+        if entry.arity as Int != listLength(arguments) or entry.localCount < entry.arity or entry.localCount > 1000000
+          return VmExecution(vmFault(Contract), 0)
+        end
+        var machine = VmMachine(
+          slots: listNew(),
+          height: 0,
+          callers: listNew(),
+          depth: 0,
+          frame: VmFrame(0, 0, 0),
+          scrubs: 0,
+          pending: None,
+          lists: VmListHeap(listNew(), 0),
+        )
+        for position in 0..listLength(arguments)
+          vmPush(edit machine, listGet(arguments, position))
+        end
+        vmEnter(edit machine, index as Int, entry)
+        let outcome = vmRun(edit machine, module, budget)
+        vmUnwind(edit machine, 0)
+        return VmExecution(outcome, machine.scrubs)
+      case None
+        return VmExecution(vmFault(Contract), 0)
+    end
+  end
+
+  function executeBytecode(module: BytecodeModule, arguments: List<VmValue>) returns VmResult effects [alloc]
+  do
+    return vmExecute(module, arguments, 1000000).outcome
+  end
+
+  function executeFunction(module: BytecodeModule, functionName: String, arguments: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    var index = 0
+    while index < listLength(module.functions)
+      if listGet(module.functions, index).name == functionName
+        return executeBytecode(BytecodeModule(module.functions, module.typeNames, Some(index as UInt32)), arguments)
+      end
+      index = index + 1
+    end
+    return vmFault(Contract)
+  end
+
+  function vmBinaryScalar(operation: BytecodeOperation) returns Bool
+  do
+    return match operation
+      case BytecodeMakeArray(_)
+        false
+      case BytecodeMakeRecord(_, _)
+        false
+      case BytecodeMakeVariant(_, _, _)
+        false
+      case BytecodeCallRuntime(_, _, _)
+        false
+      else
+        true
+    end
+  end
+end

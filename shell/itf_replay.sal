@@ -1,0 +1,424 @@
+namespace shell.itf_replay
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  -- SAL Int is the default pick width. Preserve larger ITF integers without truncation.
+  function traceInteger(text: String) returns Result<VmValue, String> effects [alloc]
+  do
+    let negative = startsWith(text, "-")
+    var index = 0
+    if negative
+      index = 1
+    end
+    if index == stringLength(text)
+      return Err("empty integer")
+    end
+    var magnitude: UInt128 = 0
+    let limit = vmLimit(BytecodeInt128, negative)
+    while index < stringLength(text)
+      let digit = byteAt(text, index) - 48
+      if digit < 0 or digit > 9
+        return Err("invalid integer: " + text)
+      end
+      if magnitude > (limit - digit as UInt128) / 10
+        return Err("integer out of range: " + text)
+      end
+      magnitude = magnitude * 10 + digit as UInt128
+      index = index + 1
+    end
+    if magnitude <= vmLimit(BytecodeInt64, negative)
+      return Ok(vmFromMagnitude(magnitude, negative, BytecodeInt64))
+    end
+    return Ok(vmFromMagnitude(magnitude, negative, BytecodeInt128))
+  end
+
+  -- Records follow serialized field order (bytecode erases field names). Tuples
+  -- are arrays, sequences are lists, sets use a distinguished unordered record.
+  function decodeTraceValue(nodes: List<JsonNode>, index: Int) returns Result<VmValue, String> effects [alloc]
+  do
+    if index < 0 or index >= listLength(nodes)
+      return Err("missing value")
+    end
+    let node = listGet(nodes, index)
+    if node.kind == JsonNumber
+      return traceInteger(node.text)
+    end
+    if node.kind == JsonString
+      return Ok(VmString(node.text))
+    end
+    if node.kind == JsonBool
+      return Ok(VmBool(node.text == "true"))
+    end
+    if node.kind != JsonObject and node.kind != JsonArray
+      return Err("unsupported trace value")
+    end
+    var tag = ""
+    var children = childrenOf(nodes, index)
+    if node.kind == JsonObject
+      for position in 0..listLength(children)
+        let field = listGet(nodes, listGet(children, position))
+        if startsWith(field.key, "#")
+          if listLength(children) != 1
+            return Err("ambiguous trace tag")
+          end
+          tag = field.key
+          if tag == "#bigint" and field.kind == JsonString
+            return traceInteger(field.text)
+          end
+          if field.kind != JsonArray or not listHas(words("#tup #map #set"), tag)
+            return Err("invalid trace tag: " + tag)
+          end
+          children = childrenOf(nodes, listGet(children, position))
+          break
+        end
+      end
+    end
+    let values: List<VmValue> = listNew()
+    let keys: List<VmValue> = listNew()
+    for position in 0..listLength(children)
+      let child = listGet(children, position)
+      if tag == "#map"
+        let pair = childrenOf(nodes, child)
+        if listGet(nodes, child).kind != JsonArray or listLength(pair) != 2
+          return Err("invalid map entry")
+        end
+        let key = try decodeTraceValue(nodes, listGet(pair, 0))
+        let value = try decodeTraceValue(nodes, listGet(pair, 1))
+        for keyIndex in 0..listLength(keys)
+          if traceValueAgrees(listGet(keys, keyIndex), key)
+            return Err("duplicate map key")
+          end
+        end
+        listPush(keys, key)
+        listPush(values, value)
+      else
+        let value = try decodeTraceValue(nodes, child)
+        listPush(values, value)
+      end
+    end
+    if tag == "#map"
+      return Ok(VmMap(keys, values))
+    end
+    if tag == "#tup"
+      return Ok(VmArray(values))
+    end
+    if node.kind == JsonArray
+      return Ok(VmList(values))
+    end
+    return Ok(VmRecord(tag, values))
+  end
+
+  function traceFieldsAgree(expected: List<VmValue>, actual: List<VmValue>, unordered: Bool) returns Bool effects [alloc]
+  do
+    if listLength(expected) != listLength(actual)
+      return false
+    end
+    let used: List<Bool> = listNew()
+    for index in 0..listLength(actual)
+      listPush(used, false)
+    end
+    for index in 0..listLength(expected)
+      var position = index
+      if unordered
+        position = 0
+        while position < listLength(actual) and (listGet(used, position) or not traceValueAgrees(listGet(expected, index), listGet(actual, position)))
+          position = position + 1
+        end
+        if position == listLength(actual)
+          return false
+        end
+        listSet(used, position, true)
+      else if not traceValueAgrees(listGet(expected, index), listGet(actual, index))
+        return false
+      end
+    end
+
+    return true
+  end
+
+  function traceValueAgrees(expected: VmValue, actual: VmValue) returns Bool effects [alloc]
+  do
+    match expected
+      case VmInteger(_, _)
+        match actual
+          case VmInteger(_, _)
+            return vmNegative(expected) == vmNegative(actual) and vmMagnitude(expected) == vmMagnitude(actual)
+          else
+            return false
+        end
+      case VmString(text)
+        match actual
+          case VmString(other)
+            return text == other
+          else
+            return false
+        end
+      case VmBool(flag)
+        match actual
+          case VmBool(other)
+            return flag == other
+          else
+            return false
+        end
+      case VmRecord(name, fields)
+        match actual
+          case VmRecord(_, other)
+            return traceFieldsAgree(fields, other, name == "#set")
+          case VmList(items)
+            return name == "#set" and traceFieldsAgree(fields, items, true)
+          else
+            return false
+        end
+      case VmList(items)
+        match actual
+          case VmList(other)
+            return traceFieldsAgree(items, other, false)
+          else
+            return false
+        end
+      case VmArray(items)
+        match actual
+          case VmArray(other)
+            return traceFieldsAgree(items, other, false)
+          case VmRecord(_, fields)
+            return traceFieldsAgree(items, fields, false)
+          else
+            return false
+        end
+      case VmMap(keys, values)
+        match actual
+          case VmMap(otherKeys, otherValues)
+            if listLength(keys) != listLength(otherKeys) or listLength(otherKeys) != listLength(otherValues)
+              return false
+            end
+            for index in 0..listLength(keys)
+              var position = 0
+              while position < listLength(otherKeys) and not traceValueAgrees(listGet(keys, index), listGet(otherKeys, position))
+                position = position + 1
+              end
+              if position >= listLength(otherValues) or not traceValueAgrees(listGet(values, index), listGet(otherValues, position))
+                return false
+              end
+            end
+            return true
+          else
+            return false
+        end
+      else
+        return false
+    end
+  end
+
+  record ReplayReport
+    stepsExecuted: Int
+    passed: Bool
+    mismatchDetail: String
+    trappedSite: Option<TrapSite>
+  end
+
+  -- Bytecode erases parameter and field labels. Override JSON order for a
+  -- particular action (including a subset of shared picks) or state record.
+  record ActionBinding
+    action: String
+    picks: List<String>
+  end
+
+  record ReplayPlan
+    stateFields: List<String>
+    actions: List<ActionBinding>
+    invariants: List<String>
+  end
+
+  function traceArguments(nodes: List<JsonNode>, picks: Int, names: List<String>) returns Result<List<VmValue>, String>
+    effects [alloc]
+  do
+    let arguments: List<VmValue> = listNew()
+    for index in 0..listLength(names)
+      let name = listGet(names, index)
+      var child = memberOf(nodes, picks, name)
+      if child < 0
+        return Err("missing pick: " + name)
+      end
+      let tag = memberOf(nodes, child, "tag")
+      if tag >= 0
+        let label = listGet(nodes, tag).text
+        if label == "None"
+          continue
+        end
+        if label != "Some"
+          return Err("invalid pick: " + name)
+        end
+        child = memberOf(nodes, child, "value")
+      end
+      let value = try decodeTraceValue(nodes, child)
+      listPush(arguments, value)
+    end
+    return Ok(arguments)
+  end
+
+  function traceMismatch(nodes: List<JsonNode>, state: Int, snapshot: TraceSnapshot) returns String effects [alloc]
+  do
+    var fields = vmFields(snapshot.value)
+    if listLength(snapshot.names) == 1
+      fields = vmCell(snapshot.value)
+    end
+    if listLength(fields) != listLength(snapshot.names)
+      return "state field count mismatch"
+    end
+    for index in 0..listLength(fields)
+      let name = listGet(snapshot.names, index)
+      match decodeTraceValue(nodes, memberOf(nodes, state, name))
+        case Err(reason)
+          return name + ": " + reason
+        case Ok(expected)
+          if not traceValueAgrees(expected, listGet(fields, index))
+            match snapshot.value
+              case VmRecord(_, members)
+                if listLength(snapshot.names) == 1 and listLength(members) == 1 and traceValueAgrees(expected, listGet(members, 0))
+                  return ""
+                end
+              else
+                let _ = 0
+            end
+            return "state mismatch: " + name
+          end
+      end
+    end
+    return ""
+  end
+
+  record TraceSnapshot
+    names: List<String>
+    value: VmValue
+  end
+
+  -- The first action constructs state; later actions consume the previous VM
+  -- result, never the trace's expected value. Count only fully validated steps.
+  function replayTrace(module: BytecodeModule, source: String, plan: ReplayPlan) returns ReplayReport effects [alloc]
+  do
+    return replayDocument(module, parseJsonDoc(source, 0 as UInt32), plan)
+  end
+
+  function replayDocument(module: BytecodeModule, document: JsonDocument, plan: ReplayPlan) returns ReplayReport
+    effects [alloc]
+  do
+    match document.error
+      case Some(failure)
+        return ReplayReport(0, false, failure.message, None)
+      case None
+        let _ = 0
+    end
+    let nodes = document.nodes
+    let variables = memberOf(nodes, 0, "vars")
+    let states = memberOf(nodes, 0, "states")
+    let metadata = memberOf(nodes, 0, "#meta")
+    if metadata >= 0 and listGet(nodes, metadata).kind != JsonObject
+      return ReplayReport(0, false, "invalid #meta", None)
+    end
+    if variables < 0 or states < 0 or listGet(nodes, variables).kind != JsonArray or listGet(nodes, states).kind != JsonArray
+      return ReplayReport(0, false, "expected vars and states arrays", None)
+    end
+    let entries = childrenOf(nodes, variables)
+    var names: List<String> = listNew()
+    for index in 0..listLength(entries)
+      let entry = listGet(nodes, listGet(entries, index))
+      if entry.kind != JsonString or entry.text == "" or listHas(names, entry.text)
+        return ReplayReport(0, false, "invalid variable", None)
+      end
+      if not startsWith(entry.text, "mbt::")
+        listPush(names, entry.text)
+      end
+    end
+    if listLength(plan.stateFields) > 0
+      if listLength(plan.stateFields) != listLength(names)
+        return ReplayReport(0, false, "invalid state layout", None)
+      end
+      for index in 0..listLength(names)
+        if not listHas(plan.stateFields, listGet(names, index))
+          return ReplayReport(0, false, "invalid state layout", None)
+        end
+      end
+      names = plan.stateFields
+    end
+    let steps = childrenOf(nodes, states)
+    if listLength(steps) == 0 or listLength(names) == 0
+      return ReplayReport(0, false, "empty trace", None)
+    end
+    var previous: VmValue = VmUnit
+    for index in 0..listLength(steps)
+      let state = listGet(steps, index)
+      let prefix = "step " + integerText(index) + ": "
+      let stepMetadata = memberOf(nodes, state, "#meta")
+      if stepMetadata >= 0
+        let ordinal = memberOf(nodes, stepMetadata, "index")
+        if listGet(nodes, stepMetadata).kind != JsonObject or ordinal >= 0 and (listGet(nodes, ordinal).kind != JsonNumber or listGet(nodes, ordinal).text != integerText(index))
+          return ReplayReport(index, false, prefix + "invalid step metadata", None)
+        end
+      end
+      let action = memberOf(nodes, state, "mbt::actionTaken")
+      let picks = memberOf(nodes, state, "mbt::nondetPicks")
+      if action < 0 or listGet(nodes, action).kind != JsonString or picks < 0 or listGet(nodes, picks).kind != JsonObject
+        return ReplayReport(index, false, prefix + "invalid action or picks", None)
+      end
+      let name = listGet(nodes, action).text
+      var selection: List<String> = listNew()
+      let children = childrenOf(nodes, picks)
+      for position in 0..listLength(children)
+        listPush(selection, listGet(nodes, listGet(children, position)).key)
+      end
+      for position in 0..listLength(plan.actions)
+        let binding = listGet(plan.actions, position)
+        if binding.action == name
+          selection = binding.picks
+        end
+      end
+      let arguments: List<VmValue> = listNew()
+      if index > 0
+        listPush(arguments, previous)
+      end
+      match traceArguments(nodes, picks, selection)
+        case Err(reason)
+          return ReplayReport(index, false, prefix + reason, None)
+        case Ok(values)
+          for position in 0..listLength(values)
+            listPush(arguments, listGet(values, position))
+          end
+      end
+      match executeFunction(module, name, arguments)
+        case VmTrapped(fault)
+          return ReplayReport(index, false, prefix + name + ": " + fault.message, fault.site)
+        case VmSuccess(value)
+          previous = value
+      end
+      let mismatch = traceMismatch(nodes, state, TraceSnapshot(names, previous))
+      if mismatch != ""
+        return ReplayReport(index, false, prefix + mismatch, None)
+      end
+      for position in 0..listLength(plan.invariants)
+        let invariant = listGet(plan.invariants, position)
+        match executeFunction(module, invariant, vmCell(previous))
+          case VmTrapped(fault)
+            return ReplayReport(index, false, prefix + invariant + ": " + fault.message, fault.site)
+          case VmSuccess(value)
+            if not vmTruth(value)
+              return ReplayReport(index, false, prefix + "invariant failed: " + invariant, None)
+            end
+        end
+      end
+    end
+    return ReplayReport(listLength(steps), true, "", None)
+  end
+end

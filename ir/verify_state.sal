@@ -1,0 +1,253 @@
+namespace ir.verify_state
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use kernels::mir_verify
+
+  choice VerifyStage
+    StageLowered
+    StageElided
+    StageSecretLowered
+    StageCowLowered
+    StageOptimized
+    StageChecked
+  end
+
+  record MirRejection
+    stage: VerifyStage
+    functionName: String
+    span: Option<Span>
+    statementIndex: Int
+    error: MirCheckError
+  end
+
+  record MirVerifyReport
+    errors: List<MirRejection>
+  end
+
+  record Verification
+    stage: VerifyStage
+    target: TargetCapabilities
+    functionName: String
+    span: Option<Span>
+    returnType: MirType
+    statementIndex: Int
+    signatures: MirSeq<MirExtern>
+    choices: MirSeq<MirChoiceDeclaration>
+    report: MirVerifyReport
+  end
+
+  record Storage
+    name: String
+    valueType: MirType
+    mode: MirParameterMode
+  end
+
+  record LivePath
+    slots: MirSeq<Storage>
+    dropped: List<Bool>
+    reachable: Bool
+    loopEntry: Option<List<Bool>>
+    excluded: MirSeq<MirExpression>
+  end
+
+  function emptyPath() returns LivePath effects [alloc]
+  do
+    return LivePath(MirNil, listNew(), true, None, MirNil)
+  end
+
+  function bindStorage(edit path: LivePath, slot: Storage) effects [alloc]
+  do
+    path.slots = MirCons(own(slot), own(path.slots))
+    listPush(path.dropped, false)
+  end
+
+  function parameterPath(parameters: MirSeq<MirParameter>) returns LivePath effects [alloc]
+  do
+    var path = emptyPath()
+    var remaining = parameters
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          bindStorage(edit path, Storage(parameter.name, parameter.valueType, parameter.mode))
+          remaining = unbox(tail)
+      end
+    end
+    return path
+  end
+
+  function bindPattern(edit path: LivePath, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, _, bindings)
+        var remaining = bindings
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              bindStorage(edit path, Storage(binding.local, binding.valueType, MirModeTake))
+              remaining = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  record StorageLookup
+    index: Int
+    slot: Storage
+    dropped: Bool
+  end
+
+  function lookupStorage(path: LivePath, name: String) returns StorageLookup effects [alloc]
+  do
+    var remaining = path.slots
+    var index = listLength(path.dropped)
+    while index > 0
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          index = index - 1
+          let slot = unbox(head)
+          if slot.name == name
+            return StorageLookup(index, slot, listGet(path.dropped, index))
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return StorageLookup(-1, Storage(name, MirTypeUnit, MirModeRead), false)
+  end
+
+  function storageRoot(place: MirPlace) returns Storage effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, valueType)
+        return Storage(name, valueType, MirModeTake)
+      case PlaceField(base, _, _)
+        return storageRoot(unbox(base))
+    end
+  end
+
+  function storageType(place: MirPlace) returns MirType effects [alloc]
+  do
+    match place
+      case PlaceLocal(_, valueType)
+        return valueType
+      case PlaceField(_, _, valueType)
+        return valueType
+    end
+  end
+
+  function secretStorage(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeSecret(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  function heapStorage(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeOwn(_)
+        return true
+      case MirTypeContainer(_, _)
+        return true
+      else
+        return valueType == MirTypeString or valueType == MirTypeBytes
+    end
+  end
+
+  function enforceScrub(checks: Verification) returns Bool
+  do
+    return checks.stage != StageLowered and checks.stage != StageElided and scrubsSecrets(checks.target)
+  end
+
+  function enforceOwnership(stage: VerifyStage) returns Bool
+  do
+    return stage == StageCowLowered or stage == StageOptimized or stage == StageChecked
+  end
+
+  function recordVerdict(edit checks: Verification, verdict: MirVerdict) effects [alloc]
+  do
+    if not verdict.isValid
+      listPush(checks.report.errors, MirRejection(checks.stage, checks.functionName, checks.span, checks.statementIndex, verdict.error))
+    end
+  end
+
+  function checkSite(edit checks: Verification, site: TypeSite, typesMatch: Bool) effects [alloc]
+  do
+    recordVerdict(edit checks, verifyTypeSite(TypeSiteQuery(site, 1, boolDigit(typesMatch), typesMatch)))
+  end
+
+  function checkAccess(edit checks: Verification, path: LivePath, access: Storage) effects [alloc]
+  do
+    let found = lookupStorage(path, access.name)
+    let write = access.mode != MirModeRead
+    recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(found.index, listLength(path.dropped), not found.dropped, found.dropped, write, found.slot.mode == MirModeRead)))
+    if found.index >= 0
+      checkSite(edit checks, SiteAssign, found.slot.valueType == access.valueType)
+    end
+  end
+
+  function verifyRawTrap(code: Int, liveSecret: Bool) returns MirVerdict
+  do
+    return verifyTrapSite(TrapSiteQuery(code, liveSecret, false, false))
+  end
+
+  function checkRelease(edit checks: Verification, edit path: LivePath, place: MirPlace) effects [alloc]
+  do
+    let root = storageRoot(place)
+    let found = lookupStorage(path, root.name)
+    let slot = found.slot
+    let eligible = slot.mode == MirModeTake and place == PlaceLocal(root.name, slot.valueType)
+
+    let verdict = verifyDrop(DropQuery(found.index, listLength(path.dropped), not found.dropped, found.dropped, eligible and heapStorage(slot.valueType), eligible and secretStorage(slot.valueType), eligible))
+    recordVerdict(edit checks, verdict)
+    if verdict.isValid
+      listSet(path.dropped, found.index, true)
+    end
+  end
+
+  function checkObligation(edit checks: Verification, slot: Storage, trapping: Bool) effects [alloc]
+  do
+    if slot.mode == MirModeTake
+      if enforceScrub(checks) and secretStorage(slot.valueType)
+        recordVerdict(edit checks, verifySecretExit(SecretExitQuery(true, false, not trapping)))
+      end
+      if enforceOwnership(checks.stage) and heapStorage(slot.valueType)
+        recordVerdict(edit checks, verifyDrop(DropQuery(0, 1, true, false, false, false, false)))
+      end
+    end
+  end
+
+  function checkLeaving(edit checks: Verification, path: LivePath, floor: Int) effects [alloc]
+  do
+    var remaining = path.slots
+    var index = listLength(path.dropped)
+    while index > floor
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          index = index - 1
+          if not listGet(path.dropped, index)
+            checkObligation(edit checks, unbox(head), false)
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+end

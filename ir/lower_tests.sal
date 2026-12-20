@@ -1,0 +1,292 @@
+namespace ir.lower_tests
+  use frontend::check::driver
+
+  use ir::lower_ast
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use ir::lower_state
+
+  use ir::mono
+
+  use types::mir
+
+  use types::fir
+
+  use ir::fir_lower
+
+  use ir::fir_print
+
+  use types::span
+
+  use backends::caps
+
+  use util::text
+
+  function checkedExample(source: String, mode: LowerMode, target: TargetId) returns LoweredProgram effects [alloc]
+  do
+    var program = checkSourceFull(source, false)
+    assertEq(listLength(program.diagnostics), 0)
+    let entries: List<String> = listNew()
+    listPush(entries, "entry")
+    let request = LowerRequest(entries, capabilitiesFor(target), mode)
+    let lowered = lowerProgram(edit program, take request)
+    assertEq(joinText(lowered.errors, "; "), "")
+    if mode == ExecutableMir
+      let report = verifyMirModule(lowered.module, StageLowered, capabilitiesFor(target))
+      assertEq(listLength(report.errors), 0)
+    end
+    return lowered
+  end
+
+  function findLowered(moduleValue: MirModule, name: String) returns MirFunction effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == name
+            return item
+          end
+          cursor = unbox(tail)
+      end
+    end
+    assert(false)
+    return MirFunction("", MirNil, MirTypeUnit, false, MirNil, None)
+  end
+
+  test "lowering selects target overrides and specializes only reachable instances" effects [alloc]
+  do
+    let source = "function identity<item>(input: item) returns item do\n return input\nend\nfunction unused() do\nend\nfunction entry() returns Int\n default\n return identity(7)\n target(c)\n return 9\nend\n"
+    let native = checkedExample(source, ExecutableMir, TargetVm)
+    let concrete = findLowered(native.module, "__sal_m_identity_LInt_R")
+    assert(concrete.returnType == MirTypeInteger(MirInt64))
+    let selected = checkedExample(source, ExecutableMir, TargetC11)
+    match selected.module.functions
+      case MirCons(head, tail)
+        assert(not hasItems(unbox(tail)))
+        match unbox(head).body
+          case MirCons(first, _)
+            assert(unbox(first) == MirReturn(Some(MirExpression(MirExpressionInteger(9), MirTypeInteger(MirInt64)))))
+          else
+            assert(false)
+        end
+      else
+        assert(false)
+    end
+  end
+
+  test "old captures precede mutation and proof predicates stay out of executable checks" effects [alloc]
+  do
+    let source = "function entry(edit value: Int) returns Int\n requires value > 0\n ensures result == old(value) + 1\ndo\n value = value + 1\n assert(value > 0)\n return value\nend\n"
+    let executable = checkedExample(source, ExecutableMir, TargetVm)
+    assertEq(listLength(executable.module.trapSites), 3)
+    assert(listGet(executable.module.trapSites, 0).code == Contract)
+    assert(listGet(executable.module.trapSites, 1).code == Contract)
+    assert(listGet(executable.module.trapSites, 2).code == Assert)
+    let proof = checkedExample(source, ProofMir, TargetVm)
+    assertEq(listLength(proof.module.trapSites), 1)
+    assert(hasItems(proof.contracts))
+  end
+
+  test "records choices and match use concrete layout and source tags" effects [alloc]
+  do
+    let source = "record Pair\n first: Int\n second: Int\nend\nchoice Number\n Missing\n Found(value: Int)\nend\nfunction entry(seed: Int) returns Int do\n let pair = Pair(first: seed, second: 1)\n let number = Found(pair.first)\n return match number\n case Missing\n  0\n case Found(value)\n  value + pair.second\n end\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    match lowered.module.records
+      case MirCons(head, _)
+        assert(unbox(head).size == 16)
+      else
+        assert(false)
+    end
+    assert(hasItems(lowered.module.choices))
+  end
+
+  test "range and while loops materialize cleanup and option propagation" effects [alloc]
+  do
+    let source = "function entry(input: Option<Int>) returns Option<Int> do\n var total = 0\n defer total = 2\n let amount = try input\n for index in 0..amount\n  total = total + index\n end\n while total > 10\n  total = total - 1\n end\n return Some(total)\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    var cursor = findLowered(lowered.module, "entry").body
+    var foundRange = false
+    var foundWhile = false
+    var foundMatch = false
+    var cleanup = false
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirForRange(_, _, _, _, _)
+              foundRange = true
+            case MirWhile(_, _)
+              foundWhile = true
+            case MirMatch(_, _)
+              foundMatch = true
+            case MirAssign(_, value)
+              cleanup = value.kind == MirExpressionInteger(2)
+            else
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+    assert(foundRange and foundWhile and foundMatch and cleanup)
+  end
+
+  function proofExample(source: String) returns FirModule effects [alloc]
+  do
+    let lowered = checkedExample(source, ProofMir, TargetVm)
+    let proof = lowerFir(lowered)
+    assertEq(joinText(proof.errors, "; "), "")
+    return proof.module
+  end
+
+  function firstFunction(moduleValue: FirModule) returns FirFunction effects [alloc]
+  do
+    match moduleValue.functions
+      case FirCons(head, _)
+        return unbox(head)
+      case FirNil
+        assert(false)
+        return FirFunction("", FirNil, FirTypeUnit, FirNil, FirNil, FirExpressionLiteral(FirLiteralUnit), FirNil, false)
+    end
+  end
+
+  test "proof branch keeps separate clauses and checked arithmetic" effects [alloc]
+  do
+    let proof = proofExample("function entry(value: Int) returns Int\n requires value > 0\n ensures result > old(value)\ndo\n return value + 1\nend\n")
+    let concrete = firstFunction(proof)
+    match concrete.ensuresClauses
+      case FirCons(head, _)
+        assert(isSome(unbox(head).site))
+      else
+        assert(false)
+    end
+    match concrete.sites
+      case FirCons(_, tail)
+        match unbox(tail)
+          case FirCons(second, _)
+            assert(unbox(second).kind == SiteAddOverflow)
+          else
+            assert(false)
+        end
+      else
+        assert(false)
+    end
+  end
+
+  test "FIR hash erases spans, comments and local names but retains meaning" effects [alloc]
+  do
+    let original = proofExample("function entry(value: Int) returns Int do\n return value + 1\nend\n")
+    let shifted = proofExample("-- comment\n\nfunction entry(amount: Int) returns Int do\n    return amount + 1\nend\n")
+    let different = proofExample("function entry(value: Int) returns Int do\n return value - 1\nend\n")
+    let first = firstFunction(original)
+    let second = firstFunction(shifted)
+    assert(first.sites != second.sites)
+    let digest = firFunctionHash(original, first)
+    assertEq(stringLength(digest), 64)
+    assertEq(digest, firFunctionHash(shifted, second))
+    assert(digest != firFunctionHash(different, firstFunction(different)))
+    assert(not containsText(printFirFunction(original, first), "value"))
+  end
+
+  test "lambda lifts a captured value as a leading argument" effects [alloc]
+  do
+    let source = "function entry(seed: Int) returns Int do\n let add = function(amount: Int) returns Int do\n return seed + amount\n end\n return add(3)\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    let lifted = findLowered(lowered.module, "__sal_closure_1")
+    match lifted.parameters
+      case MirCons(_, tail)
+        assert(hasItems(unbox(tail)))
+      else
+        assert(false)
+    end
+  end
+
+  test "structural derivation reaches equality ordering and hash helpers once" effects [alloc]
+  do
+    let source = "record Key\n number: Int\nend\nfunction entry(left: Key, right: Key) returns Bool do\n let same = left == right\n let ordered = left < right\n return same or ordered or hash(left) == hash(right)\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    assert(findLowered(lowered.module, "__sal_eq_Key").returnType == MirTypeBool)
+    assert(findLowered(lowered.module, "__sal_cmp_Key").returnType == MirTypeInteger(MirInt32))
+    assert(findLowered(lowered.module, "__sal_hash_Key").returnType == MirTypeInteger(MirUInt64))
+  end
+
+  test "rotate and bit intrinsics keep concrete operand widths" effects [alloc]
+  do
+    let source = "function entry(value: UInt32) returns Int do\n let rotated = rotateLeft(value, 2)\n return popCount(wrappingAdd(rotated, value))\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    assert(hasItems(lowered.module.functions))
+  end
+
+  test "typed lists and maps lower through the runtime ABI" effects [alloc]
+  do
+    let source = "function entry(seed: Int) returns Int effects [alloc] do\n let values: List<Int> = listNew()\n listPush(values, seed)\n let lookup: Map<Int, Int> = mapNew()\n mapSet(lookup, seed, listGet(values, 0))\n return mapGet(lookup, seed)\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    assert(hasItems(lowered.module.functions))
+  end
+
+  test "Option UFCS unwrap uses None zero and Some one in the ABI" effects [alloc]
+  do
+    let source = "function entry(seed: Int) returns Int do\n let value: Option<Int> = Some(seed)\n return value.unwrapOr(3)\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    match lowered.module.choices
+      case MirCons(head, _)
+        match unbox(head).variants
+          case MirCons(first, _)
+            assert(endsWith(unbox(first).name, "__None"))
+            assert(unbox(first).tag == 0)
+          else
+            assert(false)
+        end
+      else
+        assert(false)
+    end
+  end
+
+  test "short circuit guards the right operand preamble and keeps contextual widths" effects [alloc]
+  do
+    let source = "function entry(flag: Bool, seed: Int32) returns Bool do\n let amount: Int32 = if flag\n 1\n else\n 2\n end\n return flag and wrappingAdd(seed, 1) > amount\nend\n"
+    let lowered = checkedExample(source, ExecutableMir, TargetVm)
+    var cursor = findLowered(lowered.module, "entry").body
+    var guarded = false
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirIf(_, positive, negative)
+              if not hasItems(negative)
+                guarded = hasItems(positive)
+              end
+            else
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+    assert(guarded)
+  end
+
+  test "callee requirements retain clause identity in proof MIR" effects [alloc]
+  do
+    let source = "function positive(number: Int) returns Int requires number > 0 do return number end\nfunction entry(seed: Int) returns Int do return positive(seed) end\n"
+    let proof = proofExample(source)
+    let concrete = firstFunction(proof)
+    assertEq(concrete.name, "entry")
+    match concrete.sites
+      case FirCons(head, _)
+        assert(unbox(head).kind == SiteRequires)
+        assert(unbox(head).callee == Some(CalleeReference("positive", 0)))
+      else
+        assert(false)
+    end
+  end
+end

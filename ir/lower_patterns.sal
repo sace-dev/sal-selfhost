@@ -1,0 +1,311 @@
+namespace ir.lower_patterns
+  use types::ty
+
+  use types::span
+
+  use types::ast_stmt
+
+  use types::ast_expr
+
+  use types::mir
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::env
+
+  use ir::mono
+
+  use ir::lower_types
+
+  use util::text
+
+  use ir::lower_state
+
+  use ir::lower_operators
+
+  use frontend::check::ctors
+
+  record ConstructorShape
+    name: String
+    tag: Int64
+    fields: FieldDeclarationSeq
+    bindings: TypeBindingSeq
+  end
+
+  function constructorShape(table: SymbolTable, source: TypeExpression, path: String) returns Option<ConstructorShape>
+    effects [alloc]
+  do
+    var variants = VariantNil
+    var bindings = BindingSeqNil
+    var owner = ""
+    match source
+      case TypeOption(inner)
+        owner = "__sal_opt_" + encodedType(unbox(inner))
+        variants = payloadVariant("None", None, payloadVariant("Some", Some(unbox(inner)), VariantNil))
+      case TypeResult(success, failure)
+        owner = "__sal_res_" + encodedType(unbox(success)) + "_S" + encodedType(unbox(failure))
+        variants = payloadVariant("Ok", Some(unbox(success)), payloadVariant("Err", Some(unbox(failure)), VariantNil))
+      case TypeNamed(name, arguments, _)
+        owner = instanceName(name, arguments)
+        match lookupType(table, name)
+          case Some(entry)
+            match entry.declaration
+              case DeclarationRecord(_, _, _, names, fields, _)
+                if path == name or path == entry.shortName
+                  return Some(ConstructorShape(owner, -1, fields, bindTypeArguments(names, arguments)))
+                end
+              case DeclarationChoice(_, _, names, members, _)
+                bindings = bindTypeArguments(names, arguments)
+                variants = members
+              else
+                return None
+            end
+          case None
+            return None
+        end
+      else
+        return None
+    end
+    var tag: Int64 = 0
+    while true
+      match variants
+        case VariantNil
+          break
+        case VariantCons(member, tail)
+          if path == member.name or endsWith(path, "::" + member.name)
+            let name = if startsWith(owner, "__sal_")
+              owner + "__" + encodedName(member.name)
+            else
+              member.name
+            end
+            return Some(ConstructorShape(name, tag, member.fields, bindings))
+          end
+          tag = tag + 1
+          variants = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function integerMagnitude(magnitude: UInt128, negative: Bool) returns Int128
+  do
+    if negative and magnitude > 0
+      return -(magnitude - 1) as Int128 - 1
+    end
+    -- MIR carries unsigned high bits in a signed two's-complement word.
+    let half: UInt128 = 1 as UInt128 << 127
+    if magnitude >= half
+      let minimum: Int128 = -170141183460469231731687303715884105727 - 1
+      let offset = (magnitude - half) as Int128
+      return minimum + offset
+    end
+    return magnitude as Int128
+  end
+
+  function lowerPattern(edit state: BodyState, pattern: Pattern, source: TypeExpression) returns MirPattern
+    effects [alloc]
+  do
+    match pattern
+      case PatternWildcard
+        return MirPatternWildcard
+      case PatternBool(flag)
+        return MirPatternBool(flag)
+      case PatternInteger(magnitude, negative)
+        return MirPatternInteger(integerMagnitude(magnitude, negative))
+      case PatternVariant(path, patterns)
+        match constructorShape(state.run.types.table, source, path)
+          case Some(shape)
+            var reverse: MirSeq<MirBinding> = MirNil
+            var cursor = patterns
+            var fields = shape.fields
+            while true
+              match cursor
+                case PatternSeqNil
+                  break
+                case PatternSeqCons(head, tail)
+                  match fields
+                    case FieldDeclarationNil
+                      break
+                    case FieldDeclarationCons(field, rest)
+                      match unbox(head)
+                        case PatternBind(name)
+                          let concrete = typeSubstitute(field.valueType, shape.bindings)
+                          let slot = bindSlot(edit state, name, concrete)
+                          let binding = MirBinding(slot, field.name, lowerType(edit state.run.types, concrete))
+                          reverse = MirCons(own(binding), own(reverse))
+                        case PatternWildcard
+                          let _ = 0
+                        else
+                          let _ = failedLowering(edit state, "nested pattern")
+                      end
+                      fields = unbox(rest)
+                  end
+                  cursor = unbox(tail)
+              end
+            end
+            return MirPatternVariant(shape.name, shape.tag, orderedMir(reverse))
+          case None
+            let _ = failedLowering(edit state, "unknown variant " + path)
+        end
+      else
+        let _ = failedLowering(edit state, "unsupported pattern")
+    end
+    return MirPatternWildcard
+  end
+
+  function constructValue(
+    shape: ConstructorShape,
+    fields: MirSeq<MirFieldInitializer>,
+    output: MirType
+  ) returns MirExpression
+    effects [alloc]
+  do
+    match output
+      case MirTypeChoice(owner)
+        return MirExpression(MirExpressionVariant(owner, shape.tag, fields), output)
+      else
+        return MirExpression(MirExpressionRecord(shape.name, fields), output)
+    end
+  end
+
+  record TryInput
+    source: TypeExpression
+    value: MirExpression
+    output: MirType
+  end
+
+  function lowerPropagation(edit state: BodyState, input: TryInput) returns MirExpression effects [alloc]
+  do
+    var success = "Some"
+    var failure = "None"
+    var failureType: Option<TypeExpression> = None
+    match input.source
+      case TypeResult(_, errorType)
+        success = "Ok"
+        failure = "Err"
+        failureType = Some(unbox(errorType))
+      else
+        let _ = 0
+    end
+    let table = state.run.types.table
+    let empty = ConstructorShape("", 0, FieldDeclarationNil, BindingSeqNil)
+    let accepted = unwrapOr(constructorShape(table, input.source, success), empty)
+    let rejected = unwrapOr(constructorShape(table, input.source, failure), empty)
+    let propagated = unwrapOr(constructorShape(table, state.returnType, failure), empty)
+    let slot = freshSlot(edit state, "try")
+    let temporary = freshSlot(edit state, "payload")
+    let payload = MirExpression(MirExpressionLocal(temporary), input.output)
+    let binding = MirBinding(temporary, "value", input.output)
+    let pattern = MirPatternVariant(accepted.name, accepted.tag, MirCons(own(binding), own(MirNil)))
+    let store = MirAssign(PlaceLocal(slot, input.output), payload)
+    let positive = MirArm(pattern, MirCons(own(store), own(MirNil)))
+    emitStatement(edit state, MirLet(slot, input.output, MirExpression(MirExpressionZero, input.output)))
+    var bindings: MirSeq<MirBinding> = MirNil
+    var fields: MirSeq<MirFieldInitializer> = MirNil
+    match failureType
+      case Some(valueType)
+        let local = freshSlot(edit state, "failure")
+        let concrete = lowerType(edit state.run.types, valueType)
+        bindings = MirCons(own(MirBinding(local, "error", concrete)), own(bindings))
+        let field = MirFieldInitializer("error", MirExpression(MirExpressionLocal(local), concrete))
+        fields = MirCons(own(field), own(fields))
+      case None
+        let _ = 0
+    end
+    let outer = state.reverse
+    state.reverse = MirNil
+    let returnType = lowerType(edit state.run.types, state.returnType)
+    emitExit(edit state, Some(constructValue(propagated, fields, returnType)))
+    let negative = MirArm(MirPatternVariant(rejected.name, rejected.tag, bindings), orderedMir(state.reverse))
+    state.reverse = outer
+    emitStatement(edit state, MirMatch(input.value, MirCons(own(positive), own(MirCons(own(negative), own(MirNil))))))
+    return MirExpression(MirExpressionLocal(slot), input.output)
+  end
+
+  function choiceSuccessType(types: ConcreteTypes, name: String) returns MirType effects [alloc]
+  do
+    var cursor = types.choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.name == name
+            var variants = declaration.variants
+            while true
+              match variants
+                case MirNil
+                  break
+                case MirCons(member, rest)
+                  let variant = unbox(member)
+                  if endsWith(variant.name, "__Some") or endsWith(variant.name, "__Ok")
+                    match variant.fields
+                      case MirCons(field, _)
+                        return unbox(field).valueType
+                      else
+                        break
+                    end
+                  end
+                  variants = unbox(rest)
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return MirTypeUnit
+  end
+
+  function lowerChoiceMethod(edit state: BodyState, input: BuiltinInput, output: MirType) returns MirExpression
+    effects [alloc]
+  do
+    let source = argumentAt(input.arguments, 0)
+    let fallback = argumentAt(input.arguments, 1)
+    let name = match source.valueType
+      case MirTypeChoice(owner)
+        owner
+      else
+        ""
+    end
+    if name == ""
+      return failedLowering(edit state, "non-choice receiver for " + input.name)
+    end
+    let resultChoice = startsWith(name, "__sal_res_")
+    let payload = freshSlot(edit state, "payload")
+    let valueType = choiceSuccessType(state.run.types, name)
+    let binding = MirBinding(payload, "value", valueType)
+    var accepted = MirPatternVariant(name + "__Some", 1, MirCons(own(binding), own(MirNil)))
+    var rejected = MirPatternVariant(name + "__None", 0, MirNil)
+    if resultChoice
+      accepted = MirPatternVariant(name + "__Ok", 0, MirCons(own(binding), own(MirNil)))
+      rejected = MirPatternVariant(name + "__Err", 1, MirNil)
+    end
+    var positive = MirExpression(MirExpressionLocal(payload), valueType)
+    var negative = fallback
+    if startsWith(input.name, "is")
+      let success = input.name == "isSome" or input.name == "isOk"
+      positive = MirExpression(MirExpressionBool(success), output)
+      negative = MirExpression(MirExpressionBool(not success), output)
+    else if input.name == "okOr" or input.name == "withContext"
+      match output
+        case MirTypeChoice(owner)
+          let first = MirFieldInitializer("value", positive)
+          let second = MirFieldInitializer("error", fallback)
+          positive = MirExpression(MirExpressionVariant(owner, 0, MirCons(own(first), own(MirNil))), output)
+          negative = MirExpression(MirExpressionVariant(owner, 1, MirCons(own(second), own(MirNil))), output)
+        else
+          return failedLowering(edit state, "invalid result conversion")
+      end
+    end
+    let slot = freshSlot(edit state, "choice")
+    let place = PlaceLocal(slot, output)
+    emitStatement(edit state, MirLet(slot, output, MirExpression(MirExpressionZero, output)))
+    let first = MirArm(accepted, MirCons(own(MirAssign(place, positive)), own(MirNil)))
+    let second = MirArm(rejected, MirCons(own(MirAssign(place, negative)), own(MirNil)))
+    emitStatement(edit state, MirMatch(source, MirCons(own(first), own(MirCons(own(second), own(MirNil))))))
+    return MirExpression(MirExpressionLocal(slot), output)
+  end
+end

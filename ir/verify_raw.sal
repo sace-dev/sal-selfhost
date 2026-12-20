@@ -1,0 +1,294 @@
+namespace ir.verify_raw
+  use types::mir
+
+  use ir::verify_state
+
+  use ir::check_lower_state
+
+  use ir::check_lower_arithmetic
+
+  use ir::check_lower_bounds
+
+  use kernels::mir_verify
+
+  use backends::caps
+
+  function integerType(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeInteger(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  function numericType(valueType: MirType) returns Bool
+  do
+    return integerType(valueType) or valueType == MirTypeFloat32 or valueType == MirTypeFloat64 or valueType == MirTypeDecimal
+  end
+
+  function excludeCondition(edit path: LivePath, condition: MirExpression) effects [alloc]
+  do
+    path.excluded = MirCons(own(condition), own(path.excluded))
+  end
+
+  function assumeBranch(edit positive: LivePath, edit negative: LivePath, condition: MirExpression) effects [alloc]
+  do
+    excludeCondition(edit negative, condition)
+    match condition.kind
+      case MirExpressionBinary(operator, left, right)
+        if operator == MirOperatorNotEqual
+          excludeCondition(edit positive, predicate(MirOperatorEqual, unbox(left), unbox(right)))
+        end
+      else
+        return
+    end
+  end
+
+  function excludedOnPath(path: LivePath, condition: MirExpression) returns Bool effects [alloc]
+  do
+    var cursor = path.excluded
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head) == condition
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- Reconstruct the canonical checks, never trust a reserved name by itself.
+  function guardsPresent(path: LivePath, state: RewriteState) returns Bool effects [alloc]
+  do
+    var cursor = state.pending
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(condition, _)
+              if not excludedOnPath(path, condition)
+                return false
+              end
+            else
+              return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return state.error == MirValid
+  end
+
+  function guardedArithmetic(path: LivePath, pair: ArithmeticPair, symbol: String) returns Bool effects [alloc]
+  do
+    let valueType = pair.left.valueType
+    let divisor = pair.right
+    if symbol == "$raw.divide" or symbol == "$raw.remainder"
+      let zero = predicate(MirOperatorEqual, divisor, integerOf(valueType, 0))
+      if divisor.valueType != valueType or not excludedOnPath(path, zero)
+        return false
+      end
+      if not mirIntegerSigned(pair.width)
+        return true
+      end
+      let negativeOne = predicate(MirOperatorEqual, divisor, integerOf(valueType, -1))
+      let minimum = predicate(MirOperatorEqual, pair.left, integerOf(valueType, minimumValue(pair.width)))
+      return excludedOnPath(path, negativeOne) or excludedOnPath(path, predicate(MirOperatorAnd, minimum, negativeOne))
+    end
+    if symbol == "$raw.shiftLeft" or symbol == "$raw.shiftRight" or symbol == "$raw.rotateLeft" or symbol == "$raw.rotateRight"
+      let negative = predicate(MirOperatorLess, divisor, integerOf(divisor.valueType, 0))
+      let outside = predicate(MirOperatorGreaterEqual, divisor, integerOf(divisor.valueType, mirIntegerBits(pair.width) as Int128))
+      return integerType(divisor.valueType) and excludedOnPath(path, predicate(MirOperatorOr, negative, outside))
+    end
+    return false
+  end
+
+  function elementMatches(sequence: MirType, result: MirType) returns Bool effects [alloc]
+  do
+    match sequence
+      case MirTypeArray(element, _)
+        return unbox(element) == result
+      case MirTypeSlice(element)
+        return unbox(element) == result
+      case MirTypeStringSlice
+        return result == MirTypeInteger(MirUInt8)
+      else
+        return false
+    end
+  end
+
+  function checkedOperand(value: MirExpression) returns Bool
+  do
+    match value.kind
+      case MirExpressionLocal(_)
+        return true
+      case MirExpressionInteger(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  -- Reconstruction uses an unrestricted scratch target. The normal walk
+  -- independently checks every type against the requested capabilities.
+  function validRuntime(checks: Verification, path: LivePath, value: MirExpression) returns Bool effects [alloc]
+  do
+    if checks.stage != StageChecked or checks.target.hasCheckedOperations
+      return false
+    end
+    var state = rewriteState(capabilitiesFor(TargetVm), false)
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        var cursor = arguments
+        var first = value
+        var second = value
+        var finish = value
+        var count = 0
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if count == 0
+                first = unbox(head)
+              else if count == 1
+                second = unbox(head)
+              else
+                finish = unbox(head)
+              end
+              count = count + 1
+              cursor = unbox(tail)
+          end
+        end
+        if checked or count == 0
+          return false
+        end
+        if symbol == "$raw.cast" and count == 1
+          if not numericType(first.valueType) or not numericType(value.valueType)
+            return false
+          end
+
+          match first.kind
+            case MirExpressionView(operation, _)
+              return (operation == MirViewSliceLength or operation == MirViewStringLength) and wideIndex(value.valueType)
+            case MirExpressionInteger(number)
+              if number >= 0 and first.valueType == MirTypeInteger(MirInt64) and wideIndex(value.valueType)
+                return true
+              end
+              guardCast(edit state, first, value.valueType)
+              return guardsPresent(path, state)
+            else
+              guardCast(edit state, first, value.valueType)
+              return guardsPresent(path, state)
+          end
+        end
+        if count < 2
+          return false
+        end
+        if symbol == "$raw.subslice" and count == 3
+          if not viewType(first.valueType) or not checkedOperand(first) or value.valueType != first.valueType
+            return false
+          end
+          if not checkedOperand(second) or not checkedOperand(finish) or second.valueType != MirTypeInteger(MirInt64) or finish.valueType != second.valueType
+            return false
+          end
+          guardSubslice(edit state, ViewLimits(second, finish), sequenceLength(first))
+          return guardsPresent(path, state)
+        end
+        if count != 2
+          return false
+        end
+        if symbol == "$raw.castOutOfRange"
+          return value.valueType == MirTypeBool and second.kind == MirExpressionZero and numericType(second.valueType) and numericType(first.valueType)
+        end
+        if not checkedOperand(first) or not checkedOperand(second)
+          return false
+        end
+        if symbol == "$raw.arrayGet" or symbol == "$raw.viewGet"
+          if viewType(first.valueType) != (symbol == "$raw.viewGet")
+            return false
+          end
+          guardIndex(edit state, first, second)
+          return elementMatches(first.valueType, value.valueType) and guardsPresent(path, state)
+        end
+        match first.valueType
+          case MirTypeInteger(width)
+            return first.valueType == value.valueType and guardedArithmetic(path, ArithmeticPair(width, first, second), symbol)
+          else
+            return false
+        end
+      else
+        return false
+    end
+  end
+
+  function validStore(checks: Verification, path: LivePath, arguments: MirSeq<MirArgument>) returns Bool effects [alloc]
+  do
+    if checks.stage != StageChecked or checks.target.hasCheckedOperations
+      return false
+    end
+    var state = rewriteState(capabilitiesFor(TargetVm), false)
+    var cursor = arguments
+    var count = 0
+    var sequence = mirExpressionOf(MirExpressionZero, MirTypeUnit)
+    var index = sequence
+    var stored = sequence
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(place)
+              if count != 0
+                return false
+              end
+              sequence = placeValue(edit state, place)
+            case MirArgumentValue(value)
+              if count == 0
+                return false
+              end
+              if count == 1
+                index = value
+              else
+                stored = value
+              end
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    if count != 3
+      return false
+    end
+    guardIndex(edit state, sequence, index)
+    return checkedOperand(index) and elementMatches(sequence.valueType, stored.valueType) and guardsPresent(path, state)
+  end
+
+  function wideIndex(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeInteger(width)
+        return mirIntegerBits(width) >= 64
+      else
+        return false
+    end
+  end
+
+  function viewType(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeSlice(_)
+        return true
+      else
+        return valueType == MirTypeStringSlice
+    end
+  end
+end

@@ -1,0 +1,350 @@
+namespace ir.safety_tests
+  use kernels::elide
+
+  use ir::elide_apply
+
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use kernels::mir_verify
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use ir::cow_lower
+
+  use ir::secret_lower
+
+  function beforeStep(statement: MirStatement, tail: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(statement), own(tail))
+  end
+
+  function safetyModule(body: MirSeq<MirStatement>) returns MirModule effects [alloc]
+  do
+    let routine = MirFunction("sample", MirNil, MirTypeUnit, false, body, Some(dummySpan()))
+    return MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+  end
+
+  function rejectedWith(report: MirVerifyReport, error: MirCheckError) returns Bool
+  do
+    var index = 0
+    while index < listLength(report.errors)
+      if listGet(report.errors, index).error == error
+        return true
+      end
+      index = index + 1
+    end
+    return false
+  end
+
+  test "MIR checks raw trap boundary, mismatches and every rejected site" effects [alloc]
+  do
+    assert(verifyRawTrap(0, false).error == ErrorInvalidTrapCode)
+    assert(verifyRawTrap(7, false).error == ErrorInvalidTrapCode)
+    let truth = mirExpressionOf(MirExpressionBool(true), MirTypeBool)
+    let bad = MirLet("item", MirTypeUnit, truth)
+    let trap = MirTrapIf(mirExpressionOf(MirExpressionZero, MirTypeUnit), Bounds)
+    let program = safetyModule(beforeStep(bad, beforeStep(trap, MirNil)))
+    let report = verifyMirModule(program, StageLowered, capabilitiesFor(TargetVm))
+    assertEq(listLength(report.errors), 2)
+    assert(rejectedWith(report, ErrorConditionNotBool))
+    assert(rejectedWith(report, ErrorTypeMismatch))
+    let first = listGet(report.errors, 0)
+    assert(first.stage == StageLowered and first.functionName == "sample" and first.span == Some(dummySpan()))
+    assertEq(first.statementIndex, 1)
+  end
+
+  test "MIR recognizes reads and repeated drops on the same path" effects [alloc]
+  do
+    let owned = MirTypeOwn(own(MirTypeBool))
+    let binding = MirLet("cell", owned, mirExpressionOf(MirExpressionZero, owned))
+    let release = MirDrop(PlaceLocal("cell", owned))
+    let readCell = MirExpressionStatement(mirExpressionOf(MirExpressionLocal("cell"), owned))
+    let body = beforeStep(binding, beforeStep(release, beforeStep(readCell, beforeStep(release, MirNil))))
+    let report = verifyMirModule(safetyModule(body), StageCowLowered, capabilitiesFor(TargetVm))
+    assert(rejectedWith(report, ErrorUseAfterDrop))
+    assert(rejectedWith(report, ErrorDoubleDrop))
+  end
+
+  test "MIR rejects missing target operations and delayed arithmetic expansion" effects [alloc]
+  do
+    let wide = MirTypeInteger(MirUInt128)
+    let operand = mirExpressionOf(MirExpressionInteger(1), wide)
+    let sum = mirExpressionOf(MirExpressionBinary(MirOperatorAdd, own(operand), own(operand)), wide)
+    let floatValue = mirExpressionOf(MirExpressionZero, MirTypeFloat64)
+    let heap = mirExpressionOf(MirExpressionZero, MirTypeBytes)
+    let body = beforeStep(MirExpressionStatement(sum), beforeStep(MirExpressionStatement(floatValue), beforeStep(MirExpressionStatement(heap), MirNil)))
+    let target = capabilitiesFor(TargetWgsl)
+    let report = verifyMirModule(safetyModule(body), StageChecked, target)
+    assert(rejectedWith(report, ErrorMissingInt128))
+    assert(rejectedWith(report, ErrorMissingFloat64))
+    assert(rejectedWith(report, ErrorMissingHeap))
+    let narrow = MirTypeInteger(MirInt32)
+    let small = mirExpressionOf(MirExpressionInteger(1), narrow)
+    let addition = mirExpressionOf(MirExpressionBinary(MirOperatorAdd, own(small), own(small)), narrow)
+    let program = safetyModule(beforeStep(MirExpressionStatement(addition), MirNil))
+    assert(rejectedWith(verifyMirModule(program, StageChecked, target), ErrorUnloweredCheckedOperation))
+    assertEq(listLength(verifyMirModule(program, StageOptimized, target).errors), 0)
+  end
+
+  test "MIR unwinds secrets on trap, overwrite, loop exits, early return and fallthrough" effects [alloc]
+  do
+    let secretType = MirTypeSecret(own(MirTypeBool))
+    let initial = mirExpressionOf(MirExpressionZero, secretType)
+    let binding = MirLet("key", secretType, initial)
+    let condition = mirExpressionOf(MirExpressionBool(false), MirTypeBool)
+    let trap = MirTrapIf(condition, Assert)
+    let overwrite = MirAssign(PlaceLocal("key", secretType), mirExpressionOf(MirExpressionLocal("key"), secretType))
+    let exits = MirIf(condition, beforeStep(MirBreak, MirNil), beforeStep(MirContinue, MirNil))
+    let loop = MirWhile(condition, beforeStep(MirLet("inner", secretType, initial), beforeStep(exits, MirNil)))
+    let branch = MirIf(condition, beforeStep(MirReturn(None), MirNil), MirNil)
+    let program = safetyModule(beforeStep(binding, beforeStep(trap, beforeStep(overwrite, beforeStep(loop, beforeStep(branch, MirNil))))))
+    let target = capabilitiesFor(TargetVm)
+    let report = verifyMirModule(program, StageSecretLowered, target)
+    assert(rejectedWith(report, ErrorSecretExit))
+    assert(rejectedWith(report, ErrorSecretTrapPath))
+    let lowered = lowerSecrets(program, target)
+    assertEq(listLength(verifyMirModule(lowered, StageSecretLowered, target).errors), 0)
+    assertEq(listLength(verifyMirModule(lowerCow(lowered), StageCowLowered, target).errors), 0)
+  end
+
+  test "MIR retains an owned alias and drops both paths without double release" effects [alloc]
+  do
+    let owned = MirTypeOwn(own(MirTypeBool))
+    let binding = MirLet("cell", owned, mirExpressionOf(MirExpressionOwnNew(own(mirExpressionOf(MirExpressionBool(true), MirTypeBool))), owned))
+    let copy = MirLet("other", owned, mirExpressionOf(MirExpressionLocal("cell"), owned))
+    let condition = mirExpressionOf(MirExpressionBool(false), MirTypeBool)
+    let branch = MirIf(condition, beforeStep(MirReturn(None), MirNil), MirNil)
+    let program = safetyModule(beforeStep(binding, beforeStep(copy, beforeStep(branch, MirNil))))
+    let target = capabilitiesFor(TargetVm)
+    assert(rejectedWith(verifyMirModule(program, StageCowLowered, target), ErrorDropIneligible))
+    let lowered = lowerCow(lowerSecrets(program, target))
+    assertEq(listLength(verifyMirModule(lowered, StageCowLowered, target).errors), 0)
+  end
+
+  function proofQuery(target: ElideTarget) returns ElideQuery
+  do
+    return ElideQuery(
+      trust: FactCertified,
+      target: target,
+      allowSmt: false,
+      signatureValid: true,
+      firHashMatch: true,
+      isGeneric: false,
+      ownClauseProved: true,
+      isExported: false,
+      allModuleCurrent: true,
+      allCallersProved: false,
+      entriesResolved: true,
+      hasKeptRequires: true,
+      callSiteProved: true,
+      keptEnsuresOld: false,
+      bodyAligned: true,
+      siteElidable: true,
+      variantClause: false,
+    )
+  end
+
+  function exampleFacts(statement: MirStatement, query: ElideQuery) returns ProvedFactSet effects [alloc]
+  do
+    let site = ProvedSite("sample", 1, statement, query)
+    return ProvedFactSet("hash", "hash", "signed", Some("signed"), MirCons(own(site), own(MirNil)))
+  end
+
+  test "MIR elision refuses stale hashes, tampered signatures, wrong sites and uncertified facts" effects [alloc]
+  do
+    let condition = mirExpressionOf(MirExpressionBool(false), MirTypeBool)
+    let trap = MirTrapIf(condition, Bounds)
+    let program = safetyModule(beforeStep(trap, MirNil))
+    var query = proofQuery(ElideBodySite)
+    let valid = exampleFacts(trap, query)
+    assert(applyElision(program, valid).functions == safetyModule(MirNil).functions)
+    var stale = valid
+    stale.currentHash = "changed"
+    assert(applyElision(program, stale).functions == program.functions)
+    var invalid = valid
+    invalid.signature = "forged"
+    assert(applyElision(program, invalid).functions == program.functions)
+    let wrong = exampleFacts(MirTrapIf(condition, Overflow), query)
+    assert(applyElision(program, wrong).functions == program.functions)
+    query.trust = FactSmtChecked
+    query.allowSmt = true
+    assert(applyElision(program, exampleFacts(trap, query)).functions == program.functions)
+    query.trust = FactUnproved
+    assert(applyElision(program, exampleFacts(trap, query)).functions == program.functions)
+  end
+
+  test "MIR exported requires remain even with complete caller evidence" effects [alloc]
+  do
+    let trap = MirTrapIf(mirExpressionOf(MirExpressionBool(false), MirTypeBool), Contract)
+    let program = safetyModule(beforeStep(trap, MirNil))
+    var query = proofQuery(ElideRequiresClause)
+    query.allCallersProved = true
+    query.isExported = true
+    assert(applyElision(program, exampleFacts(trap, query)).functions == program.functions)
+    query.isExported = false
+    assert(applyElision(program, exampleFacts(trap, query)).functions == safetyModule(MirNil).functions)
+  end
+
+  test "MIR certified call uses private clone while ordinary callers keep requires" effects [alloc]
+  do
+    let trap = MirTrapIf(mirExpressionOf(MirExpressionBool(false), MirTypeBool), Contract)
+    let original = safetyModule(beforeStep(trap, MirNil))
+    let call = MirExpressionStatement(mirExpressionOf(MirExpressionCall("sample", MirNil), MirTypeUnit))
+    let caller = MirFunction("caller", MirNil, MirTypeUnit, false, beforeStep(call, beforeStep(call, MirNil)), None)
+    let functions = MirCons(own(caller), own(original.functions))
+    let program = MirModule(MirNil, MirNil, MirNil, functions, listNew())
+    var facts = exampleFacts(trap, proofQuery(ElideRequiresClause))
+    let site = ProvedSite("caller", 1, call, proofQuery(ElideProvedCloneCall))
+    facts.sites = MirCons(own(site), own(facts.sites))
+    let resultFunctions = applyElision(program, facts).functions
+    let clone = MirFunction("sample$proved", MirNil, MirTypeUnit, false, MirNil, Some(dummySpan()))
+    assert(namedRoutine(resultFunctions, "sample$proved") == Some(clone))
+    assert(namedRoutine(resultFunctions, "sample") == namedRoutine(original.functions, "sample"))
+    let direct = MirExpressionStatement(mirExpressionOf(MirExpressionCall("sample$proved", MirNil), MirTypeUnit))
+    let expected = MirFunction("caller", MirNil, MirTypeUnit, false, beforeStep(direct, beforeStep(call, MirNil)), None)
+    assert(namedRoutine(resultFunctions, "caller") == Some(expected))
+  end
+
+  test "MIR verifies call modes and retains a taken argument for the callee" effects [alloc]
+  do
+    let owned = MirTypeOwn(own(MirTypeBool))
+    let parameter = MirParameter("taken", owned, MirModeTake)
+    let signature = MirExtern("consume", MirCons(own(parameter), own(MirNil)), MirTypeUnit)
+    let binding = MirLet("cell", owned, mirExpressionOf(MirExpressionZero, owned))
+    let local = mirExpressionOf(MirExpressionLocal("cell"), owned)
+    let arguments: MirSeq<MirArgument> = MirCons(own(MirArgumentValue(local)), own(MirNil))
+    let call = MirExpressionStatement(mirExpressionOf(MirExpressionCall("consume", arguments), MirTypeUnit))
+    var program = safetyModule(beforeStep(binding, beforeStep(call, MirNil)))
+    let target = capabilitiesFor(TargetVm)
+    assert(rejectedWith(verifyMirModule(program, StageLowered, target), ErrorTypeMismatch))
+    program.externs = MirCons(own(signature), own(MirNil))
+    let lowered = lowerCow(program)
+    assertEq(listLength(verifyMirModule(lowered, StageCowLowered, target).errors), 0)
+    let cloned = mirExpressionOf(MirExpressionRuntime("sal_rt_own_clone", MirCons(own(local), own(MirNil)), false), owned)
+    let retained: MirSeq<MirArgument> = MirCons(own(MirArgumentValue(cloned)), own(MirNil))
+    let transfer = MirExpressionStatement(mirExpressionOf(MirExpressionCall("consume", retained), MirTypeUnit))
+    let release = MirDrop(PlaceLocal("cell", owned))
+    assert(lowered.functions == safetyModule(beforeStep(binding, beforeStep(transfer, beforeStep(release, MirNil)))).functions)
+  end
+
+  test "MIR stack-only scrub guards the trap edge without killing the surviving secret" effects [alloc]
+  do
+    let secretType = MirTypeSecret(own(MirTypeBool))
+    let binding = MirLet("key", secretType, mirExpressionOf(MirExpressionBool(true), secretType))
+    let predicate = mirExpressionOf(MirExpressionBool(false), MirTypeBool)
+    let trap = MirTrapIf(predicate, Contract)
+    let readKey = MirExpressionStatement(mirExpressionOf(MirExpressionLocal("key"), secretType))
+    let program = safetyModule(beforeStep(binding, beforeStep(trap, beforeStep(readKey, MirNil))))
+    let target = capabilitiesFor(TargetC11)
+    let lowered = lowerSecrets(program, target)
+    assertEq(listLength(verifyMirModule(lowered, StageSecretLowered, target).errors), 0)
+    let release = MirDrop(PlaceLocal("key", secretType))
+    let taken = MirTrapIf(mirExpressionOf(MirExpressionBool(true), MirTypeBool), Contract)
+    let guard = MirIf(predicate, beforeStep(release, beforeStep(taken, MirNil)), MirNil)
+    let expected = beforeStep(binding, beforeStep(guard, beforeStep(readKey, beforeStep(release, MirNil))))
+    assert(lowered.functions == safetyModule(expected).functions)
+  end
+
+  test "MIR adjacent fresh list selects the checked unique push" effects [alloc]
+  do
+    let listType = MirTypeContainer("List", MirCons(own(MirTypeInteger(MirInt64)), own(MirNil)))
+    let binding = MirLet("items", listType, mirExpressionOf(MirExpressionRuntime("sal_rt_list_new", MirNil, false), listType))
+    let local = mirExpressionOf(MirExpressionLocal("items"), listType)
+    let number = mirExpressionOf(MirExpressionInteger(2), MirTypeInteger(MirInt64))
+    let arguments: MirSeq<MirExpression> = MirCons(own(local), own(MirCons(own(number), own(MirNil))))
+    let push = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("sal_rt_list_push", arguments, false), MirTypeUnit))
+    let unique = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("sal_rt_list_push_unique", arguments, true), MirTypeUnit))
+    let lowered = lowerCow(safetyModule(beforeStep(binding, beforeStep(push, MirNil))))
+    let release = MirDrop(PlaceLocal("items", listType))
+    let expected = beforeStep(binding, beforeStep(unique, beforeStep(release, MirNil)))
+    assert(lowered.functions == safetyModule(expected).functions)
+  end
+
+  test "MIR checks secret cleanup on the unmatched contract edge" effects [alloc]
+  do
+    let secretType = MirTypeSecret(own(MirTypeBool))
+    let binding = MirLet("key", secretType, mirExpressionOf(MirExpressionZero, secretType))
+    let subject = mirExpressionOf(MirExpressionBool(false), MirTypeBool)
+    let cleanup = beforeStep(MirDrop(PlaceLocal("key", secretType)), MirNil)
+    let positive = MirArm(MirPatternBool(true), cleanup)
+    let negative = MirArm(MirPatternBool(false), cleanup)
+    let partial: MirSeq<MirArm> = MirCons(own(positive), own(MirNil))
+    let complete: MirSeq<MirArm> = MirCons(own(negative), own(partial))
+    let missing = safetyModule(beforeStep(binding, beforeStep(MirMatch(subject, partial), MirNil)))
+    let covered = safetyModule(beforeStep(binding, beforeStep(MirMatch(subject, complete), MirNil)))
+    let target = capabilitiesFor(TargetVm)
+    assert(rejectedWith(verifyMirModule(missing, StageChecked, target), ErrorSecretTrapPath))
+    assertEq(listLength(verifyMirModule(covered, StageChecked, target).errors), 0)
+  end
+
+  test "MIR verifies unused external parameters and returns against the target" effects [alloc]
+  do
+    let wide = MirExtern("wide", MirNil, MirTypeFloat64)
+    let parameter = MirParameter("items", MirTypeBytes, MirModeRead)
+    let imported = MirExtern("consume", MirCons(own(parameter), own(MirNil)), MirTypeUnit)
+    var program = safetyModule(MirNil)
+    program.externs = MirCons(own(wide), own(MirCons(own(imported), own(MirNil))))
+    let report = verifyMirModule(program, StageChecked, capabilitiesFor(TargetWgsl))
+    assert(rejectedWith(report, ErrorMissingFloat64))
+    assert(rejectedWith(report, ErrorMissingHeap))
+  end
+
+  test "MIR rejects mismatched arithmetic operands and unguarded raw operations" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt32)
+    let flag = mirExpressionOf(MirExpressionBool(true), MirTypeBool)
+    let invalid = mirExpressionOf(MirExpressionBinary(MirOperatorAdd, own(flag), own(flag)), word)
+    let binding = MirLet("number", word, invalid)
+    let target = capabilitiesFor(TargetWasm)
+    let program = safetyModule(beforeStep(binding, MirNil))
+    assert(rejectedWith(verifyMirModule(program, StageLowered, target), ErrorTypeMismatch))
+    let one = mirExpressionOf(MirExpressionInteger(1), word)
+    let zero = mirExpressionOf(MirExpressionInteger(0), word)
+    let operands: MirSeq<MirExpression> = MirCons(own(one), own(MirCons(own(zero), own(MirNil))))
+    let divide = mirExpressionOf(MirExpressionRuntime("$raw.divide", operands, false), word)
+    let raw = safetyModule(beforeStep(MirExpressionStatement(divide), MirNil))
+    assert(rejectedWith(verifyMirModule(raw, StageChecked, target), ErrorTypeMismatch))
+    assert(rejectedWith(verifyMirModule(raw, StageChecked, capabilitiesFor(TargetVm)), ErrorTypeMismatch))
+  end
+
+  test "MIR invalidates raw remainder guards after a divisor assignment" effects [alloc]
+  do
+    let word = MirTypeInteger(MirUInt32)
+    let one = mirExpressionOf(MirExpressionInteger(1), word)
+    let zero = mirExpressionOf(MirExpressionInteger(0), word)
+    let divisor = mirExpressionOf(MirExpressionLocal("divisor"), word)
+    let binding = MirLet("divisor", word, one)
+    let condition = mirExpressionOf(MirExpressionBinary(MirOperatorEqual, own(divisor), own(zero)), MirTypeBool)
+    let guard = MirTrapIf(condition, DivZero)
+    let arguments: MirSeq<MirExpression> = MirCons(own(one), own(MirCons(own(divisor), own(MirNil))))
+    let raw = mirExpressionOf(MirExpressionRuntime("$raw.remainder", arguments, false), word)
+    let useValue = beforeStep(MirExpressionStatement(raw), MirNil)
+    let store = MirAssign(PlaceLocal("divisor", word), zero)
+    let safe = safetyModule(beforeStep(binding, beforeStep(guard, useValue)))
+    let stale = safetyModule(beforeStep(binding, beforeStep(guard, beforeStep(store, useValue))))
+    let target = capabilitiesFor(TargetWasm)
+    assertEq(listLength(verifyMirModule(safe, StageChecked, target).errors), 0)
+    assert(rejectedWith(verifyMirModule(stale, StageChecked, target), ErrorTypeMismatch))
+  end
+
+  test "MIR retains list aliases without converting explicit clones to aliases" effects [alloc]
+  do
+    let listType = MirTypeContainer("List", MirCons(own(MirTypeInteger(MirInt64)), own(MirNil)))
+    let base = MirLet("items", listType, mirExpressionOf(MirExpressionZero, listType))
+    let local = mirExpressionOf(MirExpressionLocal("items"), listType)
+    let arguments: MirSeq<MirExpression> = MirCons(own(local), own(MirNil))
+    let alias = MirLet("alias", listType, local)
+    let retained = MirLet("alias", listType, mirExpressionOf(MirExpressionRuntime("sal_rt_list_retain", arguments, false), listType))
+    let snapshot = MirLet("snapshot", listType, mirExpressionOf(MirExpressionRuntime("sal_rt_list_clone", arguments, false), listType))
+    let body = beforeStep(base, beforeStep(alias, beforeStep(snapshot, MirNil)))
+    let drops = beforeStep(MirDrop(PlaceLocal("snapshot", listType)), beforeStep(MirDrop(PlaceLocal("alias", listType)), beforeStep(MirDrop(PlaceLocal("items", listType)), MirNil)))
+    let expected = beforeStep(base, beforeStep(retained, beforeStep(snapshot, drops)))
+    assert(lowerCow(safetyModule(body)).functions == safetyModule(expected).functions)
+  end
+end

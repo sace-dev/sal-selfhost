@@ -1,0 +1,346 @@
+namespace ir.lower_expression
+  use types::ty
+
+  use types::span
+
+  use types::ast_stmt
+
+  use types::ast_expr
+
+  use types::mir
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::env
+
+  use ir::mono
+
+  use ir::lower_types
+
+  use util::text
+
+  use ir::lower_state
+
+  use ir::lower_operators
+
+  use frontend::check::ctors
+
+  use ir::mono_derive
+
+  use ir::lower_patterns
+
+  use ir::lower_calls
+
+  use ir::lower_statements
+
+  use frontend::check::const_eval
+
+  function floatValue(text: String) returns Float64
+  do
+    var number: Float64 = 0.0
+    var afterPoint = false
+    var scale = 0
+    var exponent = 0
+    var inExponent = false
+    var negative = false
+    for index in 0..stringLength(text)
+      let byte = byteAt(text, index)
+      if byte == 46
+        afterPoint = true
+      else if byte == 69 or byte == 101
+        inExponent = true
+      else if byte == 45
+        negative = true
+      else if byte >= 48 and byte <= 57
+        if inExponent
+          if exponent < 1000
+            exponent = exponent * 10 + byte - 48
+          end
+        else
+          number = number * 10.0 + (byte - 48) as Float64
+          if afterPoint
+            scale = scale + 1
+          end
+        end
+      end
+    end
+    if negative
+      exponent = -exponent
+    end
+    while exponent < scale
+      number = number / 10.0
+      scale = scale - 1
+    end
+    while exponent > scale
+      number = number * 10.0
+      scale = scale + 1
+    end
+    return number
+  end
+
+  record BranchTarget
+    place: MirPlace
+    hint: TypeExpression
+  end
+
+  function branchValue(edit state: BodyState, expression: Expression, target: BranchTarget) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    let outer = state.reverse
+    state.reverse = MirNil
+    let value = lowerExpression(edit state, expression, Some(target.hint))
+    emitStatement(edit state, MirAssign(target.place, value))
+    let body = orderedMir(state.reverse)
+    state.reverse = outer
+    return body
+  end
+
+  record BinaryInput
+    operator: BinaryOperator
+    left: Expression
+    right: Expression
+  end
+
+  function lowerBinary(edit state: BodyState, input: BinaryInput, expected: ExpectedValue) returns MirExpression
+    effects [alloc]
+  do
+    let operator = input.operator
+    var hint = expected.source
+    if typeEquals(hint, TypeBool)
+      hint = inferredType(edit state, input.left, None)
+      if isBareIntegerLiteral(input.left)
+        hint = inferredType(edit state, input.right, None)
+      end
+    end
+    let left = lowerExpression(edit state, input.left, Some(hint))
+    if operator == BinaryAnd or operator == BinaryOr or operator == BinaryImplies
+      let initial = MirExpression(MirExpressionBool(operator != BinaryAnd), MirTypeBool)
+      let slot = freshSlot(edit state, "logical")
+      emitStatement(edit state, MirLet(slot, MirTypeBool, initial))
+      let right = branchValue(edit state, input.right, BranchTarget(PlaceLocal(slot, MirTypeBool), TypeBool))
+      let condition = if operator == BinaryOr
+        negativeCondition(left)
+      else
+        left
+      end
+      emitStatement(edit state, MirIf(condition, right, MirNil))
+      return MirExpression(MirExpressionLocal(slot), MirTypeBool)
+    end
+    let saved = snapshotValue(edit state, left)
+    let right = lowerExpression(edit state, input.right, Some(hint))
+    if structuralType(saved.valueType)
+      let pair = StructuralPair(saved, right)
+      if operator == BinaryEqual or operator == BinaryNotEqual
+        let equal = derivedCall(edit state, Equality, pair)
+        if operator == BinaryNotEqual
+          return negativeCondition(equal)
+        end
+        return equal
+      end
+      let order = derivedCall(edit state, Ordering, pair)
+      return comparison(binaryOperation(operator), StructuralPair(order, derivedConstant(0)))
+    end
+    return MirExpression(MirExpressionBinary(binaryOperation(operator), own(saved), own(right)), expected.output)
+  end
+
+  function matchValue(edit state: BodyState, expression: Expression, expected: ExpectedValue) returns MirExpression
+    effects [alloc]
+  do
+    let slot = freshSlot(edit state, "branch")
+    let target = BranchTarget(PlaceLocal(slot, expected.output), expected.source)
+    emitStatement(edit state, MirLet(slot, expected.output, MirExpression(MirExpressionZero, expected.output)))
+    match expression
+      case ExpressionIf(condition, positive, negative, _)
+        let predicate = lowerExpression(edit state, unbox(condition), Some(TypeBool))
+        let thenBody = branchValue(edit state, unbox(positive), target)
+        let elseBody = branchValue(edit state, unbox(negative), target)
+        emitStatement(edit state, MirIf(predicate, thenBody, elseBody))
+      case ExpressionMatch(scrutinee, arms, _)
+        let source = inferredType(edit state, unbox(scrutinee), None)
+        let value = lowerExpression(edit state, unbox(scrutinee), Some(source))
+        var cursor = arms
+        var reverse: MirSeq<MirArm> = MirNil
+        while true
+          match cursor
+            case ArmSeqNil
+              break
+            case ArmSeqCons(arm, tail)
+              let outer = state.scope
+              let pattern = lowerPattern(edit state, arm.pattern, source)
+              let body = branchValue(edit state, unbox(arm.body), target)
+              state.scope = outer
+              reverse = MirCons(own(MirArm(pattern, body)), own(reverse))
+              cursor = unbox(tail)
+          end
+        end
+        emitStatement(edit state, MirMatch(value, orderedMir(reverse)))
+      else
+        return failedLowering(edit state, "invalid value branch")
+    end
+    return MirExpression(MirExpressionLocal(slot), expected.output)
+  end
+
+  function literalArray(edit state: BodyState, expression: Expression, expected: ExpectedValue) returns MirExpression
+    effects [alloc]
+  do
+    let hint = match expected.source
+      case TypeArray(element, _)
+        Some(unbox(element))
+      else
+        None
+    end
+    var reverse: MirSeq<MirExpression> = MirNil
+    match expression
+      case ExpressionArray(elements, _)
+        var cursor = elements
+        while true
+          match cursor
+            case ExpressionSeqNil
+              break
+            case ExpressionSeqCons(head, tail)
+              let item = lowerExpression(edit state, unbox(head), hint)
+              reverse = MirCons(own(snapshotValue(edit state, item)), own(reverse))
+              cursor = unbox(tail)
+          end
+        end
+      case ExpressionArrayRepeat(element, count, _)
+        let item = lowerExpression(edit state, unbox(element), hint)
+        let saved = snapshotValue(edit state, item)
+        for index in 0..count as Int
+          reverse = MirCons(own(saved), own(reverse))
+        end
+      else
+        return failedLowering(edit state, "invalid array")
+    end
+    return MirExpression(MirExpressionArrayLiteral(orderedMir(reverse)), expected.output)
+  end
+
+  function proofEntrySlots(state: BodyState) returns MirSeq<LocalSlot> effects [alloc]
+  do
+    var slots = state.scope.slots
+    if state.run.request.mode == ProofMir
+      var cursor = state.instance.entry.declaration.parameters
+      while true
+        match cursor
+          case ParameterNil
+            break
+          case ParameterCons(parameter, tail)
+            if parameter.mode == ModeEdit
+              let local = resolveSlot(state.scope, parameter.name)
+              slots = MirCons(own(LocalSlot(parameter.name, "old$" + local)), own(slots))
+            end
+            cursor = unbox(tail)
+        end
+      end
+    end
+    return slots
+  end
+
+  function lowerExpression(
+    edit state: BodyState,
+    expression: Expression,
+    hint: Option<TypeExpression>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let source = inferredType(edit state, expression, hint)
+    let output = lowerType(edit state.run.types, source)
+    let expected = ExpectedValue(source, output)
+    match expression
+      case ExpressionInteger(magnitude, negative, _)
+        return MirExpression(MirExpressionInteger(integerMagnitude(magnitude, negative)), output)
+      case ExpressionBool(value, _)
+        return MirExpression(MirExpressionBool(value), output)
+      case ExpressionString(value, _)
+        return MirExpression(MirExpressionString(value), output)
+      case ExpressionFloat(text, _)
+        return MirExpression(MirExpressionFloat(floatValue(text)), output)
+      case ExpressionDecimal(text, _)
+        return MirExpression(MirExpressionDecimalLiteral(text), output)
+      case ExpressionUnit(_)
+        return MirExpression(MirExpressionZero, output)
+      case ExpressionIdentifier(name, _)
+        match constructorShape(state.run.types.table, source, name)
+          case Some(shape)
+            return constructValue(shape, MirNil, output)
+          case None
+            return MirExpression(MirExpressionLocal(resolveSlot(state.scope, name)), output)
+        end
+      case ExpressionPath(path, span)
+        return lowerExpression(edit state, ExpressionIdentifier(path, span), hint)
+      case ExpressionUnary(operator, operand, _)
+        let operation = match operator
+          case UnaryNot
+            MirOperatorNot
+          case UnaryBitNot
+            MirOperatorBitNot
+          case UnaryNegate
+            MirOperatorNegate
+        end
+        let value = lowerExpression(edit state, unbox(operand), Some(source))
+        return MirExpression(MirExpressionUnary(operation, own(value)), output)
+      case ExpressionBinary(operator, left, right, _)
+        return lowerBinary(edit state, BinaryInput(operator, unbox(left), unbox(right)), expected)
+      case ExpressionCast(operand, _, _)
+        let value = lowerExpression(edit state, unbox(operand), None)
+        return MirExpression(MirExpressionCast(own(value)), output)
+      case ExpressionUnitWrap(operand, _, _)
+        return lowerExpression(edit state, unbox(operand), Some(source))
+      case ExpressionFieldAccess(base, field, _)
+        let value = lowerExpression(edit state, unbox(base), None)
+        return MirExpression(MirExpressionField(own(value), field), output)
+      case ExpressionIndex(base, index, _)
+        let value = lowerExpression(edit state, unbox(base), None)
+        let saved = snapshotValue(edit state, value)
+        let offset = lowerExpression(edit state, unbox(index), Some(TypeInteger))
+        return MirExpression(MirExpressionArrayGet(own(saved), own(offset)), output)
+      case ExpressionCall(callee, arguments, values, span)
+        let input = resolveCall(edit state, unbox(callee), CallInput("", arguments, values, span))
+        return lowerInvocation(edit state, input, expected)
+      case ExpressionRecord(name, arguments, fields, span)
+        return lowerConstructor(edit state, CallInput(name, arguments, initializerArguments(fields), span), expected)
+      case ExpressionArray(_, _)
+        return literalArray(edit state, expression, expected)
+      case ExpressionArrayRepeat(_, _, _)
+        return literalArray(edit state, expression, expected)
+      case ExpressionIf(_, _, _, _)
+        return matchValue(edit state, expression, expected)
+      case ExpressionMatch(_, _, _)
+        return matchValue(edit state, expression, expected)
+      case ExpressionTry(operand, _)
+        let inner = inferredType(edit state, unbox(operand), None)
+        let value = lowerExpression(edit state, unbox(operand), Some(inner))
+        return lowerPropagation(edit state, TryInput(inner, value, output))
+      case ExpressionOld(operand, _)
+        let outer = state.reverse
+        state.reverse = state.captures
+        let slots = state.scope.slots
+        state.scope.slots = proofEntrySlots(state)
+        let value = lowerExpression(edit state, unbox(operand), hint)
+        state.scope.slots = slots
+        let saved = snapshotValue(edit state, value)
+        state.captures = state.reverse
+        state.reverse = outer
+        return saved
+      case ExpressionBlock(statements, last, _)
+        let outer = state.scope
+        state.scope.depth = state.scope.depth + 1
+        lowerStatements(edit state, statements)
+        var value = MirExpression(MirExpressionZero, output)
+        match last
+          case Some(tail)
+            let finalValue = lowerExpression(edit state, unbox(tail), hint)
+            value = snapshotValue(edit state, finalValue)
+          case None
+            let _ = 0
+        end
+        emitDeferred(edit state, outer.depth + 1)
+        state.scope = outer
+        return value
+      else
+        return failedLowering(edit state, "unsupported expression")
+    end
+  end
+end

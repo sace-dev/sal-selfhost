@@ -1,0 +1,322 @@
+namespace ir.elide_apply
+  use types::mir
+
+  use types::span
+
+  use kernels::elide
+
+  use ir::mono
+
+  -- The proof loader authenticates the entire payload, including the site
+  -- mapping, export set and caller proofs. The current hash and HMAC verdict
+  -- must come from the compiler, never from fields decoded from the cache.
+  record ProvedSite
+    functionName: String
+    statementIndex: Int
+    statement: MirStatement
+    query: ElideQuery
+  end
+
+  record ProvedFactSet
+    recordedHash: String
+    currentHash: String
+    signature: String
+    verifiedSignature: Option<String>
+    sites: MirSeq<ProvedSite>
+  end
+
+  function noProvedFacts() returns ProvedFactSet effects [alloc]
+  do
+    return ProvedFactSet("", "", "", None, MirNil)
+  end
+
+  record ElisionWalk
+    facts: ProvedFactSet
+    functions: MirSeq<MirFunction>
+    externs: MirSeq<MirExtern>
+    functionName: String
+    statementIndex: Int
+    privateCopy: Bool
+    removedRequires: Bool
+    clones: MirSeq<MirFunction>
+  end
+
+  -- One-based preorder, including control nodes. Reject conflicting evidence
+  -- and require the exact typed statement, not just a matching trap code.
+  function matchingProof(walk: ElisionWalk, statement: MirStatement) returns Option<ElideQuery> effects [alloc]
+  do
+    var remaining = walk.facts.sites
+    var proof: Option<ElideQuery> = None
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if site.functionName == walk.functionName and site.statementIndex == walk.statementIndex
+            if proof != None or site.statement != statement
+              return None
+            end
+            proof = Some(site.query)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return proof
+  end
+
+  function shouldElide(walk: ElisionWalk, evidence: ElideQuery) returns Bool effects [alloc]
+  do
+    var query = evidence
+    let facts = walk.facts
+    query.allowSmt = false
+    query.signatureValid = evidence.signatureValid and facts.signature != "" and facts.verifiedSignature == Some(facts.signature)
+    query.firHashMatch = evidence.firHashMatch and facts.currentHash != "" and facts.currentHash == facts.recordedHash
+    if not query.bodyAligned
+      return false
+    end
+    if query.target == ElideRequiresClause
+      if not query.entriesResolved
+        return false
+      end
+
+      query.allCallersProved = evidence.allCallersProved or walk.privateCopy
+    end
+    return decideElide(query).allow
+  end
+
+  function eraseTrap(edit walk: ElisionWalk, statement: MirStatement, code: TrapCode) returns Bool effects [alloc]
+  do
+    match matchingProof(walk, statement)
+      case None
+        return false
+      case Some(query)
+        if code == Contract
+          if query.target != ElideRequiresClause and query.target != ElideEnsuresClause
+            return false
+          end
+        else if query.target != ElideBodySite
+          return false
+        end
+
+        if not shouldElide(walk, query)
+          return false
+        end
+        if query.target == ElideRequiresClause and not query.allCallersProved
+          walk.removedRequires = true
+        end
+        return true
+    end
+  end
+
+  function namedRoutine(functions: MirSeq<MirFunction>, name: String) returns Option<MirFunction> effects [alloc]
+  do
+    var remaining = functions
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == name
+            return Some(routine)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function occupiedCloneName(walk: ElisionWalk, name: String) returns Bool effects [alloc]
+  do
+    var remaining = walk.externs
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).name == name
+            return true
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return namedRoutine(walk.functions, name) != None
+  end
+
+  function requestProvedCopy(edit walk: ElisionWalk, callee: String) returns Bool effects [alloc]
+  do
+    let name = callee + "$proved"
+    if occupiedCloneName(walk, name)
+      return false
+    end
+    if namedRoutine(walk.clones, name) != None
+      return true
+    end
+    match namedRoutine(walk.functions, callee)
+      case None
+        return false
+      case Some(routine)
+        var privateWalk = ElisionWalk(walk.facts, walk.functions, walk.externs, callee, 0, true, false, MirNil)
+        let body = applyProofBlock(edit privateWalk, routine.body)
+        if not privateWalk.removedRequires
+          return false
+        end
+        let copy = MirFunction(name, routine.parameters, routine.returnType, routine.isPure, body, routine.span)
+        walk.clones = MirCons(own(copy), own(walk.clones))
+        return true
+    end
+  end
+
+  -- Restrict rewriting to a single, direct call at the certified statement.
+  -- Nested calls without a distinct identity keep the original checked entry.
+  function redirectCall(edit walk: ElisionWalk, statement: MirStatement, value: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    if walk.privateCopy
+      return value
+    end
+    match value.kind
+      case MirExpressionCall(callee, arguments)
+        match matchingProof(walk, statement)
+          case Some(query)
+            if query.target == ElideProvedCloneCall and query.allModuleCurrent and shouldElide(walk, query)
+              if requestProvedCopy(edit walk, callee)
+                return mirExpressionOf(MirExpressionCall(callee + "$proved", arguments), value.valueType)
+              end
+            end
+          case None
+            return value
+        end
+      else
+        return value
+    end
+    return value
+  end
+
+  function applyProofArms(edit walk: ElisionWalk, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reverse: MirSeq<MirArm> = MirNil
+    var remaining = arms
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let body = applyProofBlock(edit walk, arm.body)
+          reverse = MirCons(own(MirArm(arm.pattern, body)), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function applyProofStep(edit walk: ElisionWalk, statement: MirStatement) returns Option<MirStatement> effects [alloc]
+  do
+    walk.statementIndex = walk.statementIndex + 1
+    match statement
+      case MirTrapIf(_, code)
+        if eraseTrap(edit walk, statement, code)
+          return None
+        end
+      case MirIf(condition, thenBody, elseBody)
+        let positive = applyProofBlock(edit walk, thenBody)
+        let negative = applyProofBlock(edit walk, elseBody)
+        return Some(MirIf(condition, positive, negative))
+      case MirWhile(condition, body)
+        return Some(MirWhile(condition, applyProofBlock(edit walk, body)))
+      case MirForRange(name, valueType, lower, upper, body)
+        return Some(MirForRange(name, valueType, lower, upper, applyProofBlock(edit walk, body)))
+      case MirMatch(scrutinee, arms)
+        return Some(MirMatch(scrutinee, applyProofArms(edit walk, arms)))
+      case MirLet(name, valueType, value)
+        return Some(MirLet(name, valueType, redirectCall(edit walk, statement, value)))
+      case MirAssign(place, value)
+        return Some(MirAssign(place, redirectCall(edit walk, statement, value)))
+      case MirExpressionStatement(value)
+        return Some(MirExpressionStatement(redirectCall(edit walk, statement, value)))
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            return Some(MirReturn(Some(redirectCall(edit walk, statement, value))))
+          case None
+            return Some(statement)
+        end
+      else
+        return Some(statement)
+    end
+    return Some(statement)
+  end
+
+  function applyProofBlock(edit walk: ElisionWalk, body: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let step = applyProofStep(edit walk, unbox(head))
+          remaining = unbox(tail)
+          match step
+            case None
+              continue
+            case Some(statement)
+              reverse = MirCons(own(statement), own(reverse))
+          end
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function elideFunctions(
+    functions: MirSeq<MirFunction>,
+    externs: MirSeq<MirExtern>,
+    facts: ProvedFactSet
+  ) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    var walk = ElisionWalk(facts, functions, externs, "", 0, false, false, MirNil)
+    var remaining = functions
+    var reverse: MirSeq<MirFunction> = MirNil
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          walk.functionName = routine.name
+          walk.statementIndex = 0
+          let body = applyProofBlock(edit walk, routine.body)
+          let updated = MirFunction(routine.name, routine.parameters, routine.returnType, routine.isPure, body, routine.span)
+          reverse = MirCons(own(updated), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    var clones = orderedMir(walk.clones)
+    while true
+      match clones
+        case MirNil
+          break
+        case MirCons(head, tail)
+          reverse = MirCons(head, own(reverse))
+          clones = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function applyElision(program: MirModule, facts: ProvedFactSet) returns MirModule effects [alloc]
+  do
+    match facts.sites
+      case MirNil
+        return program
+      else
+        let functions = elideFunctions(program.functions, program.externs, facts)
+        return MirModule(program.records, program.choices, program.externs, functions, program.trapSites)
+    end
+  end
+end

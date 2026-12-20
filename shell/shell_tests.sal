@@ -1,0 +1,247 @@
+namespace shell.shell_tests
+  use shell::cli_args
+
+  use shell::proc
+
+  use shell::fs_io
+
+  use shell::itf_replay
+
+  use types::span
+
+  use types::diag
+
+  use types::bc
+
+  use types::mir
+
+  use util::text
+
+  use diag::render
+
+  use frontend::check::driver
+
+  use backends::vm::vm_tests
+
+  use backends::vm::compile_bc
+
+  use backends::vm::value
+
+  use pkg::json_tree
+
+  function shellExample(line: String) returns ShellCommand effects [alloc]
+  do
+    match parseCommandLine(words(line))
+      case Ok(command)
+        return command
+      case Err(reason)
+        assertEq(reason, "")
+        return ShellCommand(CommandHelp, false, "", "", "", "", false, listNew())
+    end
+  end
+
+  function shellFailure(line: String) returns String effects [alloc]
+  do
+    return match parseCommandLine(words(line))
+      case Ok(_)
+        ""
+      case Err(reason)
+        reason
+    end
+  end
+
+  test "shell commands and flags retain paths, values and option boundaries" effects [alloc]
+  do
+    assert(shellExample("").kind == CommandHelp)
+    assert(shellExample("--help").kind == CommandHelp)
+    assert(shellExample("help").kind == CommandHelp)
+    assert(shellExample("check main.sal").kind == CommandCheck)
+    assert(shellExample("fmt main.sal").kind == CommandFormat)
+    assert(shellExample("run --entry start main.sal").kind == CommandRun)
+    assert(shellExample("prove --json").kind == CommandProve)
+    let emission = shellExample("emit llvm input.sal")
+    assert(emission.kind == CommandEmit)
+    assertEq(emission.targetName, "llvm")
+    let build = shellExample("build first.sal --target wasm --release --entry=start --json -- -second.sal")
+    assert(build.kind == CommandBuild)
+    assert(build.outputJson and build.releaseMode)
+    assertEq(build.entryName, "start")
+    assertEq(build.targetName, "wasm")
+    assertEq(joinText(build.inputPaths, ","), "first.sal,-second.sal")
+    let testing = shellExample("test --filter part=one --diag-format=json")
+    assert(testing.kind == CommandTest and testing.outputJson)
+    assertEq(testing.filterPattern, "part=one")
+    assertEq(shellExample("test --replay trace.itf.json").replayPath, "trace.itf.json")
+  end
+
+  test "shell rejects malformed, duplicate and conflicting options" effects [alloc]
+  do
+    assertEq(shellFailure("checkout"), "unknown command: checkout")
+    assertEq(shellFailure("check --oops"), "unknown flag: --oops")
+    assertEq(shellFailure("test --filter --json"), "missing argument for --filter")
+    assertEq(shellFailure("build --target="), "missing argument for --target")
+    assertEq(shellFailure("run --entry"), "missing argument for --entry")
+    assertEq(shellFailure("test --replay"), "missing argument for --replay")
+    assertEq(shellFailure("build --entry one --entry two"), "duplicate option: --entry")
+    assertEq(shellFailure("test --filter demo --replay trace"), "conflicting flags: --filter and --replay")
+    assertEq(shellFailure("check --diag-format=text --json"), "conflicting diagnostic formats: json and text")
+    assertEq(shellFailure("check --release"), "--release requires build")
+  end
+
+  test "shell process vectors never tokenize path arguments and classify host outcomes" effects [alloc]
+  do
+    assertEq(joinText(planInvocation(ToolClang, "main file.ll", "my app").command, "|"), "clang|-O2|main file.ll|-o|my app")
+    assertEq(joinText(planInvocation(ToolZ3, "proof.smt2", "").command, "|"), "z3|-smt2|proof.smt2")
+    assertEq(joinText(planInvocation(ToolLean, "proof.lean", "").command, "|"), "lean|proof.lean")
+    assertEq(joinText(planInvocation(ToolQuint, "model.qnt", "run.itf.json").command, "|"), "quint|run|--mbt|--out-itf=run.itf.json|model.qnt")
+    let streams = ProcessStreams("answer", "failure")
+    assert(classifyProcess(Some(0), false, streams).status == ProcessSucceeded)
+    let failed = classifyProcess(Some(3), false, streams)
+    assert(failed.status == ProcessFailed)
+    assertEq(failed.standardOutput, "answer")
+    assertEq(failed.standardError, "failure")
+    assert(classifyProcess(Some(137), true, streams).status == ProcessTimedOut)
+    assert(classifyProcess(None, false, streams).status == ProcessToolMissing)
+  end
+
+  test "shell loads dependencies before clients without renumbering diagnostic spans" effects [alloc]
+  do
+    let files: List<SourceFile> = listNew()
+    listPush(files, SourceFile("demo/lib/client.sal", "namespace client\nuse math\nfunction entry() returns Int\ndo\nreturn answer()\nend\nend\n"))
+    listPush(files, SourceFile("demo/sal.manifest.json", "{\"name\":\"demo\",\"sources\":[\"lib\"]}"))
+    listPush(files, SourceFile("demo/lib/math.sal", "namespace math\nfunction answer() returns Int\ndo\nreturn 42\nend\nend\n"))
+    let archive = loadManifestArchive(files, "demo/sal.manifest.json")
+    assertEq(listLength(archive.diagnostics), 0)
+    assertEq(listLength(archive.ordered), 2)
+    let first = listGet(archive.ordered, 0)
+    assertEq(first.path, "demo/lib/math.sal")
+    assertEq(first.fileId as Int, 2)
+    assertEq(first.content, listGet(files, 2).text)
+    let checked = checkProgramFull(archive.modules, false)
+    assertEq(listLength(checked.diagnostics), 0)
+    assertEq(checked.symbolCount, 2)
+    let failure = makeError(4101, Span(first.fileId, 4, 8, 55, 57), "example")
+    let rendered = renderArchiveDiagnostic(archive, failure, false)
+    assert(containsText(rendered, "demo/lib/math.sal"))
+    assert(containsText(rendered, "4 | return 42\n    |        ^^"))
+    assert(containsText(renderArchiveDiagnostic(archive, failure, true), "\"file\":\"demo/lib/math.sal\""))
+    assertEq(listLength(loadSourceArchive(files, words("missing.sal")).diagnostics), 1)
+    assertEq(listLength(loadManifestArchive(files, "demo/lib/math.sal").diagnostics), 1)
+  end
+
+  function counterFunction(name: String, parameters: MirSeq<MirParameter>, value: MirExpression) returns MirFunction
+    effects [alloc]
+  do
+    return MirFunction(name, parameters, value.valueType, true, vmOne(MirReturn(Some(value))), Some(dummySpan()))
+  end
+
+  function counterBytecode(operator: MirBinaryOperator) returns BytecodeModule effects [alloc]
+  do
+    let count = vmNamed("count")
+    let amount = vmNamed("amount")
+    let state = MirParameter("count", count.valueType, MirModeRead)
+    let pick = MirParameter("amount", amount.valueType, MirModeRead)
+    let initial = counterFunction("init", MirNil, vmLiteral(0))
+    let increment = counterFunction("add", vmPrepend(state, vmOne(pick)), vmTestBinary(operator, count, amount))
+    let bounded = counterFunction("bounded", vmOne(state), vmTestBinary(MirOperatorLess, count, vmLiteral(5)))
+    let strict = counterFunction("strict", vmOne(state), vmTestBinary(MirOperatorLess, count, vmLiteral(4)))
+    let functions = vmPrepend(initial, vmPrepend(increment, vmPrepend(bounded, vmOne(strict))))
+    let sites: List<TrapSite> = listNew()
+    listPush(sites, TrapSite("add", dummySpan(), DivZero, "counter step"))
+    return compileMirToBytecode(MirModule(MirNil, MirNil, MirNil, functions, sites), "init")
+  end
+
+  -- From quint run --mbt --max-steps=2 --max-samples=1 counter.qnt:
+  -- init count = 0; nondet amount = Set(2).oneOf(); add(amount).
+  -- Omit timestamp and vary two fields to exercise failure paths.
+  function counterTrace(last: String, firstPick: String) returns String effects [alloc]
+  do
+    let header = "{\"#meta\":{\"format\":\"ITF\",\"source\":\"counter.qnt\",\"status\":\"ok\"},\"vars\":[\"count\",\"mbt::actionTaken\",\"mbt::nondetPicks\",\"mbt::actionTaken\",\"mbt::nondetPicks\"],\"states\":["
+    let initial = "{\"#meta\":{\"index\":0},\"count\":{\"#bigint\":\"0\"},\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{\"amount\":{\"tag\":\"None\",\"value\":{\"#tup\":[]}}}},"
+    let suffix = "\"},\"mbt::actionTaken\":\"add\",\"mbt::nondetPicks\":{\"amount\":{\"tag\":\"Some\",\"value\":{\"#bigint\":\""
+    let middle = "{\"#meta\":{\"index\":1},\"count\":{\"#bigint\":\"2" + suffix + firstPick + "\"}}}},"
+    let finalState = "{\"#meta\":{\"index\":2},\"count\":{\"#bigint\":\"" + last + suffix + "2\"}}}}]}"
+    return header + initial + middle + finalState
+  end
+
+  test "shell replays live Quint MBT states against compiled bytecode and identifies the exact failure" effects [alloc]
+  do
+    let module = counterBytecode(MirOperatorAdd)
+    let plan = ReplayPlan(listNew(), listNew(), words("bounded"))
+    let source = counterTrace("4", "2")
+    let success = replayTrace(module, source, plan)
+    assertEq(success.mismatchDetail, "")
+    assert(success.passed)
+    assertEq(success.stepsExecuted, 3)
+    let mismatch = replayTrace(module, counterTrace("9", "2"), plan)
+    assert(not mismatch.passed)
+    assertEq(mismatch.stepsExecuted, 2)
+    assertEq(mismatch.mismatchDetail, "step 2: state mismatch: count")
+    let strict = replayTrace(module, source, ReplayPlan(words("count"), listNew(), words("strict")))
+    assertEq(strict.mismatchDetail, "step 2: invariant failed: strict")
+    let trapped = replayTrace(counterBytecode(MirOperatorDivide), counterTrace("4", "0"), plan)
+    assert(not trapped.passed)
+    assertEq(trapped.stepsExecuted, 1)
+    assertEq(trapped.mismatchDetail, "step 1: add: " + trapShortName(DivZero))
+    match trapped.trappedSite
+      case Some(site)
+        assert(site.code == DivZero)
+        assertEq(site.functionName, "add")
+        assertEq(site.detail, "counter step")
+      case None
+        assert(false)
+    end
+    assert(not replayTrace(module, "{", plan).passed)
+    assert(not replayTrace(module, "{\"vars\":[],\"states\":[]}", plan).passed)
+  end
+
+  test "shell trace values preserve nested tuples, unordered sets, maps, records and signed integers" effects [alloc]
+  do
+    let document = parseJsonDoc("{\"#map\":[[\"key\",{\"pair\":{\"#tup\":[true,-2]},\"items\":{\"#set\":[3,4]}}]]}", 0)
+    let reordered = parseJsonDoc("{\"#map\":[[\"key\",{\"pair\":{\"#tup\":[true,{\"#bigint\":\"-2\"}]},\"items\":{\"#set\":[4,3]}}]]}", 0)
+    match decodeTraceValue(document.nodes, 0)
+      case Ok(expected)
+        match decodeTraceValue(reordered.nodes, 0)
+          case Ok(actual)
+            assert(traceValueAgrees(expected, actual))
+            assert(not traceValueAgrees(expected, VmBool(false)))
+          case Err(reason)
+            assertEq(reason, "")
+        end
+      case Err(reason)
+        assertEq(reason, "")
+    end
+    match traceInteger("170141183460469231731687303715884105728")
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(startsWith(reason, "integer out of range"))
+    end
+  end
+
+  test "shell binds shared picks by name and state variables by compiled field order" effects [alloc]
+  do
+    let fields = vmPrepend(MirFieldInitializer("row", vmNamed("row")), vmOne(MirFieldInitializer("column", vmNamed("column"))))
+    let point = mirExpressionOf(MirExpressionRecord("Point", fields), MirTypeRecord("Point"))
+    let row = MirParameter("row", vmLiteral(0).valueType, MirModeRead)
+    let column = MirParameter("column", row.valueType, MirModeRead)
+    let initial = counterFunction("init", vmPrepend(row, vmOne(column)), point)
+    let module = compileMirToBytecode(MirModule(MirNil, MirNil, MirNil, vmOne(initial), listNew()), "init")
+    let source = "{\"vars\":[\"column\",\"row\"],\"states\":[{\"row\":2,\"column\":3,\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{\"unused\":7,\"column\":3,\"row\":2}}]}"
+    let actions: List<ActionBinding> = listNew()
+    listPush(actions, ActionBinding("init", words("row column")))
+    let ordered = ReplayPlan(words("row column"), actions, listNew())
+    assertEq(replayTrace(module, source, ordered).mismatchDetail, "")
+    let swapped = "{\"vars\":[\"column\",\"row\"],\"states\":[{\"row\":3,\"column\":2,\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{\"column\":3,\"row\":2}}]}"
+    assertEq(replayTrace(module, swapped, ordered).mismatchDetail, "step 0: state mismatch: row")
+    let natural = ReplayPlan(listNew(), actions, listNew())
+    assertEq(replayTrace(module, source, natural).mismatchDetail, "step 0: state mismatch: column")
+    let duplicate = parseJsonDoc("{\"#map\":[[1,true],[1,false]]}", 0)
+    match decodeTraceValue(duplicate.nodes, 0)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assertEq(reason, "duplicate map key")
+    end
+  end
+end

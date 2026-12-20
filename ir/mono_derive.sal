@@ -1,0 +1,405 @@
+namespace ir.mono_derive
+  use types::ty
+
+  use types::span
+
+  use types::ast_stmt
+
+  use types::ast_expr
+
+  use types::mir
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::env
+
+  use ir::mono
+
+  use ir::lower_types
+
+  use util::text
+
+  use ir::lower_state
+
+  use ir::lower_operators
+
+  use frontend::check::ctors
+
+  choice Derivation
+    Equality
+    Ordering
+    Hashing
+  end
+
+  record StructuralPair
+    left: MirExpression
+    right: MirExpression
+  end
+
+  function derivedType(operation: Derivation) returns MirType effects [alloc]
+  do
+    return match operation
+      case Equality
+        MirTypeBool
+      case Ordering
+        MirTypeInteger(MirInt32)
+      case Hashing
+        MirTypeInteger(MirUInt64)
+    end
+  end
+
+  function derivedConstant(number: Int128) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionInteger(number), MirTypeInteger(MirInt32))
+  end
+
+  function comparison(operator: MirBinaryOperator, pair: StructuralPair) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionBinary(operator, own(pair.left), own(pair.right)), MirTypeBool)
+  end
+
+  function returnOne(value: MirExpression) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(MirReturn(Some(value))), own(MirNil))
+  end
+
+  function aggregateKey(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeRecord(name)
+        encodedName(name)
+      case MirTypeChoice(name)
+        encodedName(name)
+      case MirTypeOwn(inner)
+        "Own_L" + aggregateKey(unbox(inner)) + "_R"
+      case MirTypeArray(element, size)
+        "_A" + aggregateKey(unbox(element)) + "_S" + integerText(size as Int) + "_R"
+      case MirTypeInteger(width)
+        let prefix = if mirIntegerSigned(width)
+          "Int"
+        else
+          "UInt"
+        end
+        prefix + integerText(mirIntegerBits(width) as Int)
+      case MirTypeString
+        "String"
+      case MirTypeBool
+        "Bool"
+      case MirTypeBytes
+        "Bytes"
+      case MirTypeDecimal
+        "Decimal"
+      case MirTypeFloat32
+        "Float32"
+      case MirTypeFloat64
+        "Float64"
+      else
+        "Unit"
+    end
+  end
+
+  function structuralType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeRecord(_)
+        true
+      case MirTypeChoice(_)
+        true
+      case MirTypeArray(_, _)
+        true
+      case MirTypeOwn(_)
+        true
+      else
+        false
+    end
+  end
+
+  function hashWord(accumulator: MirExpression, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let arguments: MirSeq<MirExpression> = MirCons(own(accumulator), own(MirCons(own(value), own(MirNil))))
+    let name = if value.valueType == MirTypeDecimal
+      "sal_rt_dec_hash"
+    else
+      "sal_rt_hash_mix"
+    end
+    return MirExpression(MirExpressionRuntime(name, arguments, false), derivedType(Hashing))
+  end
+
+  function foldScalar(edit state: BodyState, operation: Derivation, pair: StructuralPair) effects [alloc]
+  do
+    if operation == Hashing
+      let output = derivedType(Hashing)
+      let accumulator = MirExpression(MirExpressionLocal("digest"), output)
+      let place = PlaceLocal("digest", output)
+      let wordType = MirTypeInteger(MirInt64)
+      if pair.right.valueType == MirTypeUnit
+        return
+      end
+      if pair.right.valueType == MirTypeBool
+        let positive = MirAssign(place, hashWord(accumulator, MirExpression(MirExpressionInteger(1), wordType)))
+        let negative = MirAssign(place, hashWord(accumulator, MirExpression(MirExpressionInteger(0), wordType)))
+        emitStatement(edit state, MirIf(pair.right, MirCons(own(positive), own(MirNil)), MirCons(own(negative), own(MirNil))))
+        return
+      end
+      var word = pair.right
+      if word.valueType != wordType and word.valueType != MirTypeDecimal
+        word = MirExpression(MirExpressionCast(own(word)), wordType)
+      end
+      emitStatement(edit state, MirAssign(place, hashWord(accumulator, word)))
+      return
+    end
+    if operation == Equality
+      let failed = MirExpression(MirExpressionBool(false), MirTypeBool)
+      emitStatement(edit state, MirIf(comparison(MirOperatorNotEqual, pair), returnOne(failed), MirNil))
+    else
+      emitStatement(edit state, MirIf(comparison(MirOperatorLess, pair), returnOne(derivedConstant(-1)), MirNil))
+      emitStatement(edit state, MirIf(comparison(MirOperatorGreater, pair), returnOne(derivedConstant(1)), MirNil))
+    end
+  end
+
+  function foldMember(edit state: BodyState, operation: Derivation, pair: StructuralPair) effects [alloc]
+  do
+    if not structuralType(pair.right.valueType)
+      foldScalar(edit state, operation, pair)
+      return
+    end
+    var actual = pair
+    if operation == Hashing
+      actual.left = MirExpression(MirExpressionLocal("digest"), derivedType(Hashing))
+    end
+    let call = derivedCall(edit state, operation, actual)
+    match operation
+      case Hashing
+        emitStatement(edit state, MirAssign(PlaceLocal("digest", call.valueType), call))
+      case Equality
+        let failed = MirExpression(MirExpressionBool(false), MirTypeBool)
+        emitStatement(edit state, MirIf(negativeCondition(call), returnOne(failed), MirNil))
+      case Ordering
+        let saved = snapshotValue(edit state, call)
+        let changed = comparison(MirOperatorNotEqual, StructuralPair(saved, derivedConstant(0)))
+        emitStatement(edit state, MirIf(changed, returnOne(saved), MirNil))
+    end
+  end
+
+  record MemberInput
+    fields: MirSeq<MirField>
+    pattern: Bool
+    pair: StructuralPair
+  end
+
+  function derivedMember(base: MirExpression, field: MirField, pattern: Bool) returns MirExpression effects [alloc]
+  do
+    if pattern
+      match base.kind
+        case MirExpressionLocal(name)
+          return MirExpression(MirExpressionLocal(name + "$" + field.name), field.valueType)
+        else
+          let _ = 0
+      end
+    end
+    return MirExpression(MirExpressionField(own(base), field.name), field.valueType)
+  end
+
+  function foldFields(edit state: BodyState, operation: Derivation, input: MemberInput) effects [alloc]
+  do
+    var cursor = input.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let left = derivedMember(input.pair.left, field, input.pattern)
+          let right = derivedMember(input.pair.right, field, input.pattern)
+          foldMember(edit state, operation, StructuralPair(left, right))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function casePattern(variant: MirVariantDeclaration, prefix: String) returns MirPattern effects [alloc]
+  do
+    var cursor = variant.fields
+    var reverse: MirSeq<MirBinding> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let binding = MirBinding(prefix + "$" + field.name, field.name, field.valueType)
+          reverse = MirCons(own(binding), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return MirPatternVariant(variant.name, variant.tag, orderedMir(reverse))
+  end
+
+  function foldChoice(edit state: BodyState, operation: Derivation, input: ChoiceInput) effects [alloc]
+  do
+    let outer = state.reverse
+    var cursor = input.variants
+    var reverse: MirSeq<MirArm> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          state.reverse = MirNil
+          if operation == Hashing
+            let tag = MirExpression(MirExpressionInteger(variant.tag as Int128), MirTypeInteger(MirInt64))
+            foldScalar(edit state, operation, StructuralPair(tag, tag))
+            foldFields(edit state, operation, MemberInput(variant.fields, true, input.pair))
+            let arm = MirArm(casePattern(variant, "second"), orderedMir(state.reverse))
+            reverse = MirCons(own(arm), own(reverse))
+          else
+            var others = input.variants
+            var nested: MirSeq<MirArm> = MirNil
+            while true
+              match others
+                case MirNil
+                  break
+                case MirCons(otherBox, rest)
+                  let other = unbox(otherBox)
+                  state.reverse = MirNil
+                  if other.tag == variant.tag
+                    foldFields(edit state, operation, MemberInput(variant.fields, true, input.pair))
+                  else if operation == Equality
+                    emitStatement(edit state, MirReturn(Some(MirExpression(MirExpressionBool(false), MirTypeBool))))
+                  else
+                    let order = if variant.tag < other.tag
+                      -1
+                    else
+                      1
+                    end
+                    emitStatement(edit state, MirReturn(Some(derivedConstant(order as Int128))))
+                  end
+                  let arm = MirArm(casePattern(other, "second"), orderedMir(state.reverse))
+                  nested = MirCons(own(arm), own(nested))
+                  others = unbox(rest)
+              end
+            end
+            let dispatch = MirMatch(input.pair.right, orderedMir(nested))
+            let arm = MirArm(casePattern(variant, "first"), MirCons(own(dispatch), own(MirNil)))
+            reverse = MirCons(own(arm), own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    state.reverse = outer
+    let subject = if operation == Hashing
+      input.pair.right
+    else
+      input.pair.left
+    end
+    emitStatement(edit state, MirMatch(subject, orderedMir(reverse)))
+  end
+
+  record ChoiceInput
+    variants: MirSeq<MirVariantDeclaration>
+    pair: StructuralPair
+  end
+
+  function foldAggregate(edit state: BodyState, operation: Derivation, pair: StructuralPair) effects [alloc]
+  do
+    match pair.right.valueType
+      case MirTypeRecord(name)
+        var cursor = state.run.types.records
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if unbox(head).name == name
+                foldFields(edit state, operation, MemberInput(unbox(head).fields, false, pair))
+                return
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirTypeChoice(name)
+        var cursor = state.run.types.choices
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if unbox(head).name == name
+                foldChoice(edit state, operation, ChoiceInput(unbox(head).variants, pair))
+                return
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirTypeOwn(inner)
+        let left = MirExpression(MirExpressionUnbox(own(pair.left), false), unbox(inner))
+        let right = MirExpression(MirExpressionUnbox(own(pair.right), false), unbox(inner))
+        foldMember(edit state, operation, StructuralPair(left, right))
+        return
+      case MirTypeArray(element, count)
+        let word = MirTypeInteger(MirInt64)
+        let index = MirExpression(MirExpressionLocal("index"), word)
+        let left = MirExpression(MirExpressionArrayGet(own(pair.left), own(index)), unbox(element))
+        let right = MirExpression(MirExpressionArrayGet(own(pair.right), own(index)), unbox(element))
+        let outer = state.reverse
+        state.reverse = MirNil
+        foldMember(edit state, operation, StructuralPair(left, right))
+        let body = orderedMir(state.reverse)
+        state.reverse = outer
+        let start = MirExpression(MirExpressionInteger(0), word)
+        let finish = MirExpression(MirExpressionInteger(count as Int128), word)
+        emitStatement(edit state, MirForRange("index", word, start, finish, body))
+        return
+      else
+        foldScalar(edit state, operation, pair)
+        return
+    end
+    let _ = failedLowering(edit state, "missing structural layout")
+  end
+
+  function derivedCall(edit state: BodyState, operation: Derivation, pair: StructuralPair) returns MirExpression
+    effects [alloc]
+  do
+    let prefix = match operation
+      case Equality
+        "__sal_eq_"
+      case Ordering
+        "__sal_cmp_"
+      case Hashing
+        "__sal_hash_"
+    end
+    let name = prefix + aggregateKey(pair.right.valueType)
+    let output = derivedType(operation)
+    if not listHas(state.run.work.seen, name)
+      listPush(state.run.work.seen, name)
+      let outer = state.reverse
+      state.reverse = MirNil
+      let first = MirParameter("first", pair.left.valueType, MirModeRead)
+      let second = MirParameter("second", pair.right.valueType, MirModeRead)
+      let parameters: MirSeq<MirParameter> = MirCons(own(first), own(MirCons(own(second), own(MirNil))))
+      let left = MirExpression(MirExpressionLocal(first.name), first.valueType)
+      let right = MirExpression(MirExpressionLocal(second.name), second.valueType)
+      if operation == Hashing
+        emitStatement(edit state, MirLet("digest", output, left))
+      end
+      foldAggregate(edit state, operation, StructuralPair(left, right))
+      let finalValue = match operation
+        case Equality
+          MirExpression(MirExpressionBool(true), output)
+        case Ordering
+          derivedConstant(0)
+        case Hashing
+          MirExpression(MirExpressionLocal("digest"), output)
+      end
+      emitStatement(edit state, MirReturn(Some(finalValue)))
+      let helper = MirFunction(name, parameters, output, true, orderedMir(state.reverse), None)
+      state.run.output.module.functions = MirCons(own(helper), own(state.run.output.module.functions))
+      state.reverse = outer
+    end
+    let arguments: MirSeq<MirArgument> = MirCons(own(MirArgumentValue(pair.left)), own(MirCons(own(MirArgumentValue(pair.right)), own(MirNil))))
+    return MirExpression(MirExpressionCall(name, arguments), output)
+  end
+end

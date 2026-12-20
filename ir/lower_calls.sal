@@ -1,0 +1,323 @@
+namespace ir.lower_calls
+  use types::ty
+
+  use types::span
+
+  use types::ast_stmt
+
+  use types::ast_expr
+
+  use types::mir
+
+  use frontend::check::table
+
+  use frontend::check::type_ops
+
+  use frontend::check::env
+
+  use ir::mono
+
+  use ir::lower_types
+
+  use util::text
+
+  use ir::lower_state
+
+  use ir::lower_operators
+
+  use frontend::check::ctors
+
+  use ir::mono_derive
+
+  use ir::mono_closures
+
+  use ir::lower_patterns
+
+  use ir::lower_expression
+
+  use frontend::check::builtins
+
+  use frontend::check::generic_calls
+
+  use frontend::check::generic_adapt
+
+  record CallInput
+    name: String
+    types: TypeSeq
+    arguments: CallArgumentSeq
+    span: Span
+  end
+
+  record ExpectedValue
+    source: TypeExpression
+    output: MirType
+  end
+
+  function resolveCall(edit state: BodyState, callee: Expression, input: CallInput) returns CallInput effects [alloc]
+  do
+    var call = input
+    match callee
+      case ExpressionLambda(_, _, _, _, _)
+        let local = freshSlot(edit state, "lambda")
+        call.name = liftLambda(edit state, callee, local)
+      case ExpressionIdentifier(name, _)
+        call.name = name
+      case ExpressionPath(name, _)
+        call.name = name
+      case ExpressionFieldAccess(base, field, span)
+        let receiver = inferredType(edit state, unbox(base), None)
+        var mode = ModeRead
+        match lookupUfcsMethod(receiver, field)
+          case Some(builtin)
+            call.name = builtin.name
+            if builtinMethodEditsReceiver(call.name)
+              mode = ModeEdit
+            end
+          case None
+            match lookupUserUfcsFunction(state.checker.context, receiver, field)
+              case Some(entry)
+                call.name = entry.qualifiedName
+                match entry.declaration.parameters
+                  case ParameterCons(first, _)
+                    mode = first.mode
+                  else
+                    let _ = 0
+                end
+              case None
+                call.name = field
+            end
+        end
+        call.arguments = ArgumentSeqCons(CallArgument(mode, None, base, span), own(input.arguments))
+      else
+        let _ = failedLowering(edit state, "indirect invocation")
+    end
+    return call
+  end
+
+  function lowerConstructor(edit state: BodyState, input: CallInput, expected: ExpectedValue) returns MirExpression
+    effects [alloc]
+  do
+    let shape = unwrapOr(constructorShape(state.run.types.table, expected.source, input.name), ConstructorShape("", -1, FieldDeclarationNil, BindingSeqNil))
+    var cursor = input.arguments
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    var index = 0
+    while true
+      match cursor
+        case ArgumentSeqNil
+          break
+        case ArgumentSeqCons(argument, tail)
+          match findDeclaredField(shape.fields, unwrapOr(argument.name, ""), index)
+            case Some(field)
+              let hint = typeSubstitute(field.valueType, shape.bindings)
+              let value = lowerExpression(edit state, unbox(argument.value), Some(hint))
+              let saved = snapshotValue(edit state, value)
+              reverse = MirCons(own(MirFieldInitializer(field.name, saved)), own(reverse))
+            case None
+              return failedLowering(edit state, "unknown field of " + input.name)
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return constructValue(shape, orderedMir(reverse), expected.output)
+  end
+
+  function lowerInvocation(edit state: BodyState, input: CallInput, expected: ExpectedValue) returns MirExpression
+    effects [alloc]
+  do
+    let closure = findClosure(state.scope, input.name)
+    let target = lookupFunction(state.run.types.table, input.name)
+    if isNone(target) and isSome(constructorShape(state.run.types.table, expected.source, input.name))
+      return lowerConstructor(edit state, input, expected)
+    end
+    var bindings = BindingSeqNil
+    var parameters = ParameterTypeNil
+    var variables = NameNil
+    match target
+      case Some(entry)
+        parameters = parametersToTypeSeq(entry.declaration.parameters)
+        variables = entry.declaration.typeParameters
+        bindings = bindTypeArguments(entry.declaration.typeParameters, typeSeqSubstitute(input.types, state.instance.bindings))
+        let unified = typeUnify(entry.declaration.returnType, expected.source, bindings)
+        if unified.matched
+          bindings = unified.bindings
+        end
+      case None
+        match lookupInternalBuiltinSignature(input.name)
+          case Some(builtin)
+            parameters = builtin.parameters
+            variables = builtin.typeParameters
+            bindings = bindTypeArguments(variables, typeSeqSubstitute(input.types, state.instance.bindings))
+            let unified = typeUnify(builtin.returnType, expected.source, bindings)
+            if unified.matched
+              bindings = unified.bindings
+            end
+          case None
+            if isNone(closure)
+              return failedLowering(edit state, "unknown call " + input.name)
+            end
+        end
+    end
+    var cursor = input.arguments
+    var arguments: MirSeq<MirArgument> = MirNil
+    match closure
+      case Some(lifted)
+        parameters = parametersToTypeSeq(lifted.parameters)
+        arguments = lifted.captures
+      case None
+        let _ = 0
+    end
+    var values: MirSeq<MirExpression> = MirNil
+    var writebacks: MirSeq<MirStatement> = MirNil
+    var takeFirst = false
+    var index = 0
+    while true
+      match cursor
+        case ArgumentSeqNil
+          break
+        case ArgumentSeqCons(argument, tail)
+          var hint: Option<TypeExpression> = None
+          var mode = argument.mode
+          match parameters
+            case ParameterTypeCons(requiredMode, parameter, rest)
+              let formal = typeSubstitute(unbox(parameter), bindings)
+              hint = expectedIfConcrete(formal, variables)
+              let inferred = inferredType(edit state, unbox(argument.value), hint)
+              let unified = typeUnify(unbox(parameter), inferred, bindings)
+              if unified.matched
+                bindings = unified.bindings
+              end
+              if isSome(target) or isSome(closure)
+                mode = requiredMode
+              end
+              parameters = unbox(rest)
+            case ParameterTypeNil
+              let _ = 0
+          end
+          let value = lowerExpression(edit state, unbox(argument.value), hint)
+          var saved = value
+          if mode == ModeEdit or input.name == "arraySet" and index == 0
+            saved = editableArgument(edit state, value, edit writebacks)
+            arguments = MirCons(own(MirArgumentPlace(concretePlace(saved))), own(arguments))
+          else
+            if mode == ModeTake and index == 0
+              takeFirst = true
+            end
+            if not (index == 0 and (builtinMethodEditsReceiver(input.name) or isBuiltinHandleMutator(input.name)))
+              saved = snapshotValue(edit state, value)
+            end
+            arguments = MirCons(own(MirArgumentValue(saved)), own(arguments))
+          end
+          values = MirCons(own(saved), own(values))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    match closure
+      case Some(lifted)
+        let invocation = MirExpression(MirExpressionCall(lifted.name, orderedMir(arguments)), expected.output)
+        return finishInvocation(edit state, invocation, writebacks)
+      case None
+        let _ = 0
+    end
+    match target
+      case Some(entry)
+        let name = requestInstance(edit state.run.work, entry, bindings)
+        let invocation = MirExpression(MirExpressionCall(name, orderedMir(arguments)), expected.output)
+        return finishInvocation(edit state, invocation, writebacks)
+      case None
+        let builtin = BuiltinInput(input.name, orderedMir(values), input.span, takeFirst)
+        if containsText(" isSome isNone isOk isErr unwrapOr unwrapOrResult okOr withContext ", " " + input.name + " ")
+          return lowerChoiceMethod(edit state, builtin, expected.output)
+        end
+        if input.name == "hash"
+          let initial = MirExpression(MirExpressionRuntime("sal_rt_hash_init", MirNil, false), derivedType(Hashing))
+          return derivedCall(edit state, Hashing, StructuralPair(initial, argumentAt(builtin.arguments, 0)))
+        end
+        return lowerBuiltin(edit state, builtin, expected.output)
+    end
+  end
+
+  function initializerArguments(initializers: FieldInitializerSeq) returns CallArgumentSeq effects [alloc]
+  do
+    var cursor = initializers
+    var reverse = ArgumentSeqNil
+    while true
+      match cursor
+        case InitializerSeqNil
+          break
+        case InitializerSeqCons(field, tail)
+          reverse = ArgumentSeqCons(CallArgument(ModeRead, Some(field.fieldName), field.value, field.span), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    var ordered = ArgumentSeqNil
+    while true
+      match reverse
+        case ArgumentSeqNil
+          break
+        case ArgumentSeqCons(head, tail)
+          ordered = ArgumentSeqCons(head, own(ordered))
+          reverse = unbox(tail)
+      end
+    end
+    return ordered
+  end
+
+  -- Edit arguments must name real storage. A view is an expression, and
+  -- value-based targets return its updated contents in the edit result.
+  function editableArgument(
+    edit state: BodyState,
+    value: MirExpression,
+    edit writebacks: MirSeq<MirStatement>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionView(operation, arguments)
+        if operation != MirViewAsSlice
+          return value
+        end
+        let base = argumentAt(arguments, 0)
+        match base.valueType
+          case MirTypeArray(element, length)
+            let saved = snapshotValue(edit state, value)
+            let word = MirTypeInteger(MirInt64)
+            let name = freshSlot(edit state, "writeback")
+            let index = MirExpression(MirExpressionLocal(name), word)
+            let operands: MirSeq<MirExpression> = MirCons(own(saved), own(MirCons(own(index), own(MirNil))))
+            let item = MirExpression(MirExpressionView(MirViewSliceGet, operands), unbox(element))
+            let store = MirArraySet(concretePlace(base), index, item)
+            let start = MirExpression(MirExpressionInteger(0), word)
+            let finish = MirExpression(MirExpressionInteger(length as Int128), word)
+            let loop = MirForRange(name, word, start, finish, MirCons(own(store), own(MirNil)))
+            writebacks = MirCons(own(loop), own(writebacks))
+            return saved
+          else
+            return value
+        end
+      else
+        return value
+    end
+  end
+
+  function finishInvocation(
+    edit state: BodyState,
+    invocation: MirExpression,
+    writebacks: MirSeq<MirStatement>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    if not hasItems(writebacks)
+      return invocation
+    end
+    var result = MirExpression(MirExpressionZero, MirTypeUnit)
+    if invocation.valueType == MirTypeUnit
+      emitStatement(edit state, MirExpressionStatement(invocation))
+    else
+      result = snapshotValue(edit state, invocation)
+    end
+    appendBody(edit state, orderedMir(writebacks))
+    return result
+  end
+end

@@ -1,8 +1,9 @@
 import os
 import re
+import shutil
 import subprocess
 
-DEFAULT_SAL0 = "/home/admin/.local/bin/sal"
+DEFAULT_SAL0 = os.environ.get("SAL_BIN") or shutil.which("sal") or "/home/admin/.local/bin/sal"
 
 
 def resolve_compiler(arg: str) -> str:

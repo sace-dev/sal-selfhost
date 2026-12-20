@@ -1,0 +1,333 @@
+namespace ir.opt_tests
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use kernels::mir_verify
+
+  use ir::lower_patterns
+
+  use ir::opt_constants
+
+  use ir::opt
+
+  use ir::check_lower
+
+  use ir::check_lower_arithmetic
+
+  use ir::verify
+
+  use ir::verify_state
+
+  function sampleBinary(operator: MirBinaryOperator, left: MirExpression, right: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionBinary(operator: operator, left: own(left), right: own(right)), left.valueType)
+  end
+
+  function sampleProgram(body: MirSeq<MirStatement>) returns MirModule effects [alloc]
+  do
+    let definition = MirFunction("trial", MirNil, MirTypeUnit, true, body, Some(dummySpan()))
+    var sites: List<TrapSite> = listNew()
+    listPush(sites, TrapSite("trial", dummySpan(), DivZero, "division"))
+    return MirModule(MirNil, MirNil, MirNil, singletonSequence(definition), sites)
+  end
+
+  function sampleBody(program: MirModule) returns MirSeq<MirStatement> effects [alloc]
+  do
+    match program.functions
+      case MirCons(head, _)
+        return unbox(head).body
+      case MirNil
+        return MirNil
+    end
+  end
+
+  function beforeStatement(statement: MirStatement, rest: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    return MirCons(head: own(statement), tail: own(rest))
+  end
+
+  test "ir.opt folds safe literals with their actual widths" effects [alloc]
+  do
+    let narrow = MirTypeInteger(width: MirInt8)
+    let word = MirTypeInteger(width: MirInt64)
+    let first = integerOf(narrow, 64)
+    let one = integerOf(narrow, 1)
+    let smallest = integerOf(narrow, -128)
+    assert(foldLiteral(sampleBinary(MirOperatorAdd, first, one)) == integerOf(narrow, 65))
+    assert(foldLiteral(sampleBinary(MirOperatorSubtract, first, one)) == integerOf(narrow, 63))
+    assert(foldLiteral(sampleBinary(MirOperatorMultiply, first, one)) == first)
+    assert(foldLiteral(sampleBinary(MirOperatorDivide, first, one)) == first)
+    assert(foldLiteral(sampleBinary(MirOperatorRemainder, first, one)) == integerOf(narrow, 0))
+    assert(foldLiteral(sampleBinary(MirOperatorShiftLeft, first, one)) == smallest)
+    assert(foldLiteral(sampleBinary(MirOperatorShiftRight, smallest, one)) == integerOf(narrow, -64))
+    assert(foldLiteral(mirExpressionOf(MirExpressionRotate(rotateLeft: true, value: own(smallest), count: own(one)), narrow)) == one)
+    assert(foldLiteral(mirExpressionOf(MirExpressionBitCount(kind: MirBitsOnes, operand: own(smallest)), word)) == integerOf(word, 1))
+    assert(foldLiteral(mirExpressionOf(MirExpressionUnary(operator: MirOperatorNegate, operand: own(one)), narrow)) == integerOf(narrow, -1))
+    assert(foldLiteral(mirExpressionOf(MirExpressionCast(operand: own(first)), word)) == integerOf(word, 64))
+    let wrapping = MirExpressionWrapping(operator: MirWrappingAdd, left: own(first), right: own(first))
+    assert(foldLiteral(mirExpressionOf(wrapping, narrow)) == smallest)
+    let truth = foldLiteral(predicate(MirOperatorLess, one, first))
+    assert(truth.kind == MirExpressionBool(value: true))
+    assert(foldLiteral(predicate(MirOperatorAnd, truth, truth)) == truth)
+  end
+
+  test "ir.opt never evaluates or discards faulting operations" effects [alloc]
+  do
+    let word = MirTypeInteger(width: MirInt64)
+    let largest = integerOf(word, 9223372036854775807)
+    let smallest = integerOf(word, -9223372036854775807 - 1)
+    let one = integerOf(word, 1)
+    let negativeOne = integerOf(word, -1)
+    let zero = integerOf(word, 0)
+    let addition = sampleBinary(MirOperatorAdd, largest, one)
+    let product = sampleBinary(MirOperatorMultiply, largest, largest)
+    let zeroDivision = sampleBinary(MirOperatorDivide, one, zero)
+    let division = sampleBinary(MirOperatorDivide, smallest, negativeOne)
+    let remainder = sampleBinary(MirOperatorRemainder, smallest, negativeOne)
+    let shift = sampleBinary(MirOperatorShiftLeft, one, integerOf(word, 64))
+    let rotation = mirExpressionOf(MirExpressionRotate(rotateLeft: false, value: own(one), count: own(negativeOne)), word)
+    let castValue = mirExpressionOf(MirExpressionCast(operand: own(largest)), MirTypeInteger(width: MirInt8))
+    let negate = mirExpressionOf(MirExpressionUnary(operator: MirOperatorNegate, operand: own(smallest)), word)
+    assert(foldLiteral(addition) == addition)
+    assert(foldLiteral(product) == product)
+    assert(foldLiteral(zeroDivision) == zeroDivision)
+    assert(foldLiteral(division) == division)
+    assert(foldLiteral(remainder) == remainder)
+    assert(foldLiteral(shift) == shift)
+    assert(foldLiteral(rotation) == rotation)
+    assert(foldLiteral(castValue) == castValue)
+    assert(foldLiteral(negate) == negate)
+    let nested = sampleBinary(MirOperatorMultiply, zeroDivision, zero)
+    let body = singletonSequence(MirExpressionStatement(expression: nested))
+    assert(sampleBody(optimizeMirModule(sampleProgram(body))) == body)
+  end
+
+  test "ir.opt removes dead traps and branches without dropping live calls or contract faults" effects [alloc]
+  do
+    let truth = mirExpressionOf(MirExpressionBool(value: true), MirTypeBool)
+    let dead = MirTrapIf(condition: mirExpressionOf(MirExpressionBool(value: false), MirTypeBool), code: Assert)
+    let live = MirTrapIf(condition: truth, code: Contract)
+    let call = MirExpressionStatement(expression: mirExpressionOf(MirExpressionCall(callee: "touch", arguments: MirNil), MirTypeUnit))
+    let selected = beforeStatement(call, singletonSequence(live))
+    let condition = predicate(MirOperatorEqual, truth, truth)
+    let branch = MirIf(condition: condition, thenBody: selected, elseBody: singletonSequence(dead))
+    let source = sampleProgram(beforeStatement(dead, singletonSequence(branch)))
+    assert(sampleBody(optimizeMirModule(source)) == selected)
+  end
+
+  test "ir.opt propagates straight-line ranges and narrows only on the proven edge" effects [alloc]
+  do
+    let word = MirTypeInteger(width: MirInt64)
+    let local = mirExpressionOf(MirExpressionLocal(name: "number"), word)
+    let one = integerOf(word, 1)
+    let addition = sampleBinary(MirOperatorAdd, local, one)
+    let sum = MirExpressionStatement(expression: addition)
+    let safe = MirExpressionStatement(expression: mirExpressionOf(MirExpressionWrapping(operator: MirWrappingAdd, left: own(local), right: own(one)), word))
+    let binding = MirLet(name: "number", valueType: word, value: one)
+    let simple = beforeStatement(binding, singletonSequence(sum))
+    assert(sampleBody(optimizeMirModule(sampleProgram(simple))) == beforeStatement(binding, singletonSequence(safe)))
+    let unknown = mirExpressionOf(MirExpressionCall(callee: "readNumber", arguments: MirNil), word)
+    let incoming = MirLet(name: "number", valueType: word, value: unknown)
+    let condition = predicate(MirOperatorLess, local, integerOf(word, 100))
+    let branch = MirIf(condition: condition, thenBody: singletonSequence(sum), elseBody: singletonSequence(sum))
+    let expected = MirIf(condition: condition, thenBody: singletonSequence(safe), elseBody: singletonSequence(sum))
+    let output = optimizeMirModule(sampleProgram(beforeStatement(incoming, singletonSequence(branch))))
+    assert(sampleBody(output) == beforeStatement(incoming, singletonSequence(expected)))
+    let assign = MirAssign(place: PlaceLocal(name: "number", valueType: word), value: integerOf(word, 9223372036854775807))
+    let invalidated = beforeStatement(binding, beforeStatement(assign, singletonSequence(sum)))
+    assert(sampleBody(optimizeMirModule(sampleProgram(invalidated))) == invalidated)
+  end
+
+  function checkedBody(source: MirModule, target: TargetCapabilities) returns MirSeq<MirStatement> effects [alloc]
+  do
+    match lowerCheckedOperations(source, target)
+      case Ok(output)
+        assert(listLength(output.trapSites) == 1)
+        assert(listGet(output.trapSites, 0) == listGet(source.trapSites, 0))
+        let report = verifyMirModule(output, StageChecked, target)
+        assertEq(listLength(report.errors), 0)
+        return sampleBody(output)
+      case Err(_)
+        assert(false)
+        return MirNil
+    end
+  end
+
+  function guardCodes(body: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    var cursor = body
+    var codes = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          codes = match unbox(head)
+            case MirTrapIf(_, code)
+              codes * 10 + trapCodeNumber(code) as Int
+            else
+              codes
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return codes
+  end
+
+  test "ir.opt native leaves checked operations intact and device expands every checked form" effects [alloc]
+  do
+    let word = MirTypeInteger(width: MirInt64)
+    let first = integerOf(word, 42)
+    let second = integerOf(word, 2)
+    let divide = sampleBinary(MirOperatorDivide, first, second)
+    let remainder = sampleBinary(MirOperatorRemainder, first, second)
+    let shift = sampleBinary(MirOperatorShiftLeft, first, second)
+    let rotate = mirExpressionOf(MirExpressionRotate(rotateLeft: true, value: own(first), count: own(second)), word)
+    let castValue = mirExpressionOf(MirExpressionCast(operand: own(first)), MirTypeInteger(width: MirInt8))
+    let negate = mirExpressionOf(MirExpressionUnary(operator: MirOperatorNegate, operand: own(first)), word)
+    var body = singletonSequence(MirExpressionStatement(expression: castValue))
+    body = beforeStatement(MirExpressionStatement(expression: negate), body)
+    body = beforeStatement(MirExpressionStatement(expression: rotate), body)
+    body = beforeStatement(MirExpressionStatement(expression: shift), body)
+    body = beforeStatement(MirExpressionStatement(expression: remainder), body)
+    body = beforeStatement(MirExpressionStatement(expression: divide), body)
+    body = beforeStatement(MirExpressionStatement(expression: sampleBinary(MirOperatorSubtract, first, second)), body)
+    body = beforeStatement(MirExpressionStatement(expression: sampleBinary(MirOperatorAdd, first, second)), body)
+    body = beforeStatement(MirExpressionStatement(expression: sampleBinary(MirOperatorMultiply, first, second)), body)
+    let source = sampleProgram(body)
+    assert(checkedBody(source, capabilitiesFor(TargetVm)) == body)
+    assert(checkedBody(source, capabilitiesFor(TargetLlvm)) == body)
+    let device = capabilitiesFor(TargetWgsl)
+    assert(listLength(verifyMirModule(source, StageChecked, device).errors) > 0)
+
+    assertEq(guardCodes(checkedBody(source, device)), 11212111133)
+    var emitted = capabilitiesFor(TargetC11)
+    emitted.hasCheckedOperations = false
+    assertEq(guardCodes(checkedBody(source, emitted)), 11212111133)
+  end
+
+  test "ir.opt guards array reads writes and slice loads" effects [alloc]
+  do
+    let word = MirTypeInteger(width: MirInt64)
+    let arrayType = MirTypeArray(element: own(word), length: 2)
+    let array = mirExpressionOf(MirExpressionLocal(name: "items"), arrayType)
+    let index = integerOf(MirTypeInteger(width: MirUInt32), 2)
+    let readValue = mirExpressionOf(MirExpressionArrayGet(array: own(array), index: own(index)), word)
+    let view = mirExpressionOf(MirExpressionView(operator: MirViewAsSlice, arguments: singletonSequence(array)), MirTypeSlice(element: own(word)))
+    let readSlice = mirExpressionOf(MirExpressionView(operator: MirViewSliceGet, arguments: operands(view, index)), word)
+    let store = MirArraySet(place: PlaceLocal(name: "items", valueType: arrayType), index: index, value: readValue)
+    let binding = MirLet(name: "items", valueType: arrayType, value: mirExpressionOf(MirExpressionZero, arrayType))
+    let source = sampleProgram(beforeStatement(binding, beforeStatement(store, singletonSequence(MirExpressionStatement(expression: readSlice)))))
+    assertEq(guardCodes(checkedBody(source, capabilitiesFor(TargetWgsl))), 555)
+  end
+
+  function expectIncompatible(valueType: MirType, expected: MirCheckError) effects [alloc]
+  do
+    var target = capabilitiesFor(TargetWgsl)
+    target.hasCheckedOperations = true
+    let binding = MirLet(name: "unsupported", valueType: valueType, value: mirExpressionOf(MirExpressionZero, valueType))
+    match lowerCheckedOperations(sampleProgram(singletonSequence(binding)), target)
+      case Ok(_)
+        assert(false)
+      case Err(failure)
+        assert(failure == expected)
+    end
+  end
+
+  test "ir.opt validates types even when checked intrinsics are available" effects [alloc]
+  do
+    expectIncompatible(MirTypeOwn(inner: own(MirTypeBool)), ErrorMissingHeap)
+    expectIncompatible(MirTypeContainer(name: "List", arguments: singletonSequence(MirTypeBool)), ErrorMissingHeap)
+    expectIncompatible(MirTypeArray(element: own(MirTypeFloat64), length: 4), ErrorMissingFloat64)
+    expectIncompatible(MirTypeInteger(width: MirInt128), ErrorMissingInt128)
+    expectIncompatible(MirTypeInteger(width: MirUInt128), ErrorMissingInt128)
+  end
+
+  test "ir.opt short circuit and loop checks stay on their original execution paths" effects [alloc]
+  do
+    let word = MirTypeInteger(width: MirInt64)
+    let zero = integerOf(word, 0)
+    let divide = sampleBinary(MirOperatorDivide, integerOf(word, 1), zero)
+    let comparison = predicate(MirOperatorEqual, divide, zero)
+    let falsity = mirExpressionOf(MirExpressionBool(value: false), MirTypeBool)
+    let conditional = predicate(MirOperatorAnd, falsity, comparison)
+    let target = capabilitiesFor(TargetWgsl)
+    let body = singletonSequence(MirExpressionStatement(expression: conditional))
+    let resultBody = checkedBody(sampleProgram(body), target)
+    assertEq(guardCodes(resultBody), 0)
+    match resultBody
+      case MirCons(_, remaining)
+        match unbox(remaining)
+          case MirCons(head, _)
+            match unbox(head)
+              case MirIf(condition, thenBody, elseBody)
+                assert(condition == falsity)
+                assertEq(guardCodes(thenBody), 21)
+                assertEq(guardCodes(elseBody), 0)
+              else
+                assert(false)
+            end
+          case MirNil
+            assert(false)
+        end
+      case MirNil
+        assert(false)
+    end
+    let loop = MirWhile(condition: comparison, body: singletonSequence(MirContinue))
+    let loopBody = checkedBody(sampleProgram(singletonSequence(loop)), target)
+    match loopBody
+      case MirCons(head, _)
+        match unbox(head)
+          case MirWhile(condition, statements)
+            assert(condition.kind == MirExpressionBool(value: true))
+            assertEq(guardCodes(statements), 21)
+          else
+            assert(false)
+        end
+      case MirNil
+        assert(false)
+    end
+  end
+
+  test "ir.opt signed and unsigned boundaries distinguish safe and faulting widths" effects [alloc]
+  do
+    let unsigned = MirTypeInteger(width: MirUInt64)
+    let largest = integerOf(unsigned, 18446744073709551615 as Int128)
+    let one = integerOf(unsigned, 1)
+    let two = integerOf(unsigned, 2)
+    let overflowed = sampleBinary(MirOperatorMultiply, largest, two)
+    assert(foldLiteral(overflowed) == overflowed)
+    assert(foldLiteral(sampleBinary(MirOperatorDivide, largest, one)) == largest)
+    assert(foldLiteral(sampleBinary(MirOperatorShiftRight, largest, one)) == integerOf(unsigned, 9223372036854775807))
+    let rotated = mirExpressionOf(MirExpressionRotate(rotateLeft: false, value: own(one), count: own(one)), unsigned)
+    assert(foldLiteral(rotated) == integerOf(unsigned, 9223372036854775808 as Int128))
+    let wrapped = mirExpressionOf(MirExpressionWrapping(operator: MirWrappingMultiply, left: own(largest), right: own(largest)), unsigned)
+    assert(foldLiteral(wrapped) == one)
+    let narrow = MirTypeInteger(width: MirInt8)
+    let smallest = integerOf(narrow, -128)
+    let negative = integerOf(narrow, -1)
+    let remainder = sampleBinary(MirOperatorRemainder, smallest, negative)
+    assert(foldLiteral(remainder) == remainder)
+    let count = mirExpressionOf(MirExpressionBitCount(kind: MirBitsLeading, operand: own(integerOf(narrow, 0))), unsigned)
+    assert(foldLiteral(count) == integerOf(unsigned, 8))
+  end
+
+  test "ir.opt preserves unsigned high words without signed folding" effects [alloc]
+  do
+    let wide = MirTypeInteger(MirUInt128)
+    let minimum: Int128 = -170141183460469231731687303715884105727 - 1
+    assertEq(integerMagnitude(~170141183460469231731687303715884105727 as UInt128, false), minimum)
+    assertEq(integerMagnitude(~0 as UInt128, false), -1 as Int128)
+    let high = integerOf(wide, minimum)
+    let largest = integerOf(wide, -1)
+    let product = sampleBinary(MirOperatorMultiply, high, largest)
+    assert(foldLiteral(product) == product)
+    let negated = mirExpressionOf(MirExpressionUnary(MirOperatorNegate, own(high)), wide)
+    assert(foldLiteral(negated) == negated)
+  end
+end

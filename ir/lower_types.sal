@@ -1,0 +1,300 @@
+namespace ir.lower_types
+  use types::ty
+
+  use types::mir
+
+  use types::span
+
+  use types::ast_stmt
+
+  use frontend::check::table
+
+  use frontend::check::ctors
+
+  use frontend::check::type_ops
+
+  use kernels::layout
+
+  use ir::mono
+
+  use util::text
+
+  record ConcreteTypes
+    table: SymbolTable
+    names: List<String>
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<MirChoiceDeclaration>
+  end
+
+  record FieldLayout
+    fields: MirSeq<MirField>
+    layout: Layout
+  end
+
+  function memoryLayout(types: ConcreteTypes, valueType: MirType) returns Layout effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(name)
+        var cursor = types.records
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let item = unbox(head)
+              if item.name == name
+                return Layout(item.size as UInt64, item.align as UInt64)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirTypeChoice(name)
+        var cursor = types.choices
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let item = unbox(head)
+              if item.name == name
+                return Layout(item.size as UInt64, item.align as UInt64)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirTypeArray(element, count)
+        return arrayLayout(memoryLayout(types, unbox(element)), count as UInt64)
+      case MirTypeSecret(inner)
+        return memoryLayout(types, unbox(inner))
+      case MirTypeInteger(width)
+        let size = mirIntegerBits(width) as UInt64 / 8
+        return Layout(size, size)
+      case MirTypeBool
+        return primitiveLayout(LayBool)
+      case MirTypeFloat32
+        return primitiveLayout(LayF32)
+      case MirTypeString
+        return primitiveLayout(LayString)
+      case MirTypeSlice(_)
+        return primitiveLayout(LaySlice)
+      case MirTypeStringSlice
+        return primitiveLayout(LaySlice)
+      else
+        return primitiveLayout(LayPointer)
+    end
+    return primitiveLayout(LayPointer)
+  end
+
+  function layoutFields(
+    edit types: ConcreteTypes,
+    fields: FieldDeclarationSeq,
+    bindings: TypeBindingSeq
+  ) returns FieldLayout
+    effects [alloc]
+  do
+    var cursor = fields
+    var reverse: MirSeq<MirField> = MirNil
+    var prefix = Layout(0, 1)
+    while true
+      match cursor
+        case FieldDeclarationNil
+          break
+        case FieldDeclarationCons(field, tail)
+          let concrete = lowerType(edit types, typeSubstitute(field.valueType, bindings))
+          let step = recordFieldStep(prefix, memoryLayout(types, concrete))
+          let member = MirField(field.name, concrete, step.offset as UInt32)
+          reverse = MirCons(own(member), own(reverse))
+          prefix = Layout(step.nextSize, step.nextAlign)
+          cursor = unbox(tail)
+      end
+    end
+    return FieldLayout(orderedMir(reverse), recordFinalize(prefix.size, prefix.align))
+  end
+
+  record ConcreteChoice
+    name: String
+    variants: VariantSeq
+    bindings: TypeBindingSeq
+  end
+
+  function registerChoice(edit types: ConcreteTypes, choiceInput: ConcreteChoice) effects [alloc]
+  do
+    var cursor = choiceInput.variants
+    var reverse: MirSeq<MirVariantDeclaration> = MirNil
+    var count = 0
+    var largest = Layout(0, 1)
+    while true
+      match cursor
+        case VariantNil
+          break
+        case VariantCons(variant, tail)
+          let payload = layoutFields(edit types, variant.fields, choiceInput.bindings)
+          if payload.layout.size > largest.size
+            largest.size = payload.layout.size
+          end
+          largest.align = maximumAlign(largest.align, payload.layout.align)
+          let name = if startsWith(choiceInput.name, "__sal_")
+            choiceInput.name + "__" + encodedName(variant.name)
+          else
+            variant.name
+          end
+          let member = MirVariantDeclaration(name, count as Int64, payload.fields)
+          reverse = MirCons(own(member), own(reverse))
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    let tag = tagLayout(choiceTagWidth(count))
+    let layout = choiceLayout(tag, largest)
+    let declaration = MirChoiceDeclaration(choiceInput.name, orderedMir(reverse), layout.size as UInt32, layout.align as UInt32, tag.size as UInt32)
+    types.choices = MirCons(own(declaration), own(types.choices))
+  end
+
+  function payloadVariant(name: String, payload: Option<TypeExpression>, rest: VariantSeq) returns VariantSeq
+    effects [alloc]
+  do
+    var fields = FieldDeclarationNil
+    match payload
+      case Some(valueType)
+        let field = if name == "Err"
+          "error"
+        else
+          "value"
+        end
+        fields = FieldDeclarationCons(FieldDeclaration(field, valueType, dummySpan()), own(fields))
+      case None
+        let _ = 0
+    end
+    return VariantCons(VariantDeclaration(name, fields, dummySpan()), own(rest))
+  end
+
+  function lowerAggregate(edit types: ConcreteTypes, valueType: TypeExpression) returns MirType effects [alloc]
+  do
+    var name = ""
+    var variants = VariantNil
+    var bindings = BindingSeqNil
+    var recordFields = FieldDeclarationNil
+    var isRecord = false
+    match valueType
+      case TypeOption(inner)
+        name = "__sal_opt_" + encodedType(unbox(inner))
+        variants = payloadVariant("None", None, payloadVariant("Some", Some(unbox(inner)), VariantNil))
+      case TypeResult(success, failure)
+        name = "__sal_res_" + encodedType(unbox(success)) + "_S" + encodedType(unbox(failure))
+        variants = payloadVariant("Ok", Some(unbox(success)), payloadVariant("Err", Some(unbox(failure)), VariantNil))
+      case TypeNamed(path, arguments, _)
+        name = instanceName(path, arguments)
+        match lookupType(types.table, path)
+          case Some(entry)
+            match entry.declaration
+              case DeclarationRecord(_, _, _, names, fields, _)
+                isRecord = true
+                bindings = bindTypeArguments(names, arguments)
+                recordFields = fields
+              case DeclarationChoice(_, _, names, members, _)
+                bindings = bindTypeArguments(names, arguments)
+                variants = members
+              case DeclarationUnit(_, _, base, _)
+                return lowerType(edit types, base)
+              case DeclarationRefinedAlias(_, _, base, _, _)
+                return lowerType(edit types, base)
+              else
+                return MirTypeHandle
+            end
+          case None
+            return MirTypeHandle
+        end
+      else
+        return MirTypeHandle
+    end
+    if not listHas(types.names, name)
+      listPush(types.names, name)
+      if isRecord
+        let payload = layoutFields(edit types, recordFields, bindings)
+        let declaration = MirRecordDeclaration(name, payload.fields, payload.layout.size as UInt32, payload.layout.align as UInt32)
+        types.records = MirCons(own(declaration), own(types.records))
+      else
+        registerChoice(edit types, ConcreteChoice(name, variants, bindings))
+      end
+    end
+    if isRecord
+      return MirTypeRecord(name)
+    end
+    return MirTypeChoice(name)
+  end
+
+  function containerOf(name: String, element: MirType) returns MirType effects [alloc]
+  do
+    return MirTypeContainer(name, MirCons(own(element), own(MirNil)))
+  end
+
+  function lowerType(edit types: ConcreteTypes, valueType: TypeExpression) returns MirType effects [alloc]
+  do
+    return match valueType
+      case TypeInteger
+        MirTypeInteger(MirInt64)
+      case TypeInt8
+        MirTypeInteger(MirInt8)
+      case TypeInt16
+        MirTypeInteger(MirInt16)
+      case TypeInt32
+        MirTypeInteger(MirInt32)
+      case TypeInt64
+        MirTypeInteger(MirInt64)
+      case TypeInt128
+        MirTypeInteger(MirInt128)
+      case TypeUInt8
+        MirTypeInteger(MirUInt8)
+      case TypeUInt16
+        MirTypeInteger(MirUInt16)
+      case TypeUInt32
+        MirTypeInteger(MirUInt32)
+      case TypeUInt64
+        MirTypeInteger(MirUInt64)
+      case TypeUInt128
+        MirTypeInteger(MirUInt128)
+      case TypeFloat
+        MirTypeFloat64
+      case TypeFloat32
+        MirTypeFloat32
+      case TypeFloat64
+        MirTypeFloat64
+      case TypeDecimal
+        MirTypeDecimal
+      case TypeBool
+        MirTypeBool
+      case TypeString
+        MirTypeString
+      case TypeStringSlice
+        MirTypeStringSlice
+      case TypeUnit
+        MirTypeUnit
+      case TypeBytes
+        MirTypeBytes
+      case TypeSlice(inner)
+        MirTypeSlice(own(lowerType(edit types, unbox(inner))))
+      case TypeSecret(inner)
+        MirTypeSecret(own(lowerType(edit types, unbox(inner))))
+      case TypeOwn(inner)
+        MirTypeOwn(own(lowerType(edit types, unbox(inner))))
+      case TypeArray(element, size)
+        MirTypeArray(own(lowerType(edit types, unbox(element))), size as UInt32)
+      case TypeList(inner)
+        containerOf("List", lowerType(edit types, unbox(inner)))
+      case TypeQueue(inner)
+        containerOf("Queue", lowerType(edit types, unbox(inner)))
+      case TypeSet(inner)
+        containerOf("Set", lowerType(edit types, unbox(inner)))
+      case TypePool(inner)
+        containerOf("Pool", lowerType(edit types, unbox(inner)))
+      case TypeId(inner)
+        containerOf("Id", lowerType(edit types, unbox(inner)))
+      case TypeMap(key, element)
+        let keyType = lowerType(edit types, unbox(key))
+        let elementType = lowerType(edit types, unbox(element))
+        MirTypeContainer("Map", MirCons(own(keyType), own(MirCons(own(elementType), own(MirNil)))))
+      else
+        lowerAggregate(edit types, valueType)
+    end
+  end
+end

@@ -1,0 +1,222 @@
+namespace ir.opt
+  use types::mir
+
+  use backends::caps
+
+  use ir::opt_ranges
+
+  use ir::check_lower_state
+
+  use ir::check_lower_arithmetic
+
+  use ir::check_lower_bounds
+
+  use ir::check_lower_expression
+
+  function optimizeMirModule(program: MirModule) returns MirModule effects [alloc]
+  do
+    var state = rewriteState(capabilitiesFor(TargetVm), true)
+    return rewriteModule(edit state, program)
+  end
+
+  function rewriteModule(edit state: RewriteState, program: MirModule) returns MirModule effects [alloc]
+  do
+    var cursor = program.functions
+    var reverse: MirSeq<MirFunction> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var definition = unbox(head)
+          requireParameters(edit state, definition.parameters)
+          requireType(edit state, definition.returnType)
+          state.facts = MirNil
+          state.nextLocal = 0
+          definition.body = rewriteBlock(edit state, definition.body)
+          reverse = MirCons(head: own(definition), tail: own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    var output = program
+    output.functions = forwardOrder(reverse)
+    return output
+  end
+
+  function rewriteBlock(edit state: RewriteState, body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    let outer = state.pending
+    state.pending = MirNil
+    rewriteStatements(edit state, body)
+    let rewritten = forwardOrder(state.pending)
+    state.pending = outer
+    return rewritten
+  end
+
+  function rewriteStatements(edit state: RewriteState, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          rewriteStatement(edit state, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function rewriteBranch(edit state: RewriteState, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirIf(condition, thenBody, elseBody)
+        let testValue = rewriteExpression(edit state, condition)
+        let incoming = state.facts
+        if state.optimizing
+          match testValue.kind
+            case MirExpressionBool(truth)
+              if truth
+                rewriteStatements(edit state, thenBody)
+              else
+                rewriteStatements(edit state, elseBody)
+              end
+              state.facts = MirNil
+              return
+            else
+              narrowComparison(edit state.facts, testValue, true)
+          end
+        end
+        let first = rewriteBlock(edit state, thenBody)
+        if state.optimizing
+          state.facts = incoming
+          narrowComparison(edit state.facts, testValue, false)
+        end
+        let second = rewriteBlock(edit state, elseBody)
+        emitStatement(edit state, MirIf(condition: testValue, thenBody: first, elseBody: second))
+      case MirWhile(condition, body)
+        state.facts = MirNil
+        let outer = state.pending
+        state.pending = MirNil
+        let testValue = rewriteExpression(edit state, condition)
+        var loopTest = testValue
+        match state.pending
+          case MirCons(_, _)
+            loopTest = mirExpressionOf(MirExpressionBool(value: true), MirTypeBool)
+            emitStatement(edit state, MirIf(condition: testValue, thenBody: MirNil, elseBody: singletonSequence(MirBreak)))
+          case MirNil
+            if state.optimizing
+              narrowComparison(edit state.facts, testValue, true)
+            end
+        end
+        rewriteStatements(edit state, body)
+        let loopBody = forwardOrder(state.pending)
+        state.pending = outer
+        emitStatement(edit state, MirWhile(condition: loopTest, body: loopBody))
+      else
+        emitStatement(edit state, statement)
+    end
+    state.facts = MirNil
+  end
+
+  function rewriteArms(edit state: RewriteState, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reverse: MirSeq<MirArm> = MirNil
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var arm = unbox(head)
+          match arm.pattern
+            case MirPatternVariant(_, _, bindings)
+              state.facts = MirNil
+              var remaining = bindings
+              while true
+                match remaining
+                  case MirNil
+                    break
+                  case MirCons(binding, rest)
+                    requireType(edit state, unbox(binding).valueType)
+                    remaining = unbox(rest)
+                end
+              end
+            else
+              state.facts = MirNil
+          end
+          arm.body = rewriteBlock(edit state, arm.body)
+          reverse = MirCons(head: own(arm), tail: own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return forwardOrder(reverse)
+  end
+
+  function rewriteStatement(edit state: RewriteState, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        requireType(edit state, valueType)
+        let rewritten = rewriteExpression(edit state, value)
+        if state.optimizing
+          let bounds = expressionRange(state.facts, rewritten)
+          rememberRange(edit state.facts, name, bounds)
+        end
+        emitStatement(edit state, MirLet(name: name, valueType: valueType, value: rewritten))
+      case MirAssign(place, value)
+        let _ = placeValue(edit state, place)
+        let rewritten = rewriteExpression(edit state, value)
+        state.facts = MirNil
+        emitStatement(edit state, MirAssign(place: place, value: rewritten))
+      case MirArraySet(place, index, value)
+        let offset = rewriteOperand(edit state, index)
+        let stored = rewriteOperand(edit state, value)
+        lowerStore(edit state, place, StoreValues(offset, stored))
+        state.facts = MirNil
+      case MirIf(_, _, _)
+        rewriteBranch(edit state, statement)
+      case MirWhile(_, _)
+        rewriteBranch(edit state, statement)
+      case MirForRange(name, valueType, start, finish, body)
+        requireType(edit state, valueType)
+        let first = rewriteOperand(edit state, start)
+        let last = rewriteOperand(edit state, finish)
+        state.facts = MirNil
+        let loopBody = rewriteBlock(edit state, body)
+        state.facts = MirNil
+        emitStatement(edit state, MirForRange(loopVariable: name, valueType: valueType, rangeStart: first, rangeEnd: last, body: loopBody))
+      case MirMatch(scrutinee, arms)
+        let subject = rewriteExpression(edit state, scrutinee)
+        let cases = rewriteArms(edit state, arms)
+        state.facts = MirNil
+        emitStatement(edit state, MirMatch(scrutinee: subject, arms: cases))
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            let rewritten = rewriteExpression(edit state, value)
+            emitStatement(edit state, MirReturn(value: Some(rewritten)))
+          case None
+            emitStatement(edit state, statement)
+        end
+      case MirExpressionStatement(value)
+        let rewritten = rewriteExpression(edit state, value)
+        emitStatement(edit state, MirExpressionStatement(expression: rewritten))
+      case MirTrapIf(condition, code)
+        let testValue = rewriteExpression(edit state, condition)
+        if state.optimizing
+          if testValue.kind == MirExpressionBool(value: false)
+            return
+          end
+          narrowComparison(edit state.facts, testValue, false)
+        end
+        emitStatement(edit state, MirTrapIf(condition: testValue, code: code))
+      case MirDrop(place)
+        let _ = placeValue(edit state, place)
+        state.facts = MirNil
+        emitStatement(edit state, statement)
+      else
+        emitStatement(edit state, statement)
+    end
+  end
+end
