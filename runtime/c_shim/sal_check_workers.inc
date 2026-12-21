@@ -1,6 +1,14 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include "sal_rt_freeze.h"
+static int start_worker(pthread_t *thread, void *(*entry)(void *), void *argument) {
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes)) return -1;
+    (void)pthread_attr_setstacksize(&attributes, 8u * 1024u * 1024u);
+    int status = pthread_create(thread, &attributes, entry, argument);
+    (void)pthread_attr_destroy(&attributes);
+    return status;
+}
 
 // SAL's native ABI passes Own, String and List as i64 handles, edit as
 // a pointer to the handle and borrowed records by their payload address.
@@ -95,7 +103,7 @@ static int run_workers(CheckBatch *batch) {
     if (!threads) return 0;
     size_t started = 0;
     while (started < batch->workers &&
-           !pthread_create(&threads[started], NULL, check_files, batch)) ++started;
+           !start_worker(&threads[started], check_files, batch)) ++started;
     int success = started != 0;
     for (size_t index = 0; index < started; ++index) {
         void *result = NULL;

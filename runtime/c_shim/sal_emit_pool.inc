@@ -27,7 +27,7 @@ static int emit_workers(EmitBatch *batch, size_t jobs) {
     batch->snapshot = sal_rt_freeze_immortal();
     size_t started = 0;
     while (batch->snapshot && started < jobs &&
-           !pthread_create(&threads[started], NULL, emit_worker, batch)) ++started;
+           !start_worker(&threads[started], emit_worker, batch)) ++started;
     int success = started != 0;
     for (size_t index = 0; index < started; ++index) {
         void *result = NULL;

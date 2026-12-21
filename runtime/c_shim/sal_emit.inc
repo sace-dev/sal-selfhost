@@ -51,7 +51,7 @@ int64_t nativeParallelEmit(int64_t handle, const char *path, int64_t length, int
         (const char *)(intptr_t)sal_rt_str_data(paths->triple), length, sal_rt_str_len(paths->entry),
         sal_rt_str_len(paths->triple), shards, -1};
     pthread_t owner;
-    if (!pthread_create(&owner, NULL, compile_emit, &request))
+    if (!start_worker(&owner, compile_emit, &request))
         if (pthread_join(owner, NULL)) abort();
     for (size_t index = 0; index < paths->count; ++index) nativeTextDrop(paths->files[index].path);
     nativeTextDrop(paths->entry);
