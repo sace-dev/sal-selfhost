@@ -1,0 +1,367 @@
+namespace backends.llvm.emit_stmt
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use frontend::check::table
+
+  use backends::llvm::abi
+
+  use backends::llvm::storage
+
+  -- Walk back from the end of the function. Larger positions are earlier
+  -- statements. A loan ends at the last use, including uses of its aliases.
+  record ReadWindows
+    position: Int
+    barrier: Int
+    names: TextIndex
+    lastUse: List<Int>
+    invalidated: List<Int>
+    written: List<Bool>
+    borrowed: TextIndex
+    walks: Traversals
+  end
+
+  function windowIndex(edit windows: ReadWindows, name: String) returns Int effects [alloc]
+  do
+    let next = listLength(windows.lastUse)
+    let existing = indexFirstText(edit windows.names, name, next)
+    if existing >= 0
+      return existing
+    end
+    listPush(windows.lastUse, 0)
+    listPush(windows.invalidated, 0)
+    listPush(windows.written, false)
+    listPush(windows.walks.parents, -1)
+    listPush(windows.walks.copies, -1)
+    listPush(windows.walks.blocked, false)
+    return next
+  end
+
+  function noteRead(edit windows: ReadWindows, index: Int, position: Int) effects [alloc]
+  do
+    let previous = listGet(windows.lastUse, index)
+    if previous == 0 or previous > position
+      listSet(windows.lastUse, index, position)
+    end
+  end
+
+  function noteWrite(edit windows: ReadWindows, name: String, dropping: Bool) effects [alloc]
+  do
+    let index = windowIndex(edit windows, name)
+    listSet(windows.invalidated, index, windows.position)
+    if not dropping
+      listSet(windows.written, index, true)
+      listSet(windows.walks.blocked, index, true)
+    end
+  end
+
+  function loanRoot(value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(name)
+        return name
+      case MirExpressionField(base, _)
+        return loanRoot(unbox(base))
+      case MirExpressionUnbox(boxed, consume)
+        if not consume
+          return loanRoot(unbox(boxed))
+        end
+      case MirExpressionArrayGet(array, _)
+        return loanRoot(unbox(array))
+      case MirExpressionView(operator, arguments)
+        if operator == MirViewSliceGet
+          return indexedRoot(arguments)
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == rawSpelling(RawArrayGet) or symbol == rawSpelling(RawViewGet)
+          return indexedRoot(arguments)
+        end
+      else
+        return ""
+    end
+    return ""
+  end
+
+  -- Undo only the implicit ownership wrappers inserted by prepareValue.
+  -- Explicit container clones have independent mutation semantics.
+  function snapshotSource(value: MirExpression) returns MirExpression effects [alloc]
+  do
+    match value.kind
+      case MirExpressionDeepClone(source)
+        return unbox(source)
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if not checked and (symbol == "sal_rt_str_clone" or symbol == "sal_rt_own_clone" or symbol == "sal_rt_list_retain")
+          match fixedOperands(arguments)
+            case OneOperand(source)
+              return source
+            else
+              return value
+          end
+        end
+      else
+        return value
+    end
+    return value
+  end
+
+  function considerLoan(edit windows: ReadWindows, name: String, root: String) effects [alloc]
+  do
+    if root == "" or name == root
+      return
+    end
+    let index = windowIndex(edit windows, name)
+    let source = windowIndex(edit windows, root)
+    var finish = listGet(windows.lastUse, index)
+    if finish == 0
+      finish = windows.position
+    end
+    if listGet(windows.written, index) or finish <= windows.barrier or listGet(windows.invalidated, source) >= finish
+      return
+    end
+    let _ = indexFirstText(edit windows.borrowed, name, 0)
+    noteRead(edit windows, source, finish)
+  end
+
+  function inspectValues(edit windows: ReadWindows, values: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          inspectOperand(edit windows, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function inspectFields(edit windows: ReadWindows, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          inspectOperand(edit windows, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function inspectOperand(edit windows: ReadWindows, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(name)
+        match value.valueType
+          case MirTypeSlice(_)
+            noteWrite(edit windows, name, false)
+          else
+            let _ = 0
+        end
+        let index = windowIndex(edit windows, name)
+        let position = windows.position
+        noteRead(edit windows, index, position)
+      case MirExpressionField(base, _)
+        inspectOperand(edit windows, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        inspectValues(edit windows, elements)
+      case MirExpressionUnary(_, operand)
+        inspectOperand(edit windows, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        inspectOperand(edit windows, unbox(left))
+        inspectOperand(edit windows, unbox(right))
+      case MirExpressionCast(operand)
+        inspectOperand(edit windows, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        inspectOperand(edit windows, unbox(operand))
+        inspectOperand(edit windows, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        inspectOperand(edit windows, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        inspectOperand(edit windows, unbox(left))
+        inspectOperand(edit windows, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        inspectValues(edit windows, arguments)
+      case MirExpressionRecord(_, fields)
+        inspectFields(edit windows, fields)
+      case MirExpressionVariant(_, _, fields)
+        inspectFields(edit windows, fields)
+      case MirExpressionArrayGet(array, index)
+        inspectOperand(edit windows, unbox(array))
+        inspectOperand(edit windows, unbox(index))
+      case MirExpressionView(operator, arguments)
+        if operator == MirViewSliceGet
+          inspectViewRead(edit windows, arguments)
+          return
+        end
+        inspectValues(edit windows, arguments)
+        if operator == MirViewAsSlice
+          match fixedOperands(arguments)
+            case OneOperand(array)
+              let root = loanRoot(array)
+              noteWrite(edit windows, root, false)
+            else
+              return
+          end
+        end
+      case MirExpressionCall(_, arguments)
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              return
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(operand)
+                  inspectOperand(edit windows, operand)
+                case MirArgumentPlace(place)
+                  noteWrite(edit windows, ir::verify_state::storageRoot(place).name, false)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == rawSpelling(RawViewGet)
+          inspectViewRead(edit windows, arguments)
+          return
+        end
+        inspectValues(edit windows, arguments)
+        if endsWith(symbol, "_drop") or startsWith(symbol, "sal_rt_bytes_") and not backends::llvm::emit_expr::readsHandles(symbol)
+          match arguments
+            case MirCons(head, _)
+              let root = loanRoot(unbox(head))
+              noteWrite(edit windows, root, false)
+            case MirNil
+              return
+          end
+        end
+      case MirExpressionOwnNew(operand)
+        inspectOperand(edit windows, unbox(operand))
+      case MirExpressionUnbox(operand, _)
+        inspectOperand(edit windows, unbox(operand))
+      case MirExpressionDeepClone(operand)
+        inspectOperand(edit windows, unbox(operand))
+      else
+        return
+    end
+  end
+
+  function inspectArms(edit windows: ReadWindows, root: String, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          inspectBlock(edit windows, arm.body)
+          windows.position = windows.position + 1
+          match arm.pattern
+            case MirPatternVariant(_, _, bindings)
+              var remaining = bindings
+              while true
+                match remaining
+                  case MirNil
+                    break
+                  case MirCons(binding, rest)
+                    let field = unbox(binding)
+                    match field.valueType
+                      case MirTypeOwn(_)
+                        let child = windowIndex(edit windows, field.local)
+                        let parent = windowIndex(edit windows, root)
+                        listSet(windows.walks.parents, child, parent)
+                      else
+                        let _ = 0
+                    end
+                    if field.valueType != MirTypeBytes and not ir::verify_state::secretStorage(field.valueType)
+                      considerLoan(edit windows, field.local, root)
+                    end
+                    remaining = unbox(rest)
+                end
+              end
+            else
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function inspectBlock(edit windows: ReadWindows, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = orderedMir(statements)
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          windows.position = windows.position + 1
+          match unbox(head)
+            case MirLet(name, _, value)
+              inspectBinding(edit windows, name, value)
+              if not linkReadView(edit windows, name, value)
+                inspectOperand(edit windows, value)
+              end
+            case MirAssign(place, value)
+              recordStep(edit windows, place, value)
+              windows.position = windows.position + 1
+              inspectOperand(edit windows, value)
+            case MirArraySet(place, index, value)
+              noteWrite(edit windows, ir::verify_state::storageRoot(place).name, false)
+              inspectOperand(edit windows, index)
+              inspectOperand(edit windows, value)
+            case MirIf(condition, positive, negative)
+              inspectBlock(edit windows, positive)
+              inspectBlock(edit windows, negative)
+              inspectOperand(edit windows, condition)
+            case MirWhile(condition, body)
+              inspectBlock(edit windows, body)
+              inspectOperand(edit windows, condition)
+              windows.barrier = windows.position
+            case MirForRange(_, _, start, finish, body)
+              inspectBlock(edit windows, body)
+              inspectOperand(edit windows, start)
+              inspectOperand(edit windows, finish)
+              windows.barrier = windows.position
+            case MirMatch(subject, arms)
+              inspectArms(edit windows, loanRoot(subject), arms)
+              inspectOperand(edit windows, subject)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  inspectOperand(edit windows, value)
+                case None
+                  let _ = 0
+              end
+            case MirExpressionStatement(value)
+              inspectOperand(edit windows, value)
+            case MirTrapIf(condition, _)
+              inspectOperand(edit windows, condition)
+            case MirDrop(place)
+              match place
+                case PlaceLocal(name, _)
+                  noteWrite(edit windows, name, true)
+                else
+                  noteWrite(edit windows, ir::verify_state::storageRoot(place).name, false)
+              end
+            else
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function borrowedSlots(body: MirSeq<MirStatement>, parameters: MirSeq<MirParameter>) returns TextIndex effects [alloc]
+  do
+    var windows = ReadWindows(0, 0, newTextIndex(), listNew(), listNew(), listNew(), newTextIndex(), traversals(parameters))
+    inspectBlock(edit windows, body)
+    return windows.borrowed
+  end
+end

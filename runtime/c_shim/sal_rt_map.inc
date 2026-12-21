@@ -5,6 +5,11 @@ typedef struct {
     bool managed;
 } Entry;
 
+void visit_map_values(Block *map, SalValueHook visit) {
+    Entry *entries = map->data;
+    for (size_t index = 0; index < map->length; ++index) visit(&entries[index].value);
+}
+
 static bool managed_key(int64_t key) {
     Block *block = lookup(key);
     return block && (block->kind == STRING || block->kind == OWN || block->kind == DECIMAL);
@@ -63,10 +68,14 @@ int64_t sal_rt_map_set(int64_t handle, int64_t key, int64_t value) {
         if (!reserve(map, index + 1)) return 0;
         Entry entry = {key, value, managed_key(key)};
         if (!copy_key(&entry)) return 0;
+        if (map->retain) map->retain(&entry.value);
         ((Entry *)map->data)[map->length++] = entry;
         index_last(map);
     } else {
-        ((Entry *)map->data)[index].value = value;
+        int64_t *destination = &((Entry *)map->data)[index].value;
+        if (map->retain) map->retain(&value);
+        if (map->drop) map->drop(destination);
+        *destination = value;
     }
     return 1;
 }
@@ -93,6 +102,7 @@ int64_t sal_rt_map_remove(int64_t handle, int64_t key) {
     if (!map) return 0;
     Entry *entry = (Entry *)map->data + index;
     if (entry->managed) sal_rt_handle_release(entry->key, 0);
+    if (map->drop) map->drop(&entry->value);
     discard_index(map);
     memmove(entry, entry + 1, (--map->length - index) * sizeof(Entry));
     return 1;

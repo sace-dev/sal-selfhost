@@ -7,13 +7,15 @@
 #include <string.h>
 
 typedef enum { STRING, LIST, MAP, BYTES, OWN, DECIMAL, POOL } Kind;
-typedef struct {
+typedef struct Block {
+    union { SalValueHook retain; struct Block *pending_next; };
+    SalValueHook drop;
     void *data;
     size_t length, width;
     uint32_t references;
     uint8_t kind, group;
 } Block;
-_Static_assert(sizeof(Block) == 32, "slab cell header");
+_Static_assert(sizeof(Block) == 48, "slab cell header");
 
 // Buckets contain dense entry offsets plus one. The entry buffer owns the
 // index, so growth transfers it and both drop and bulk reset reclaim it.
@@ -33,7 +35,7 @@ MapIndex *take_index(size_t count);
 void return_index(MapIndex *table);
 
 // Single-threaded bootstrap runtime. A generation protects reused slots from
-// stale releases. Copies name the same slot; clones share only its block.
+// stale releases. Immutable aliases share a slot. CoW clones share only its block.
 typedef struct {
     Block *block;
     uint32_t generation;
@@ -87,6 +89,7 @@ static inline bool reserve(Block *block, size_t count) {
 bool in_bounds(Block *block, int64_t index);
 bool valid_range(Block *block, int64_t start, int64_t end);
 void release_keys(Block *map);
+void visit_map_values(Block *map, SalValueHook visit);
 bool clone_keys(Block *map);
 
 #endif

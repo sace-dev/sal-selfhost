@@ -3,6 +3,13 @@ import re
 import tempfile
 from pathlib import Path
 
+if __name__ == "__main__":
+    import subprocess
+    import sys
+
+    oracle = Path(__file__).resolve().parents[2] / "tests/bootstrap/native_oracle.py"
+    sys.exit(subprocess.call([sys.executable, oracle, "--asan", "--features", *sys.argv[1:]]))
+
 from native_oracle import Outcome, invoke
 
 
@@ -21,7 +28,7 @@ def entry_driver(case, options):
     cleanup = f"""
         extern int64_t sal_rt_live_allocations(void);
         extern void sal_rt_reset_runtime(void);
-        {"if (sal_rt_live_allocations()) return 5;" if stage and options.check_balance else ""}
+        if (sal_rt_live_allocations()) return 5;
         // Match llvmMain: take the fault before draining the runtime arena.
         sal_rt_reset_runtime();
         if (sal_rt_live_allocations()) return 3;

@@ -22,12 +22,14 @@ namespace backends.llvm.emit_stmt
   record LoopLabels
     advance: String
     finish: String
+    ownerFloor: Int
   end
 
   function localValue(edit builder: LlvmBuilder, name: String, value: LlvmValue) returns String effects [alloc]
   do
     let address = allocateSlot(edit builder, llvmType(value.valueType))
     bindSlot(edit builder, name, address)
+    trackSlot(edit builder, LlvmValue(value.valueType, address))
     storeValue(edit builder, address, value)
     return address
   end
@@ -44,22 +46,29 @@ namespace backends.llvm.emit_stmt
   function emitStatements(edit builder: LlvmBuilder, statements: MirSeq<MirStatement>, loop: LoopLabels) effects [alloc]
   do
     let floorIndex = listLength(builder.locals)
+    let ownerFloor = listLength(builder.owners)
     var cursor = statements
     while not builder.terminated
       match cursor
         case MirNil
           break
         case MirCons(head, tail)
-          var statement = unbox(head)
+          let statement = unbox(head)
           cursor = unbox(tail)
           match statement
             case MirLet(name, valueType, value)
+              if bindRead(edit builder, name, value)
+                continue
+              end
               match copiedLocal(value)
                 case Some(source)
                   match withoutReadDrop(name, cursor)
                     case Some(rest)
-                      statement = MirLet(name, valueType, source)
+                      let borrowed = expressionValue(edit builder, source)
+                      let slot = spillValue(edit builder, borrowed)
+                      bindSlot(edit builder, name, slot)
                       cursor = rest
+                      continue
                     case None
                       let _ = 0
                   end
@@ -71,8 +80,11 @@ namespace backends.llvm.emit_stmt
                 case MirCons(next, rest)
                   match movedResult(place, value, unbox(next))
                     case Some(source)
-                      statement = MirAssign(place, source)
+                      let destination = placeAddress(edit builder, place)
+                      let moved = returnOperand(edit builder, source)
+                      replaceValue(edit builder, destination, moved)
                       cursor = unbox(rest)
+                      continue
                     case None
                       let _ = 0
                   end
@@ -85,6 +97,7 @@ namespace backends.llvm.emit_stmt
           emitStatement(edit builder, statement, loop)
       end
     end
+    releaseSince(edit builder, ownerFloor, true)
     leaveScope(edit builder, floorIndex)
   end
 
@@ -108,7 +121,8 @@ namespace backends.llvm.emit_stmt
         let more = emitBinary(edit builder, MirOperatorLess, comparison)
         finishBlock(edit builder, "br i1 " + more + ", label %" + inside + ", label %" + after)
         openBlock(edit builder, inside)
-        emitStatements(edit builder, body, LoopLabels(advance, after))
+        let labels = LoopLabels(advance, after, listLength(builder.owners))
+        emitStatements(edit builder, body, labels)
         jumpTo(edit builder, advance)
         openBlock(edit builder, advance)
         let previous = loadValue(edit builder, slot)
@@ -162,6 +176,11 @@ namespace backends.llvm.emit_stmt
               var field = "zeroinitializer"
               if source.address != ""
                 let pointer = memberAddress(edit builder, source, position)
+                if frontend::check::table::textPosition(builder.borrowed, binding.local) >= 0
+                  bindSlot(edit builder, binding.local, pointer)
+                  cursor = unbox(tail)
+                  continue
+                end
                 field = loadValue(edit builder, LlvmValue(binding.valueType, pointer))
               end
               let bound = storedValue(edit builder, LlvmValue(binding.valueType, field))
@@ -204,8 +223,13 @@ namespace backends.llvm.emit_stmt
               finishBlock(edit builder, "br i1 " + condition + ", label %" + selected + ", label %" + next)
               openBlock(edit builder, selected)
               let floorIndex = listLength(builder.locals)
+              let ownerFloor = listLength(builder.owners)
               bindPattern(edit builder, address, arm.pattern)
+              let bodyFloor = listLength(builder.owners)
               emitStatements(edit builder, arm.body, loop)
+              if ownerFloor != bodyFloor
+                releaseSince(edit builder, ownerFloor, true)
+              end
               leaveScope(edit builder, floorIndex)
               jumpTo(edit builder, finish)
               openBlock(edit builder, next)
@@ -223,21 +247,32 @@ namespace backends.llvm.emit_stmt
   do
     match statement
       case MirLet(name, valueType, expression)
-        let value = emitOperand(edit builder, expression)
+        let value = ownedExpression(edit builder, expression)
         if valueType != MirTypeUnit
-          let _ = localValue(edit builder, name, LlvmValue(valueType, value))
+          let _ = localValue(edit builder, name, value)
         end
       case MirAssign(place, expression)
+        match place
+          case PlaceLocal(name, _)
+            if frontend::check::table::textPosition(builder.borrowed, name) == 1
+              let child = expressionAddress(edit builder, expression)
+              let slot = bindingAddress(edit builder, name)
+              instruction(edit builder, "store ptr " + child.operand + ", ptr " + slot)
+              return
+            end
+          else
+            let _ = 0
+        end
         let address = placeAddress(edit builder, place)
-        let value = expressionValue(edit builder, expression)
-        storeValue(edit builder, address.operand, value)
+        let value = ownedExpression(edit builder, expression)
+        replaceValue(edit builder, address, value)
       case MirArraySet(place, index, expression)
         let address = placeAddress(edit builder, place)
         let parts = sequenceParts(edit builder, address)
         let offset = expressionValue(edit builder, index)
-        let value = expressionValue(edit builder, expression)
+        let value = ownedExpression(edit builder, expression)
         let element = elementAddress(edit builder, parts, offset)
-        storeValue(edit builder, element.operand, value)
+        replaceValue(edit builder, element, value)
       case MirIf(condition, thenBody, elseBody)
         let flag = emitOperand(edit builder, condition)
         let yes = freshName(edit builder)
@@ -257,40 +292,45 @@ namespace backends.llvm.emit_stmt
         let finish = freshName(edit builder)
         jumpTo(edit builder, header)
         openBlock(edit builder, header)
+        let ownerFloor = listLength(builder.owners)
         let flag = emitOperand(edit builder, condition)
+        releaseSince(edit builder, ownerFloor, true)
         finishBlock(edit builder, "br i1 " + flag + ", label %" + inside + ", label %" + finish)
         openBlock(edit builder, inside)
-        emitStatements(edit builder, body, LoopLabels(header, finish))
+        let labels = LoopLabels(header, finish, listLength(builder.owners))
+        emitStatements(edit builder, body, labels)
         jumpTo(edit builder, header)
         openBlock(edit builder, finish)
       case MirForRange(_, _, _, _, _)
         emitRange(edit builder, statement)
       case MirBreak
+        releaseSince(edit builder, loop.ownerFloor, true)
         jumpTo(edit builder, loop.finish)
       case MirContinue
+        releaseSince(edit builder, loop.ownerFloor, true)
         jumpTo(edit builder, loop.advance)
       case MirMatch(_, _)
         emitMatch(edit builder, statement, loop)
       case MirReturn(returned)
         match returned
           case Some(expression)
-            let value = expressionValue(edit builder, expression)
-            if value.valueType == MirTypeUnit
-              finishBlock(edit builder, "ret void")
-            else
-              finishBlock(edit builder, "ret " + typed(value))
-            end
+            let value = returnOperand(edit builder, expression)
+            exitWith(edit builder, value.operand)
           case None
-            finishBlock(edit builder, "ret void")
+            exitWith(edit builder, "")
         end
       case MirExpressionStatement(expression)
-        let _ = emitOperand(edit builder, expression)
+        let _ = expressionValue(edit builder, expression)
       case MirTrapIf(condition, code)
         let flag = emitOperand(edit builder, condition)
         trapWhen(edit builder, flag, trapCodeNumber(code) as Int)
       case MirDrop(place)
+        if frontend::check::table::textPosition(builder.borrowed, ir::verify_state::storageRoot(place).name) >= 0
+          return
+        end
         let address = placeAddress(edit builder, place)
         dropAddress(edit builder, address)
+        instruction(edit builder, clearSlot(address))
     end
   end
 end

@@ -1,0 +1,167 @@
+namespace backends.llvm.storage
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  function hookSymbol(name: String, action: String) returns String effects [alloc]
+  do
+    if name == "value"
+      return "@sal_rt_" + action + "_value"
+    end
+    return "@__sal_" + action + "_" + name
+  end
+
+  function hookCall(name: String, action: String, address: LlvmValue) returns String effects [alloc]
+  do
+    return "call void " + hookSymbol(name, action) + "(ptr " + address.operand + ")"
+  end
+
+  record HookFields
+    parent: StructPointer
+    fields: MirSeq<MirField>
+  end
+
+  function fieldHooks(edit builder: LlvmBuilder, source: HookFields, action: String) returns String effects [alloc]
+  do
+    var fields = source.fields
+    var position = 0
+    var lines = ""
+    while true
+      match fields
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let name = valueHooks(edit builder, field.valueType)
+          if name != ""
+            let index = integerText(position)
+            let address = source.parent.address + "_field" + index
+            lines = lines + "  " + address + " = getelementptr inbounds " + source.parent.spelling + ", ptr " + source.parent.address + ", i32 0, i32 " + index + "\n"
+            lines = lines + "  " + hookCall(name, action, LlvmValue(field.valueType, address)) + "\n"
+          end
+          position = position + 1
+          fields = unbox(tail)
+      end
+    end
+    return lines
+  end
+
+  function choiceHooks(edit builder: LlvmBuilder, item: MirChoiceDeclaration, action: String) returns String
+    effects [alloc]
+  do
+    var variants = item.variants
+    var cases = ""
+    var blocks = ""
+    let choiceType = MirTypeChoice(item.name)
+    while true
+      match variants
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let tag = integerText(variant.tag)
+          let payload = llvmPayload(builder.module, choiceType, variant.tag)
+          let address = "%payload" + tag
+          let source = HookFields(StructPointer(payload.spelling, address), variant.fields)
+          let lines = fieldHooks(edit builder, source, action)
+          if lines != ""
+            cases = cases + "    i64 " + tag + ", label %case" + tag + "\n"
+            blocks = blocks + "case" + tag + ":\n  " + address + " = getelementptr inbounds " + llvmType(choiceType) + ", ptr %address, i32 0, i32 " + integerText(payload.position) + "\n"
+            blocks = blocks + lines + "  br label %finish\n"
+          end
+          variants = unbox(tail)
+      end
+    end
+    if cases == ""
+      return ""
+    end
+    return "  %tag = load i64, ptr %address, align 1\n  switch i64 %tag, label %finish [\n" + cases + "  ]\n" + blocks + "finish:\n"
+  end
+
+  function hookBody(edit builder: LlvmBuilder, valueType: MirType, action: String) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(_)
+        let fields = llvmRecordFields(builder.module, valueType)
+        let source = HookFields(StructPointer(llvmType(valueType), "%address"), fields)
+        return fieldHooks(edit builder, source, action)
+      case MirTypeChoice(name)
+        match indexedName(builder.module.choices, name)
+          case Some(item)
+            return choiceHooks(edit builder, item, action)
+          case None
+            return ""
+        end
+      case MirTypeArray(element, length)
+        let inner = unbox(element)
+        let name = valueHooks(edit builder, inner)
+        if name == "" or length == 0
+          return ""
+        end
+        let loop = "  br label %loop\nloop:\n  %index = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+        let address = "  %element = getelementptr inbounds " + llvmType(inner) + ", ptr %address, i64 %index\n"
+        let visit = "  " + hookCall(name, action, LlvmValue(inner, "%element")) + "\n"
+        let advance = "  %next = add i64 %index, 1\n  %more = icmp ult i64 %next, " + integerText(length as Int) + "\n"
+        return loop + address + visit + advance + "  br i1 %more, label %loop, label %finish\nfinish:\n"
+      else
+        return ""
+    end
+  end
+
+  -- A handle ends the layout walk, including recursive Own edges. An empty
+  -- result caches a trivial layout. Only MIR encounter order drives output.
+  function valueHooks(edit builder: LlvmBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    var key = ""
+    match valueType
+      case MirTypeRecord(name)
+        key = "record_" + llvmName(name)
+      case MirTypeChoice(name)
+        key = "choice_" + llvmName(name)
+      case MirTypeArray(element, length)
+        let inner = valueHooks(edit builder, unbox(element))
+        if inner == "" or length == 0
+          return ""
+        end
+        key = "array_" + integerText(length as Int) + "_" + inner
+      case MirTypeSecret(inner)
+        return valueHooks(edit builder, unbox(inner))
+      else
+        if handleGroup(valueType) != ""
+          return "value"
+        end
+        return ""
+    end
+    match indexedName(builder.module.hooks, key)
+      case Some(found)
+        return found
+      case None
+        let retain = hookBody(edit builder, valueType, "retain")
+        var result = ""
+        if retain != ""
+          let drop = hookBody(edit builder, valueType, "drop")
+          let suffix = "  ret void\n}\n\n"
+          let header = "(ptr %address) {\nentry:\n"
+          appendLlvmText(edit builder.globals, "define internal void " + hookSymbol(key, "retain") + header + retain + suffix)
+          appendLlvmText(edit builder.globals, "define internal void " + hookSymbol(key, "drop") + header + drop + suffix)
+          result = key
+        end
+        indexName(edit builder.module.hooks, key, own(result))
+        return result
+    end
+  end
+
+  function installHooks(edit builder: LlvmBuilder, handle: String, payload: MirType) effects [alloc]
+  do
+    let name = valueHooks(edit builder, payload)
+    if name != ""
+      instruction(edit builder, "call void @sal_rt_set_hooks(i64 " + handle + ", ptr " + hookSymbol(name, "retain") + ", ptr " + hookSymbol(name, "drop") + ")")
+    end
+  end
+end

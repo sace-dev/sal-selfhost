@@ -65,7 +65,10 @@ static void arena_stress(void) {
     for (int index = 0; index < 6; ++index) assert(sal_rt_bytes_append(buffer, buffer));
     assert(sal_rt_bytes_get(buffer, 1023) == 'a');
     int64_t last = 0;
-    for (int index = 0; index < 65537; ++index) last = sal_rt_str_clone(original);
+    for (int index = 0; index < 65537; ++index) assert(sal_rt_str_clone(original) == original);
+    assert(sal_rt_live_strings() == 2);
+    for (int index = 0; index < 65537; ++index) release(original);
+    for (int index = 0; index < 65537; ++index) last = sal_rt_str_from_utf8((intptr_t)bytes, 48);
     assert(sal_rt_str_eq(last, original) && sal_rt_str_eq(last, last));
     release(last);
     int64_t replacement = sal_rt_str_clone(original);

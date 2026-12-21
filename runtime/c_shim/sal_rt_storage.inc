@@ -20,6 +20,11 @@ Block *detach_shared(int64_t handle, Block *block) {
         recycle(copy);
         return NULL;
     }
+    if (block->retain) {
+        copy->retain = block->retain;
+        copy->drop = block->drop;
+        visit_payload(copy, copy->retain);
+    }
     --block->references;
     slot_at((uint32_t)handle)->block = copy;
     return copy;
@@ -52,8 +57,7 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
     strings -= block->kind == STRING;
     --live;
     if (--block->references) return 1;
-    if (block->kind == MAP) release_keys(block);
-    recycle(block);
+    destroy_block(block);
     return 1;
 }
 
