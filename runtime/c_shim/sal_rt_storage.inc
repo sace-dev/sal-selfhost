@@ -60,17 +60,20 @@ bool valid_range(Block *block, int64_t start, int64_t end) {
     return sal_rt_set_trap(5);
 }
 
+static Block *SAL_COLD large_buffer(Block *block, size_t bytes) {
+    if (!grow_buffer(block, bytes)) {
+        recycle(block);
+        return NULL;
+    }
+    block->length = bytes - 1;
+    return block;
+}
+
 static inline Block *new_buffer(Kind kind, size_t size) {
     size_t bytes = size + 1;
     Block *block = allocate_block(kind, 1, bytes);
-    if (!block) return NULL;
-    if (!block->group) {
-        if (!grow_buffer(block, bytes)) {
-            recycle(block);
-            return NULL;
-        }
-        block->length = size;
-    }
+    if (SAL_UNLIKELY(!block)) return NULL;
+    if (SAL_UNLIKELY(!block->group && !large_buffer(block, bytes))) return NULL;
     ((uint8_t *)block->data)[size] = 0;
     return block;
 }
@@ -82,6 +85,24 @@ int64_t copy_buffer(Kind kind, const void *source, int64_t size) {
     return bind_new(block);
 }
 
-int64_t sal_rt_own_new_bytes(int64_t pointer, int64_t size) {
-    return copy_buffer(OWN, (const void *)(intptr_t)pointer, size);
+// Keep the payload copy visible to ThinLTO. Generated callers know the
+// record size, and Own storage never needs the worker-arena dispatch.
+static Block *SAL_NOINLINE new_own_buffer(size_t size, size_t group) {
+    if (SAL_UNLIKELY(!group || !cells[group].spare)) return new_buffer(OWN, size);
+    Block *block = take_cell(&cells[group], sizeof(Block) + inline_bytes[group], true);
+    // A recycled inline cell already has storage immediately after its header.
+    *block = (Block){.kind = OWN, .width = 1, .group = group, .references = 1,
+                     .data = block + 1, .length = size};
+    ((uint8_t *)block->data)[size] = 0;
+    return block;
+}
+
+#ifdef __clang__
+__attribute__((always_inline))
+#endif
+int64_t SAL_HOT sal_rt_own_new_bytes(int64_t pointer, int64_t size) {
+    if (SAL_UNLIKELY(size < 0 || (size && !pointer))) return sal_rt_set_trap(5);
+    Block *block = new_own_buffer(size, cell_group((size_t)size + 1));
+    if (block && size) memcpy(block->data, (const void *)(intptr_t)pointer, size);
+    return bind_new(block);
 }

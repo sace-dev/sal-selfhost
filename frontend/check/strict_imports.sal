@@ -1,0 +1,362 @@
+namespace frontend.check.strict_imports
+  use types::span
+
+  use types::token
+
+  use types::ast_stmt
+
+  use frontend::lexer::driver
+
+  use frontend::lexer::interp_lit
+
+  use frontend::parser::cursor
+
+  use frontend::parser::expr_interp
+
+  use frontend::parser::expr_atom
+
+  use frontend::parser::pat
+
+  -- Patterns have no span and a named type retains only its first token.
+  -- Keep one complete source span for each written path, including repeats.
+  record QualifiedSite
+    path: String
+    span: Span
+  end
+
+  private function embeddedSites(token: Token, edit sites: List<QualifiedSite>) effects [alloc]
+  do
+    let parts = scanInterpolatedToken(token).parts
+    for index in 0..listLength(parts)
+      let part = listGet(parts, index)
+      if part.isExpression
+        let lexed = lexSource(part.text, token.span.file)
+        var embedded = newOwnedParser(lexed.tokens, token.span.file)
+        rebaseTokens(edit embedded, part, token.span.startOffset + part.offset as UInt32)
+        collectPathSites(embedded.tokens, edit sites)
+      end
+    end
+  end
+
+  private function collectPathSites(tokens: List<Token>, edit sites: List<QualifiedSite>) effects [alloc]
+  do
+    var position = 0
+    let count = listLength(tokens)
+    while position < count
+      let first = listGet(tokens, position)
+      position = position + 1
+      if first.kind == TokenInterpolatedString
+        embeddedSites(first, edit sites)
+      end
+      if first.kind != TokenIdentifier or position + 1 >= count or listGet(tokens, position).kind != TokenColonColon
+        continue
+      end
+      var path = first.text
+      var span = first.span
+      while position + 1 < count and listGet(tokens, position).kind == TokenColonColon
+        let segment = listGet(tokens, position + 1)
+        if segment.kind != TokenIdentifier
+          break
+        end
+        path = path + "::" + segment.text
+        span.endOffset = segment.span.endOffset
+        position = position + 2
+      end
+      listPush(sites, QualifiedSite(path, span))
+    end
+  end
+
+  private function declarationOffset(item: Item) returns UInt32
+  do
+    return match item
+      case ItemUse(declaration)
+        declaration.span.startOffset
+      case ItemFunction(declaration)
+        declaration.span.startOffset
+      case ItemTest(declaration)
+        declaration.span.startOffset
+      case ItemLaw(declaration)
+        declaration.span.startOffset
+      case ItemType(declaration)
+        match declaration
+          case DeclarationUnit(_, _, _, span)
+            span.startOffset
+          case DeclarationRefinedAlias(_, _, _, _, span)
+            span.startOffset
+          case DeclarationRecord(_, _, _, _, _, span)
+            span.startOffset
+          case DeclarationChoice(_, _, _, _, span)
+            span.startOffset
+          case DeclarationInterface(_, _, _, span)
+            span.startOffset
+        end
+    end
+  end
+
+  use types::ty
+
+  use frontend::check::uses
+
+  use pkg::resolve
+
+  use util::text
+
+  record ImportReference
+    namespacePath: String
+    symbol: String
+    site: QualifiedSite
+  end
+
+  -- Join the AST walk to the file's ordered tokens within each declaration.
+  -- This keeps use targets and folded integer constants out of the reference list.
+  function importReferences(moduleItem: Module, source: String) returns List<ImportReference> effects [alloc]
+  do
+    var sites: List<QualifiedSite> = listNew()
+    collectPathSites(lexSource(source, moduleItem.fileId).tokens, edit sites)
+    let references: List<ImportReference> = listNew()
+    var current = moduleItem.items
+    var position = 0
+    while position < listLength(sites)
+      match current
+        case ItemNil
+          break
+        case ItemCons(namespacePath, item, tail)
+          let following = unbox(tail)
+          let limit = match following
+            case ItemNil
+              stringLength(source) as UInt32
+            case ItemCons(_, next, _)
+              declarationOffset(next)
+          end
+          if listGet(sites, position).span.startOffset >= limit
+            current = following
+            continue
+          end
+          match item
+            case ItemUse(_)
+              while position < listLength(sites) and listGet(sites, position).span.startOffset < limit
+                position = position + 1
+              end
+              current = following
+              continue
+            else
+          end
+          var paths: List<String> = listNew()
+          itemReferences(item, edit paths)
+          let namespaceText = nameSeqJoin(namespacePath, "::")
+          let symbol = itemSymbolName(namespaceText, item)
+          while position < listLength(sites)
+            let site = listGet(sites, position)
+            if site.span.startOffset >= limit
+              break
+            end
+            position = position + 1
+
+            if not listHas(paths, site.path)
+              if not isUpperStart(lastSegment(site.path)) or isSome(integerBoundExpression(site.path, site.span))
+                continue
+              end
+            end
+            listPush(references, ImportReference(namespaceText, symbol, site))
+          end
+          current = following
+      end
+    end
+    return references
+  end
+
+  use types::diag
+
+  use frontend::check::table
+
+  use frontend::check::uses_scope
+
+  record StrictImportIndex
+    symbols: SymbolTable
+    names: OpenIndex
+  end
+
+  private function explicitlyImported(scope: NamespaceUseScope, target: String) returns Bool
+  do
+    if listHas(scope.opens, target)
+      return true
+    end
+    for index in 0..listLength(scope.aliases)
+      if listGet(scope.aliases, index).targetNamespace == target
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Choice::Variant belongs to the choice's declaring namespace. Check local
+  -- variants first, just as value resolution does for an unexpanded path.
+  private function missingImport(symbols: SymbolTable, scope: NamespaceUseScope, path: String) returns Option<String>
+    effects [alloc]
+  do
+    if explicitlyImported(scope, path)
+      return None
+    end
+    if scope.namespacePath != "" and isSome(lookupVariant(symbols, scope.namespacePath + "::" + path))
+      return None
+    end
+    var target = parentPath(path)
+    match lookupVariant(symbols, path)
+      case Some(variant)
+        if explicitlyImported(scope, variant.ownerChoice) or explicitlyImported(scope, variant.qualifiedName)
+          return None
+        end
+        target = variant.namespacePath
+      case None
+    end
+    if target == "" or target == scope.namespacePath or explicitlyImported(scope, target)
+      return None
+    end
+    return Some(target)
+  end
+
+  -- Use expansion elsewhere in the checker owns alias and ambiguity errors.
+  -- Only the original syntax can distinguish a written path from an opened name.
+  function strictImportDiagnostics(moduleItem: Module, source: String, index: StrictImportIndex) returns List<Diagnostic>
+    effects [alloc]
+  do
+    let diagnostics: List<Diagnostic> = listNew()
+    var discarded: List<Diagnostic> = listNew()
+    let scopes = buildModuleUseScopes(moduleItem.items, index.names, edit discarded)
+    let references = importReferences(moduleItem, source)
+    var active = activeUseScopeFor("", scopes)
+    for position in 0..listLength(references)
+      let reference = listGet(references, position)
+      if active.namespacePath != reference.namespacePath
+        active = activeUseScopeFor(reference.namespacePath, scopes)
+      end
+      let state = UseExpandState(index.names, active, reference.namespacePath, reference.symbol, NameNil)
+      let site = reference.site
+      let request = RewriteNameRequest(site.path, OpenCallee, site.span)
+      let path = rewriteReferenceName(state, request, edit discarded)
+      match missingImport(index.symbols, active, path)
+        case None
+          continue
+        case Some(target)
+          let message = "qualified reference `" + site.path + "` requires an explicit import"
+          let hint = "add 'use " + target + "' to import this module explicitly"
+          let diagnostic = withHint(makeError(3015, site.span, message), hint)
+          listPush(diagnostics, withSymbol(diagnostic, reference.symbol))
+      end
+    end
+    return diagnostics
+  end
+
+  -- A symbol use contributes an edge to its declaring namespace. Leave
+  -- unknown targets intact so graph resolution still diagnoses bad uses.
+  function strictModuleGraph(nodes: List<ModuleNode>, symbols: SymbolTable, modules: ModuleSeq) returns ResolveResult
+    effects [alloc]
+  do
+    let slots: Map<Int, Int> = mapNew()
+    for index in 0..listLength(nodes)
+      mapSet(slots, listGet(nodes, index).id, index)
+    end
+    var owners = NamespaceOwners(newTextIndex(), listNew())
+    var current = modules
+    while true
+      match current
+        case ModuleSeqNil
+          break
+        case ModuleSeqCons(moduleItem, tail)
+          let primary = listGet(nodes, mapGet(slots, moduleItem.fileId as Int)).namespacePath
+          var items = moduleItem.items
+          var previous = ""
+          while true
+            match items
+              case ItemNil
+                break
+              case ItemCons(namespacePath, _, remaining)
+                let name = nameSeqJoin(namespacePath, "::")
+                if name != "" and name != previous
+                  let position = indexFirstText(edit owners.positions, name, listLength(owners.paths))
+                  if position < 0
+                    let paths: List<String> = listNew()
+                    listPush(paths, primary)
+                    listPush(owners.paths, paths)
+                  else if not listHas(listGet(owners.paths, position), primary)
+                    let paths = listClone(listGet(owners.paths, position))
+                    listPush(paths, primary)
+                    listSet(owners.paths, position, paths)
+                  end
+                  previous = name
+                end
+                items = unbox(remaining)
+            end
+          end
+          current = unbox(tail)
+      end
+    end
+
+    let normalized: List<ModuleNode> = listNew()
+    for position in 0..listLength(nodes)
+      var node = listGet(nodes, position)
+      let imports: List<String> = listNew()
+      for index in 0..listLength(node.imports)
+        let path = listGet(node.imports, index)
+        var target = path
+        if parentPath(path) != "" and textPosition(owners.positions, path) < 0
+          match lookupVariant(symbols, path)
+            case Some(variant)
+              target = variant.namespacePath
+            case None
+              if isSome(lookupFunction(symbols, path)) or isSome(lookupType(symbols, path))
+                target = parentPath(path)
+              end
+          end
+        end
+        let slot = textPosition(owners.positions, target)
+        if slot < 0
+          listPush(imports, target)
+        else
+          let providers = listGet(owners.paths, slot)
+          for provider in 0..listLength(providers)
+            listPush(imports, listGet(providers, provider))
+          end
+        end
+      end
+      node.imports = imports
+      listPush(normalized, node)
+    end
+    return resolveModuleGraph(normalized)
+  end
+
+  use frontend::check::driver
+
+  function strictImportIndex(modules: ModuleSeq) returns StrictImportIndex effects [alloc]
+  do
+    return StrictImportIndex(indexCheckSignatures(modules, true).table, buildOpenIndex(modules))
+  end
+
+  -- Check in graph order but use the original file identifiers for source spans.
+  function checkStrictImports(
+    modules: ModuleSeq,
+    sources: List<String>,
+    index: StrictImportIndex
+  ) returns List<Diagnostic>
+    effects [alloc]
+  do
+    var diagnostics: List<Diagnostic> = listNew()
+    var current = modules
+    while true
+      match current
+        case ModuleSeqNil
+          break
+        case ModuleSeqCons(moduleItem, tail)
+          let source = listGet(sources, moduleItem.fileId as Int)
+          frontend::check::driver::appendDiagnostics(edit diagnostics, strictImportDiagnostics(moduleItem, source, index))
+          current = unbox(tail)
+      end
+    end
+    return diagnostics
+  end
+
+  record NamespaceOwners
+    positions: TextIndex
+    paths: List<List<String>>
+  end
+end

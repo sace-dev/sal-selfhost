@@ -1,20 +1,34 @@
 #ifndef SAL_INTERNAL_H
 #define SAL_INTERNAL_H
-
 #include "sal_rt.h"
 #include "sal_rt_freeze.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { STRING, LIST, MAP, BYTES, OWN, DECIMAL, POOL } Kind;
+#if defined(__GNUC__) || defined(__clang__)
+#define SAL_COLD __attribute__((noinline, cold))
+#define SAL_HOT __attribute__((hot))
+#define SAL_NOINLINE __attribute__((noinline))
+#define SAL_LIKELY(x) __builtin_expect(!!(x), 1)
+#define SAL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define SAL_COLD
+#define SAL_HOT
+#define SAL_NOINLINE
+#define SAL_LIKELY(x) (x)
+#define SAL_UNLIKELY(x) (x)
+#endif
+
+typedef enum { STRING, LIST, MAP, BYTES, OWN, DECIMAL, POOL, PRIVATE_STRING } Kind;
+enum { SAL_FLAG_PRIVATE = 1, SAL_FLAG_BUMP = 2 };
 typedef struct Block {
     union { SalValueHook retain; struct Block *pending_next; };
     SalValueHook drop;
     void *data;
     size_t length, width;
     uint32_t references;
-    uint8_t kind, group;
+    uint8_t kind, group, flags;
 } Block;
 _Static_assert(sizeof(Block) == 48, "slab cell header");
 
@@ -68,11 +82,13 @@ static inline Block *literal_block(int64_t handle) {
 #include "sal_rt_handles.h"
 
 static inline Block *require_block(int64_t handle, Kind kind) {
-    Block *block = lookup(handle);
-    if (block && block->kind == kind) return block;
+    Block *block = kind != STRING && handle <= 0 ? NULL : lookup(handle);
+    if (SAL_LIKELY(block && block->kind == kind)) return block;
     sal_rt_set_trap(1);
     return NULL;
 }
+
+#include "sal_rt_inline.h"
 
 extern _Thread_local uint64_t key_epoch;
 Block *detach_shared(int64_t handle, Block *block);

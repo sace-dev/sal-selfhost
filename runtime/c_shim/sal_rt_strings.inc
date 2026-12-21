@@ -1,38 +1,25 @@
-static bool continuation(uint8_t byte) { return (byte & 0xc0) == 0x80; }
-
-static bool valid_utf8(const uint8_t *data, size_t size) {
-    for (size_t index = 0; index < size;) {
-        if (size - index >= sizeof(uint64_t)) {
-            uint64_t word;
-            memcpy(&word, data + index, sizeof(word));
-            if (!(word & UINT64_C(0x8080808080808080))) {
-                index += sizeof(word);
-                continue;
-            }
-        }
-        uint8_t lead = data[index++];
-        if (lead < 0x80) continue;
-        if (lead < 0xc2 || lead > 0xf4) return false;
-        size_t count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
-        if (size - index < count) return false;
-        uint8_t next = data[index];
-        if ((lead == 0xe0 && next < 0xa0) || (lead == 0xed && next > 0x9f) ||
-            (lead == 0xf0 && next < 0x90) || (lead == 0xf4 && next > 0x8f))
-            return false;
-        while (count--) if (!continuation(data[index++])) return false;
-    }
-    return true;
-}
+#include "sal_rt_utf8.inc"
 
 int64_t sal_rt_str_from_utf8(int64_t pointer, int64_t length) {
     const void *source = (const void *)(intptr_t)pointer;
     if (length < 0 || (length && !source)) return sal_rt_set_trap(5);
     if (!valid_utf8(source, length)) return sal_rt_set_trap(4);
+    if (length <= 7) return pack_string(source, length);
     return copy_buffer(STRING, source, length);
 }
 
 int64_t sal_rt_str_from_utf8_owned(int64_t pointer, int64_t length) {
-    return sal_rt_str_from_utf8(pointer, length);
+    // Explicitly owned FFI copies must remain writable even for one byte.
+    const void *source = (const void *)(intptr_t)pointer;
+    if (length < 0 || (length && !source)) return sal_rt_set_trap(5);
+    if (!valid_utf8(source, length)) return sal_rt_set_trap(4);
+    Block *block = new_buffer(PRIVATE_STRING, length);
+    if (!block) return 0;
+    block->kind = STRING;
+    block->flags = SAL_FLAG_PRIVATE;
+    cells[block->group].has_private = true;
+    if (length) memcpy(block->data, source, length);
+    return bind_new(block);
 }
 
 int64_t sal_rt_str_clone(int64_t handle) {
@@ -44,55 +31,67 @@ int64_t sal_rt_str_clone(int64_t handle) {
     return retain_alias(handle, STRING);
 }
 
-int64_t sal_rt_str_len(int64_t handle) {
+static int64_t SAL_COLD str_len_slow(int64_t handle) {
     Block *block = require_block(handle, STRING);
     return block ? (int64_t)block->length : 0;
 }
 
+int64_t SAL_HOT sal_rt_str_len(int64_t handle) {
+    if (inline_string(handle)) return (int64_t)inline_length(handle);
+#ifndef SAL_RT_CHECKED_SLOTS
+    if (SAL_LIKELY(handle > 0 && !(handle & 1))) {
+        const Block *block = (const Block *)(uintptr_t)handle;
+        if (SAL_LIKELY(block->kind == STRING)) return (int64_t)block->length;
+    }
+#endif
+    return str_len_slow(handle);
+}
+
 int64_t sal_rt_str_data(int64_t handle) {
+    if (inline_string(handle)) {
+        static _Thread_local uint8_t slots[32][8];
+        static _Thread_local unsigned cursor;
+        uint8_t *bytes = slots[cursor++ % 32];
+        unpack_string(bytes, handle);
+        return (intptr_t)bytes;
+    }
     Block *block = require_block(handle, STRING);
     return block ? (intptr_t)block->data : 0;
 }
 
-int64_t sal_rt_str_byte_at(int64_t handle, int64_t index) {
-    Block *block = require_block(handle, STRING);
-    return in_bounds(block, index) ? ((uint8_t *)block->data)[index] : 0;
-}
+#include "sal_rt_string_reads.inc"
 
 int64_t sal_rt_str_slice(int64_t handle, int64_t start, int64_t end) {
-    Block *block = require_block(handle, STRING);
-    if (!valid_range(block, start, end)) return 0;
-    uint8_t *data = block->data;
-    if (continuation(data[start]) || continuation(data[end])) return sal_rt_set_trap(5);
-    return copy_buffer(STRING, data + start, end - start);
+    StringView source;
+    if (!view_string(&source, handle)) return 0;
+    if (start < 0 || start > end || (uint64_t)end > source.length ||
+        continuation(source.data[start]) || continuation(source.data[end])) return sal_rt_set_trap(5);
+    if (end - start <= 7) return pack_string(source.data + start, end - start);
+    return copy_buffer(STRING, source.data + start, end - start);
 }
 
 int64_t sal_rt_str_concat(int64_t left, int64_t right) {
-    Block *first = require_block(left, STRING);
-    Block *second = require_block(right, STRING);
-    if (!first || !second) return 0;
-    Block *result = new_buffer(STRING, first->length + second->length);
+    if (inline_string(left) && inline_string(right)) {
+        size_t length = inline_length(left) + inline_length(right);
+        if (length <= 7) {
+            uint64_t suffix = ((uint64_t)right & INLINE_PAYLOAD) << (8 * inline_length(left));
+            return (int64_t)(INLINE_TAG | (uint64_t)length << 56 | (left & INLINE_PAYLOAD) | suffix);
+        }
+    }
+    StringView first, second;
+    if (!view_string(&first, left) || !view_string(&second, right)) return 0;
+    size_t length = first.length + second.length;
+    if (length <= 7) {
+        uint8_t joined[8];
+        memcpy(joined, first.data, first.length);
+        memcpy(joined + first.length, second.data, second.length);
+        return pack_string(joined, length);
+    }
+    Block *result = new_buffer(STRING, length);
     if (!result) return 0;
-    memcpy(result->data, first->data, first->length);
-    memcpy((char *)result->data + first->length, second->data, second->length);
+    memcpy(result->data, first.data, first.length);
+    memcpy((char *)result->data + first.length, second.data, second.length);
     return bind_new(result);
-}
-
-int64_t sal_rt_str_eq(int64_t left, int64_t right) {
-#ifdef SAL_RT_CHECKED_SLOTS
-    if (left == right) return require_block(left, STRING) != NULL;
-#else
-    if (left == right && left != 0) return 1;
-#endif
-    Block *first = require_block(left, STRING);
-    Block *second = require_block(right, STRING);
-    if (!first || !second) return 0;
-    if (first == second) return 1;
-    size_t size = first->length;
-    if (size != second->length) return 0;
-    if (!size) return 1;
-    const uint8_t *left_bytes = first->data, *right_bytes = second->data;
-    return *left_bytes == *right_bytes && (size == 1 || !memcmp(left_bytes, right_bytes, size));
 }
 
 int64_t sal_rt_str_equals(int64_t left, int64_t right) {
@@ -100,10 +99,9 @@ int64_t sal_rt_str_equals(int64_t left, int64_t right) {
 }
 
 int64_t sal_rt_str_lt(int64_t left, int64_t right) {
-    Block *first = require_block(left, STRING);
-    Block *second = require_block(right, STRING);
-    if (!first || !second) return 0;
-    bool shorter = first->length < second->length;
-    int order = memcmp(first->data, second->data, shorter ? first->length : second->length);
+    StringView first, second;
+    if (!view_string(&first, left) || !view_string(&second, right)) return 0;
+    bool shorter = first.length < second.length;
+    int order = memcmp(first.data, second.data, shorter ? first.length : second.length);
     return order < 0 || (!order && shorter);
 }

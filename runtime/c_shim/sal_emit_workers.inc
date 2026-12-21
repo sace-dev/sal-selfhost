@@ -80,10 +80,17 @@ static int emit_one(EmitBatch *batch, EmitItem *item) {
     EmitTask task = {item->handle, batch->code.lookup, batch->options.entry,
                      batch->options.shards};
     EmitResult result = {0};
-    if (!CHECK_ENTRY(nativeEmitRoutine)(&task, &result)) return 0;
-    return save_plan(item, result) && copy_text(&item->name, result.name) &&
+    int success = CHECK_ENTRY(nativeEmitRoutine)(&task, &result) &&
+        save_plan(item, result) && copy_text(&item->name, result.name) &&
         copy_text(&item->definition, result.definition) &&
         copy_text(&item->prototype, result.prototype) && copy_text(&item->wrapper, result.wrapper);
+    // Only the independent byte copies above cross the thread boundary.
+    nativeTextDrop(result.demands);
+    nativeTextDrop(result.definition);
+    nativeTextDrop(result.prototype);
+    nativeTextDrop(result.wrapper);
+    nativeTextDrop(result.name);
+    return success;
 }
 
 #include "sal_emit_pool.inc"

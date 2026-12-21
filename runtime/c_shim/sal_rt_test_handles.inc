@@ -8,7 +8,7 @@ static void traps(void) {
     fault(1);
     sal_rt_abort_on_trap();
 #ifdef SAL_RT_CHECKED_SLOTS
-    int64_t stale = string("stale");
+    int64_t stale = string("stale text");
 #endif
     int64_t previous = string("previous");
     release(previous);
@@ -21,7 +21,7 @@ static void traps(void) {
     sal_rt_set_trap(2);
     sal_rt_reset_runtime();
     assert(!sal_rt_has_arith_error());
-    int64_t fresh = string("fresh");
+    int64_t fresh = string("fresh text");
 #ifdef SAL_RT_CHECKED_SLOTS
     assert(!sal_rt_handle_release(stale, 0));
 #endif

@@ -41,15 +41,6 @@ bool clone_keys(Block *map) {
     return true;
 }
 
-static bool equal_key(Entry entry, int64_t key) {
-    if (!entry.managed) return entry.key == key;
-    Block *first = lookup(entry.key);
-    Block *second = key_block(key);
-    if (!first || !second || first->kind != second->kind) return false;
-    if (first->kind == DECIMAL) return sal_rt_dec_equals(entry.key, key);
-    return first->length == second->length && !memcmp(first->data, second->data, first->length);
-}
-
 #include "sal_rt_map_index.inc"
 
 int64_t sal_rt_map_new(void) { return new_block(MAP, sizeof(Entry)); }

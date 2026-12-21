@@ -13,7 +13,7 @@ static int resolve_emit(CheckBatch *paths, EmitBatch *batch) {
     // Checked slot indexes cannot migrate between thread-local arenas.
     int parallel = 0;
 #ifndef SAL_RT_CHECKED_SLOTS
-    parallel = 1;
+    parallel = paths->workers > 1;
 #endif
     if (!CHECK_ENTRY(nativeEmitResolve)(&headers, &batch->program, parallel)) return 0;
     nativeTextDrop(headers.modules);

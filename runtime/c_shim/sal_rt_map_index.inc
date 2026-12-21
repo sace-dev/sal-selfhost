@@ -1,5 +1,32 @@
+// Inline keys need no retain. Raw integers may have either sign, so only
+// compare against a validated string block and require canonical padding.
+static bool equal_inline_key(int64_t key, Block *block) {
+    return block && block->kind == STRING && block->length == inline_length(key) &&
+           pack_string(block->data, block->length) == key;
+}
+
+static bool equal_key(Entry entry, int64_t key) {
+    if (entry.key == key) return true;
+    if (!entry.managed) {
+        if (!inline_string(entry.key) || inline_string(key)) return false;
+        return equal_inline_key(entry.key, key_block(key));
+    }
+    Block *first = lookup(entry.key);
+    if (inline_string(key)) return equal_inline_key(key, first);
+    Block *second = key_block(key);
+    if (!first || !second || first->kind != second->kind) return false;
+    if (first->kind == DECIMAL) return sal_rt_dec_equals(entry.key, key);
+    return first->length == second->length && !memcmp(first->data, second->data, first->length);
+}
+
 static uint64_t key_hash(int64_t key, bool managed) {
     int64_t seed = sal_rt_hash_init();
+    if (inline_string(key)) {
+        uint64_t hash = seed;
+        for (size_t index = 0; index < inline_length(key); ++index)
+            hash = (hash ^ (uint8_t)((uint64_t)key >> (8 * index))) * UINT64_C(1099511628211);
+        return hash;
+    }
     Block *block = managed ? lookup(key) : NULL;
     if (!block) return sal_rt_hash_mix(seed, key);
     if (block->kind == DECIMAL) return sal_rt_dec_hash(seed, key);

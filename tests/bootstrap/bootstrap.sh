@@ -231,9 +231,9 @@ if [[ -n $seed ]]; then
     compiler="$work/seed"
     # A seed may accept --shards while still emitting module-wide register
     # numbers and the old literal table. Only compare current-format stages.
-    printf 'function marker() returns String effects [alloc]\ndo\n  return "format"\nend\n' > "$work/marker.sal"
+    printf 'function marker() returns String effects [alloc]\ndo\n  let inlineMarker = "format"\n  if stringLength(inlineMarker) == 0\n    return inlineMarker\n  end\n  return "bootstrap_format"\nend\n' > "$work/marker.sal"
     "$compiler" emit llvm --triple "$host_triple" "$work/marker.sal" > "$work/marker.ll"
-    if ! grep -qF '@.sal_blk_' "$work/marker.ll"; then
+    if ! grep -qF '@.sal_blk_' "$work/marker.ll" || grep -qF 'c"\66\6f\72\6d\61\74\00"' "$work/marker.ll"; then
         echo "Building temporary compiler for the current LLVM format"
         "$compiler" emit llvm --triple "$host_triple" "${sources[@]}" > "$work/upgrade.ll"
         python3 "$auditor" --check-ll "$work/upgrade.ll"
@@ -241,7 +241,7 @@ if [[ -n $seed ]]; then
         compiler="$work/upgrade"
         legacy=()
         if grep -q '^@sal_literal_blocks =' "$work/upgrade.ll"; then legacy=(-DSAL_LEGACY_LITERALS); fi
-        clang "${legacy[@]}" ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -DSAL_SELFHOST \
+        clang "${legacy[@]}" ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -pthread -DSAL_SELFHOST \
             "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
     fi
     build_stage "$compiler" sal3

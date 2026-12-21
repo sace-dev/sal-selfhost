@@ -75,7 +75,7 @@ static void indexed_maps(void) {
     int64_t map = sal_rt_map_new();
     for (int index = 0; index < 10000; ++index)
         assert(sal_rt_map_set(map, index, -index));
-    int64_t text = string("secret"), equal = string("secret");
+    int64_t text = sal_rt_str_from_utf8_owned((intptr_t)"secret", 6), equal = string("secret");
     int64_t record = sal_rt_own_new(11), other = sal_rt_own_new(11);
     int64_t half = sal_rt_dec_from_scaled(5, 1), scaled = sal_rt_dec_from_scaled(50, 2);
     assert(sal_rt_map_set(map, text, 13));

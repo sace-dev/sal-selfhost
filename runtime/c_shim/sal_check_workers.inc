@@ -9,7 +9,6 @@ static int start_worker(pthread_t *thread, void *(*entry)(void *), void *argumen
     (void)pthread_attr_destroy(&attributes);
     return status;
 }
-
 // SAL's native ABI passes Own, String and List as i64 handles, edit as
 // a pointer to the handle and borrowed records by their payload address.
 #define CHECK_ENTRY(name) sal_fn_shell_3a_3anative_5fentry_3a_3a##name
@@ -25,6 +24,7 @@ extern int64_t CHECK_ENTRY(nativeCheckWorkerFile)(NativeStream *, int64_t, uint3
 typedef struct {
     int64_t path, source, header;
     const char *name;
+    char short_name[8];
     int64_t length;
     uint32_t identifier;
     int64_t errors;
@@ -51,9 +51,9 @@ static void *check_files(void *argument) {
     CheckBatch *batch = argument;
     int64_t layout = 0;
     if (batch->snapshot) sal_rt_attach_immortal(batch->snapshot);
+    if (batch->snapshot && batch->order) sal_rt_worker_arena_begin();
     if (!batch->order) layout = CHECK_ENTRY(nativeEmptyLayout)();
     // Keep adjacent file layouts together for signature-index reuse.
-    // Bodies vary widely in cost and are always scheduled one at a time.
     size_t chunk = batch->order || batch->count < batch->workers * 4 ? 1 :
                    (batch->count + batch->workers - 1) / batch->workers;
     while (!sal_rt_has_arith_error()) {
@@ -70,10 +70,11 @@ static void *check_files(void *argument) {
         CheckFile *file = &batch->files[position];
         NativeStream local = batch->stream;
         file->errors = CHECK_ENTRY(nativeCheckWorkerFile)(&local, file->source, file->identifier);
+        if (batch->snapshot) sal_rt_worker_arena_reset();
     }
     nativeTextDrop(layout);
     int failed = sal_rt_has_arith_error() != 0;
-    if (batch->workers == 1) return failed ? argument : NULL;
+    if (batch->workers == 1 && !batch->snapshot) return failed ? argument : NULL;
 #ifndef SAL_RT_CHECKED_SLOTS
     if (!batch->order && !failed) {
         SalTransfer *transfer = sal_rt_detach_arenas();
@@ -84,10 +85,9 @@ static void *check_files(void *argument) {
     sal_rt_reset_runtime();
     return failed ? argument : NULL;
 }
-
 static int run_workers(CheckBatch *batch) {
     atomic_store_explicit(&batch->next, 0, memory_order_relaxed);
-    if (batch->workers == 1) return !check_files(batch);
+    if (batch->workers == 1 && !batch->snapshot) return !check_files(batch);
 #ifdef SAL_RT_CHECKED_SLOTS
     // Page/index pairs cannot migrate across arenas. Build the headers
     // locally, then publish them just like direct handles for pass two.

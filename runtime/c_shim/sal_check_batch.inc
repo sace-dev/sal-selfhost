@@ -22,7 +22,13 @@ void nativeQueuePath(int64_t handle, const char *data, int64_t length, uint32_t 
     file->identifier = identifier;
     file->length = length;
     file->path = text(data, length);
-    file->name = (const char *)(intptr_t)sal_rt_str_data(file->path);
+    // Queued paths outlive all 32 foreign borrow slots and cross threads.
+    if (file->path && length <= 7) {
+        if (length) memcpy(file->short_name, data, (size_t)length);
+        file->name = file->short_name;
+    } else {
+        file->name = (const char *)(intptr_t)sal_rt_str_data(file->path);
+    }
 }
 
 static int prepare_stream(CheckBatch *batch) {
@@ -49,13 +55,10 @@ int64_t nativeParallelCheck(int64_t handle) {
     int parsed = batch->queued == batch->count && run_workers(batch);
     int success = 0;
     if (parsed && prepare_stream(batch)) {
-        if (batch->workers == 1) {
-            success = run_workers(batch);
-        } else {
-            batch->snapshot = sal_rt_freeze_immortal();
-            success = batch->snapshot && run_workers(batch);
-            sal_rt_thaw_immortal();
-        }
+        // Even one reader needs fresh TLS to rewind independently of the owner.
+        batch->snapshot = sal_rt_freeze_immortal();
+        success = batch->snapshot && run_workers(batch);
+        sal_rt_thaw_immortal();
     }
     nativeTextDrop(batch->stream.trees);
     nativeTextDrop(batch->stream.indexes);

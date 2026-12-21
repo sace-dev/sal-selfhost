@@ -14,7 +14,7 @@ static void empty_containers(void) {
 }
 
 static void files(void) {
-    const char *name = "sal_rt_test_roundtrip.tmp";
+    const char *name = "rt.test";
     FILE *file = fopen(name, "wbx");
     assert(file && !fclose(file));
     int64_t path = string(name);

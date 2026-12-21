@@ -7,37 +7,73 @@ typedef struct Slab {
 #ifndef SAL_RT_CHECKED_SLOTS
     struct Slab *next_bucket;
     size_t stride;
+    _Alignas(16) uint64_t epoch;
+    size_t bytes;
 #endif
 } Slab;
 
 typedef struct {
     Slab *head;
     void *spare;
+    bool has_private, rewindable;
 } Arena;
 
 const size_t inline_bytes[] = {0, 16, 32, 48, 64, 128, 256, 512, 1024, 2048};
 static _Thread_local Arena cells[sizeof(inline_bytes) / sizeof(inline_bytes[0])];
 static _Thread_local Arena backing[64];
 
-static void *bump_cell(Arena *arena, size_t stride) {
-    Slab *slab = arena->head;
-    if (!slab || slab->remaining < stride) {
-        size_t bytes = sizeof(Slab) + stride;
-        if (bytes < SLAB_BYTES) bytes = SLAB_BYTES;
-        slab = malloc(bytes);
-        if (!slab) return NULL;
-        *slab = (Slab){.previous = arena->head, .remaining = bytes - sizeof(Slab)};
-        arena->head = slab;
+#ifndef SAL_RT_CHECKED_SLOTS
+// Only the untyped map-key ABI needs to distinguish pointers from integers.
+enum { SLAB_BUCKETS = 4096 };
+static _Thread_local Slab *handle_slabs[SLAB_BUCKETS];
+
+static inline void index_slab(Slab *slab, size_t stride) {
+    size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
+    slab->next_bucket = handle_slabs[bucket];
+    slab->stride = stride;
+    handle_slabs[bucket] = slab;
+}
+#endif
+
+#include "sal_rt_arena.inc"
+
+static Slab *SAL_COLD block_alloc_slow(Arena *arena, size_t stride, bool indexed) {
+#ifndef SAL_RT_CHECKED_SLOTS
+    if (arena->rewindable) return arena_alloc_slow(arena, stride);
+#endif
+    size_t bytes = sizeof(Slab) + stride;
+    if (bytes < SLAB_BYTES) bytes = SLAB_BYTES;
+    Slab *slab = malloc(bytes);
+    if (!slab) {
+        if (indexed) sal_rt_set_trap(1);
+        return NULL;
     }
-    slab->remaining -= stride;
-    return (char *)(slab + 1) + slab->remaining;
+    *slab = (Slab){.previous = arena->head, .remaining = bytes - sizeof(Slab)};
+    arena->head = slab;
+#ifndef SAL_RT_CHECKED_SLOTS
+    slab->bytes = bytes;
+    if (indexed) index_slab(slab, stride);
+#endif
+    return slab;
 }
 
 // A dead cell holds its freelist link in the first pointer-sized word.
-static inline void *take_cell(Arena *arena, size_t stride) {
+static inline void *take_cell(Arena *arena, size_t stride, bool indexed) {
     void *cell = arena->spare;
-    if (!cell) return bump_cell(arena, stride);
-    memcpy(&arena->spare, cell, sizeof(cell));
+    if (cell) {
+        memcpy(&arena->spare, cell, sizeof(cell));
+        return cell;
+    }
+    Slab *slab = arena->head;
+    if (SAL_UNLIKELY(!slab || slab->remaining < stride)) {
+        slab = block_alloc_slow(arena, stride, indexed);
+        if (!slab) return NULL;
+    }
+    slab->remaining -= stride;
+    cell = (char *)(slab + 1) + slab->remaining;
+#ifdef SAL_ADDRESS_SANITIZER
+    if (arena->rewindable) ASAN_UNPOISON_MEMORY_REGION(cell, stride);
+#endif
     return cell;
 }
 
@@ -46,70 +82,36 @@ static inline void put_cell(Arena *arena, void *cell) {
     arena->spare = cell;
 }
 
-#ifndef SAL_RT_CHECKED_SLOTS
-// Only the untyped map-key ABI needs to distinguish pointers from integers.
-// Index entire fixed-size handle slabs once, never individual allocations.
-enum { SLAB_BUCKETS = 4096 };
-static _Thread_local Slab *handle_slabs[SLAB_BUCKETS];
-#endif
-
-static inline void *take_handle(Arena *arena, size_t stride) {
-#ifdef SAL_RT_CHECKED_SLOTS
-    return take_cell(arena, stride);
-#else
-    if (arena->spare) return take_cell(arena, stride);
-    Slab *previous = arena->head;
-    void *value = bump_cell(arena, stride);
-    Slab *slab = arena->head;
-    if (slab != previous) {
-        size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
-        slab->next_bucket = handle_slabs[bucket];
-        slab->stride = stride;
-        handle_slabs[bucket] = slab;
-    }
-    return value;
-#endif
-}
-
 static inline size_t cell_group(size_t bytes) {
     if (bytes <= 64) return (bytes + 15) >> 4;
     if (bytes > 2048) return 0;
-    return 5 + (bytes > 128) + (bytes > 256) + (bytes > 512) + (bytes > 1024);
+    // Classes 5..9 double from 128 to 2048. Index by 128-byte interval.
+    static const uint8_t groups[] = {5, 6, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9};
+    return groups[(bytes - 1) >> 7];
 }
 
 static inline Block *allocate_block(Kind kind, size_t width, size_t bytes) {
     // Inline byte buffers include one terminator. External buffers start
     // empty so grow_buffer never copies an uninitialized payload.
-    size_t group = cell_group(kind == BYTES && bytes && bytes < 32 ? 32 : bytes);
-    Block *block = take_handle(&cells[group], sizeof(Block) + inline_bytes[group]);
-    if (!block) {
-        sal_rt_set_trap(1);
-        return NULL;
-    }
-    *block = (Block){.kind = kind, .width = width, .group = group, .references = 1,
+    size_t group = cell_group(bytes);
+    if (kind == BYTES && group == 1) group = 2;
+    size_t stride = sizeof(Block) + inline_bytes[group];
+    bool bump = worker_eligible(kind);
+    Block *block = take_cell(block_arena(group, bump), stride, true);
+    if (SAL_UNLIKELY(!block)) return NULL;
+    *block = (Block){.flags = bump ? SAL_FLAG_BUMP : 0, .kind = kind,
+                     .width = width, .group = group, .references = 1,
                      .data = group ? block + 1 : NULL, .length = group ? bytes - 1 : 0};
     return block;
 }
 
+#include "sal_rt_private.inc"
+
 static inline void recycle(Block *block) {
+    if (block->flags & SAL_FLAG_PRIVATE) sal_rt_zeroize_mem((intptr_t)block->data, block->length);
     if (block->data && block->data != block + 1) free_data(block);
     block->references = 0;
-    put_cell(&cells[block->group], block);
+    put_cell(block_arena(block->group, block->flags & SAL_FLAG_BUMP), block);
 }
 
-static void free_arena(Arena *arena) {
-    Slab *slab = arena->head;
-    while (slab) {
-        Slab *previous = slab->previous;
-        free(slab);
-        slab = previous;
-    }
-    *arena = (Arena){0};
-}
-
-static void free_arenas(void) {
-    for (size_t group = 0; group < sizeof(cells) / sizeof(cells[0]); ++group)
-        free_arena(&cells[group]);
-    for (size_t group = 0; group < sizeof(backing) / sizeof(backing[0]); ++group)
-        free_arena(&backing[group]);
-}
+#include "sal_rt_free.inc"

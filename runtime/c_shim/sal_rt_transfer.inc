@@ -8,6 +8,7 @@ struct SalTransfer {
 };
 
 SalTransfer *sal_rt_detach_arenas(void) {
+    if (worker.epoch) return NULL;
     SalTransfer *transfer = malloc(sizeof(*transfer));
     if (!transfer) return NULL;
     memcpy(transfer->blocks, cells, sizeof(cells));
@@ -24,13 +25,10 @@ SalTransfer *sal_rt_detach_arenas(void) {
 }
 
 static void adopt_arena(Arena *target, Arena incoming) {
+    target->has_private |= incoming.has_private;
     for (Slab *slab = incoming.head; slab;) {
         Slab *previous = slab->previous;
-        if (slab->stride) {
-            size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
-            slab->next_bucket = handle_slabs[bucket];
-            handle_slabs[bucket] = slab;
-        }
+        if (slab->stride) index_slab(slab, slab->stride);
         slab->previous = target->head;
         target->head = slab;
         slab = previous;

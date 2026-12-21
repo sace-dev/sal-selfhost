@@ -11,8 +11,9 @@ static Block *find_key_block(int64_t key, Slab *const *buckets) {
     for (size_t offset = 0; offset < 2; ++offset) {
         size_t bucket = (address / SLAB_BYTES - offset) % SLAB_BUCKETS;
         for (Slab *slab = buckets[bucket]; slab; slab = slab->next_bucket) {
-            uintptr_t distance = (uintptr_t)slab + SLAB_BYTES - address;
-            if (!distance || distance > SLAB_BYTES - sizeof(Slab) - slab->remaining ||
+            if (slab->epoch && slab->epoch != worker.epoch) continue;
+            uintptr_t distance = (uintptr_t)slab + slab->bytes - address;
+            if (!distance || distance > slab->bytes - sizeof(Slab) - slab->remaining ||
                 distance % slab->stride) continue;
             if (slab->stride == sizeof(Cell)) {
                 Cell *cell = (Cell *)address;

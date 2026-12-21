@@ -64,7 +64,7 @@ static void nested_values(void) {
     release(map);
     assert(!sal_rt_live_allocations());
 
-    int64_t root = string("leaf");
+    int64_t root = string("leaf text");
     for (int depth = 0; depth < 100000; ++depth) {
         root = sal_rt_own_new(root);
         sal_rt_set_hooks(root, sal_rt_retain_value, sal_rt_drop_value);

@@ -12,7 +12,7 @@ _Static_assert(sizeof(MapIndex) == sizeof(Buffer), "shared backing stride");
 
 MapIndex *take_index(size_t count) {
     size_t bytes = count * sizeof(uint32_t);
-    MapIndex *table = take_cell(&backing[buffer_group(bytes)], sizeof(MapIndex) + bytes);
+    MapIndex *table = take_cell(&backing[buffer_group(bytes)], sizeof(MapIndex) + bytes, false);
     if (table) {
         table->mask = count - 1;
         memset(table->buckets, 0, bytes);
@@ -29,7 +29,7 @@ static Buffer *take_buffer(size_t bytes, size_t width) {
     if (bytes > (UINT64_C(1) << 62)) return NULL;
     size_t group = buffer_group(bytes);
     size_t space = UINT64_C(1) << group;
-    Buffer *buffer = take_cell(&backing[group], sizeof(Buffer) + space);
+    Buffer *buffer = take_cell(&backing[group], sizeof(Buffer) + space, false);
     if (buffer) *buffer = (Buffer){.capacity = space / width};
     return buffer;
 }

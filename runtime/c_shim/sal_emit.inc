@@ -3,9 +3,9 @@
 #include "sal_emit_dispatch.inc"
 
 int64_t nativeBeginEmit(int64_t count) {
-    if (count < 1 || requested_jobs == 1 || (!requested_jobs && count < 16)) return 0;
+    if (count < 1 || (requested_jobs <= 1 && count < 16)) return 0;
     long jobs = requested_jobs ? requested_jobs : sysconf(_SC_NPROCESSORS_ONLN);
-    return jobs > 1 ? begin_paths(count, jobs) : 0;
+    return begin_paths(count, jobs);
 }
 
 void nativeEmitOptions(int64_t handle, const char *entry, int64_t length,

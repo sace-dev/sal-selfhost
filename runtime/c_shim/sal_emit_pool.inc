@@ -1,11 +1,16 @@
 static void *emit_worker(void *argument) {
     EmitBatch *batch = argument;
     sal_rt_attach_immortal(batch->snapshot);
+    // Resolving and distributing modules transfers live graphs to the owner.
+    // Only scalar checks and routines copied into EmitText can rewind here.
+    int isolated = !batch->program.distribute && (batch->code.lookup || batch->phase == EMIT_CHECK);
+    if (isolated) sal_rt_worker_arena_begin();
     int success = 1;
     while (success && !sal_rt_has_arith_error()) {
         size_t index = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);
         if (index >= batch->count) break;
         success = emit_one(batch, &batch->items[index]);
+        if (isolated) sal_rt_worker_arena_reset();
     }
     success = success && !sal_rt_has_arith_error();
 #ifndef SAL_RT_CHECKED_SLOTS

@@ -15,8 +15,8 @@ int64_t sal_rt_bytes_from_slice(const char *source, int64_t size) {
 }
 
 int64_t sal_rt_bytes_from_str(int64_t handle) {
-    Block *block = require_block(handle, STRING);
-    return block ? copy_buffer(BYTES, block->data, block->length) : 0;
+    StringView source;
+    return view_string(&source, handle) ? copy_buffer(BYTES, source.data, source.length) : 0;
 }
 
 int64_t sal_rt_bytes_to_str(int64_t handle) {

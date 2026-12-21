@@ -6,7 +6,7 @@
 
 // 64-bit native bootstrap ABI. Address words are intptr_t round trips;
 // callers pass live handles and valid spans of the stated lengths. Data views
-// and map keys are borrowed until mutation or release. Clones of strings share a handle.
+// last until mutation or release, except inline string data (32 simultaneous TLS borrows).
 _Static_assert(sizeof(intptr_t) == sizeof(int64_t), "64-bit runtime required");
 
 int64_t sal_rt_set_trap(int64_t code);
