@@ -10,15 +10,17 @@ static void lists(void) {
     assert(!sal_rt_list_drop_direct(list));
     fault(1);
     assert(!sal_rt_list_set(alias, -1, 9));
-    fault(5);
+    assert(!sal_rt_has_arith_error());
     assert(sal_rt_list_ref_count(list) == 2);
     assert(sal_rt_list_set(alias, 0, 9));
     assert(sal_rt_list_get(list, 0) == 9 && sal_rt_list_get(clone, 0) == 5);
     assert(sal_rt_list_push(list, 6) == 2 && sal_rt_list_len(clone) == 1);
     assert(!sal_rt_list_get(clone, 1));
     fault(5);
-    assert(sal_rt_list_drop(alias) && sal_rt_list_len(list) == 2);
-    assert(sal_rt_list_drop_direct(clone) && sal_rt_list_drop(list));
+    assert(sal_rt_list_drop(alias) && !sal_rt_list_len(list));
+    fault(1);
+    assert(sal_rt_list_drop_direct(clone) && !sal_rt_list_drop(list));
+    fault(1);
 
     int64_t words[] = {7, 9}, result[2];
     list = sal_rt_list_new_words(2);
@@ -62,8 +64,11 @@ static void maps(void) {
     assert(sal_rt_map_get(map, other) == 77);
     release(record);
     release(other);
-    assert(sal_rt_map_drop(alias) && sal_rt_map_len(map) == 2);
-    assert(sal_rt_map_drop(map) && sal_rt_map_drop(clone));
+    assert(sal_rt_map_drop(alias) && !sal_rt_map_len(map));
+    fault(1);
+    assert(!sal_rt_map_drop(map));
+    fault(1);
+    assert(sal_rt_map_drop(clone));
 }
 
 static void indexed_maps(void) {

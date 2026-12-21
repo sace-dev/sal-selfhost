@@ -13,16 +13,31 @@ void sal_rt_retain_value(void *address) {
     int64_t handle;
     memcpy(&handle, address, sizeof(handle));
     if (handle <= 0) return;
-    Slot *slot = live_slot(handle);
+#ifdef SAL_RT_CHECKED_SLOTS
+    Slot *slot = match_slot(handle);
     if (!slot) {
-        handle = sal_rt_set_trap(1);
+        handle = 0;
+    } else if (!slot->block) {
+        if (add_alias(slot)) return;
+        handle = 0;
     } else {
         Block *block = slot->block;
         if (block->kind == OWN) handle = bind_clone(block);
-        else if (block->kind == BYTES) handle = copy_buffer(BYTES, block->data, block->length);
         else if (add_alias(slot)) return;
         else handle = 0;
     }
+#else
+    if (handle & 1) {
+        Cell *cell = handle_cell(handle);
+        if (cell->kind == OWN) handle = cell->block ? bind_clone(cell->block) : 0;
+        else if (increment(&cell->aliases)) return;
+        else handle = 0;
+    } else {
+        Block *block = (Block *)(uintptr_t)handle;
+        if (increment(&block->references)) return;
+        handle = 0;
+    }
+#endif
     memcpy(address, &handle, sizeof(handle));
 }
 

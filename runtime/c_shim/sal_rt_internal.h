@@ -34,23 +34,6 @@ void free_data(Block *block);
 MapIndex *take_index(size_t count);
 void return_index(MapIndex *table);
 
-// Single-threaded bootstrap runtime. A generation protects reused slots from
-// stale releases. Immutable aliases share a slot. CoW clones share only its block.
-typedef struct {
-    Block *block;
-    uint32_t generation;
-    union { uint32_t next, aliases; };
-} Slot;
-_Static_assert(sizeof(Slot) == 16, "slot table stride");
-
-enum { PAGE_SHIFT = 16, PAGE_SIZE = 1 << PAGE_SHIFT };
-extern Slot *sal_slot_pages[PAGE_SIZE];
-extern uint32_t sal_last_slot;
-
-static inline Slot *slot_at(uint32_t index) {
-    return &sal_slot_pages[index >> PAGE_SHIFT][index & (PAGE_SIZE - 1)];
-}
-
 // A module's contiguous immutable Block array needs no startup registration.
 // Raw map keys can be negative integers. Reject nonmembers before dereferencing.
 #ifdef __APPLE__
@@ -70,18 +53,7 @@ static inline Block *literal_block(int64_t handle) {
     return offset % sizeof(Block) == 0 ? (Block *)address : NULL;
 }
 
-static inline Slot *live_slot(int64_t handle) {
-    uint32_t index = (uint32_t)handle;
-    if (!index || index > sal_last_slot) return NULL;
-    Slot *slot = slot_at(index);
-    return slot->generation == (uint64_t)handle >> 32 && slot->block ? slot : NULL;
-}
-
-static inline Block *lookup(int64_t handle) {
-    if (handle < 0) return literal_block(handle);
-    Slot *slot = live_slot(handle);
-    return slot ? slot->block : NULL;
-}
+#include "sal_rt_handles.h"
 
 static inline Block *require_block(int64_t handle, Kind kind) {
     Block *block = lookup(handle);

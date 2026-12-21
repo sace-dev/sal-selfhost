@@ -4,6 +4,10 @@ enum { SLAB_BYTES = 256 * 1024 };
 typedef struct Slab {
     struct Slab *previous;
     size_t remaining;
+#ifndef SAL_RT_CHECKED_SLOTS
+    struct Slab *next_bucket;
+    size_t stride;
+#endif
 } Slab;
 
 typedef struct {
@@ -22,7 +26,7 @@ static void *bump_cell(Arena *arena, size_t stride) {
         if (bytes < SLAB_BYTES) bytes = SLAB_BYTES;
         slab = malloc(bytes);
         if (!slab) return NULL;
-        *slab = (Slab){arena->head, bytes - sizeof(Slab)};
+        *slab = (Slab){.previous = arena->head, .remaining = bytes - sizeof(Slab)};
         arena->head = slab;
     }
     slab->remaining -= stride;
@@ -42,6 +46,31 @@ static inline void put_cell(Arena *arena, void *cell) {
     arena->spare = cell;
 }
 
+#ifndef SAL_RT_CHECKED_SLOTS
+// Only the untyped map-key ABI needs to distinguish pointers from integers.
+// Index entire fixed-size handle slabs once, never individual allocations.
+enum { SLAB_BUCKETS = 4096 };
+static Slab *handle_slabs[SLAB_BUCKETS];
+#endif
+
+static inline void *take_handle(Arena *arena, size_t stride) {
+#ifdef SAL_RT_CHECKED_SLOTS
+    return take_cell(arena, stride);
+#else
+    if (arena->spare) return take_cell(arena, stride);
+    Slab *previous = arena->head;
+    void *value = bump_cell(arena, stride);
+    Slab *slab = arena->head;
+    if (slab != previous) {
+        size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
+        slab->next_bucket = handle_slabs[bucket];
+        slab->stride = stride;
+        handle_slabs[bucket] = slab;
+    }
+    return value;
+#endif
+}
+
 static inline size_t cell_group(size_t bytes) {
     if (bytes <= 64) return (bytes + 15) >> 4;
     if (bytes > 2048) return 0;
@@ -49,19 +78,22 @@ static inline size_t cell_group(size_t bytes) {
 }
 
 static inline Block *allocate_block(Kind kind, size_t width, size_t bytes) {
-    size_t group = cell_group(bytes);
-    Block *block = take_cell(&cells[group], sizeof(Block) + inline_bytes[group]);
+    // Inline byte buffers include one terminator. External buffers start
+    // empty so grow_buffer never copies an uninitialized payload.
+    size_t group = cell_group(kind == BYTES && bytes && bytes < 32 ? 32 : bytes);
+    Block *block = take_handle(&cells[group], sizeof(Block) + inline_bytes[group]);
     if (!block) {
         sal_rt_set_trap(1);
         return NULL;
     }
     *block = (Block){.kind = kind, .width = width, .group = group, .references = 1,
-                     .data = group ? block + 1 : NULL};
+                     .data = group ? block + 1 : NULL, .length = group ? bytes - 1 : 0};
     return block;
 }
 
 static inline void recycle(Block *block) {
     if (block->data && block->data != block + 1) free_data(block);
+    block->references = 0;
     put_cell(&cells[block->group], block);
 }
 

@@ -36,7 +36,12 @@ int64_t sal_rt_str_from_utf8_owned(int64_t pointer, int64_t length) {
 }
 
 int64_t sal_rt_str_clone(int64_t handle) {
-    return handle < 0 ? handle : retain_alias(handle, STRING);
+#ifndef SAL_RT_CHECKED_SLOTS
+    if (handle <= 0) return handle;
+#else
+    if (handle < 0) return handle;
+#endif
+    return retain_alias(handle, STRING);
 }
 
 int64_t sal_rt_str_len(int64_t handle) {
@@ -74,7 +79,11 @@ int64_t sal_rt_str_concat(int64_t left, int64_t right) {
 }
 
 int64_t sal_rt_str_eq(int64_t left, int64_t right) {
+#ifdef SAL_RT_CHECKED_SLOTS
     if (left == right) return require_block(left, STRING) != NULL;
+#else
+    if (left == right && left != 0) return 1;
+#endif
     Block *first = require_block(left, STRING);
     Block *second = require_block(right, STRING);
     if (!first || !second) return 0;

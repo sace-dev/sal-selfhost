@@ -11,7 +11,7 @@ void visit_map_values(Block *map, SalValueHook visit) {
 }
 
 static bool managed_key(int64_t key) {
-    Block *block = lookup(key);
+    Block *block = key_block(key);
     return block && (block->kind == STRING || block->kind == OWN || block->kind == DECIMAL);
 }
 
@@ -44,7 +44,7 @@ bool clone_keys(Block *map) {
 static bool equal_key(Entry entry, int64_t key) {
     if (!entry.managed) return entry.key == key;
     Block *first = lookup(entry.key);
-    Block *second = lookup(key);
+    Block *second = key_block(key);
     if (!first || !second || first->kind != second->kind) return false;
     if (first->kind == DECIMAL) return sal_rt_dec_equals(entry.key, key);
     return first->length == second->length && !memcmp(first->data, second->data, first->length);

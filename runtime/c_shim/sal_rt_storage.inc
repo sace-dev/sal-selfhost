@@ -26,47 +26,13 @@ Block *detach_shared(int64_t handle, Block *block) {
         visit_payload(copy, copy->retain);
     }
     --block->references;
-    slot_at((uint32_t)handle)->block = copy;
+    redirect(handle, copy);
     return copy;
-}
-
-static void clear_storage(void) {
-    for (size_t page = 0; page <= (sal_last_slot >> PAGE_SHIFT); ++page) {
-        free(sal_slot_pages[page]);
-        sal_slot_pages[page] = NULL;
-    }
-    free_arenas();
-    bump_current = bump_end = NULL;
-    sal_last_slot = first_free = 0;
-    generation_floor = highest_generation;
-}
-
-int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
-    if (handle <= 0 || handle == keep) return 0;
-    Slot *slot = live_slot(handle);
-    if (!slot) return 0;
-    if (slot->aliases) {
-        --slot->aliases;
-        return 1;
-    }
-    Block *block = slot->block;
-    uint32_t index = (uint32_t)handle;
-    slot->block = NULL;
-    slot->next = first_free;
-    if (slot->generation < INT32_MAX) first_free = index;
-    strings -= block->kind == STRING;
-    --live;
-    if (--block->references) return 1;
-    destroy_block(block);
-    return 1;
-}
-
-int64_t drop_block(int64_t handle, Kind kind) {
-    return require_block(handle, kind) && sal_rt_handle_release(handle, 0);
 }
 
 void sal_rt_reset_runtime(void) {
     clear_storage();
+    free_arenas();
     live = strings = pending = 0;
 }
 
@@ -82,15 +48,16 @@ bool valid_range(Block *block, int64_t start, int64_t end) {
 
 static inline Block *new_buffer(Kind kind, size_t size) {
     size_t bytes = size + 1;
-    if (kind == BYTES && bytes < 32) bytes = 32;
     Block *block = allocate_block(kind, 1, bytes);
     if (!block) return NULL;
-    if (!block->group && !grow_buffer(block, bytes)) {
-        recycle(block);
-        return NULL;
+    if (!block->group) {
+        if (!grow_buffer(block, bytes)) {
+            recycle(block);
+            return NULL;
+        }
+        block->length = size;
     }
     ((uint8_t *)block->data)[size] = 0;
-    block->length = size;
     return block;
 }
 
@@ -99,4 +66,8 @@ int64_t copy_buffer(Kind kind, const void *source, int64_t size) {
     Block *block = new_buffer(kind, size);
     if (block && size) memcpy(block->data, source, size);
     return bind_new(block);
+}
+
+int64_t sal_rt_own_new_bytes(int64_t pointer, int64_t size) {
+    return copy_buffer(OWN, (const void *)(intptr_t)pointer, size);
 }

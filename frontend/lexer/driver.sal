@@ -106,14 +106,10 @@ namespace frontend.lexer.driver
     lexer.column = column
   end
 
-  -- Non-LF line breaks (`\r`, `\r\n`, NEL, LS, PS) handled off the ASCII hot path.
+  -- Non-LF line breaks (`\r`, NEL, LS, PS) handled off the ASCII hot path.
   function skipSpecialTrivia(edit lexer: Lexer, firstByte: Int) returns Bool effects [alloc]
   do
     let secondByte = byteAt(lexer.source, lexer.offset + 1)
-    if firstByte == 13 and secondByte == 10
-      stepChar(edit lexer, 1)
-      return true
-    end
     let width = lineBreakStepWidth(BreakBytes(firstByte, secondByte, byteAt(lexer.source, lexer.offset + 2)))
     if width > 0
       let span = Span(
@@ -138,48 +134,43 @@ namespace frontend.lexer.driver
   do
     let source = lexer.source
     let length = lexer.sourceLength
-    while lexer.offset < length
-      var firstByte = stringByteAt(source, lexer.offset)
-      if firstByte > 32 and firstByte < 128 and firstByte != 45
-        return firstByte
+    var offset = lexer.offset
+    var column = lexer.column
+    var line = lexer.line
+    while offset < length
+      let byte = stringByteAt(source, offset)
+      if byte == 32 or byte == 9 or byte == 13 and offset + 1 < length and stringByteAt(source, offset + 1) == 10
+        offset = offset + 1
+        column = column + 1
+        continue
       end
-      if firstByte == 32 or firstByte == 9
-        var offset = lexer.offset + 1
-        while offset < length
-          firstByte = stringByteAt(source, offset)
-          if firstByte != 32 and firstByte != 9
-            break
-          end
-          offset = offset + 1
-        end
-        lexer.column = lexer.column + (offset - lexer.offset) as UInt32
-        lexer.offset = offset
-        if offset == length
-          return -1
-        end
-      end
-      if firstByte == 10
-        let span = Span(
-          file: lexer.fileId,
-          line: lexer.line,
-          column: lexer.column,
-          startOffset: lexer.offset as UInt32,
-          endOffset: (lexer.offset + 1) as UInt32,
-        )
+      if byte == 10
+        let span = Span(file: lexer.fileId, line: line, column: column, startOffset: offset as UInt32, endOffset: (offset + 1) as UInt32)
         listPush(lexer.tokens, makeToken(TokenNewline, span, "\n"))
-        lexer.offset = lexer.offset + 1
-        lexer.line = lexer.line + 1
-        lexer.column = 1 as UInt32
-      else if firstByte == 45 and lexer.offset + 1 < length and stringByteAt(source, lexer.offset + 1) == 45
+        offset = offset + 1
+        line = line + 1
+        column = 1 as UInt32
+        continue
+      end
+      lexer.offset = offset
+      lexer.line = line
+      lexer.column = column
+      if byte == 45 and offset + 1 < length and stringByteAt(source, offset + 1) == 45
         skipLineComment(edit lexer)
-      else if firstByte == 13 or firstByte >= 128
-        if not skipSpecialTrivia(edit lexer, firstByte)
-          return firstByte
+      else if byte == 13 or byte >= 128
+        if not skipSpecialTrivia(edit lexer, byte)
+          return byte
         end
       else
-        return firstByte
+        return byte
       end
+      offset = lexer.offset
+      column = lexer.column
+      line = lexer.line
     end
+    lexer.offset = offset
+    lexer.line = line
+    lexer.column = column
     return -1
   end
 
@@ -248,24 +239,31 @@ namespace frontend.lexer.driver
     )
     lexer.offset = offset
     lexer.column = lexer.column + (offset - startOffset) as UInt32
-    match fixedWordAt(source, ByteRange(startOffset, offset), firstByte)
-      case Some(word)
-        pushEmittedToken(edit lexer, makeToken(word.kind, span, word.text))
-      case None
-        let text = stringSlice(source, startOffset, offset)
-        pushEmittedToken(edit lexer, makeToken(TokenIdentifier, span, text))
+    let length = offset - startOffset
+    -- Reuse the common primitive spelling without turning it into a keyword.
+    if firstByte == 73 and length == 3 and stringByteAt(source, startOffset + 1) == 110 and stringByteAt(source, startOffset + 2) == 116
+      listPush(lexer.tokens, makeToken(TokenIdentifier, span, "Int"))
+      lexer.previousWasOperand = true
+      return
     end
+    if firstByte >= 97 and length >= 2 and length <= 9
+      match fixedWordAt(source, ByteRange(startOffset, offset), firstByte)
+        case Some(word)
+          listPush(lexer.tokens, makeToken(word.kind, span, word.text))
+          lexer.previousWasOperand = endsOperand(word.kind)
+          return
+        case None
+          let _ = 0
+      end
+    end
+    let text = stringSlice(source, startOffset, offset)
+    listPush(lexer.tokens, makeToken(TokenIdentifier, span, text))
+    lexer.previousWasOperand = true
   end
 
-  -- Fast path for single-byte punctuation that never starts a two-char operator or forbidden sequence.
+  -- Emit a known single-byte operator or defer an unknown byte to the diagnostic path.
   function tryFastPunctuation(edit lexer: Lexer, firstByte: Int) returns Bool effects [alloc]
   do
-    if firstByte == 61 or firstByte == 60 or firstByte == 62 or firstByte == 45 or firstByte == 58 or firstByte == 46
-      return false
-    end
-    if firstByte == 59 or firstByte == 38 or firstByte == 124
-      return false
-    end
     match lookupOneCharacterOperator(firstByte as UInt8)
       case Some(symbol)
         let startOffset = lexer.offset
@@ -284,54 +282,60 @@ namespace frontend.lexer.driver
     end
   end
 
-  -- Two-char then one-char operators; `;` only directly inside `[`, `&` only after an operand,
-  -- anything else is an unexpected character spanning `span`.
-  function lexOperator(edit lexer: Lexer, probe: PunctuationProbe, span: Span) effects [alloc]
+  -- Only ambiguous punctuation needs lookahead. Build a full probe only for pairs and errors.
+  function lexOperator(edit lexer: Lexer, firstByte: Int) effects [alloc]
   do
-    let startOffset = lexer.offset
-    let startColumn = lexer.column
-    let two = unwrapOr(lookupTwoCharacterOperator(probe.firstByte, probe.secondByte), FixedToken(TokenEndOfFile, ""))
-    if two.kind != TokenEndOfFile
-      lexer.offset = startOffset + 2
-      lexer.column = startColumn + 2
-      let twoSpan = Span(
-        file: lexer.fileId,
-        line: lexer.line,
-        column: startColumn,
-        startOffset: startOffset as UInt32,
-        endOffset: (startOffset + 2) as UInt32,
-      )
-      pushEmittedToken(edit lexer, makeToken(two.kind, twoSpan, two.text))
-      return
+    let source = lexer.source
+    let next = lexer.offset + 1
+    let slow = match firstByte
+      case 61
+        let second = byteAt(source, next)
+        second == 61 or second == 62
+      case 60
+        let second = byteAt(source, next)
+        second == 60 or second == 61
+      case 62
+        let second = byteAt(source, next)
+        second == 62 or second == 61
+      case 45
+        byteAt(source, next) == 62
+      case 58
+        byteAt(source, next) == 58
+      case 46
+        byteAt(source, next) == 46
+      case 59
+        not inSquareBracket(lexer)
+      case 38
+        not lexer.previousWasOperand or byteAt(source, next) == 38
+      case 124
+        byteAt(source, next) == 124
+      else
+        false
     end
-    let one = unwrapOr(lookupOneCharacterOperator(probe.firstByte), FixedToken(TokenEndOfFile, ""))
-    let semicolonAllowed = one.kind != TokenSemicolon or inSquareBracket(lexer)
-    if one.kind != TokenEndOfFile and semicolonAllowed and (one.kind != TokenAmpersand or lexer.previousWasOperand)
-      stepChar(edit lexer, 1)
-      pushEmittedToken(edit lexer, makeToken(one.kind, span, one.text))
-      return
+    if slow or not tryFastPunctuation(edit lexer, firstByte)
+      lexSymbol(edit lexer, 1)
     end
-    let character = stringSlice(lexer.source, startOffset, span.endOffset as Int)
-    listPush(lexer.diagnostics, unexpectedCharacterDiagnostic(character, probe.secondByte, span))
   end
 
-  -- `lex_symbol_or_error` for the `width`-byte char at the cursor: forbidden C/Rust/JS punctuation
-  -- first, then `lexOperator`.
+  -- Check forbidden sequences before accepting a pair, including === and !==.
   function lexSymbol(edit lexer: Lexer, width: Int) effects [alloc]
   do
-    let span = Span(
-      file: lexer.fileId,
-      line: lexer.line,
-      column: lexer.column,
-      startOffset: lexer.offset as UInt32,
-      endOffset: (lexer.offset + width) as UInt32,
-    )
+    var span = literalSpan(lexAt(lexer), lexer.offset + width)
     let probe = punctuationProbeAt(lexer.source, lexer.offset)
     match forbiddenPunctuationDiagnostic(probe, span)
       case Some(diagnostic)
         listPush(lexer.diagnostics, diagnostic)
       case None
-        lexOperator(edit lexer, probe, span)
+        match lookupTwoCharacterOperator(probe.firstByte, probe.secondByte)
+          case Some(symbol)
+            lexer.offset = lexer.offset + 2
+            lexer.column = lexer.column + 2
+            span.endOffset = lexer.offset as UInt32
+            pushEmittedToken(edit lexer, makeToken(symbol.kind, span, symbol.text))
+          case None
+            let character = stringSlice(lexer.source, lexer.offset, span.endOffset as Int)
+            listPush(lexer.diagnostics, unexpectedCharacterDiagnostic(character, probe.secondByte, span))
+        end
     end
   end
 
@@ -372,9 +376,7 @@ namespace frontend.lexer.driver
         applyLiteral(edit lexer, interpolated)
         return
       end
-      if not tryFastPunctuation(edit lexer, firstByte)
-        lexSymbol(edit lexer, 1)
-      end
+      lexOperator(edit lexer, firstByte)
       return
     end
     let width = utf8Width(lexer.source, lexer.offset)

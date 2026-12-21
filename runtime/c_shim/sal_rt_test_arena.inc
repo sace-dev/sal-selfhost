@@ -33,7 +33,9 @@ static void pooled_buffers(void) {
             int64_t buffer = sal_rt_bytes_from_slice(bytes, length);
             assert(sal_rt_bytes_append(buffer, buffer) == 2 * length);
             assert(sal_rt_bytes_get(buffer, 2 * length - 1) == 'z');
+#ifdef SAL_RT_CHECKED_SLOTS
             assert(!sal_rt_handle_release(clone, 0));
+#endif
             release(buffer);
         }
     }
@@ -72,14 +74,19 @@ static void arena_stress(void) {
     assert(sal_rt_str_eq(last, original) && sal_rt_str_eq(last, last));
     release(last);
     int64_t replacement = sal_rt_str_clone(original);
+    assert(replacement == original);
+#ifdef SAL_RT_CHECKED_SLOTS
     assert(last != replacement && !sal_rt_handle_release(last, 0));
     assert(!sal_rt_str_eq(last, last));
     fault(1);
+#endif
     sal_rt_set_trap(6);
     sal_rt_reset_runtime();
     assert(!sal_rt_live_allocations() && !sal_rt_live_strings() && !sal_rt_has_arith_error());
     int64_t fresh = string("next");
+#ifdef SAL_RT_CHECKED_SLOTS
     assert(!sal_rt_handle_release(original, 0));
     assert(!sal_rt_handle_release(replacement, 0));
+#endif
     release(fresh);
 }

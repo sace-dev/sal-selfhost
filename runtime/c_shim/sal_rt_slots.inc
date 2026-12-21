@@ -6,31 +6,6 @@ static Slot *bump_current, *bump_end;
 // A generation belongs to a slot, not an allocation anywhere in the arena.
 // After freeing the table, restart above every generation it issued.
 static uint32_t generation_floor, highest_generation;
-static int64_t pending, live, strings;
-
-int64_t sal_rt_set_trap(int64_t code) {
-    if (!pending) pending = code >= 1 && code <= 6 ? code : 1;
-    return 0;
-}
-
-int64_t sal_rt_has_arith_error(void) { return pending; }
-int64_t sal_rt_set_arith_error(void) { return sal_rt_set_trap(1); }
-
-int64_t sal_rt_take_arith_error(void) {
-    int64_t code = pending;
-    pending = 0;
-    return code;
-}
-
-void sal_rt_abort_on_trap(void) {
-    if (pending) {
-        fprintf(stderr, "SAL runtime trap %" PRId64 "\n", pending);
-        exit(1);
-    }
-}
-
-int64_t sal_rt_live_allocations(void) { return live; }
-int64_t sal_rt_live_strings(void) { return strings; }
 
 static bool add_slot_page(void) {
     if (sal_last_slot == UINT32_MAX || generation_floor == INT32_MAX)
@@ -51,7 +26,7 @@ static inline int64_t bind_block(Block *block) {
     if (index) {
         slot = slot_at(index);
         first_free = slot->next;
-        generation = slot->generation + 1;
+        generation = slot->generation;
     } else {
         if (bump_current == bump_end && !add_slot_page()) return 0;
         slot = bump_current++;
@@ -65,37 +40,79 @@ static inline int64_t bind_block(Block *block) {
     return ((int64_t)generation << 32) | index;
 }
 
-static int64_t bind_new(Block *block) {
-    if (!block) return 0;
-    int64_t handle = bind_block(block);
-    if (!handle) recycle(block);
-    return handle;
-}
-
-int64_t new_block(Kind kind, size_t width) {
-    return bind_new(allocate_block(kind, width, 0));
-}
-
 static inline bool add_alias(Slot *slot) {
     if (slot->aliases == UINT32_MAX) return sal_rt_set_trap(1);
     ++slot->aliases;
     return true;
 }
 
+static inline Slot *match_slot(int64_t handle) {
+    uint32_t index = (uint32_t)handle;
+    if (!index || index > sal_last_slot) return NULL;
+    Slot *slot = slot_at(index);
+    return slot->generation == (uint64_t)handle >> 32 ? slot : NULL;
+}
+
 int64_t retain_alias(int64_t handle, Kind kind) {
-    Slot *slot = live_slot(handle);
-    if (!slot || slot->block->kind != kind) return sal_rt_set_trap(1);
+    if (!handle && kind != STRING) return 0;
+    Slot *slot = match_slot(handle);
+    if (!slot) return kind == STRING ? sal_rt_set_trap(1) : 0;
+    if (slot->block && slot->block->kind != kind) return sal_rt_set_trap(1);
     return add_alias(slot) ? handle : 0;
 }
 
-static inline int64_t bind_clone(Block *block) {
-    int64_t clone = bind_block(block);
-    if (clone) ++block->references;
-    return clone;
+static inline void redirect(int64_t handle, Block *copy) {
+    slot_at((uint32_t)handle)->block = copy;
 }
 
-int64_t clone_block(int64_t handle, Kind kind) {
-    Block *block = require_block(handle, kind);
-    if (!block) return 0;
-    return handle < 0 ? handle : bind_clone(block);
+static void clear_storage(void) {
+    for (size_t page = 0; page <= (sal_last_slot >> PAGE_SHIFT); ++page) {
+        free(sal_slot_pages[page]);
+        sal_slot_pages[page] = NULL;
+    }
+    bump_current = bump_end = NULL;
+    sal_last_slot = first_free = 0;
+    generation_floor = highest_generation;
+}
+
+static inline void free_slot(Slot *slot, uint32_t index) {
+    slot->block = NULL;
+    if (slot->generation < INT32_MAX) {
+        ++slot->generation;
+        slot->next = first_free;
+        first_free = index;
+    } else {
+        slot->generation = 0;
+    }
+}
+
+int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
+    if (handle <= 0 || handle == keep) return 0;
+    Slot *slot = match_slot(handle);
+    if (!slot) return 0;
+    if (slot->aliases) { --slot->aliases; return 1; }
+    Block *block = slot->block;
+    free_slot(slot, (uint32_t)handle);
+    if (!block) return 1;
+    strings -= block->kind == STRING;
+    --live;
+    if (--block->references) return 1;
+    destroy_block(block);
+    return 1;
+}
+
+int64_t drop_block(int64_t handle, Kind kind) {
+    bool strict = kind == LIST || kind == MAP;
+    Slot *slot = match_slot(handle);
+    if (!slot) return strict ? sal_rt_set_trap(1) : 0;
+    Block *block = slot->block;
+    if (block && block->kind != kind) return sal_rt_set_trap(1);
+    slot->block = NULL;
+    if (slot->aliases) --slot->aliases;
+    else free_slot(slot, (uint32_t)handle);
+    if (!block) return strict ? sal_rt_set_trap(1) : 0;
+    strings -= block->kind == STRING;
+    --live;
+    if (!--block->references) destroy_block(block);
+    return 1;
 }

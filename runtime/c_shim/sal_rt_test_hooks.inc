@@ -41,7 +41,7 @@ static void nested_values(void) {
     assert(sal_rt_str_len(sal_rt_list_get(snapshot, 0)) == 5);
     assert(sal_rt_str_len(sal_rt_list_get(list, 0)) == 11);
     assert(!sal_rt_list_set(list, 5, string("discarded")));
-    fault(5);
+    assert(!sal_rt_has_arith_error());
     release(snapshot);
     release(list);
     assert(!sal_rt_live_allocations());

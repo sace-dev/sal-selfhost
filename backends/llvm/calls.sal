@@ -88,6 +88,97 @@ namespace backends.llvm.calls
     end
   end
 
+  function explicitDropRuntime(symbol: String) returns Bool
+  do
+    return endsWith(symbol, "_drop") or endsWith(symbol, "_drop_direct")
+  end
+
+  function mutableHandlePlace(borrowed: frontend::check::table::TextIndex, expression: MirExpression) returns Bool
+    effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        frontend::check::table::textPosition(borrowed, name) < 0
+      case MirExpressionField(base, _)
+        mutableHandlePlace(borrowed, unbox(base))
+      else
+        false
+    end
+  end
+
+  function emitExplicitDrop(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    let signature = "declare i64 @" + symbol + "(i64)"
+    if not isSome(indexedName(builder.module.signatures, signature))
+      return llvmError(edit builder, "unsupported runtime signature: " + signature)
+    end
+    match fixedOperands(arguments)
+      case OneOperand(argument)
+        var handle = ""
+        var cleared = ""
+        if mutableHandlePlace(builder.borrowed, argument)
+          let slot = expressionAddress(edit builder, argument)
+          handle = loadValue(edit builder, slot)
+          cleared = slot.operand
+        else
+          handle = ownedExpression(edit builder, argument).operand
+        end
+        let result = emitInvocation(edit builder, "i64", symbol + "(i64 " + handle + ")")
+        if cleared != ""
+          instruction(edit builder, "store i64 0, ptr " + cleared)
+        end
+        if request.checkError and not infallibleRuntime(symbol)
+          checkSticky(edit builder)
+        end
+        if request.target == MirTypeUnit
+          return ""
+        end
+        return fromWord(edit builder, result, request.target)
+      else
+        return llvmError(edit builder, "invalid drop call " + symbol)
+    end
+  end
+
+  function emitSliceSet(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case ThreeOperands(first, second, third)
+        let source = expressionValue(edit builder, first)
+        let parts = sliceParts(edit builder, source)
+        let pair = expressionPair(edit builder, second, third)
+        let address = elementAddress(edit builder, parts, pair.left)
+        let saved = if trivialOperand(builder.borrowed, third)
+          pair.right
+        else
+          storedValue(edit builder, pair.right)
+        end
+        replaceValue(edit builder, address, saved)
+        return source.operand
+      else
+        return llvmError(edit builder, "invalid slice assignment")
+    end
+  end
+
+  function checkStickyTransfer(edit builder: LlvmBuilder, transferred: LlvmValue) effects [alloc]
+  do
+    let flag = registerValue(edit builder, "call i64 @sal_rt_has_arith_error()")
+    let failed = registerValue(edit builder, "icmp ne i64 " + flag + ", 0")
+    let fault = freshName(edit builder)
+    let resume = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + failed + ", label %" + fault + ", label %" + resume)
+    openBlock(edit builder, fault)
+    let address = spillValue(edit builder, transferred)
+    dropAddress(edit builder, LlvmValue(transferred.valueType, address))
+    zeroReturn(edit builder)
+    openBlock(edit builder, resume)
+  end
+
   function emitRuntime(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
     effects [alloc]
   do
@@ -99,26 +190,19 @@ namespace backends.llvm.calls
       request.symbol
     end
     if symbol == "sal_rt_slice_set"
-      match fixedOperands(arguments)
-        case ThreeOperands(first, second, third)
-          let source = expressionValue(edit builder, first)
-          let parts = sliceParts(edit builder, source)
-          let pair = expressionPair(edit builder, second, third)
-          let address = elementAddress(edit builder, parts, pair.left)
-          let saved = storedValue(edit builder, pair.right)
-          replaceValue(edit builder, address, saved)
-          return source.operand
-        else
-          return llvmError(edit builder, "invalid slice assignment")
-      end
+      return emitSliceSet(edit builder, arguments)
     end
     if classifyRaw(symbol) != None
       return rawExpression(edit builder, request, arguments)
+    end
+    if explicitDropRuntime(symbol)
+      return emitExplicitDrop(edit builder, request, arguments)
     end
     let borrowing = readsHandles(symbol)
     var cursor = arguments
     var types: List<String> = listNew()
     var parts: List<String> = listNew()
+    var transferred = LlvmValue(MirTypeUnit, "")
     while true
       match cursor
         case MirNil
@@ -128,28 +212,33 @@ namespace backends.llvm.calls
           if borrowing
             argument = readArgument(argument, unbox(tail))
           end
-          let value = if symbol == "sal_rt_own_make_unique"
+          let pushing = (symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique") and listLength(parts) == 1
+          let setting = (symbol == "sal_rt_list_set" or symbol == "sal_rt_list_set_unique") and listLength(parts) == 2
+          let mapValue = symbol == "sal_rt_map_set" and listLength(parts) == 2
+
+          let boxing = (pushing or setting or mapValue) and boxedListElement(argument.valueType)
+          let value = if symbol == "sal_rt_own_make_unique" or pushing or setting or boxing
             ownedExpression(edit builder, argument)
           else
             expressionValue(edit builder, argument)
           end
-          let pushing = (symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique") and listLength(parts) == 1
-          let setting = (symbol == "sal_rt_list_set" or symbol == "sal_rt_list_set_unique") and listLength(parts) == 2
-          let mapValue = symbol == "sal_rt_map_set" and listLength(parts) == 2
-          if (pushing or setting or mapValue) and boxedListElement(value.valueType)
-            let saved = storedValue(edit builder, value)
-            let snapshot = boxValue(edit builder, saved)
+          if boxing
+            let snapshot = boxValue(edit builder, value)
             if mapValue
               let boxed = LlvmValue(MirTypeOwn(own(value.valueType)), snapshot)
               let address = spillValue(edit builder, boxed)
               trackSlot(edit builder, LlvmValue(boxed.valueType, address))
+            else
+              transferred = LlvmValue(MirTypeOwn(own(value.valueType)), snapshot)
             end
             checkSticky(edit builder)
             listPush(parts, "i64 " + snapshot)
             listPush(types, "i64")
           else if pushing or setting
-            let saved = storedValue(edit builder, value)
-            listPush(parts, runtimeOperand(edit builder, saved, false))
+            if handleGroup(value.valueType) != ""
+              transferred = value
+            end
+            listPush(parts, runtimeOperand(edit builder, value, false))
             listPush(types, "i64")
           else if symbol == "sal_rt_dec_from_f64"
             let converted = numericCast(edit builder, value, MirTypeFloat64)
@@ -181,7 +270,9 @@ namespace backends.llvm.calls
     if symbol == "sal_rt_list_new" or symbol == "sal_rt_list_new_words" or symbol == "sal_rt_map_new"
       collectionHooks(edit builder, result, request.target)
     end
-    if request.checkError and not infallibleRuntime(symbol)
+    if transferred.operand != ""
+      checkStickyTransfer(edit builder, transferred)
+    else if request.checkError and not infallibleRuntime(symbol)
       checkSticky(edit builder)
     end
     if spelling == "void" or request.target == MirTypeUnit
@@ -267,7 +358,11 @@ namespace backends.llvm.calls
                 if listLength(parts) == 2
                   let sequence = sequenceParts(edit builder, destination)
                   let address = elementAddress(edit builder, sequence, offset)
-                  let saved = storedValue(edit builder, value)
+                  let saved = if trivialOperand(builder.borrowed, expression)
+                    value
+                  else
+                    storedValue(edit builder, value)
+                  end
                   replaceValue(edit builder, address, saved)
                   return ""
                 end

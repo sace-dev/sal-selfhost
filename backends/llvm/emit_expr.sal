@@ -23,15 +23,7 @@ namespace backends.llvm.emit_expr
   do
     let operand = emitOperand(edit builder, expression)
     let value = LlvmValue(expression.valueType, operand)
-    match expression.kind
-      case MirExpressionString(_)
-        if expression.valueType == MirTypeString
-          return value
-        end
-      else
-        let _ = 0
-    end
-    if not borrowedExpression(expression) and valueHooks(edit builder, expression.valueType) != ""
+    if not borrowedExpression(expression) and not trivialOperand(builder.borrowed, expression) and valueHooks(edit builder, expression.valueType) != ""
       let address = spillValue(edit builder, value)
       trackSlot(edit builder, LlvmValue(expression.valueType, address))
     end
@@ -89,9 +81,12 @@ namespace backends.llvm.emit_expr
       else
         let _ = 0
     end
-    let value = LlvmValue(expression.valueType, emitOperand(edit builder, expression))
-    let slot = LlvmValue(value.valueType, spillValue(edit builder, value))
-    trackSlot(edit builder, slot)
+    let address = allocateSlot(edit builder, llvmType(expression.valueType))
+    let slot = LlvmValue(expression.valueType, address)
+    initializeField(edit builder, address, expression)
+    if not trivialOperand(builder.borrowed, expression)
+      trackSlot(edit builder, slot)
+    end
     return slot
   end
 
@@ -149,39 +144,37 @@ namespace backends.llvm.emit_expr
     return result
   end
 
-  function emitAggregate(
-    edit builder: LlvmBuilder,
-    expression: MirExpression,
-    initializers: MirSeq<MirFieldInitializer>
-  ) returns String
+  function emitAggregate(edit builder: LlvmBuilder, expression: MirExpression, destination: String) returns String
     effects [alloc]
   do
     let spelling = llvmType(expression.valueType)
     var result = "zeroinitializer"
     var fields = llvmRecordFields(builder.module, expression.valueType)
-    var isRecord = true
-    var slot = ""
-    var target = StructPointer("", "")
+    var cursor: MirSeq<MirFieldInitializer> = MirNil
+    var slot = destination
+    var publishTag = ""
+    var target = StructPointer(spelling, slot)
     match expression.kind
-      case MirExpressionVariant(_, tag, _)
+      case MirExpressionRecord(_, initializers)
+        cursor = initializers
+      case MirExpressionVariant(_, tag, initializers)
+        cursor = initializers
         let payload = llvmPayload(builder.module, expression.valueType, tag)
         if payload.position < 0
           return llvmError(edit builder, "unknown variant for " + spelling)
         end
-        isRecord = false
         fields = payload.fields
-        -- Only the active payload is observable. Start with its tag, never a bulk clear.
-        if payload.position > 0 and payload.spelling != ""
+        if slot == ""
+          if payload.spelling == ""
+            return registerValue(edit builder, "insertvalue " + spelling + " undef, i64 " + integerText(tag) + ", 0")
+          end
           slot = allocateSlot(edit builder, spelling)
-          instruction(edit builder, "store i64 " + integerText(tag) + ", ptr " + slot)
-          target = payloadPointer(edit builder, StructPointer(spelling, slot), payload)
-        else
-          result = registerValue(edit builder, "insertvalue " + spelling + " undef, i64 " + integerText(tag) + ", 0")
         end
+        publishTag = "store i64 " + integerText(tag) + ", ptr " + slot
+        target = payloadPointer(edit builder, StructPointer(spelling, slot), payload)
       else
-        let _ = 0
+        return llvmError(edit builder, "expected aggregate construction")
     end
-    var cursor = initializers
     while true
       match cursor
         case MirNil
@@ -192,15 +185,22 @@ namespace backends.llvm.emit_expr
           if index < 0
             return llvmError(edit builder, "unknown field " + field.name)
           end
-          let value = ownedExpression(edit builder, field.value)
           if slot != ""
             let address = memberAddress(edit builder, target, index)
-            storeValue(edit builder, address, value)
-          else if isRecord
+            initializeField(edit builder, address, field.value)
+          else
+            let value = ownedExpression(edit builder, field.value)
             result = registerValue(edit builder, "insertvalue " + spelling + " " + result + ", " + typed(value) + ", " + integerText(index))
           end
           cursor = unbox(tail)
       end
+    end
+    -- Cleanup must never visit an unfinished payload after a trapping field.
+    if publishTag != ""
+      instruction(edit builder, publishTag)
+    end
+    if destination != ""
+      return destination
     end
     if slot != ""
       return loadValue(edit builder, LlvmValue(expression.valueType, slot))
@@ -289,10 +289,10 @@ namespace backends.llvm.emit_expr
         return emitArray(edit builder, elements, target)
       case MirExpressionArrayGet(array, index)
         return arrayRead(edit builder, unbox(array), unbox(index))
-      case MirExpressionRecord(_, fields)
-        return emitAggregate(edit builder, expression, fields)
-      case MirExpressionVariant(_, _, fields)
-        return emitAggregate(edit builder, expression, fields)
+      case MirExpressionRecord(_, _)
+        return emitAggregate(edit builder, expression, "")
+      case MirExpressionVariant(_, _, _)
+        return emitAggregate(edit builder, expression, "")
       case MirExpressionUnary(operator, operand)
         if operator == MirOperatorNot
           let comparison = choiceEquality(edit builder, unbox(operand), true)
@@ -350,6 +350,9 @@ namespace backends.llvm.emit_expr
         let value = expressionValue(edit builder, source)
         return unboxValue(edit builder, value, false)
       case MirExpressionDeepClone(value)
+        if trivialOperand(builder.borrowed, unbox(value))
+          return emitOperand(edit builder, unbox(value))
+        end
         let source = expressionValue(edit builder, unbox(value))
         return cloneValue(edit builder, source)
       case MirExpressionCall(callee, arguments)
@@ -361,7 +364,25 @@ namespace backends.llvm.emit_expr
         end
         return emitCall(edit builder, LlvmValue(target, callee), arguments)
       case MirExpressionRuntime(symbol, arguments, checkError)
+        if symbol == "sal_rt_str_clone" and trivialOperand(builder.borrowed, expression)
+          return literalClone(edit builder, arguments, checkError)
+        end
         return emitRuntime(edit builder, RuntimeCall(symbol, target, checkError), arguments)
+    end
+  end
+
+  function literalClone(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>, checked: Bool) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(source)
+        let operand = emitOperand(edit builder, source)
+        if checked
+          checkSticky(edit builder)
+        end
+        return operand
+      else
+        return llvmError(edit builder, "expected one string")
     end
   end
 end
