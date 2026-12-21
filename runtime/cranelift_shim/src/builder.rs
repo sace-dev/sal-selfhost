@@ -1,5 +1,5 @@
 //! Own the CLIF context between calls, never a self-referential `FunctionBuilder`.
-use crate::module::{BAD, Result, STATE, id};
+use crate::handles::{BAD, Result, STATE, id};
 use cranelift_codegen::{
     Context,
     cursor::{Cursor, FuncCursor},
@@ -27,6 +27,8 @@ pub fn kind(tag: i64) -> Result<Type> {
 pub struct Body {
     pub ctx: Context,
     pub name: String,
+    cleanup: Option<(FuncRef, Value)>,
+    prologue: Block,
     entry: Block,
     start: Block,
     current: Block,
@@ -51,6 +53,8 @@ impl Body {
         let start = f.dfg.make_block();
         f.layout.append_block(start);
         Self {
+            cleanup: None,
+            prologue: start,
             name,
             ctx,
             entry,
@@ -86,6 +90,11 @@ impl Body {
     }
     pub fn open(&self) -> Result<()> {
         if self.closed.contains(&self.current) { Err(STATE) } else { Ok(()) }
+    }
+    pub fn register_cleanup(&mut self, leave: FuncRef, roots: i64) -> Result<()> {
+        self.cleanup = Some((leave, self.value(roots)?));
+        self.prologue = self.current;
+        Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
         self.jump_to_start();

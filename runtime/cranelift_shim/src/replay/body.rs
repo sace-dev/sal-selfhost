@@ -31,6 +31,8 @@ impl Frame {
         let value = |s: &str| get(&self.values, s);
         let block = |s: &str| get(&self.blocks, s);
         let status = match row {
+            // The JIT owns its heap separately. Native roots annotate the same stream.
+            ["root" | "trace", _, _] => return Ok(()),
             ["block_new", k] => return bind(&mut self.blocks, k, api::sal_clif_block_new(fid)),
             ["block_switch", k] => api::sal_clif_block_switch(fid, block(k)?),
             ["block_seal", k] => api::sal_clif_block_seal(fid, block(k)?),

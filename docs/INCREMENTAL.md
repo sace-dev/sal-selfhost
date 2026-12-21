@@ -16,37 +16,75 @@ checker. The native CLI also accepts the cache option on emit and build.
 
 ## Reuse rules
 
-1. Read each input once. Match the ordered path vector, schema, checksum,
-   raw 64-bit FNV-1a hashes and exact source bytes against `check.manifest`.
-   An unchanged snapshot skips both passes. Missing, truncated, malformed
-   or incompatible snapshots trigger a cold check.
-2. On an edit, rebuild the full header table and import graph from those
-   same input buffers. Check duplicates and declaration validity globally.
-   Use the original diagnostic path for syntax errors, repeated input paths
-   and graph errors. Those retries never publish.
-3. Parse changed files in graph order. The normal parser finds function
-   and test body boundaries, including nested closures and target sections.
-   Length-framed intervening bytes form the header. These cover namespaces,
-   imports, visibility, records, choices, aliases, generics, modes, effects,
-   contracts, externs and law clauses. The current AST has no separate
-   constant declaration. Edits outside recognized bodies, including header
-   trivia, conservatively invalidate the full program.
-4. Reconstruct the old file's boundaries from the verified snapshot and
-   compare exact headers and body bytes alongside hashes. Body keys include
-   the path and qualified name. Keep lexical imports and pass only changed
-   declarations to `checkStreamModule`. A header difference anywhere
-   discards tentative results and restarts the entire check. Qualified
-   references and implicit name lookup make an imports-only dependency
-   graph insufficient.
-5. Publish a complete snapshot only after zero diagnostics. A unique
-   sibling file and atomic rename preserve the previous clean snapshot
-   across failed edits and partial writes. A failed cache write loses
-   reuse. It cannot turn an error into success.
+Choose a trusted, private cache directory for one ordered list of inputs
+and compiler version. It holds source text. No daemon or checkout metadata
+is required. The checksums detect accidental damage. Clear the directory
+when changing compilers and bump `SAL-INDEX-1` for incompatible changes.
 
-The checksum detects accidental damage. Cache files and object files must
-come from a trusted local directory. Bump the `SAL-CHECK-1` format marker
-when checker semantics or the representation change. A clean checkout
-alone does not invalidate old compiler results.
+1. A clean check writes a framed, checksummed `check.manifest`, the resolved
+   signatures in `check.sali`, and individual copies in `sources/`. The
+   manifest binds file IDs to paths, stamps, FNV-1a content and header
+   digests, interface checksum, namespaces, imports and test boundaries.
+   Each write uses a unique temporary sibling and rename. The manifest
+   is published last. Use one writer per cache.
+2. Unchanged paths normally need only metadata. The stamp mixes device,
+   inode, size and nanosecond modification and change times. For timestamps
+   in the last two seconds or in the future, the checker also compares the
+   source byte for byte with its clean copy. This catches same-width writes
+   in one clock tick. Missing files and unstable reads bypass reuse.
+3. On an edit, verify the interface checksum and restore resolved signatures
+   directly into the lookup indexes. Parse only the changed files and their
+   clean copies. The parser locates function and test bodies, including
+   closures and target sections. Compare exact framed header bytes, then
+   compare body bytes and symbol hashes. Check changed declarations with
+   their original lexical imports.
+4. A change to any header, including imports, types, visibility, contracts,
+   effects, law clauses or header trivia, triggers a full check. Unsupported
+   interface shapes (units, aliases, interfaces and function-valued types)
+   also take the cold path on edits. Corrupt or incompatible snapshots lose
+   reuse. On diagnostics the ordinary checker supplies the original spans
+   and error order. Failed checks never publish.
+
+**Incremental tests**
+
+```sh
+bash tests/bootstrap/incremental_test.sh ./build/sal3 .sal-cache lib.sal app.sal
+bash tests/bootstrap/incremental_test.sh ./build/sal3 .sal-cache
+```
+
+The script always checks all inputs with the supplied compiler and
+`--cache-dir`. It derives dependencies from parsed namespaces, alias-expanded
+`use` targets and qualified references. Files sharing a namespace belong to
+one module. The checksummed `test.index` records SHA-256 hashes, dependencies
+and test ranges only after a successful run. An unchanged run skips testing.
+For body edits the runner follows reverse edges transitively, then includes
+the forward dependencies needed to compile the selected suites. It excludes
+unrelated tests from dependency copies using parser byte offsets. An absent
+or invalid index, changed header, changed compiler or reordered inputs
+selects all suites. A failed test runs again until fixed.
+
+With no files, run from the repository root to select all compiler sources.
+The full compiler suite includes native ABI calls and property laws outside
+the bootstrap VM. For this suite the script looks for Stage 0 via `SAL_BIN`,
+`sal` on PATH, then `~/.local/bin/sal`. Other projects use the supplied
+compiler for both commands. Set `SAL_TEST_BIN` to select the test executable
+explicitly. The runner requires Python 3 and POSIX file locking.
+
+**Standalone timings**
+
+Linux x86_64, 317 compiler files at `cfdf9a565290`, optimized native checker
+and Stage 0 test runner. Times include process startup. Warm and edit times
+are medians of 11 checks or three test runs on a shared machine.
+
+| Command | Cold | Warm | One body edit |
+| --- | ---: | ---: | ---: |
+| Check | 2.33 s | 3.1 ms | 61 ms |
+| Incremental test | 35.23 s | 124 ms | 395 ms |
+
+The check changed the parser depth limit between 128 and 129. Under heavier
+load the edit median reached 77 ms. The test edit parenthesized a zero in
+`isValidSymbolId`. Only the interner suite ran (11 of 640 tests and laws).
+Changing the zero to one failed twice and preserved the last passing index.
 
 ## Native objects
 

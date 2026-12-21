@@ -135,10 +135,16 @@ namespace shell.native_entry
     return fileContentHash(file.text) == prior.contentHash and file.text == prior.source.text
   end
 
-  -- An edit must see the complete table. Build it from the same immutable
-  -- sources that will be checked and published, never a second disk read.
-  private function cachedHeaders(files: List<SourceFile>, edit order: List<Int>) returns StreamingCheck effects [alloc]
+  private function cachedHeaders(files: List<SourceFile>, edit plan: SnapshotPlan) returns StreamingCheck effects [alloc]
   do
+    if plan.interfaces != ""
+      let empty = ModuleSeqNil
+      var restored = startStreamingCheck(take empty, true)
+      if not decodeInterfaces(plan.interfaces, edit restored)
+        plan.order = listNew()
+      end
+      return restored
+    end
     var headers = ModuleSeqNil
     var layout = types::ast_stmt::FieldDeclarationNil
     let nodes: List<ModuleNode> = listNew()
@@ -163,20 +169,28 @@ namespace shell.native_entry
       let empty = ModuleSeqNil
       return startStreamingCheck(take empty, true)
     end
-    order = graph.order
-    let ordered = orderCheckModules(headers, graph.order, listNew())
-    return startStreamingCheck(take ordered, true)
+    plan.order = graph.order
+    var ordered = orderCheckModules(headers, graph.order, listNew())
+    var stream = prepareStreamingCheck(edit ordered, true)
+    frontend::check::wellformed::checkDeclarationsWellFormed(ordered, edit stream.context)
+    stream.declarations = stream.context.diagnostics
+    stream.context.diagnostics = listNew()
+    plan.interfaces = encodeInterfaces(ordered)
+    return stream
   end
 
-  -- None requests the original diagnostic path for syntax and graph errors.
-  -- A changed header discards all tentative checks and restarts in full.
-  private function checkSnapshot(files: List<SourceFile>, previous: List<VerifiedFile>) returns Option<CacheOutcome>
+  private function checkSnapshot(
+    files: List<SourceFile>,
+    previous: List<VerifiedFile>,
+    edit plan: SnapshotPlan
+  ) returns Option<CheckResult>
     effects [alloc]
   do
     let incremental = listLength(previous) > 0
-    var order: List<Int> = listNew()
-    var stream = cachedHeaders(listClone(files), edit order)
-    if listLength(order) != listLength(files)
+    let restored = plan.interfaces != ""
+    var stream = cachedHeaders(listClone(files), edit plan)
+    let order = plan.order
+    if listLength(order) == 0 and listLength(files) > 0
       return None
     end
     let next = listClone(previous)
@@ -188,7 +202,7 @@ namespace shell.native_entry
     for position in 0..listLength(order)
       let index = listGet(order, position)
       let file = listGet(files, index)
-      if incremental and unchangedSource(file, listGet(previous, index))
+      if not restored and incremental and unchangedSource(file, listGet(previous, index))
         continue
       end
       let parsed = parseOwnedSource(file.text, index as UInt32, false)
@@ -198,18 +212,21 @@ namespace shell.native_entry
       let image = fingerprintFile(file, parsed.module)
       let entry = verifiedSource(file, image)
       listSet(next, index, entry)
+      if plan.onDisk
+        listSet(plan.graph, index, moduleSummary(parsed.module, image.tests))
+      end
       if incremental
         let prior = listGet(previous, index)
         if prior.headerDigest != entry.headerDigest
-          return checkSnapshot(files, listNew())
+          return None
         end
         let original = parseOwnedSource(prior.source.text, index as UInt32, false)
         if listLength(original.diagnostics) != 0
-          return checkSnapshot(files, listNew())
+          return None
         end
         let before = fingerprintFile(prior.source, original.module)
-        if prior.symbolDigests != verifiedSource(prior.source, before).symbolDigests or before.header != image.header or listLength(before.symbols) != listLength(image.symbols)
-          return checkSnapshot(files, listNew())
+        if not restored and prior.symbolDigests != verifiedSource(prior.source, before).symbolDigests or before.header != image.header or listLength(before.symbols) != listLength(image.symbols)
+          return None
         end
         let delta = changedModule(parsed.module, before, image)
         checkStreamModule(edit stream, delta)
@@ -218,54 +235,65 @@ namespace shell.native_entry
       end
     end
     let checked = finishStreamingCheck(take stream)
-    if listLength(checked.diagnostics) != 0
-      return Some(CacheOutcome(checked, ""))
-    end
-    return Some(CacheOutcome(checked, encodeCache(next)))
+    plan.entries = next
+    return Some(checked)
   end
 
   function checkCachedSources(files: List<SourceFile>, manifest: String) returns Option<CacheOutcome> effects [alloc]
   do
-    let previous = decodeCache(manifest, files)
-    if listLength(previous) == 0
-      return checkSnapshot(files, previous)
-    end
-    for index in 0..listLength(files)
-      if not unchangedSource(listGet(files, index), listGet(previous, index))
-        return checkSnapshot(files, previous)
+    var previous = decodeCache(manifest, files)
+    if listLength(previous) > 0
+      var clean = true
+      for index in 0..listLength(files)
+        if not unchangedSource(listGet(files, index), listGet(previous, index))
+          clean = false
+          break
+        end
+      end
+      if clean
+        return Some(CacheOutcome(CheckResult(listNew(), 0), ""))
       end
     end
-    return Some(CacheOutcome(CheckResult(listNew(), 0), ""))
+    for attempt in 0..2
+      var plan = SnapshotPlan("", listNew(), listNew(), listNew(), false)
+      match checkSnapshot(files, previous, edit plan)
+        case None
+          if listLength(previous) == 0
+            return None
+          end
+          previous = listNew()
+        case Some(checked)
+          if listLength(checked.diagnostics) != 0
+            return Some(CacheOutcome(checked, ""))
+          end
+          return Some(CacheOutcome(checked, encodeCache(plan.entries)))
+      end
+    end
+    return None
   end
 
   function checkCachedPaths(paths: List<String>, directory: String) returns Result<CheckResult, String>
     effects [alloc, ffi]
   do
-    let files: List<SourceFile> = listNew()
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
-        return Err("cannot read " + path)
+    let saved = cacheText(directory + "/check.manifest")
+    if saved != ""
+      match trySnapshot(paths, directory, saved)
+        case Some(result)
+          return Ok(result)
+        case None
+          let _ = 0
       end
-      listPush(files, SourceFile(path, nativeText(handle)))
     end
-    let destination = directory + "/check.manifest"
-    let handle = nativeCacheRead(asStrSlice(destination))
-    let saved = if handle == 0
-      ""
-    else
-      nativeText(handle)
-    end
-    match checkCachedSources(files, saved)
+    match trySnapshot(paths, directory, "")
+      case Some(result)
+        return Ok(result)
       case None
         let inputs = listClone(paths)
         return checkNativeFiles(take inputs)
-      case Some(outcome)
-        if outcome.replacement != ""
-          let _ = nativeCachePublish(asStrSlice(destination), asStrSlice(outcome.replacement))
-        end
-        return Ok(outcome.result)
     end
   end
+
+  extern function nativeFileStamp(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeCacheEqual(path: StrSlice, saved: StrSlice) returns Int effects [ffi]
 end

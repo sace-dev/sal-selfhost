@@ -3,6 +3,11 @@ static int64_t begin_paths(int64_t count, long workers) {
         return 0;
     CheckBatch *batch = calloc(1, sizeof(CheckBatch) + (size_t)count * sizeof(CheckFile));
     if (!batch) return 0;
+    batch->dispatch = calloc((size_t)count, sizeof(*batch->dispatch));
+    if (!batch->dispatch) {
+        free(batch);
+        return 0;
+    }
     batch->count = count;
     batch->workers = workers < count ? workers : count;
     atomic_init(&batch->next, 0);
@@ -12,6 +17,14 @@ static int64_t begin_paths(int64_t count, long workers) {
 int64_t nativeBeginCheck(int64_t count) {
     if (count < 2 || (!requested_jobs && count < 16)) return 0;
     return begin_paths(count, requested_jobs ? requested_jobs : sysconf(_SC_NPROCESSORS_ONLN));
+}
+
+// All pointers belong to the same input array. Equal sizes keep input order.
+static int largest_first(const void *left, const void *right) {
+    CheckFile *first = *(CheckFile *const *)left;
+    CheckFile *second = *(CheckFile *const *)right;
+    if (first->bytes != second->bytes) return first->bytes > second->bytes ? -1 : 1;
+    return (first > second) - (first < second);
 }
 
 void nativeQueuePath(int64_t handle, const char *data, int64_t length, uint32_t identifier) {
@@ -29,6 +42,11 @@ void nativeQueuePath(int64_t handle, const char *data, int64_t length, uint32_t 
     } else {
         file->name = (const char *)(intptr_t)sal_rt_str_data(file->path);
     }
+    struct stat info;
+    if (file->name && !stat(file->name, &info)) file->bytes = info.st_size;
+    batch->dispatch[index] = file;
+    if (batch->queued == batch->count)
+        qsort(batch->dispatch, batch->count, sizeof(*batch->dispatch), largest_first);
 }
 
 static int prepare_stream(CheckBatch *batch) {
@@ -52,7 +70,7 @@ static int prepare_stream(CheckBatch *batch) {
 // partial set of diagnostics, including when thread creation fails.
 int64_t nativeParallelCheck(int64_t handle) {
     CheckBatch *batch = (CheckBatch *)(intptr_t)handle;
-    int parsed = batch->queued == batch->count && run_workers(batch);
+    int parsed = batch->queued == batch->count && parse_headers(batch);
     int success = 0;
     if (parsed && prepare_stream(batch)) {
         // Even one reader needs fresh TLS to rewind independently of the owner.
@@ -74,6 +92,7 @@ int64_t nativeParallelCheck(int64_t handle) {
             nativeTextDrop(file->header);
         }
     }
+    free(batch->dispatch);
     free(batch);
     return success;
 }

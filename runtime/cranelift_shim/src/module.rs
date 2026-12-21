@@ -5,21 +5,12 @@ use crate::{
 use cranelift_codegen::ir::AbiParam;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
-use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicI64, Ordering},
-};
+use std::collections::HashMap;
+pub use crate::handles::{BAD, Result, STATE, id};
 mod entry;
 mod functions;
 
-pub type Result<T> = std::result::Result<T, i64>;
-pub const BAD: i64 = -1;
-pub const STATE: i64 = -2;
 pub const JIT: i64 = -3;
-pub fn id() -> Result<i64> {
-    static NEXT: AtomicI64 = AtomicI64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| STATE)
-}
 #[derive(Clone, Copy)]
 struct Function {
     key: FuncId,

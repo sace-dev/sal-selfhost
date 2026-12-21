@@ -1,4 +1,5 @@
 #include <pthread.h>
+#include <sys/stat.h>
 #include <stdatomic.h>
 #include "sal_rt_freeze.h"
 static int start_worker(pthread_t *thread, void *(*entry)(void *), void *argument) {
@@ -28,14 +29,17 @@ typedef struct {
     int64_t length;
     uint32_t identifier;
     int64_t errors;
+    off_t bytes;
+    size_t module;
 } CheckFile;
 
 typedef struct {
     const SalSnapshot *snapshot;
     NativeStream stream;
-    int64_t order, entry, triple;
+    int64_t order, entry, triple, layout;
     size_t count, workers, queued;
     atomic_size_t next;
+    CheckFile **dispatch;
     CheckFile files[];
 } CheckBatch;
 
@@ -52,22 +56,16 @@ static void *check_files(void *argument) {
     int64_t layout = 0;
     if (batch->snapshot) sal_rt_attach_immortal(batch->snapshot);
     if (batch->snapshot && batch->order) sal_rt_worker_arena_begin();
-    if (!batch->order) layout = CHECK_ENTRY(nativeEmptyLayout)();
-    // Keep adjacent file layouts together for signature-index reuse.
-    size_t chunk = batch->order || batch->count < batch->workers * 4 ? 1 :
-                   (batch->count + batch->workers - 1) / batch->workers;
+    if (!batch->order)
+        layout = batch->layout ? sal_rt_own_clone(batch->layout) : CHECK_ENTRY(nativeEmptyLayout)();
     while (!sal_rt_has_arith_error()) {
-        size_t index = atomic_fetch_add_explicit(&batch->next, chunk, memory_order_relaxed);
+        size_t index = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);
         if (index >= batch->count) break;
+        CheckFile *file = batch->dispatch[index];
         if (!batch->order) {
-            size_t end = index + chunk;
-            if (end > batch->count) end = batch->count;
-            for (; index < end && !sal_rt_has_arith_error(); ++index)
-                read_header(&batch->files[index], &layout, batch->entry != 0);
+            read_header(file, &layout, batch->entry != 0);
             continue;
         }
-        int64_t position = sal_rt_list_get(batch->order, (int64_t)index);
-        CheckFile *file = &batch->files[position];
         NativeStream local = batch->stream;
         file->errors = CHECK_ENTRY(nativeCheckWorkerFile)(&local, file->source, file->identifier);
         if (batch->snapshot) sal_rt_worker_arena_reset();
@@ -86,7 +84,7 @@ static void *check_files(void *argument) {
     return failed ? argument : NULL;
 }
 static int run_workers(CheckBatch *batch) {
-    atomic_store_explicit(&batch->next, 0, memory_order_relaxed);
+    if (batch->order) atomic_store_explicit(&batch->next, 0, memory_order_relaxed);
     if (batch->workers == 1 && !batch->snapshot) return !check_files(batch);
 #ifdef SAL_RT_CHECKED_SLOTS
     // Page/index pairs cannot migrate across arenas. Build the headers
@@ -94,7 +92,7 @@ static int run_workers(CheckBatch *batch) {
     if (!batch->order) {
         int64_t layout = CHECK_ENTRY(nativeEmptyLayout)();
         for (size_t index = 0; index < batch->count; ++index)
-            read_header(&batch->files[index], &layout, batch->entry != 0);
+            read_header(batch->dispatch[index], &layout, batch->entry != 0);
         nativeTextDrop(layout);
         return !sal_rt_has_arith_error();
     }
@@ -117,4 +115,5 @@ static int run_workers(CheckBatch *batch) {
     return success;
 }
 
+#include "sal_check_layout.inc"
 #include "sal_check_batch.inc"

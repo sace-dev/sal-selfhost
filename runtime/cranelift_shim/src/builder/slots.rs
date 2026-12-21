@@ -16,6 +16,11 @@ impl Body {
         self.slots.insert(key, (slot, ty));
         Ok(key)
     }
+    pub fn address(&mut self, key: i64) -> Result<i64> {
+        let (slot, _) = *self.slots.get(&key).ok_or(BAD)?;
+        let pointer = self.cursor().ins().stack_addr(types::I64, slot, 0);
+        self.save(pointer)
+    }
     pub fn load(&mut self, key: i64) -> Result<i64> {
         let (slot, t) = *self.slots.get(&key).ok_or(BAD)?;
         let v = self.cursor().ins().stack_load(types::I64, t, slot, 0);

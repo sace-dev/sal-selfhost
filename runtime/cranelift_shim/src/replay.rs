@@ -5,7 +5,7 @@ use crate::ffi::{
 };
 use std::collections::HashMap;
 mod body;
-mod literal;
+use crate::literal;
 
 type Result<T> = std::result::Result<T, String>;
 type Handles = HashMap<i64, i64>;

@@ -5,11 +5,11 @@ namespace frontend.check.table_index
 
   use frontend::check::table
 
-  -- Hash-indexed lookup structures for `SymbolTable` (O(1) miss via `Map<Int, Int>`, O(log N) hit via 10-bit hash trie).
+  -- Assign one dense position per full hash. Box the collision bucket so
+  -- traversing a node never copies a function declaration.
   choice FunctionTrie
     FunctionTrieEmpty
-    FunctionTrieBucket(entries: FunctionEntrySeq)
-    FunctionTrieBranch(leftBranch: Own<FunctionTrie>, rightBranch: Own<FunctionTrie>)
+    FunctionTrieNode(entries: Own<FunctionEntrySeq>, first: Own<FunctionTrie>, second: Own<FunctionTrie>, third: Own<FunctionTrie>, fourth: Own<FunctionTrie>)
   end
 
   -- Assign dense positions to full hashes. Position zero is the root. Each
@@ -46,12 +46,21 @@ namespace frontend.check.table_index
     depth: Int
   end
 
-  -- Pure FNV-1a 64-bit string hash (wrapping multiply, zero heap allocation).
+  -- A bounded fingerprint keeps qualified names cheap. Mix both ends and
+  -- the middle, then verify the entire spelling in each collision bucket.
   function hashNameKey(text: String) returns Int
   do
-    var accumulator = 2166136261
     let count = stringLength(text)
+    var accumulator = wrappingMul(2166136261 ^ count, 16777619)
     var index = 0
+    if count > 12
+      let middle = count >> 1
+      accumulator = wrappingMul(accumulator ^ stringByteAt(text, 0), 16777619)
+      accumulator = wrappingMul(accumulator ^ stringByteAt(text, 1), 16777619)
+      accumulator = wrappingMul(accumulator ^ stringByteAt(text, middle - 1), 16777619)
+      accumulator = wrappingMul(accumulator ^ stringByteAt(text, middle), 16777619)
+      index = count - 8
+    end
     while index <= count - 4
       accumulator = wrappingMul(accumulator ^ stringByteAt(text, index), 16777619)
       accumulator = wrappingMul(accumulator ^ stringByteAt(text, index + 1), 16777619)
@@ -77,35 +86,28 @@ namespace frontend.check.table_index
     return SymbolIndex(mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), FunctionTrieEmpty, TypeTrieEmpty, VariantTrieEmpty, emptyNames(), false, newTextIndex(), newTextIndex())
   end
 
-  function insertFunctionTrie(trie: FunctionTrie, key: TrieKey, entry: FunctionEntry) returns FunctionTrie effects [alloc]
+  function insertFunctionTrie(trie: FunctionTrie, position: Int, entry: FunctionEntry) returns FunctionTrie
+    effects [alloc]
   do
-    if key.depth >= 10
-      return match trie
-        case FunctionTrieEmpty
-          FunctionTrieBucket(FunctionEntryCons(entry, own(FunctionEntryNil)))
-        case FunctionTrieBucket(entries)
-          FunctionTrieBucket(FunctionEntryCons(entry, own(entries)))
-        case FunctionTrieBranch(leftBranch, rightBranch)
-          FunctionTrieBranch(leftBranch, rightBranch)
-      end
-    end
-    let nextKey = TrieKey(key.hashValue, key.depth + 1)
-    let goRight = hashBitIsRight(key.hashValue, key.depth)
     return match trie
       case FunctionTrieEmpty
-        let child = insertFunctionTrie(FunctionTrieEmpty, nextKey, entry)
-        if goRight
-          FunctionTrieBranch(own(FunctionTrieEmpty), own(child))
+        let empty = own(FunctionTrieEmpty)
+        FunctionTrieNode(own(FunctionEntryCons(entry, own(FunctionEntryNil))), empty, empty, empty, empty)
+      case FunctionTrieNode(entries, first, second, third, fourth)
+        if position == 0
+          FunctionTrieNode(own(FunctionEntryCons(entry, entries)), first, second, third, fourth)
         else
-          FunctionTrieBranch(own(child), own(FunctionTrieEmpty))
-        end
-      case FunctionTrieBucket(entries)
-        FunctionTrieBucket(FunctionEntryCons(entry, own(entries)))
-      case FunctionTrieBranch(leftBranch, rightBranch)
-        if goRight
-          FunctionTrieBranch(leftBranch, own(insertFunctionTrie(unbox(rightBranch), nextKey, entry)))
-        else
-          FunctionTrieBranch(own(insertFunctionTrie(unbox(leftBranch), nextKey, entry)), rightBranch)
+          let branch = position - 1 & 3
+          let next = position - 1 >> 2
+          if branch == 0
+            FunctionTrieNode(entries, own(insertFunctionTrie(unbox(first), next, entry)), second, third, fourth)
+          else if branch == 1
+            FunctionTrieNode(entries, first, own(insertFunctionTrie(unbox(second), next, entry)), third, fourth)
+          else if branch == 2
+            FunctionTrieNode(entries, first, second, own(insertFunctionTrie(unbox(third), next, entry)), fourth)
+          else
+            FunctionTrieNode(entries, first, second, third, own(insertFunctionTrie(unbox(fourth), next, entry)))
+          end
         end
     end
   end
@@ -171,11 +173,16 @@ namespace frontend.check.table_index
   function insertFunctionEntry(edit index: SymbolIndex, entry: FunctionEntry) effects [alloc]
   do
     let keyHash = hashNameKey(entry.qualifiedName)
-    mapSet(index.functionHashes, keyHash, 1)
+    var position = mapLength(index.functionHashes)
+    if mapHas(index.functionHashes, keyHash)
+      position = mapGet(index.functionHashes, keyHash)
+    else
+      mapSet(index.functionHashes, keyHash, position)
+    end
     if stringLength(entry.namespacePath) > 0
       mapSet(index.shortValueHashes, hashNameKey(entry.declaration.name), 1)
     end
-    index.functionTrie = insertFunctionTrie(index.functionTrie, TrieKey(keyHash, 0), entry)
+    index.functionTrie = insertFunctionTrie(index.functionTrie, position, entry)
   end
 
   function insertTypeEntry(edit index: SymbolIndex, entry: TypeEntry) returns Bool effects [alloc]
@@ -197,7 +204,7 @@ namespace frontend.check.table_index
     if not index.hasRefinedAliases and isRefinedDeclaration(entry.declaration)
       index.hasRefinedAliases = true
     end
-    -- A new declaration can change any previously traversed dependency.
+
     if listLength(index.heldFunctions.slots) > 0 or listLength(index.possibleFunctions.slots) > 0
       index.heldFunctions = newTextIndex()
       index.possibleFunctions = newTextIndex()
@@ -229,32 +236,38 @@ namespace frontend.check.table_index
     if not mapHas(index.functionHashes, keyHash)
       return None
     end
+    var position = mapGet(index.functionHashes, keyHash)
     var cursor = index.functionTrie
-    var depth = 0
     while true
       match cursor
         case FunctionTrieEmpty
           return None
-        case FunctionTrieBucket(entries)
-          var item = entries
-          while true
-            match item
-              case FunctionEntryNil
-                return None
-              case FunctionEntryCons(head, tail)
-                if head.qualifiedName == qualifiedName
-                  return Some(head)
-                end
-                item = unbox(tail)
+        case FunctionTrieNode(entries, first, second, third, fourth)
+          if position == 0
+            var item = unbox(entries)
+            while true
+              match item
+                case FunctionEntryNil
+                  return None
+                case FunctionEntryCons(head, tail)
+                  if head.qualifiedName == qualifiedName
+                    return Some(head)
+                  end
+                  item = unbox(tail)
+              end
             end
           end
-        case FunctionTrieBranch(leftBranch, rightBranch)
-          if hashBitIsRight(keyHash, depth)
-            cursor = unbox(rightBranch)
+          let branch = position - 1 & 3
+          position = position - 1 >> 2
+          if branch == 0
+            cursor = unbox(first)
+          else if branch == 1
+            cursor = unbox(second)
+          else if branch == 2
+            cursor = unbox(third)
           else
-            cursor = unbox(leftBranch)
+            cursor = unbox(fourth)
           end
-          depth = depth + 1
       end
     end
     return None

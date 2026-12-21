@@ -29,7 +29,7 @@ impl Body {
             return Err(STATE);
         }
         // Either emit directly into the implicit entry, or switch to a named first block.
-        if self.current == self.start && self.open().is_ok() {
+        if self.current == self.prologue && self.open().is_ok() {
             self.jump(key)?;
         }
         self.current = b;
@@ -50,6 +50,7 @@ impl Body {
     }
     pub fn ret(&mut self, has: i64, key: i64) -> Result<i64> {
         let ty = self.ctx.func.signature.returns.first().map(|p| p.value_type);
+        self.release_roots();
         match (ty, has) {
             (None, 0) => self.cursor().ins().return_(&[]),
             (Some(t), 1) => {
@@ -73,11 +74,17 @@ impl Body {
             let value = self.cursor().ins().iconst(types::I64, code);
             self.cursor().ins().call(set, &[value]);
         }
+        self.release_roots();
         let zero =
             self.ctx.func.signature.returns.first().map(|p| p.value_type).map(|t| self.zero(t));
         self.cursor().ins().return_(zero.as_slice());
         self.closed.insert(fail);
         self.current = next;
+    }
+    fn release_roots(&mut self) {
+        if let Some((leave, frame)) = self.cleanup {
+            self.cursor().ins().call(leave, &[frame]);
+        }
     }
     pub fn trap(&mut self, key: i64, code: i64) -> Result<i64> {
         if !(1..=6).contains(&code) {
