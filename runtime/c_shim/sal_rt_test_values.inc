@@ -20,12 +20,13 @@ static void buffers(void) {
     assert(sal_rt_bytes_append(buffer, buffer) == 2);
     assert(sal_rt_bytes_get(buffer, 1) == 2);
     assert(sal_rt_bytes_append(buffer, bytes) == 6);
+    const uint8_t *raw = (const uint8_t *)(intptr_t)sal_rt_bytes_data(buffer);
     sal_rt_secret_scrub_bytes(buffer);
-    assert(!memcmp((void *)(intptr_t)sal_rt_bytes_data(buffer), "\0\0\0\0\0", 6));
+    assert(raw[0] == 2 && raw[1] == 2);
     release(text);
     release(result);
-    assert(sal_rt_bytes_drop(buffer) && sal_rt_bytes_drop(invalid));
-    assert(sal_rt_bytes_drop(part) && sal_rt_bytes_drop(bytes));
+    assert(sal_rt_bytes_drop(buffer) && !memcmp(raw, "\0\0\0\0\0\0", 6));
+    assert(sal_rt_bytes_drop(invalid) && sal_rt_bytes_drop(part) && sal_rt_bytes_drop(bytes));
 
     char data[] = "secret";
     int64_t box = sal_rt_own_new_bytes((intptr_t)data, sizeof(data));

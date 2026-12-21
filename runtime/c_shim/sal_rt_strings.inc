@@ -32,8 +32,8 @@ int64_t sal_rt_str_clone(int64_t handle) {
 }
 
 static int64_t SAL_COLD str_len_slow(int64_t handle) {
-    Block *block = require_block(handle, STRING);
-    return block ? (int64_t)block->length : 0;
+    Block *block = lookup(handle);
+    return block && block->kind == STRING ? (int64_t)block->length : 0;
 }
 
 int64_t SAL_HOT sal_rt_str_len(int64_t handle) {
@@ -55,8 +55,10 @@ int64_t sal_rt_str_data(int64_t handle) {
         unpack_string(bytes, handle);
         return (intptr_t)bytes;
     }
-    Block *block = require_block(handle, STRING);
-    return block ? (intptr_t)block->data : 0;
+    static const uint8_t empty = 0;
+    Block *block = lookup(handle);
+    if (!block || block->kind != STRING) return 0;
+    return (intptr_t)(block->data ? block->data : &empty);
 }
 
 #include "sal_rt_string_reads.inc"

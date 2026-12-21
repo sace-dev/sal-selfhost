@@ -114,7 +114,11 @@ load_sources() {
 }
 
 build_sal1() {
-    command -v objcopy >/dev/null || die "Stage 0 requires objcopy"
+    local host_os
+    host_os=$(uname -s)
+    if [[ $host_os != Darwin ]]; then
+        command -v objcopy >/dev/null || die "Stage 0 requires objcopy"
+    fi
     # Stage 0's parallel Cranelift path cannot import sinf. Use its LLVM
     # backend without the long optimization passes (30s child-tool limit).
     SAL_CLANG="$(command -v clang)" CCC_OVERRIDE_OPTIONS="+-O0 +-Xclang +-disable-llvm-passes" \
@@ -124,10 +128,17 @@ build_sal1() {
 
     # Only the bridge uses C shim handles. Keep its sal_rt_* definitions
     # local so compiled Stage 0 code uses its own runtime (including Own).
-    clang -std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r "$bridge" "${runtime[@]}" -o "$work/bridge.o"
-    objcopy --wildcard --localize-symbol='sal_rt_*' "$work/bridge.o"
-    clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
-        -lutil -lrt -lpthread -lm -ldl -o "$work/sal1"
+    if [[ $host_os == Darwin ]]; then
+        clang -std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r -Wl,-unexported_symbol,_sal_rt_\* \
+            "$bridge" "${runtime[@]}" -o "$work/bridge.o"
+        clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
+            -lpthread -lm -ldl -o "$work/sal1"
+    else
+        clang -std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r "$bridge" "${runtime[@]}" -o "$work/bridge.o"
+        objcopy --wildcard --localize-symbol='sal_rt_*' "$work/bridge.o"
+        clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
+            -lutil -lrt -lpthread -lm -ldl -o "$work/sal1"
+    fi
     mv "$work/sal1" "$1"
     echo "Built $1"
 }

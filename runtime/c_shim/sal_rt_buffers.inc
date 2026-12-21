@@ -1,13 +1,17 @@
 int64_t sal_rt_bytes_new(void) { return copy_buffer(BYTES, NULL, 0); }
 int64_t sal_rt_bytes_drop(int64_t handle) { return drop_block(handle, BYTES); }
 int64_t sal_rt_bytes_len(int64_t handle) {
+    if (handle <= 0) return 0;
     Block *block = lookup(handle);
     return block && block->kind == BYTES ? (int64_t)block->length : 0;
 }
 
 int64_t sal_rt_bytes_data(int64_t handle) {
-    Block *block = require_block(handle, BYTES);
-    return block ? (intptr_t)block->data : 0;
+    static const uint8_t empty = 0;
+    if (handle <= 0) return 0;
+    Block *block = lookup(handle);
+    if (!block || block->kind != BYTES) return 0;
+    return (intptr_t)(block->data ? block->data : &empty);
 }
 
 int64_t sal_rt_bytes_from_slice(const char *source, int64_t size) {

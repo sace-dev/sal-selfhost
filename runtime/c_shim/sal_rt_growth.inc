@@ -53,7 +53,11 @@ bool grow_buffer(Block *block, size_t count) {
         count = 8;
     Buffer *buffer = take_buffer(count * block->width, block->width);
     if (!buffer) return sal_rt_set_trap(1);
-    if (block->length) memcpy(buffer + 1, block->data, block->length * block->width);
+    if (block->length) {
+        memcpy(buffer + 1, block->data, block->length * block->width);
+        if (block->flags & SAL_FLAG_PRIVATE)
+            sal_rt_zeroize_mem((intptr_t)block->data, block->length * block->width);
+    }
     if (block->data && block->data != block + 1) {
         Buffer *old = (Buffer *)block->data - 1;
         buffer->index = old->index;

@@ -25,6 +25,10 @@ Block *detach_shared(int64_t handle, Block *block) {
         return NULL;
     }
     copy->length = block->length;
+    if (block->flags & SAL_FLAG_PRIVATE) {
+        copy->flags |= SAL_FLAG_PRIVATE;
+        cells[copy->group].has_private = true;
+    }
     if (kind == OWN) ((uint8_t *)copy->data)[block->length] = 0;
     if (copy->length) memcpy(copy->data, block->data, copy->length * copy->width);
     if (kind == MAP && !clone_keys(copy)) {
