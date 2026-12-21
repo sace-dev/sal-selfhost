@@ -1,6 +1,4 @@
-int64_t nativeBeginCheck(int64_t count) {
-    if (count < 2 || (!requested_jobs && count < 16)) return 0;
-    long workers = requested_jobs ? requested_jobs : sysconf(_SC_NPROCESSORS_ONLN);
+static int64_t begin_paths(int64_t count, long workers) {
     if (workers < 1 || (uint64_t)count > (SIZE_MAX - sizeof(CheckBatch)) / sizeof(CheckFile))
         return 0;
     CheckBatch *batch = calloc(1, sizeof(CheckBatch) + (size_t)count * sizeof(CheckFile));
@@ -9,6 +7,11 @@ int64_t nativeBeginCheck(int64_t count) {
     batch->workers = workers < count ? workers : count;
     atomic_init(&batch->next, 0);
     return (intptr_t)batch;
+}
+
+int64_t nativeBeginCheck(int64_t count) {
+    if (count < 2 || (!requested_jobs && count < 16)) return 0;
+    return begin_paths(count, requested_jobs ? requested_jobs : sysconf(_SC_NPROCESSORS_ONLN));
 }
 
 void nativeQueuePath(int64_t handle, const char *data, int64_t length, uint32_t identifier) {

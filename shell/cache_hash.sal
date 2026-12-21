@@ -1,0 +1,195 @@
+namespace shell.native_entry
+  use types::ast_stmt
+
+  use types::token
+
+  use frontend::parser::cursor
+
+  use frontend::parser::decl_fns
+
+  use frontend::parser::contracts
+
+  use util::text
+
+  -- Hashes accelerate comparisons. Exact framed signature and body bytes
+  -- decide reuse even when two distinct inputs have the same digest.
+  record SymbolFingerprint
+    digest: UInt64
+    body: String
+  end
+
+  record FileFingerprint
+    header: String
+    symbols: List<SymbolFingerprint>
+  end
+
+  function fileContentHash(source: String) returns UInt64
+  do
+    var digest: UInt64 = 14695981039346656037
+    for index in 0..stringLength(source)
+      digest = wrappingMul(digest ^ stringByteAt(source, index) as UInt64, 1099511628211)
+    end
+    return digest
+  end
+
+  function cacheFrame(value: String) returns String effects [alloc]
+  do
+    return integerText(stringLength(value)) + ":" + value
+  end
+
+  function symbolBodyHash(file: diag::render::SourceFile, name: String) returns UInt64 effects [alloc]
+  do
+    return fileContentHash(cacheFrame(file.name) + cacheFrame(name) + file.text)
+  end
+
+  function fileHeaderDigest(image: FileFingerprint) returns String effects [alloc]
+  do
+    return unsignedText(fileContentHash(image.header) as UInt128)
+  end
+
+  -- Reuse the grammar to locate both edges. In particular, a closure in
+  -- a contract can contain its own do/end before the declaration body.
+  private function cacheBodyRange(edit parser: Parser, item: Item) returns Option<ByteRange> effects [alloc]
+  do
+    var start = 0
+    match item
+      case ItemFunction(declaration)
+        let _ = parseFunctionSignature(edit parser, declaration.visibility)
+        if not atKind(parser, TokenDo)
+          let _ = parseContractClauses(edit parser)
+          skipNewlines(edit parser)
+        end
+        let sawDo = eatKind(edit parser, TokenDo)
+        start = if sawDo
+          listGet(parser.tokens, parser.position - 1).span.endOffset as Int
+        else
+          peekSpan(parser).startOffset as Int
+        end
+        let _ = parseFunctionBodyAndOverrides(edit parser, sawDo)
+      case ItemTest(_)
+        skipToken(edit parser)
+        skipToken(edit parser)
+        skipNewlines(edit parser)
+        let _ = frontend::parser::ty::parseEffectClause(edit parser)
+        skipNewlines(edit parser)
+        start = if eatKind(edit parser, TokenDo)
+          listGet(parser.tokens, parser.position - 1).span.endOffset as Int
+        else
+          peekSpan(parser).startOffset as Int
+        end
+        let _ = frontend::parser::stmt::parseBlock(edit parser)
+      case ItemLaw(declaration)
+        let _ = parseLawDeclaration(edit parser)
+        if listLength(parser.diagnostics) != 0
+          return None
+        end
+        let finish = listGet(parser.tokens, parser.position - 1).span.endOffset as Int
+        return Some(ByteRange(declaration.span.startOffset as Int, finish))
+      else
+        return None
+    end
+    if listLength(parser.diagnostics) != 0 or not atKind(parser, TokenEnd)
+      return None
+    end
+    return Some(ByteRange(start, peekSpan(parser).startOffset as Int))
+  end
+
+  -- All bytes outside proven body spans remain in the signature, including
+  -- use scopes, private declarations, refined types, and law contracts.
+  function fingerprintFile(file: diag::render::SourceFile, moduleItem: Module) returns FileFingerprint effects [alloc]
+  do
+    let lexed = frontend::lexer::driver::lexSource(file.text, moduleItem.fileId)
+    var parser = newOwnedParser(lexed.tokens, moduleItem.fileId)
+    var items = moduleItem.items
+    let symbols: List<SymbolFingerprint> = listNew()
+    var offset = 0
+    let header = bytesFromString(cacheFrame(file.name))
+    while true
+      match items
+        case ItemNil
+          break
+        case ItemCons(namespacePath, item, rest)
+          var position = -1
+          var name = ""
+          match item
+            case ItemFunction(declaration)
+              if not declaration.isExtern
+                position = declaration.span.startOffset as Int
+                name = declaration.name
+              end
+            case ItemTest(declaration)
+              position = declaration.span.startOffset as Int
+              name = declaration.testName
+            case ItemLaw(declaration)
+              position = declaration.span.startOffset as Int
+              name = declaration.name
+            else
+              let _ = 0
+          end
+          var body = ""
+          if position >= 0
+            while not atKind(parser, TokenEndOfFile) and (peekSpan(parser).startOffset as Int) < position
+              skipToken(edit parser)
+            end
+            if peekSpan(parser).startOffset as Int == position and listLength(parser.diagnostics) == 0
+              match cacheBodyRange(edit parser, item)
+                case Some(bounds)
+                  body = stringSlice(file.text, bounds.startOffset, bounds.endOffset)
+                  match item
+                    case ItemLaw(_)
+                      let _ = 0
+                    else
+                      let fragment = cacheFrame(stringSlice(file.text, offset, bounds.startOffset))
+                      let _ = bytesAppend(header, bytesFromString(fragment))
+                      offset = bounds.endOffset
+                  end
+                case None
+                  let _ = 0
+              end
+            end
+          end
+          let qualified = types::ty::nameSeqJoin(namespacePath, "::") + "::" + name
+          let digest = symbolBodyHash(diag::render::SourceFile(file.name, body), qualified)
+          listPush(symbols, SymbolFingerprint(digest, body))
+          items = unbox(rest)
+      end
+    end
+    return FileFingerprint(bytesToString(header) + cacheFrame(stringSlice(file.text, offset, stringLength(file.text))), symbols)
+  end
+
+  -- Retain lexical imports even if only a single declaration changed.
+  function changedModule(moduleItem: Module, before: FileFingerprint, after: FileFingerprint) returns Module
+    effects [alloc]
+  do
+    if before.header != after.header or listLength(before.symbols) != listLength(after.symbols)
+      return moduleItem
+    end
+    var items = moduleItem.items
+    var reversed = ItemNil
+    var index = 0
+    while true
+      match items
+        case ItemNil
+          break
+        case ItemCons(namespacePath, item, rest)
+          if index >= listLength(after.symbols)
+            return moduleItem
+          end
+          let previous = listGet(before.symbols, index)
+          let current = listGet(after.symbols, index)
+          let retain = match item
+            case ItemUse(_)
+              true
+            else
+              previous.digest != current.digest or previous.body != current.body
+          end
+          if retain
+            reversed = ItemCons(namespacePath, item, own(reversed))
+          end
+          items = unbox(rest)
+          index = index + 1
+      end
+    end
+    return Module(moduleItem.fileId, frontend::parser::decl::reverseItemSeq(reversed, ItemNil))
+  end
+end

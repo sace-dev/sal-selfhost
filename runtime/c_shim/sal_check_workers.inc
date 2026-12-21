@@ -25,16 +25,18 @@ typedef struct {
 typedef struct {
     const SalSnapshot *snapshot;
     NativeStream stream;
-    int64_t order;
+    int64_t order, entry, triple;
     size_t count, workers, queued;
     atomic_size_t next;
     CheckFile files[];
 } CheckBatch;
 
-static void read_header(CheckFile *file, int64_t *layout) {
+extern int64_t CHECK_ENTRY(nativeEmitParse)(int64_t, uint32_t);
+static void read_header(CheckFile *file, int64_t *layout, int emit) {
     file->source = nativeReadFile(file->name, file->length);
     if (file->source)
-        file->header = CHECK_ENTRY(nativeWorkerHeader)(file->source, file->identifier, layout);
+        file->header = emit ? CHECK_ENTRY(nativeEmitParse)(file->source, file->identifier)
+                            : CHECK_ENTRY(nativeWorkerHeader)(file->source, file->identifier, layout);
 }
 
 static void *check_files(void *argument) {
@@ -53,7 +55,7 @@ static void *check_files(void *argument) {
             size_t end = index + chunk;
             if (end > batch->count) end = batch->count;
             for (; index < end && !sal_rt_has_arith_error(); ++index)
-                read_header(&batch->files[index], &layout);
+                read_header(&batch->files[index], &layout, batch->entry != 0);
             continue;
         }
         int64_t position = sal_rt_list_get(batch->order, (int64_t)index);
@@ -84,7 +86,7 @@ static int run_workers(CheckBatch *batch) {
     if (!batch->order) {
         int64_t layout = CHECK_ENTRY(nativeEmptyLayout)();
         for (size_t index = 0; index < batch->count; ++index)
-            read_header(&batch->files[index], &layout);
+            read_header(&batch->files[index], &layout, batch->entry != 0);
         nativeTextDrop(layout);
         return !sal_rt_has_arith_error();
     }

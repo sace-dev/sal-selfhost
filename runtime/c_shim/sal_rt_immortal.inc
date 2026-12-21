@@ -80,6 +80,13 @@ void sal_rt_attach_immortal(const SalSnapshot *snapshot) {
     frozen_snapshot = snapshot;
 }
 
+#ifndef SAL_RT_CHECKED_SLOTS
+void sal_rt_pin_immortal(void) {
+    free(owned_snapshot);
+    owned_snapshot = NULL;
+}
+#endif
+
 void sal_rt_thaw_immortal(void) {
     if (!owned_snapshot) return;
     visit_counts(owned_snapshot->counts, true);

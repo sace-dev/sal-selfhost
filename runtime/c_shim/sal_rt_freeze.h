@@ -12,6 +12,9 @@ void sal_rt_thaw_immortal(void);
 // A header parser transfers exclusive ownership of its pointer-based
 // allocations to the coordinator. Checked slots instead stay on the owner.
 typedef struct SalTransfer SalTransfer;
+// After all readers join, retain borrowed inputs until this isolated
+// compilation arena resets. Adopted outputs may reference these inputs.
+void sal_rt_pin_immortal(void);
 SalTransfer *sal_rt_detach_arenas(void);
 void sal_rt_adopt_arenas(SalTransfer *transfer);
 #endif
