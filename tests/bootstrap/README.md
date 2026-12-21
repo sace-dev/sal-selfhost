@@ -70,10 +70,9 @@ and runtime sources, plus the link. They exclude emission and auditing.
 For development, `--skip-rungs` builds sal1 and compares sal2 with sal3
 without the smaller probes or final oracle. With `--from-sal2 build/sal2`
 the driver skips Stage 0 and sal1, builds sal3 and sal4, and checks both
-IR and binaries for identity. For sharded builds an older seed that
-lacks `--shards` first builds a temporary compiler using one -O0 module.
-Both measured stages then use the requested partition. A seed that already
-accepts the option must emit the current IR format. Both flags are compatible
+IR and binaries for identity. The driver probes the seed's literal format.
+An older seed builds a temporary compiler using one -O0 module and its
+original literal ABI. Both compared stages use the requested partition. Both flags are compatible
 with each other and excluded from explicit `--rung` and `--build-sal1` runs.
 Use `--rung full` for release verification.
 
@@ -82,8 +81,10 @@ Use `--rung full` for release verification.
 Use `emit llvm --shards N` with a positive decimal count. Omitting the
 option or choosing 1 preserves the single-module format. For larger counts
 each module starts with `; === SAL_LLVM_SHARD k/N ===` (zero-based).
-Function index modulo N selects the owning module. Module zero owns the
-entry wrapper, ownership hooks, string storage and contiguous literal table.
+FNV-1a of the qualified function name modulo N selects the owning module.
+Module zero owns the entry wrapper. Each module declares the SAL functions
+it calls and emits its own hooks and content-addressed literals. The linker
+coalesces equal literals and supplies bounds for immutable descriptors.
 Compile each module separately and link all objects in shard order.
 
 The driver audits every module before compilation and compares matching

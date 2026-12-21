@@ -1,14 +1,20 @@
 #include "sal_rt_internal.h"
 
-// Mirror the LLVM constant pool, including a nonzero descriptor offset.
-const Block sal_literal_blocks[] = {
+#ifdef __APPLE__
+#define SAL_LITERAL_SECTION "__DATA_CONST,__sal_literals"
+#else
+#define SAL_LITERAL_SECTION "sal_literals"
+#endif
+static const Block descriptors[] __attribute__((section(SAL_LITERAL_SECTION), aligned(8))) = {
     {.data = "", .width = 1, .kind = STRING},
     {.data = "abc", .length = 3, .width = 1, .kind = STRING},
 };
-const uint64_t sal_literal_count = 2;
 
 static void static_strings(void) {
-    int64_t literal = (int64_t)(uintptr_t)&sal_literal_blocks[1] | INT64_MIN;
+    int64_t literal = (int64_t)(uintptr_t)&descriptors[1] | INT64_MIN;
+    assert(literal_block(literal) == &descriptors[1]);
+    assert(!literal_block(literal + 8));
+    assert(!literal_block(literal + (int64_t)sizeof(Block)));
     int64_t alias = sal_rt_str_clone(literal);
     sal_rt_retain_value(&alias);
     assert(alias == literal && sal_rt_str_len(alias) == 3);

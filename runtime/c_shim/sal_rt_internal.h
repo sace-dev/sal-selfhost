@@ -37,23 +37,32 @@ void free_data(Block *block);
 MapIndex *take_index(size_t count);
 void return_index(MapIndex *table);
 
-// A module's contiguous immutable Block array needs no startup registration.
-// Raw map keys can be negative integers. Reject nonmembers before dereferencing.
-#ifdef __APPLE__
-#define SAL_OPTIONAL __attribute__((weak_import))
+// Negative integers are valid raw map keys. Validate membership and stride
+// before treating the low 63 bits as a pointer in either handle mode.
+_Static_assert(STRING == 0 && sizeof(uintptr_t) == 8 && _Alignof(Block) == 8, "LLVM literal ABI");
+#ifdef SAL_LEGACY_LITERALS
+extern const Block sal_literal_blocks[];
+extern const uint64_t sal_literal_count;
+#elif defined(__APPLE__)
+extern const Block literal_start[] __asm("section$start$__DATA_CONST$__sal_literals") __attribute__((weak_import));
+extern const Block literal_stop[] __asm("section$end$__DATA_CONST$__sal_literals") __attribute__((weak_import));
 #else
-#define SAL_OPTIONAL __attribute__((weak))
+extern const Block literal_start[] __asm__("__start_sal_literals") __attribute__((weak));
+extern const Block literal_stop[] __asm__("__stop_sal_literals") __attribute__((weak));
 #endif
-extern const Block sal_literal_blocks[] SAL_OPTIONAL;
-extern const uint64_t sal_literal_count SAL_OPTIONAL;
-_Static_assert(STRING == 0 && sizeof(uintptr_t) == 8, "LLVM literal ABI");
 
 static inline Block *literal_block(int64_t handle) {
     uintptr_t address = (uint64_t)handle & INT64_MAX;
-    uintptr_t offset = address - (uintptr_t)sal_literal_blocks;
-    if (!sal_literal_blocks || !&sal_literal_count || offset >= sal_literal_count * sizeof(Block))
+#ifdef SAL_LEGACY_LITERALS
+    uintptr_t start = (uintptr_t)sal_literal_blocks;
+    uintptr_t stop = start + sal_literal_count * sizeof(Block);
+#else
+    uintptr_t start = (uintptr_t)literal_start;
+    uintptr_t stop = (uintptr_t)literal_stop;
+#endif
+    if (!start || address < start || address >= stop || (address - start) % sizeof(Block))
         return NULL;
-    return offset % sizeof(Block) == 0 ? (Block *)address : NULL;
+    return (Block *)address;
 }
 
 #include "sal_rt_handles.h"

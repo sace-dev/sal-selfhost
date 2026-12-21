@@ -229,14 +229,19 @@ fi
 
 if [[ -n $seed ]]; then
     compiler="$work/seed"
-    if ((shards > 1)) && ! "$compiler" emit llvm --shards 1 --help >/dev/null 2>&1; then
-        # Upgrade old seeds once without optimizing a giant monolithic module.
-        echo "Building temporary shard-capable compiler"
+    # A seed may accept --shards while still emitting module-wide register
+    # numbers and the old literal table. Only compare current-format stages.
+    printf 'function marker() returns String effects [alloc]\ndo\n  return "format"\nend\n' > "$work/marker.sal"
+    "$compiler" emit llvm --triple "$host_triple" "$work/marker.sal" > "$work/marker.ll"
+    if ! grep -qF '@.sal_blk_' "$work/marker.ll"; then
+        echo "Building temporary compiler for the current LLVM format"
         "$compiler" emit llvm --triple "$host_triple" "${sources[@]}" > "$work/upgrade.ll"
         python3 "$auditor" --check-ll "$work/upgrade.ll"
         clang -O0 -x ir -c "$work/upgrade.ll" -o "$work/upgrade.o"
         compiler="$work/upgrade"
-        clang ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -DSAL_SELFHOST \
+        legacy=()
+        if grep -q '^@sal_literal_blocks =' "$work/upgrade.ll"; then legacy=(-DSAL_LEGACY_LITERALS); fi
+        clang "${legacy[@]}" ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -DSAL_SELFHOST \
             "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
     fi
     build_stage "$compiler" sal3

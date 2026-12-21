@@ -49,6 +49,7 @@ static void clear_items(EmitBatch *batch) {
         free(item->definition.bytes);
         free(item->prototype.bytes);
         free(item->wrapper.bytes);
+        free(item->name.bytes);
     }
     free(batch->items);
     batch->items = NULL;
@@ -68,39 +69,26 @@ static int lower_emit(EmitBatch *batch) {
     if (!batch->items) return 0;
     for (size_t index = 0; index < batch->count; ++index) {
         batch->items[index].handle = CHECK_ENTRY(nativeEmitNextFunction)(&batch->code.functions);
-        batch->items[index].start = -1;
     }
     return !sal_rt_has_arith_error();
 }
 
-// Prefix sums preserve the seed compiler's module-wide register numbering.
-// Replay global requests in precisely the same order as serial emission.
-static int plan_emit(EmitBatch *batch) {
-    int64_t demands = sal_rt_list_new();
-    int64_t serial = 0;
-    for (size_t index = 0; index < batch->count; ++index) {
-        EmitItem *item = &batch->items[index];
-        item->start = serial;
-        if (item->end < 0 || item->end > INT64_MAX - serial) return 0;
-        serial += item->end;
-        item->end = serial;
-        for (int64_t event = 0; event < item->count; ++event) {
-            EmitDemand request = item->demands[event];
-            int64_t pair[] = {request.dimension, text(request.name.bytes, request.name.size)};
-            if (!sal_rt_list_push(demands, sal_rt_own_new_bytes((intptr_t)pair, sizeof(pair)))) return 0;
-        }
-    }
-    return CHECK_ENTRY(nativeEmitGlobals)(&batch->code, demands) && !sal_rt_has_arith_error();
-}
-
+// Reconstruct each routine with its own ordered requests on the owner thread.
 static int64_t assemble_emit(EmitBatch *batch) {
     int64_t routines = sal_rt_list_new();
     int64_t wrapper = 0;
     for (size_t index = 0; index < batch->count; ++index) {
         EmitItem *item = &batch->items[index];
-        int64_t pair[] = {text(item->definition.bytes, item->definition.size),
-                          text(item->prototype.bytes, item->prototype.size)};
-        if (!sal_rt_list_push(routines, sal_rt_own_new_bytes((intptr_t)pair, sizeof(pair)))) return 0;
+        int64_t demands = sal_rt_list_new();
+        for (int64_t event = 0; event < item->count; ++event) {
+            EmitDemand request = item->demands[event];
+            int64_t pair[] = {request.dimension, text(request.name.bytes, request.name.size)};
+            if (!sal_rt_list_push(demands, sal_rt_own_new_bytes((intptr_t)pair, sizeof(pair)))) return 0;
+        }
+        int64_t routine[] = {text(item->definition.bytes, item->definition.size),
+                             text(item->prototype.bytes, item->prototype.size),
+                             text(item->name.bytes, item->name.size), demands};
+        if (!sal_rt_list_push(routines, sal_rt_own_new_bytes((intptr_t)routine, sizeof(routine)))) return 0;
         if (item->wrapper.size) wrapper = text(item->wrapper.bytes, item->wrapper.size);
     }
     if (!wrapper && sal_rt_str_len(batch->options.entry)) return 0;

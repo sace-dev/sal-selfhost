@@ -1,22 +1,18 @@
 # Incremental native checks and bootstrap builds
 
-Use a private cache directory per compiler version and project. A clean
-snapshot contains the original source text. Omit `--cache-dir` for the
-existing native checker, including its parallel worker path.
+Use `--dev` for quick rebuilds and `--release` (the default) for optimized
+executables. Run from the repository root with Python 3, Clang and lld.
+Choose a private cache and an output distinct from the input compiler.
 
 ```sh
+bash tests/bootstrap/incremental_build.sh --dev ./build/sal3 build/cache build/next
+bash tests/bootstrap/incremental_build.sh --release ./build/sal3 build/cache build/optimized
 ./build/sal3 check --cache-dir build/cache lib.sal app.sal
-bash tests/bootstrap/incremental_build.sh ./build/sal3 build/cache build/next
-./build/next --help
 ```
 
-The bootstrap driver resolves paths relative to the repository root. It
-needs Python 3, Clang and lld with ThinLTO support. Choose a different
-output path from the input compiler. The driver checks the compiler source
-set explicitly and requests 64 LLVM shards. The CLI accepts the flag on
-check, emit and build. The reusable checker lives in `nativeCachedCheck`.
-The pure in-memory shell has no access to the disk cache. Lowering still
-needs a complete checked program.
+The last command uses the independent checker cache described below.
+Its snapshot includes source text. Omitting `--cache-dir` runs the regular
+checker. The native CLI also accepts the cache option on emit and build.
 
 ## Reuse rules
 
@@ -54,44 +50,47 @@ alone does not invalidate old compiler results.
 
 ## Native objects
 
-The driver locks the cache during each build. SHA-256 covers the compiler,
-ordered input paths and bytes, target, flags and Clang version. If those
-inputs and all 64 stored IR digests match, it skips emission. Otherwise it
-runs the full emitter, validates the numbered stream, and compares each
-shard with its saved IR and object stamp. It compiles changed or damaged
-units with `clang -O2 -flto=thin -c`. The C bridge and runtime also depend
-on shim headers and included fragments. The final link uses Clang with
-`-fuse-ld=lld -flto=thin` and a persistent ThinLTO cache. Only a successful
-link replaces the output.
+| Mode | Cache under the supplied directory | LLVM shards | C runtime | Link |
+| --- | --- | --- | --- | --- |
+| `--dev` | `dev/` | `-O0` | `-O2` | lld, pthreads |
+| `--release` | `release/` | `-O2 -flto=thin` | `-O2 -flto=thin` | lld, pthreads, cached ThinLTO |
+
+Each mode locks its own cache. SHA-256 covers the compiler, ordered paths
+and bytes, target, flags and Clang version. A match plus 64 verified IR
+digests skips emission. Otherwise `emit llvm` checks the program, lowers it
+and emits all 64 shards once. Only changed or damaged objects recompile.
+C inputs include shim headers and included fragments. A successful link
+and a final input check precede atomic replacement of the executable.
+
+A function's qualified name selects its shard by FNV-1a modulo 64.
+Registers restart per function. Each shard carries the SAL declarations
+it calls, local ownership helpers and literals named by their exact bytes.
+Layout or interface changes can still affect several shards.
 
 ## Measurements on Linux x86_64 (32 logical CPUs)
 
-One run with 32 logical CPUs, Clang and lld 18.1.3, 306 SAL files and
-79,260 lines, using a native sal3 built from the Wave A seed. The compiler
-included the cache changes on top of SACE `00625d08e170`. The independent
-check and build runs used separate empty directories.
+One run at `3093bdeafa5d` with 313 SAL files, 80,201 lines, 32 workers,
+Clang and lld 18.1.3 and a native sal3. Each edit started from the same
+cold build and cache.
+Times are driver seconds. Check covers input hashing. Emit includes type
+checking on misses and IR verification on hits.
 
-| Native check | Wall time |
-| --- | ---: |
-| Uncached parallel | 218.413 ms |
-| Cold cache | 1315.965 ms |
-| Unchanged | 33.320 ms |
-| One body edit | 184.204 ms |
-| Unchanged after edit | 35.120 ms |
+| Mode | Build | Recompiled | Check | Emit | Objects | Link | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dev | Cold | 64 | 0.017 | 0.928 | 1.072 | 0.045 | 2.062 |
+| Dev | Unchanged | 0 | 0.017 | 0.053 | 0.099 | 0.056 | 0.225 |
+| Dev | Same width | 1 | 0.016 | 0.945 | 0.250 | 0.060 | 1.271 |
+| Dev | Wider | 1 | 0.017 | 0.932 | 0.247 | 0.047 | 1.243 |
+| Dev | New literal | 1 | 0.017 | 0.921 | 0.173 | 0.049 | 1.160 |
+| Release | Cold | 64 | 0.023 | 0.976 | 2.444 | 5.757 | 9.200 |
+| Release | Unchanged | 0 | 0.017 | 0.053 | 0.098 | 0.109 | 0.276 |
+| Release | Same width | 1 | 0.017 | 0.955 | 0.448 | 4.537 | 5.957 |
+| Release | Wider | 1 | 0.023 | 0.951 | 0.456 | 4.719 | 6.149 |
+| Release | New literal | 1 | 0.017 | 0.981 | 0.288 | 0.102 | 1.389 |
 
-| Bootstrap build | Shards compiled | Emit or reuse | Objects | Link | Process wall |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Cold | 64 | 4.306 s | 1.275 s | 5.040 s | 11.94 s |
-| Unchanged | 0 | 0.068 s | 0.115 s | 0.097 s | 0.38 s |
-| Same-width edit | 1 | 4.388 s | 0.238 s | 4.199 s | 9.07 s |
-| Wider edit | 64 | 4.421 s | 1.300 s | 4.948 s | 10.91 s |
-
-The edit changed `maximumParseDepth` from 128 to 129, then to `127 + 2`
-in an isolated export. Source offsets and shared LLVM metadata can change
-many shards. The cold output matched sal3 byte for byte. Each rebuilt
-binary checked its source set. Process wall includes startup and checking
-and excludes the subsequent verification command.
-
-Only checks and unchanged builds reached sub-second latency. Edited builds
-still pay for whole-program lowering, emission and ThinLTO linking.
-An edit can be cheap to check even when every shard needs recompilation.
+`maximumParseDepth` changed from 128 to 129 or `127 + 2`. The literal
+test added a discarded string to `depthExceededAt`, which optimization can
+eliminate. An additional unused function also changed just one shard.
+With `-O1` shards the cold and same-width dev builds took 5.693 and 1.893
+seconds, so dev uses `-O0`. Every output checked its full source set.
+Syntax and type errors preserved the previous executable.

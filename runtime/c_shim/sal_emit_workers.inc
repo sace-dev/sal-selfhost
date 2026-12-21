@@ -1,9 +1,9 @@
 // SAL ABI. Records passed by address contain only native words or handles.
 typedef struct { int64_t modules, trees, indexes, fragments, imports; _Bool distribute; } EmitProgram;
 typedef struct { int64_t entry, triple, shards; } EmitOptions;
-typedef struct { int64_t lookup, functions, sections, globals, imports, blocks; } EmitCode;
-typedef struct { int64_t routine, lookup, entry, shards, serial; } EmitTask;
-typedef struct { int64_t demands, definition, prototype, wrapper, serial; } EmitResult;
+typedef struct { int64_t lookup, functions, sections; } EmitCode;
+typedef struct { int64_t routine, lookup, entry, shards; } EmitTask;
+typedef struct { int64_t demands, definition, prototype, wrapper, name; } EmitResult;
 
 extern _Bool CHECK_ENTRY(nativeEmitResolve)(NativeHeaders *, EmitProgram *, _Bool);
 extern _Bool CHECK_ENTRY(nativeExpandModule)(EmitProgram *, const void *);
@@ -16,15 +16,14 @@ extern _Bool CHECK_ENTRY(nativeEmitCheck)(EmitProgram *, const void *);
 extern int64_t CHECK_ENTRY(nativeEmitLower)(EmitProgram *, const EmitOptions *, EmitCode *);
 extern int64_t CHECK_ENTRY(nativeEmitNextFunction)(int64_t *);
 extern _Bool CHECK_ENTRY(nativeEmitRoutine)(const EmitTask *, EmitResult *);
-extern _Bool CHECK_ENTRY(nativeEmitGlobals)(EmitCode *, int64_t);
-extern int64_t CHECK_ENTRY(nativeEmitAssemble)(const EmitCode *, int64_t, int64_t);
+extern int64_t CHECK_ENTRY(nativeEmitAssemble)(EmitCode *, int64_t, int64_t);
 
 typedef struct { char *bytes; int64_t size; } EmitText;
 typedef struct { int64_t dimension; EmitText name; } EmitDemand;
 typedef struct {
-    int64_t handle, start, end, count, fragment;
+    int64_t handle, count, fragment;
     EmitDemand *demands;
-    EmitText definition, prototype, wrapper;
+    EmitText definition, prototype, wrapper, name;
 } EmitItem;
 typedef struct {
     enum { EMIT_CHECK, EMIT_EXPAND, EMIT_RESOLVE } phase;
@@ -47,7 +46,6 @@ static int copy_text(EmitText *out, int64_t handle) {
 }
 
 static int save_plan(EmitItem *item, EmitResult result) {
-    item->end = result.serial;
     item->count = sal_rt_list_len(result.demands);
     if (!item->count) return 1;
     item->demands = calloc(item->count, sizeof(EmitDemand));
@@ -80,11 +78,11 @@ static int emit_one(EmitBatch *batch, EmitItem *item) {
         return 1;
     }
     EmitTask task = {item->handle, batch->code.lookup, batch->options.entry,
-                     batch->options.shards, item->start};
+                     batch->options.shards};
     EmitResult result = {0};
     if (!CHECK_ENTRY(nativeEmitRoutine)(&task, &result)) return 0;
-    if (item->start < 0) return save_plan(item, result);
-    return result.serial == item->end && copy_text(&item->definition, result.definition) &&
+    return save_plan(item, result) && copy_text(&item->name, result.name) &&
+        copy_text(&item->definition, result.definition) &&
         copy_text(&item->prototype, result.prototype) && copy_text(&item->wrapper, result.wrapper);
 }
 

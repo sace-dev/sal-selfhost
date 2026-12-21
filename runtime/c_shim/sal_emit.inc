@@ -32,7 +32,7 @@ static void *compile_emit(void *argument) {
     EmitBatch batch = {.options = options};
     size_t jobs = request->jobs;
     if (resolve_emit(paths, &batch) && lower_emit(&batch) &&
-        emit_workers(&batch, jobs) && plan_emit(&batch) && emit_workers(&batch, jobs)) {
+        emit_workers(&batch, jobs)) {
         int64_t output = assemble_emit(&batch);
         if (output && !sal_rt_has_arith_error()) {
             const char *bytes = (const char *)(intptr_t)sal_rt_str_data(output);
