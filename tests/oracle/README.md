@@ -1,6 +1,6 @@
 # SAL Anti-Poisoned-Oracle Harness & Golden Corpus (`tests/oracle/`)
 
-Stage 0 (`/home/admin/.local/bin/sal`) is a **disagreement detector, never unquestioned truth**.
+Stage 0 (`sal`) is a **disagreement detector, never unquestioned truth**.
 Every fixture in `tests/oracle/` states its expected verdict directly from `docs/spec/` so a Stage 0 compiler bug can never silently poison `sal1`.
 
 ---
@@ -32,7 +32,8 @@ SAL line comments begin with `--` (never `//`). Every fixture **must** declare a
 ## Running the Harness
 
 ```bash
-# Default: verify every fixture against Stage 0 (/home/admin/.local/bin/sal)
+# Default: verify every fixture against Stage 0 (SAL_BIN, then sal on PATH,
+# then ~/.local/bin/sal)
 bash tests/oracle/run_oracle.sh
 
 # Wave 2 frontend-only gate (check expectations only)

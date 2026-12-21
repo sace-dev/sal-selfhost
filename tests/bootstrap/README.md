@@ -1,12 +1,13 @@
 # Wave 5 bootstrap gates
 
 Run from the repository root with Bash, Python 3.9+, clang and Stage 0
-(`SAL_BIN`, then `sal` on PATH, then `/home/admin/.local/bin/sal`).
+(`SAL_BIN`, then `sal` on PATH, then `~/.local/bin/sal`).
 
-## Standalone Linux CLI
+## Standalone CLI (Linux and macOS)
 
-Use Stage 0 with its matching Rust runtime dependencies, clang and GNU
-objcopy. No SAL standard library or installed driver is needed at run time.
+Use Stage 0 with its matching Rust runtime dependencies and clang. Linux
+also needs GNU objcopy; on macOS the Xcode linker does that step. No SAL
+standard library or installed driver is needed at run time.
 The build defaults to `build/sal1`; set `SAL1_OUT` to a file in an existing directory
 to keep the executable outside the checkout.
 

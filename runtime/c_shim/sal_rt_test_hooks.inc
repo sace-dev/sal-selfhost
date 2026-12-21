@@ -1,11 +1,13 @@
 #include "sal_rt_internal.h"
 
+// Compiled literals are packed: the section ends right after the last one.
+// Mach-O ASan would pad this table inside its section. ELF never pads one.
 #ifdef __APPLE__
-#define SAL_LITERAL_SECTION "__DATA_CONST,__sal_literals"
+#define SAL_LITERAL_TABLE section("__DATA_CONST,__sal_literals"), no_sanitize("address")
 #else
-#define SAL_LITERAL_SECTION "sal_literals"
+#define SAL_LITERAL_TABLE section("sal_literals")
 #endif
-static const Block descriptors[] __attribute__((section(SAL_LITERAL_SECTION), aligned(8))) = {
+static const Block descriptors[] __attribute__((SAL_LITERAL_TABLE, aligned(8))) = {
     {.data = "", .width = 1, .kind = STRING},
     {.data = "abc", .length = 3, .width = 1, .kind = STRING},
 };

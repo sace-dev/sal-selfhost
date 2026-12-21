@@ -64,6 +64,15 @@ pub(super) extern "C" fn append(h: i64, other: i64) -> i64 {
         length(v.len())
     })
 }
+pub(super) extern "C" fn equal(left: i64, right: i64) -> i64 {
+    if left == right {
+        return 1;
+    }
+    HEAP.with_borrow(|heap| match (heap.get(&left), heap.get(&right)) {
+        (Some(Object::Bytes(first)), Some(Object::Bytes(second))) => i64::from(first == second),
+        _ => overflow(),
+    })
+}
 pub(super) extern "C" fn slice(h: i64, start: i64, end: i64) -> i64 {
     copy(h)
         .and_then(|s| s.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?).map(buffer))

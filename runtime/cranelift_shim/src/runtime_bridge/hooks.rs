@@ -62,6 +62,7 @@ pub(crate) fn symbols() -> Vec<(&'static str, usize, *const u8)> {
         ("sal_rt_bytes_push", 2, bytes::push as *const u8),
         ("sal_rt_bytes_append", 2, bytes::append as *const u8),
         ("sal_rt_bytes_slice", 3, bytes::slice as *const u8),
+        ("sal_rt_bytes_eq", 2, bytes::equal as *const u8),
         ("sal_rt_map_new", 0, map::new as *const u8),
         ("sal_rt_map_clone", 1, duplicate as *const u8),
         ("sal_rt_map_retain", 1, map::retain as *const u8),

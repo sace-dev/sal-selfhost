@@ -64,6 +64,16 @@ int64_t sal_rt_bytes_append(int64_t destination, int64_t source) {
     return (int64_t)first->length;
 }
 
+// Compare contents. Distinct buffers with the same bytes are equal, and an
+// empty buffer may have no data pointer to pass to memcmp.
+int64_t sal_rt_bytes_eq(int64_t left, int64_t right) {
+    if (left == right) return 1;
+    Block *first = require_block(left, BYTES);
+    Block *second = require_block(right, BYTES);
+    if (!first || !second || first->length != second->length) return 0;
+    return !first->length || !memcmp(first->data, second->data, first->length);
+}
+
 int64_t sal_rt_own_new(int64_t word) { return copy_buffer(OWN, &word, sizeof(word)); }
 int64_t sal_rt_own_clone(int64_t handle) { return clone_block(handle, OWN); }
 int64_t sal_rt_own_drop(int64_t handle) { return drop_block(handle, OWN); }

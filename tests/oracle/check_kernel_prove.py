@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 
+from oracle_parse import resolve_compiler
+
 SUMMARY_RE = re.compile(
     r"prove:\s+(\d+)\s+obligations:\s+(\d+)\s+proved\s*\(([^)]*)\),\s*(\d+)\s+refuted,\s*(\d+)\s+unknown;\s*(\d+)\s+cached,\s*(\d+)\s+skipped"
 )
@@ -19,7 +21,7 @@ def main() -> int:
     if not args:
         print("usage: check_kernel_prove.py [--no-cache] <file.sal> [more.sal...]", file=sys.stderr)
         return 2
-    compiler = "/home/admin/.local/bin/sal"
+    compiler = resolve_compiler("sal0")
     env = os.environ.copy()
     env.setdefault("SAL_CACHE_DIR", os.path.expanduser("~/.cache/sal"))
     for path in args:

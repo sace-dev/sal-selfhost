@@ -5,9 +5,13 @@ namespace shell.native_entry
 
   use shell::fs_io
 
+  use shell::standard_library
+
   use diag::render
 
   use util::text
+
+  use frontend::check::table
 
   -- Stage 0 reserves sal_rt_* and disallows String in the foreign ABI.
   -- Borrow outgoing UTF-8 slices and copy incoming opaque runtime handles.
@@ -55,65 +59,96 @@ namespace shell.native_entry
     return true
   end
 
-  function nativeCliMain() returns Int effects [alloc, ffi, io]
+  private function stampSeen(stamps: List<Int>, stamp: Int) returns Bool
   do
-    let arguments: List<String> = listNew()
-    let count = nativeArgumentCount()
-    for index in 1..count
-      let handle = nativeArgument(index)
-      if handle == 0
-        let message = "invalid argument"
-        nativeErrorLine(asStrSlice(message))
-        return 2
+    if stamp == 0
+      return false
+    end
+    for index in 0..listLength(stamps)
+      let existing = listGet(stamps, index)
+      if existing == stamp or existing == 0 - stamp
+        return true
       end
-      listPush(arguments, nativeText(handle))
     end
-    var files: List<SourceFile> = listNew()
-    var artifact = false
-    var outputPath = ""
-    match parseCommandLine(arguments)
-      case Err(message)
-        nativeErrorLine(asStrSlice(message))
-        return 2
-      case Ok(command)
-        if command.kind == CommandCheck and listLength(command.inputPaths) > 0 and isSome(shellTarget(command.targetName))
-          return nativeCheck(command)
-        end
-        let isArtifactCommand = command.kind == CommandEmit or command.kind == CommandBuild
-        if isArtifactCommand and command.cacheDirectory != "" and listLength(command.inputPaths) > 0 and isSome(shellTarget(command.targetName))
-          let checkStatus = nativeCachedCheck(command)
-          if checkStatus != 0
-            return checkStatus
-          end
-        end
-        if command.kind == CommandEmit and (command.targetName == "llvm" or command.targetName == "native") and command.replayPath == "" and command.filterPattern == ""
-          let status = nativeEmit(command)
-          if status >= 0
-            return status
-          end
-        end
-        if command.kind != CommandHelp
-          artifact = command.kind == CommandEmit or command.kind == CommandBuild
-          outputPath = command.outputPath
+    return false
+  end
 
-          for index in 0..listLength(command.inputPaths)
-            if not nativeLoad(edit files, listGet(command.inputPaths, index))
-              return 1
-            end
-          end
-          if command.kind == CommandEmit and command.targetName == "shard-delta" and listLength(files) == 2
-            let delta = shardDelta(listGet(files, 0), listGet(files, 1))
-            if nativeWriteFile(asStrSlice(outputPath), asStrSlice(delta)) == 0
-              return 1
-            end
-            return 0
-          end
-          if command.replayPath != "" and not nativeLoad(edit files, command.replayPath)
-            return 1
-          end
-        end
+  private function nativeCollectStandardLibrary(root: String) returns List<String> effects [alloc, ffi]
+  do
+    let manifest = standardLibraryManifest()
+    let discovered: List<String> = listNew()
+    for index in 0..listLength(manifest)
+      let candidate = joinPath(root, listGet(manifest, index))
+      if nativeFileStamp(asStrSlice(candidate)) != 0
+        listPush(discovered, candidate)
+      end
     end
-    let outcome = executeShellCommand(arguments, files)
+    return discovered
+  end
+
+  private function nativeMergeStandardLibrary(edit command: ShellCommand, discovered: List<String>) effects [alloc, ffi]
+  do
+    let merged: List<String> = listNew()
+    var seen = newTextIndex()
+    let stamps: List<Int> = listNew()
+    for index in 0..listLength(command.inputPaths)
+      let path = listGet(command.inputPaths, index)
+      let normalized = normalizePath(path)
+      let stamp = nativeFileStamp(asStrSlice(path))
+      if indexFirstText(edit seen, normalized, 0) < 0 and not stampSeen(stamps, stamp)
+        listPush(merged, path)
+        if stamp != 0
+          listPush(stamps, stamp)
+        end
+      end
+    end
+    for index in 0..listLength(discovered)
+      let path = listGet(discovered, index)
+      let normalized = normalizePath(path)
+      let stamp = nativeFileStamp(asStrSlice(path))
+      if indexFirstText(edit seen, normalized, 0) < 0 and not stampSeen(stamps, stamp)
+        listPush(merged, path)
+        if stamp != 0
+          listPush(stamps, stamp)
+        end
+      end
+    end
+    command.inputPaths = merged
+    command.includeStandardLibrary = false
+  end
+
+  function nativeResolveStandardLibrary(edit command: ShellCommand, executablePath: String) returns Bool
+    effects [alloc, ffi]
+  do
+    if not command.includeStandardLibrary
+      return true
+    end
+    if command.standardLibraryPath != ""
+      let discovered = nativeCollectStandardLibrary(command.standardLibraryPath)
+      if listLength(discovered) == 0
+        let message = "--stdlib: no .sal files found under " + command.standardLibraryPath
+        nativeErrorLine(asStrSlice(message))
+        return false
+      end
+      nativeMergeStandardLibrary(edit command, discovered)
+      return true
+    end
+    let candidates = standardLibraryCandidates(executablePath)
+    for index in 0..listLength(candidates)
+      let discovered = nativeCollectStandardLibrary(listGet(candidates, index))
+      if listLength(discovered) > 0
+        nativeMergeStandardLibrary(edit command, discovered)
+        return true
+      end
+    end
+    let message = "--stdlib: no stdlib directory found (pass --stdlib=PATH or run beside ./stdlib)"
+    nativeErrorLine(asStrSlice(message))
+    return false
+  end
+
+  function nativeFinishOutcome(outcome: ShellOutcome, artifact: Bool, outputPath: String) returns Int
+    effects [alloc, ffi, io]
+  do
     for index in 0..listLength(outcome.errorLines)
       let message = listGet(outcome.errorLines, index)
       nativeErrorLine(asStrSlice(message))
@@ -136,6 +171,88 @@ namespace shell.native_entry
     return outcome.exitCode
   end
 
+  -- @sace-calls nativeResolveStandardLibrary
+  -- @sace-calls nativeFinishOutcome
+  function nativeCliMain() returns Int effects [alloc, ffi, io]
+  do
+    let arguments: List<String> = listNew()
+    let count = nativeArgumentCount()
+    var executablePath = ""
+    if count > 0
+      let firstHandle = nativeArgument(0)
+      if firstHandle != 0
+        executablePath = nativeText(firstHandle)
+      end
+    end
+    for index in 1..count
+      let handle = nativeArgument(index)
+      if handle == 0
+        let message = "invalid argument"
+        nativeErrorLine(asStrSlice(message))
+        return 2
+      end
+      listPush(arguments, nativeText(handle))
+    end
+    match parseCommandLine(arguments)
+      case Err(message)
+        nativeErrorLine(asStrSlice(message))
+        return 2
+      case Ok(parsed)
+        var command = parsed
+        if command.kind == CommandFormat
+          let message = "unsupported command: " + listGet(arguments, 0)
+          nativeErrorLine(asStrSlice(message))
+          return 2
+        end
+        if command.kind != CommandHelp and command.includeStandardLibrary
+          if not nativeResolveStandardLibrary(edit command, executablePath)
+            return 1
+          end
+        end
+        if command.kind == CommandCheck and listLength(command.inputPaths) > 0 and isSome(shellTarget(command.targetName))
+          return nativeCheck(command)
+        end
+        let isArtifactCommand = command.kind == CommandEmit or command.kind == CommandBuild
+        if isArtifactCommand and command.cacheDirectory != "" and listLength(command.inputPaths) > 0 and isSome(shellTarget(command.targetName))
+          let checkStatus = nativeCachedCheck(command)
+          if checkStatus != 0
+            return checkStatus
+          end
+        end
+        if command.kind == CommandEmit and (command.targetName == "llvm" or command.targetName == "native") and command.replayPath == "" and command.filterPattern == ""
+          let status = nativeEmit(command)
+          if status >= 0
+            return status
+          end
+        end
+        var files: List<SourceFile> = listNew()
+        var artifact = false
+        var outputPath = ""
+        if command.kind != CommandHelp
+          artifact = command.kind == CommandEmit or command.kind == CommandBuild
+          outputPath = command.outputPath
+          for index in 0..listLength(command.inputPaths)
+            if not nativeLoad(edit files, listGet(command.inputPaths, index))
+              return 1
+            end
+          end
+          if command.kind == CommandEmit and command.targetName == "shard-delta" and listLength(files) == 2
+            let delta = shardDelta(listGet(files, 0), listGet(files, 1))
+            if nativeWriteFile(asStrSlice(outputPath), asStrSlice(delta)) == 0
+              return 1
+            end
+            return 0
+          end
+          if command.replayPath != "" and not nativeLoad(edit files, command.replayPath)
+            return 1
+          end
+        end
+        let outcome = executeParsedCommand(take command, files)
+        return nativeFinishOutcome(outcome, artifact, outputPath)
+    end
+  end
+
+  -- Re-exported by shell/native_check.sal inside the same namespace.
   extern function nativeBeginCheck(count: Int) returns Int effects [ffi]
 
   extern function nativeQueuePath(batch: Int, path: StrSlice, identifier: UInt32) effects [ffi]

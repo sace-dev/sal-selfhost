@@ -5,7 +5,8 @@ import tempfile
 from pathlib import Path
 
 from oracle_eval import evaluate_expect, evaluate_fixture
-from oracle_parse import DEFAULT_SAL0, parse_directives, run_cmd
+from oracle_parse import parse_directives, resolve_compiler, run_cmd
+SAL0 = resolve_compiler("sal0")
 
 HEADER = """namespace stageOneOracle
   use frontend::check::driver
@@ -59,7 +60,7 @@ def fixture_test(path: Path) -> str:
         raise SystemExit(f"{path}: negative fixtures accept only EXPECT: error(...) directives")
     if negative != bool(errors) or negative == ("ok" in expects) or "" in errors:
         raise SystemExit(f"{path}: missing or inconsistent check expectation")
-    if failures := evaluate_fixture(DEFAULT_SAL0, str(path), directives, "check"):
+    if failures := evaluate_fixture(SAL0, str(path), directives, "check"):
         raise SystemExit(f"Stage 0 failed {path}: {failures}")
 
     source = json.dumps(path.read_text(encoding="utf-8"), ensure_ascii=False)
@@ -74,7 +75,7 @@ def fixture_test(path: Path) -> str:
         runs, traps = [], []
         for number, expression in directives["expects"]:
             if expression != "ok":
-                _, failures = evaluate_expect(DEFAULT_SAL0, str(path), number, expression, "run", runs, traps)
+                _, failures = evaluate_expect(SAL0, str(path), number, expression, "run", runs, traps)
                 if failures:
                     raise SystemExit(f"Stage 0 failed {path}: {failures}")
         if not runs:
@@ -105,9 +106,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="sal_stage1_", dir="/tmp") as directory:
         harness = Path(directory) / "oracle.sal"
         harness.write_text("\n".join([HEADER, *tests, "end\n"]), encoding="utf-8")
-        status, output, errors = run_cmd(
-            [DEFAULT_SAL0, "test", "--filter", "stageOneOracle::", *sources, str(harness)]
-        )
+        command = [SAL0, "test", "--filter", "stageOneOracle::", *sources, str(harness)]
+        status, output, errors = run_cmd(command)
 
     report = output + "\n" + errors
     passed = re.findall(r"^PASS test\s+stageOneOracle::(\S+)$", report, re.MULTILINE)

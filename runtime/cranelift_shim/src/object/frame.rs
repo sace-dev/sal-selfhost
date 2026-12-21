@@ -21,7 +21,8 @@ pub(super) struct Frame<'unit> {
     pub policies: HashMap<i64, i64>,
     pub helpers: HashMap<&'static str, FuncRef>,
     pub roots: i64,
-    pub next_root: i64,
+    pub first_call: i64,
+    pub calls: Vec<usize>,
     pub private: bool,
 }
 pub(super) fn checked<T>(result: crate::handles::Result<T>) -> Result<T> {
@@ -52,7 +53,8 @@ impl<'unit> Frame<'unit> {
             policies: HashMap::new(),
             helpers: HashMap::new(),
             roots: 0,
-            next_root: 0,
+            first_call: 0,
+            calls: Vec::new(),
             private: false,
         }
     }
@@ -69,7 +71,7 @@ impl<'unit> Frame<'unit> {
         self.private =
             routine.instructions.iter().any(|row| matches!(row.as_slice(), ["root", _, "2" | "3"]));
         let slots = routine.instructions.iter().filter(|row| row.first() == Some(&"slot_new")).count();
-        self.next_root = i64::try_from(slots).map_err(|_| "too many slots")?;
+        self.first_call = i64::try_from(slots).map_err(|_| "too many slots")?;
         let calls = routine.instructions.iter().filter(|row| row.first() == Some(&"call")).count();
         if calls > 0
             || self.plan.declarations[routine.name].returns_handle
@@ -111,9 +113,7 @@ impl<'unit> Frame<'unit> {
         let propagate = !matches!(*name, "sal_rt_has_arith_error" | "sal_rt_take_arith_error");
         let result = checked(self.body.call(reference, &inputs, propagate))?;
         if declaration.returns_handle || imports::produces_handle(name) {
-            let key = self.literal(self.next_root * 8)?;
-            self.next_root += 1;
-            return self.helper("sal_dev_assign", &[self.roots, key, result]);
+            return self.root_call(result);
         }
         Ok(result)
     }

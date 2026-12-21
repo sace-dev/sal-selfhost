@@ -68,6 +68,8 @@ fn rejects_incomplete_or_mistyped_commands() -> io::Result<()> {
         ("call 0 answer", "call 0 answer 9"),
         ("return 1 0", "return 1 4"),
         ("const_i64 0", "const_i64 2"),
+        ("sal_clif_return 1 0", "sal_clif_release 1 0\nsal_clif_return 1 0"),
+        ("sal_clif_return 1 0", "sal_clif_release 0 x\nsal_clif_return 1 0"),
         ("sal_clif_finalize", ""),
     ] {
         assert!(build(&STREAM.replace(from, to), directory, (1, None)).is_err());

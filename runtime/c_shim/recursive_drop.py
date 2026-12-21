@@ -15,10 +15,16 @@ from native_oracle import invoke
 
 
 def emit(directory):
-    compiler = os.getenv("SAL_BIN") or shutil.which("sal") or "/home/admin/.local/bin/sal"
+    fallback = Path.home() / ".local/bin/sal"
+    compiler = os.getenv("SAL_BIN") or shutil.which("sal") or (str(fallback) if fallback.is_file() else None)
+    if not compiler:
+        raise FileNotFoundError("sal not found; set SAL_BIN or put sal on PATH")
     folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
     sources = sorted(path for folder in folders for path in (ROOT / folder).rglob("*.sal"))
-    triple = invoke(["clang", "-dumpmachine"]).stdout.decode().strip()
+    probe = subprocess.run(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
+                           input=b"", capture_output=True, check=False).stdout.decode()
+    triple = next((line.split("\"")[1] for line in probe.splitlines() if line.startswith("target triple =")),
+                  "") or invoke(["clang", "-dumpmachine"]).stdout.decode().strip()
     template = (SHIM / "native_driver.sal.in").read_text().replace("TRIPLE", triple)
     source = json.dumps((SHIM / "recursive_drop.sal.in").read_text())
     driver = directory / "emit.sal"

@@ -89,18 +89,4 @@ impl Frame<'_> {
         }
         self.library(LibraryCall { name, inputs: &vec![output; inputs.len()], output }, &inputs)
     }
-    pub(super) fn register_root(&mut self, index: &str, policy: &str) -> Result<()> {
-        let slot = get(&self.slots, index)?;
-        let mode = number(policy)?;
-        if !(1..=5).contains(&mode) || self.policies.insert(slot, mode).is_some() {
-            return Err("bad root".into());
-        }
-        if mode > 1 {
-            let mode = if mode == 5 && self.wide_slots.contains(&slot) { 6 } else { mode };
-            let pointer = checked(self.body.address(slot))?;
-            let key = self.literal(number(index)? * 8 + mode)?;
-            self.helper("sal_dev_secret_address", &[self.roots, key, pointer])?;
-        }
-        Ok(())
-    }
 }

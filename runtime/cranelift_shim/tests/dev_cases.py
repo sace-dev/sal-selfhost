@@ -43,6 +43,13 @@ end
 """)
     yield source, Case("entry", [], 0, "17")
 
+    for name, entry, value in (("foreign", "stdlib::crypto::entry", "2101"),
+                               ("foreign", "stdlib::crypto::scoped", "0"),
+                               ("equality", "entry", "42")):
+        source = directory / f"{name}.sal"
+        source.write_text((Path("runtime/cranelift_shim/tests") / f"{name}.sal.in").read_text())
+        yield source, Case(entry, [], 0, value)
+
     for name, expression in (("shortText", '"private"'), ("longText", '"private contents"'),
                              ("buffer", 'bytesFromString("private")')):
         for trap in (0, 2, 6):

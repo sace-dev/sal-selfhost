@@ -14,6 +14,7 @@ pub(super) fn helpers(module: &mut ObjectModule) -> Result<Functions<'static>> {
         ("sal_dev_enter", 1, true),
         ("sal_dev_leave", 1, false),
         ("sal_dev_assign", 3, true),
+        ("sal_dev_release", 3, true),
         ("sal_dev_trace", 2, true),
         ("sal_dev_copy", 1, true),
         ("sal_dev_secret_address", 3, true),

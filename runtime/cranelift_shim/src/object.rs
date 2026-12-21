@@ -11,6 +11,7 @@ mod frame;
 mod imports;
 mod operations;
 mod plan;
+mod roots;
 mod wide;
 mod conversions;
 use frame::Frame;

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-SAL="/home/admin/.local/bin/sal"
+SAL_BIN="${SAL_BIN:-$(command -v sal || true)}"
+if [[ -z $SAL_BIN && -x ${HOME:-}/.local/bin/sal ]]; then
+  SAL_BIN="$HOME/.local/bin/sal"
+fi
+if ! command -v "$SAL_BIN" >/dev/null; then
+  echo "cannot find Stage 0 sal: put it on PATH or set SAL_BIN" >&2
+  exit 1
+fi
 files=()
 if [ "$#" -gt 0 ]; then
   for f in "$@"; do
@@ -14,7 +21,7 @@ if [ "${#files[@]}" -eq 0 ]; then
   exit 0
 fi
 for f in "${files[@]}"; do
-  out=$("$SAL" emit lean --prove=kernel "$f" 2>&1)
+  out=$("$SAL_BIN" emit lean --prove=kernel "$f" 2>&1)
   if echo "$out" | grep -q "sorry"; then
     echo "FAIL ${f}: sorry found in strict Lean output" >&2
     echo "$out" >&2

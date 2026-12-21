@@ -66,9 +66,13 @@ if $dry; then
     exit 0
 fi
 
-export SAL_BIN="${SAL_BIN:-$(command -v sal || echo /home/admin/.local/bin/sal)}"
+SAL_BIN="${SAL_BIN:-$(command -v sal || true)}"
+if [[ -z $SAL_BIN && -x ${HOME:-}/.local/bin/sal ]]; then
+    SAL_BIN="$HOME/.local/bin/sal"
+fi
+export SAL_BIN
 if [[ -z $seed ]]; then
-    command -v "$SAL_BIN" >/dev/null || die "cannot find Stage 0: $SAL_BIN"
+    command -v "$SAL_BIN" >/dev/null || die "cannot find Stage 0 sal: put it on PATH or set SAL_BIN"
 else
     [[ -f $seed && -x $seed ]] || die "expected executable sal2: $seed"
 fi
@@ -77,7 +81,11 @@ command -v clang >/dev/null || die "clang is required"
 if ! command -v rustc >/dev/null && [[ -x $HOME/.cargo/bin/rustc ]]; then
     export PATH="$PATH:$HOME/.cargo/bin"
 fi
-host_triple=$(clang -dumpmachine)
+host_os=$(uname -s)
+# Ask for the triple Clang writes into IR. On macOS -dumpmachine says darwin
+# but modules target macosx, and -Werror rejects the mismatch.
+host_triple=$(clang -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
+host_triple=${host_triple:-$(clang -dumpmachine)}
 shopt -s nullglob
 runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
 bridge=tests/bootstrap/sal1_main.c
@@ -97,7 +105,8 @@ elif ! $standalone; then
     old_shards=(build/sal{2,3}_shards)
     rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{,.o,.ll} build/probe{2,3}.o
 fi
-for folder in "${old_shards[@]}"; do
+# Bash 3.2 (macOS) rejects a plain expansion of an empty array under set -u.
+for folder in ${old_shards[@]+"${old_shards[@]}"}; do
     [[ ! -L $folder ]] || die "refusing symlinked $folder"
     if [[ -d $folder ]]; then
         rm -f "$folder"/shard_*.ll
@@ -114,31 +123,33 @@ load_sources() {
 }
 
 build_sal1() {
-    local host_os
-    host_os=$(uname -s)
-    if [[ $host_os != Darwin ]]; then
-        command -v objcopy >/dev/null || die "Stage 0 requires objcopy"
-    fi
     # Stage 0's parallel Cranelift path cannot import sinf. Use its LLVM
     # backend without the long optimization passes (30s child-tool limit).
-    SAL_CLANG="$(command -v clang)" CCC_OVERRIDE_OPTIONS="+-O0 +-Xclang +-disable-llvm-passes" \
+    local fast_codegen="+-O0 +-Xclang +-disable-llvm-passes"
+    local system_libs=(-lpthread -lm -ldl)
+    local bridge_flags=(-std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r)
+    if [[ $host_os == Darwin ]]; then
+        # ld64 localizes the bridge symbols itself, so objcopy is not needed.
+        bridge_flags+=("-Wl,-unexported_symbol,_sal_rt_*")
+        # GlobalISel, the arm64 default at -O0, nearly exhausts the 30s limit.
+        fast_codegen+=" +-fno-global-isel"
+    else
+        command -v objcopy >/dev/null || die "Stage 0 requires objcopy"
+        system_libs=(-lutil -lrt "${system_libs[@]}")
+    fi
+    SAL_CLANG="$(command -v clang)" CCC_OVERRIDE_OPTIONS="$fast_codegen" \
         "$SAL_BIN" build --target native --release --entry nativeCliMain \
         "${sources[@]}" -o "$work/sal1.o"
     [[ -f $work/libsal_rt.a ]] || die "Stage 0 did not produce libsal_rt.a"
 
     # Only the bridge uses C shim handles. Keep its sal_rt_* definitions
     # local so compiled Stage 0 code uses its own runtime (including Own).
-    if [[ $host_os == Darwin ]]; then
-        clang -std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r -Wl,-unexported_symbol,_sal_rt_\* \
-            "$bridge" "${runtime[@]}" -o "$work/bridge.o"
-        clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
-            -lpthread -lm -ldl -o "$work/sal1"
-    else
-        clang -std=c11 -Wall -Wextra -Werror -O2 -nostdlib -r "$bridge" "${runtime[@]}" -o "$work/bridge.o"
+    clang "${bridge_flags[@]}" "$bridge" "${runtime[@]}" -o "$work/bridge.o"
+    if [[ $host_os != Darwin ]]; then
         objcopy --wildcard --localize-symbol='sal_rt_*' "$work/bridge.o"
-        clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
-            -lutil -lrt -lpthread -lm -ldl -o "$work/sal1"
     fi
+    clang -O2 "$work/sal1.o" "$work/bridge.o" "$work/libsal_rt.a" \
+        "${system_libs[@]}" -o "$work/sal1"
     mv "$work/sal1" "$1"
     echo "Built $1"
 }
@@ -252,7 +263,7 @@ if [[ -n $seed ]]; then
         compiler="$work/upgrade"
         legacy=()
         if grep -q '^@sal_literal_blocks =' "$work/upgrade.ll"; then legacy=(-DSAL_LEGACY_LITERALS); fi
-        clang "${legacy[@]}" ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -pthread -DSAL_SELFHOST \
+        clang ${legacy[@]+"${legacy[@]}"} ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -pthread -DSAL_SELFHOST \
             "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
     fi
     build_stage "$compiler" sal3

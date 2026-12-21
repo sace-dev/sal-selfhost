@@ -21,6 +21,7 @@ impl Frame<'_> {
                 return bind(&mut self.slots, index, slot);
             }
             ["root", index, policy] => return self.register_root(index, policy),
+            ["release", slot, value] => return self.release_scope(slot, value),
             ["trace", source, index] => {
                 let handle = value(source)?;
                 let position = self.literal(number(index)?)?;

@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Compare positive oracle fixtures against Stage 0 via native LLVM + C11."""
 import argparse
-import os
 import re
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from incremental_units import host_triple
 from native_oracle import baseline, cases, compare, emit, invoke, self_test
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "runtime/c_shim"))
+sys.path.insert(1, str(ROOT / "tests/oracle"))
 from native_runner import native, build_runtime, report
+from oracle_parse import resolve_compiler
 
 def stage_test(index, source, case):
     literal = json.dumps(source.read_text(encoding="utf-8"), ensure_ascii=False)
@@ -33,10 +34,9 @@ def stage_modules(options, directory, jobs):
     folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
     sources = sorted(path for folder in folders for path in (ROOT / folder).rglob("*.sal"))
     driver = directory / "differential.sal"
-    triple = invoke(["clang", "-dumpmachine"]).stdout.decode().strip()
     template = (ROOT / "runtime/c_shim/native_driver.sal.in").read_text(encoding="utf-8")
     tests = [stage_test(index, *job) for index, job in enumerate(jobs)]
-    driver.write_text("\n".join([template.replace("TRIPLE", triple), *tests, "end\n"]), encoding="utf-8")
+    driver.write_text("\n".join([template.replace("TRIPLE", host_triple()), *tests, "end\n"]), encoding="utf-8")
     command = [options.sal, "test", "--filter", "differential::", *sources, driver]
     outputs = []
     for _ in range(2):
@@ -87,7 +87,7 @@ def main():
         for number in range(1, 8):
             fixture, = (ROOT / "tests/oracle").glob(f"{number:02}_*.sal")
             options.fixtures.append(fixture)
-    options.sal = os.getenv("SAL_BIN") or shutil.which("sal") or "/home/admin/.local/bin/sal"
+    options.sal = resolve_compiler("sal0")
     with tempfile.TemporaryDirectory(prefix="native-suite-") as temporary:
         if options.features:
             from native_probes import fixtures

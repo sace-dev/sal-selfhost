@@ -32,6 +32,14 @@ int main(void) {
     Word ptr = sal_clif_fn_param(f, 0);
     Word str = CALL(f, "sal_rt_str_from_utf8", ptr, CONST(f, 3));
     Word buf = CALL(f, "sal_rt_bytes_from_str", str);
+    zero = CONST(f, 0);
+    Word same = CALL(f, "sal_rt_bytes_from_str", str);
+    value = CALL(f, "sal_rt_bytes_eq", buf, same);
+    OK(sal_clif_trap_if(f, BIN(f, EQ, value, zero), SAL_CLIF_ASSERT));
+    OK(CALL(f, "sal_rt_bytes_set", same, CONST(f, 2), zero));
+    value = CALL(f, "sal_rt_bytes_eq", buf, same);
+    OK(sal_clif_trap_if(f, BIN(f, NE, value, zero), SAL_CLIF_ASSERT));
+    OK(CALL(f, "sal_rt_bytes_drop", same));
     value = CALL(f, "sal_rt_bytes_get", buf, CONST(f, 1));
     OK(CALL(f, "sal_rt_secret_scrub_bytes", buf));
     OK(CALL(f, "sal_rt_bytes_drop", buf));

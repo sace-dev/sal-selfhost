@@ -21,8 +21,8 @@ def main() -> int:
     args = ap.parse_args()
 
     compiler = resolve_compiler(args.compiler)
-    baseline = resolve_compiler(args.baseline)
-    is_stage0_primary = os.path.realpath(compiler) == os.path.realpath(DEFAULT_SAL0)
+    baseline = resolve_compiler(args.baseline) if args.diff else compiler
+    is_stage0_primary = bool(DEFAULT_SAL0) and os.path.realpath(compiler) == os.path.realpath(DEFAULT_SAL0)
     bugs = load_known_bugs("tests/oracle/KNOWN_STAGE0_BUGS.toml")
     fixtures = sorted(glob.glob("tests/oracle/*.sal") + glob.glob("tests/oracle/*.sal.fixture"))
     if args.filter:

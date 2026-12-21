@@ -78,13 +78,13 @@ int64_t sal_rt_bytes_set(int64_t handle, int64_t index, int64_t byte);
 int64_t sal_rt_bytes_push(int64_t handle, int64_t byte);
 int64_t sal_rt_bytes_slice(int64_t handle, int64_t start, int64_t end);
 int64_t sal_rt_bytes_append(int64_t destination, int64_t source);
+int64_t sal_rt_bytes_eq(int64_t left, int64_t right);
 int64_t sal_rt_own_new(int64_t word);
 int64_t sal_rt_own_clone(int64_t handle);
 int64_t sal_rt_own_drop(int64_t handle);
 int64_t sal_rt_own_new_bytes(int64_t pointer, int64_t size);
 int64_t sal_rt_own_data(int64_t handle);
 int64_t sal_rt_own_make_unique(int64_t handle);
-
 int64_t sal_rt_dec_from_int(int64_t value);
 int64_t sal_rt_dec_from_scaled(int64_t mantissa, int64_t scale);
 int64_t sal_rt_dec_from_str(const char *text, int64_t length);

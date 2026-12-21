@@ -1,0 +1,77 @@
+/// No error recorded on this thread yet.
+pub const SQL_KIND_NONE: i64 = 0;
+/// Any other engine error (syntax, missing table, read-only database, ...).
+pub const SQL_KIND_SQL: i64 = 1;
+/// The database stayed locked past the busy timeout.
+pub const SQL_KIND_BUSY: i64 = 2;
+/// A `UNIQUE`, `NOT NULL`, `CHECK` or `FOREIGN KEY` constraint failed.
+pub const SQL_KIND_CONSTRAINT: i64 = 3;
+/// A cell was read as the wrong type, or the engine reported a datatype mismatch.
+pub const SQL_KIND_TYPE_MISMATCH: i64 = 4;
+/// A transaction rule was broken.
+pub const SQL_KIND_TX_ACTIVE: i64 = 5;
+thread_local! {
+    /// The `SQL_KIND_*` of the last failed `sal_std_sqlite_*` call on this thread.
+    static LAST_KIND: Cell<i64> = const { Cell::new(SQL_KIND_NONE) };
+}
+/// A failed operation: the C status, its `SQL_KIND_*` and a diagnostic message.
+pub(crate) struct SqlFail {
+    pub(crate) status: i32,
+    pub(crate) kind: i64,
+    pub(crate) message: String,
+}
+impl SqlFail {
+    /// A failure with an explicit status and kind.
+    pub(crate) fn new(status: i32, kind: i64, message: &str) -> Self {
+        Self { status, kind, message: message.to_owned() }
+    }
+
+    /// A broken transaction rule (`ERR_SQL`, [`SQL_KIND_TX_ACTIVE`]).
+    pub(crate) fn tx_rule(message: &str) -> Self {
+        Self::new(ERR_SQL, SQL_KIND_TX_ACTIVE, message)
+    }
+
+    // @sace-calls new
+    /// A malformed argument (`ERR_INVALID_ARG`).
+    pub(crate) fn bad_arg(message: &str) -> Self {
+        Self::new(ERR_INVALID_ARG, SQL_KIND_SQL, message)
+    }
+
+    /// Records the kind for [`sal_std_sqlite_last_error_kind`] and returns the status.
+    pub(crate) fn status(&self) -> i32 {
+        LAST_KIND.with(|k| k.set(self.kind));
+        self.status
+    }
+}
+// @sace-calls new
+/// The status and kind of a `rusqlite` error.
+pub(crate) fn sql_fail_of(err: &rusqlite::Error) -> SqlFail {
+    use rusqlite::Error as E;
+    let (status, kind) = match err {
+        E::InvalidParameterCount(..) | E::MultipleStatement | E::Empty | E::NulError(_) | E::InvalidPath(_) => {
+            (ERR_INVALID_ARG, SQL_KIND_SQL)
+        }
+        _ => match err.sqlite_error_code() {
+            Some(ErrorCode::ConstraintViolation) => (ERR_SQL, SQL_KIND_CONSTRAINT),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => (ERR_SQL, SQL_KIND_BUSY),
+            Some(ErrorCode::TypeMismatch) => (ERR_SQL, SQL_KIND_TYPE_MISMATCH),
+            Some(ErrorCode::CannotOpen) => (ERR_NOT_FOUND, SQL_KIND_SQL),
+            Some(ErrorCode::SystemIoFailure | ErrorCode::DiskFull) => (ERR_IO, SQL_KIND_SQL),
+            _ => (ERR_SQL, SQL_KIND_SQL),
+        },
+    };
+    SqlFail { status, kind, message: err.to_string() }
+}
+/// The `SQL_KIND_*` of the last failed `sal_std_sqlite_*` call on the calling thread
+/// ([`SQL_KIND_NONE`] if none failed yet). Read it right after an `ERR_SQL` status.
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_std_sqlite_last_error_kind() -> i64 {
+    LAST_KIND.with(Cell::get)
+}
+/// Live connections + transactions + parameter lists + result sets (for zero-leak assertions).
+#[unsafe(no_mangle)]
+pub extern "C" fn sal_std_sqlite_open_count() -> i64 {
+    [conn::CONNS.live_count(), tx::TXS.live_count(), params::PARAMS.live_count(), result::RESULTS.live_count()]
+        .into_iter()
+        .fold(0_i64, i64::saturating_add)
+}

@@ -1,26 +1,195 @@
 # `sal-selfhost` — Self-Hosted SAL Compiler (Stage 1)
 
-`sal-selfhost` is the self-hosted Stage 1 compiler for **SAL**, written in SAL itself, built against Stage 0 (`sal`), and verified with Lean 4 kernel proofs, Quint model-based testing + trace replay, and differential oracle checks.
+SAL is a compiled systems language with mutable value semantics, declared effects, linear `Result`s and contracts that can be tested or proved. There is no garbage collector and there are no lifetime annotations.
+
+This repository is the SAL compiler written in SAL. The Rust compiler, [Stage 0](https://github.com/sace-dev/sal), builds it once. After that it compiles itself, and the output is byte-identical from one generation to the next.
+
+It is a work in progress. It has no prover yet, and Stage 0 is still the complete toolchain. [What is proved and what is tested](#what-is-proved-vs-what-is-tested) says exactly what you can rely on.
+
+## A Taste of SAL
+
+From [`examples/hello_sal.sal`](./examples/hello_sal.sal), an 80-line program with a test and a law:
+
+```lua
+-- Linear: a withdrawal must be consumed exactly once. Dropping one is a compile error.
+must record Withdrawal
+  amount: Cents
+end
+
+function transferFee(amount: Cents) returns Cents
+  requires amount >= 0 Cents
+  ensures result >= 0 Cents and result <= amount
+do
+  return (amount as Int / 100) as Cents
+end
+
+-- `take` moves the withdrawal in, so it cannot be deposited twice. Overflow would trap here.
+function deposit(edit account: Account, take withdrawal: Withdrawal)
+do
+  let Withdrawal(amount) = take withdrawal
+  account.balance = account.balance + amount
+end
+
+-- `try` unwraps `Ok` or returns the `Err`. Ignoring a `Result` is a compile error.
+function transfer(edit source: Account, edit target: Account, amount: Cents) returns Result<Cents, TransferError>
+  requires source.balance >= 0 Cents
+do
+  let withdrawal = try withdraw(edit source, amount)
+  deposit(edit target, take withdrawal)
+  return Ok(target.balance)
+end
+```
+
+- `edit` is exclusive in-place mutation and `take` transfers ownership. Everything else is a read.
+- Functions are pure unless they declare `effects [...]`. Printing needs `io`.
+- `Secret<T>` cannot be passed to a function with `io`, `log`, `net`, `hw` or `ffi` effects, or compared with `==`. It is zeroed on drop.
+- `requires`, `ensures` and `law` are checked at run time by `sal test`. Stage 0's `sal prove --lean` can prove them for every input.
+
+## Status
+
+| Area | State |
+|---|---|
+| Self-hosting | Fixed point on Linux x86_64 and macOS ARM64. `sal2`, `sal3` and later generations are byte-identical on the same host and toolchain. |
+| Commands | `check`, `run`, `test` and `emit` work. `build` writes LLVM IR, so linking with Clang is a separate step. `prove` and `fmt` exit with an error, and `test` does not run `law`s yet. Use Stage 0 for those. |
+| LLVM backend | Emits textual IR, in 64 parallel shards for compiler builds. Clang optimizes and links it. |
+| Cranelift backend | Direct native objects through a small Rust shim. The object driver is exercised on Linux x86_64 only. |
+| Bytecode VM | Runs `sal3 run` and `sal3 test`. It cannot call the host, so code that performs I/O traps there and must be compiled natively. |
+| Standard library | 95 modules. The 9 pure subsystems pass under `sal3 test`. The 9 hosted ones need `runtime/stdlib_ffi/`, which the VM does not load. |
+| Language coverage | Some programs pass `check` but cannot run yet, including any that use `Queue`, `Set` or `for` over a `List`. In native code an out-of-bounds `listSet` is ignored instead of trapping. [`known_gaps.py`](./tests/parity/known_gaps.py) has the full list. |
+| Incremental builds | `check`, `emit` and `build` accept `--cache-dir`. See [`docs/INCREMENTAL.md`](./docs/INCREMENTAL.md). |
+
+Waves 1 to 5 of [`docs/ROADMAP.md`](./docs/ROADMAP.md) are in place and Wave 6 is under way. The Wasm, C11, Rust, Swift, Kotlin, JS and shader backends exist only in Stage 0 for now.
 
 ## Layout
 
-- `types/` — Locked Phase 0 compiling contracts (`span`, `diag`, `token`, `ty`, `ast_expr`, `ast_stmt`, `mir`, `fir`, `bc`)
-- `backends/caps.sal` — Target capability matrix (`TargetCaps` across execution tiers, emitted targets, and device targets)
-- `runtime/abi.sal` — Bootstrap runtime ABI declarations and manifest
-- `kernels/` — 14 standalone, pure (`effects none`), 100% Lean 4 kernel-proved microkernels (`0 sorry`, standard axioms only)
-- `tests/kernels/` — Quint MBT drivers (`cow_mbt.qnt`, `pool_mbt.qnt`, `mvs_mbt.qnt`) replayed against compiled SAL kernels via `sal test --replay`
-- `tests/oracle/` — Stage 0 vs. Stage 1 differential oracle harness, strict Lean/kernel proof wrappers, and regression fixtures
-- `benchmarks/` — Reproducible 14-kernel benchmark harness, append-only [`results.jsonl`](./benchmarks/results.jsonl), and rendered [`RESULTS.md`](./benchmarks/RESULTS.md)
-- `docs/` — Architecture, roadmap, language/IR/prover specs, deferred `sal2` upgrades, and reference gold patterns
+- `types/`: shared data types for tokens, AST, IR and bytecode
+- `kernels/`: 14 pure microkernels with Lean 4 proofs
+- `frontend/`, `diag/`, `pkg/`, `util/`: lexer, parser, checker, diagnostics and module loading
+- `ir/`: lowering, ownership, check insertion, optimization and MIR verification
+- `backends/`: `llvm/`, `cranelift/` and `vm/`
+- `shell/`: command line
+- `stdlib/`: standard library, described in [`docs/STDLIB.md`](./docs/STDLIB.md)
+- `runtime/`: the C11 runtime (`c_shim/`), the Cranelift shim and the hosted library (`stdlib_ffi/`)
+- `tests/`: bootstrap driver, Stage 0 oracle, parity and fuzz suite, Quint models
+- `benchmarks/`: 1M-line compiler benchmark and kernel benchmarks
 
-## Milestone Status
+## What Is Proved vs. What Is Tested
 
-- **Phase 0 (Foundation & Contracts):** Complete — 11 compiling SAL contracts + oracle harness + 5 gold patterns.
-- **Wave 1 (14 Verified Microkernels):** **Complete (14/14 blind-audited & approved)** — `arith`, `decimal`, `utf8`, `scan`, `layout`, `cow`, `pool`, `seq`, `mvs`, `effects`, `intern`, `types`, `elide`, `mir_verify`.
-  - **`1,373 / 1,373` Lean 4 `kernel` obligations** (`0 refuted`, `0 unknown`, `0 skipped`, `0 sorry`, standard axioms only).
-  - **3/3 Quint MBT + trace replay suites passing** (`cow`, `pool`, `mvs`: `60/60` ITF traces replayed, `8/8` non-vacuity witnesses violated).
-  - **Benchmarks ([`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md)):** `0.970 ns/op` geomean on Linux x86_64 and `1.465 ns/op` geomean on Apple Silicon ARM64 with proof-elided LLVM `-O3` (`14/14` identical checksums).
+**The compiler as a whole is not verified.** The proofs cover 14 small pure kernels. Everything around them is tested.
 
-## Verification
+### Formally proved in Lean 4
 
-See `sace.toml` for the fine-grained verification suites (`sal_fmt`, `sal_check`, `sal_test_types`, `sal_test_kernels`, `sal_kernels_prove`, `sal_lean_strict_1a`..`1d`, `sal_quint_cow/pool/mvs`, `oracle`).
+All 1,384 proof obligations in `kernels/*.sal` are checked by the Lean 4 kernel, with zero `sorry` and only Lean's standard axioms. They cover integer and decimal arithmetic, UTF-8, scanning, layout, copy-on-write, sequences, pools, interning, value-semantics aliasing, effects, types, check elision and MIR decision rules.
+
+Read these limits before relying on them:
+
+- **They are about the kernels' own functions.** Many `mir_verify` and `elide` theorems say that a decision function returns the right verdict *for the flags it is given*. They do not show that the compiler computes those flags correctly.
+- **No theorem says that lowering or code generation preserves meaning.** There is no end-to-end semantics proof.
+- **`intern` and `pool` are proved but not used by the compiler yet.** The compiler's symbol table is `util/intern.sal`, which is tested and not proved.
+- **The proofs are about SAL source.** They trust Stage 0's translation to Lean and the compiler that builds the kernels.
+
+Quint models of `cow`, `pool` and `mvs` are also explored by simulation, and the traces are replayed against the compiled kernels. That is model-based testing, not proof.
+
+### Tested, not proved
+
+- **Frontend, lowering, MIR verification and backends:** unit tests, spec fixtures compared with Stage 0, and a seeded generator that compares a Python model, the VM and native code. Every run also replays the known gaps.
+- **C11 runtime:** its test program runs under ASan, UBSan, LSan and TSan, in both direct and checked-slot modes.
+- **Standard library:** SAL `test`s and `law`s, plus Rust integration tests for the hosted half.
+- **Self-hosting:** consecutive generations are compared byte for byte. This shows the build is deterministic and stable. It does not show that the compiler is correct.
+
+### Not implemented in Stage 1
+
+- `sal3 prove` fails with an error and proves nothing until Wave 6A (`prove/` and `backends/formal/`) lands. The kernel proofs above are run with Stage 0.
+- The remaining text and Wasm backends are tracked in [`docs/ROADMAP.md`](./docs/ROADMAP.md).
+
+## Quickstart
+
+You need Bash, Python 3.9+, Clang and Rust 1.96 or later. Linux also needs `lld` and GNU `objcopy` (`apt install clang lld binutils python3`). macOS needs the Xcode command line tools.
+
+Build Stage 0, then bootstrap. On four CPU cores this takes about two minutes for Stage 0 and six for the bootstrap:
+
+```bash
+git clone https://github.com/sace-dev/sal.git ../sal
+cargo build --release --manifest-path ../sal/Cargo.toml -p sal-cli
+export CARGO_TARGET_DIR="$(cd ../sal && pwd)/target"
+export SAL_BIN="$CARGO_TARGET_DIR/release/sal"
+
+bash tests/bootstrap/bootstrap.sh
+```
+
+This builds `sal1` with Stage 0, `sal2` with `sal1` and `sal3` with `sal2`, fails unless `sal2` and `sal3` are identical, and compares `sal2` with Stage 0 on the oracle fixtures. To check one more generation (`sal3 == sal4`), run `bash tests/bootstrap/bootstrap.sh --from-sal2 build/sal3`.
+
+Try the example. The VM cannot print, so the last step compiles `main` natively:
+
+```bash
+./build/sal3 check examples/hello_sal.sal
+./build/sal3 test examples/hello_sal.sal
+"$SAL_BIN" test examples/hello_sal.sal      # also runs the law
+"$SAL_BIN" run examples/hello_sal.sal main
+
+./build/sal3 emit llvm --triple "$(clang -dumpmachine)" --entry main examples/hello_sal.sal -o build/hello.ll
+clang -std=c11 -O2 build/hello.ll runtime/c_shim/sal_rt_{core,collections,values,os}.c -lm -o build/hello
+./build/hello      # exits with the low byte of the returned balance
+```
+
+## Running the Tests
+
+[`ci.yml`](./.github/workflows/ci.yml) runs the style gates, runtime sanitizers, Rust shims, bootstrap, oracle, parity suite and example from a fresh clone. The Lean proofs, Quint models and SAL unit test suites are not in CI. They run as the suites in `sace.toml`.
+
+**C11 runtime under sanitizers.** Repeat with `-fsanitize=thread`, and with `-DSAL_RT_CHECKED_SLOTS=1` added:
+
+```bash
+clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefined \
+  runtime/c_shim/sal_rt_test.c runtime/c_shim/sal_rt_{core,collections,values,os}.c -lm -o build/sal_rt_test
+./build/sal_rt_test
+```
+
+**Rust shims:**
+
+```bash
+(cd runtime/cranelift_shim && cargo clippy --all-targets -- -D warnings && cargo test)
+(cd runtime/stdlib_ffi && cargo clippy --all-targets -- -D warnings && cargo test)
+```
+
+**Differential parity and fuzz suite.** Pass `--seed` and `--count` for other programs. On macOS add `--native 0`, because the native cases currently assume Linux:
+
+```bash
+python3 tests/parity/run_parity.py
+```
+
+**Standard library.** `sal3` runs the pure subsystems. Stage 0 runs all 95 modules, including the hosted ones:
+
+```bash
+for name in audio bytes encoding gfx hash json math text utf8; do
+  ./build/sal3 test --stdlib=stdlib --filter "stdlib::$name::" || break
+done
+"$SAL_BIN" test --stdlib=stdlib
+```
+
+**Oracle fixtures.** Stage 1 needs `--mode run`. The default mode also asks for Wasm and proofs:
+
+```bash
+bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3 --diff
+```
+
+**Kernel proofs.** These need Stage 0 and a Lean 4 toolchain:
+
+```bash
+for kernel in kernels/*.sal; do "$SAL_BIN" prove --lean --no-cache "$kernel" || break; done
+```
+
+## Benchmarks
+
+The 1M-line benchmark generates a corpus with a fixed SHA-256, then times `check` and `emit llvm`. On Linux it needs GNU time (`apt install time`):
+
+```bash
+python3 benchmarks/run_1m_bench.py --compiler ./build/sal3 --trials 3 --stdlib
+```
+
+To keep the corpus, create it with `python3 benchmarks/generate_1m_corpus.py --out build/corpus-1m` and pass `--corpus build/corpus-1m`.
+
+The corpus is large but simple, so its lines per second are a best case. The compiler checking its own source is about 18 times slower per line and is the better guide. [`benchmarks/README.md`](./benchmarks/README.md) has the method and a reference run, and [`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md) has the kernel results.
+
+## License
+
+[MIT](./LICENSE)

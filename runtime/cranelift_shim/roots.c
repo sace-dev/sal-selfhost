@@ -51,6 +51,15 @@ void sal_dev_leave(int64_t pointer) {
     free(frame);
 }
 
+// Release the roots in [start, end) when their lexical scope closes.
+int64_t sal_dev_release(int64_t pointer, int64_t start, int64_t end) {
+    Frame *frame = (Frame *)(intptr_t)pointer;
+    if (start < 0 || end > frame->length) return sal_rt_set_trap(1);
+    for (int64_t index = end; index > start; --index)
+        clear_root(&frame->roots[index - 1]);
+    return 1;
+}
+
 int64_t sal_dev_copy(int64_t value) {
     sal_rt_retain_value(&value);
     return value;

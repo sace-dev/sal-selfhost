@@ -10,7 +10,7 @@ from pathlib import Path
 
 started = time.monotonic()
 sys.path.insert(0, "tests/bootstrap")
-from incremental_units import digest, runtime_units, source_paths
+from incremental_units import digest, host_triple, runtime_units, source_paths
 
 parser = argparse.ArgumentParser(prog="incremental_build.sh")
 mode = parser.add_mutually_exclusive_group()
@@ -33,7 +33,11 @@ manifest = cache / "emission.sha256"
 release = ["-O2", "-flto=thin"]
 llvm_flags = ["-O0"] if options.dev else release
 runtime_flags = ["-O2"] if options.dev else release
-link_flags = [] if options.dev else [*release, f"-Wl,--thinlto-cache-dir={cache / 'thinlto'}"]
+darwin = sys.platform == "darwin"
+lto_cache = "-Wl,-cache_path_lto," if darwin else "-Wl,--thinlto-cache-dir="
+link_flags = [] if options.dev else [*release, lto_cache + str(cache / "thinlto")]
+if not darwin:
+    link_flags.append("-fuse-ld=lld")
 names = [f"shard_{index:04d}" for index in range(64)]
 
 
@@ -75,7 +79,11 @@ def fingerprint(path):
 
 def inputs():
     paths = source_paths()
-    tools = [shutil.which(name) for name in ("clang", "ld.lld")]
+    tools = [shutil.which(name) for name in ("clang", "ld" if darwin else "ld.lld")]
+    if darwin:
+        # /usr/bin holds fixed stubs. Track the selected Xcode tools as well.
+        tools.extend(subprocess.check_output(["xcrun", "--find", name], text=True).strip()
+                     for name in ("clang", "ld"))
     tools.extend(("tests/bootstrap/incremental_build.sh", "tests/bootstrap/incremental_units.py"))
     identity = [(name, fingerprint(name)) for name in tools]
     settings = [identity, llvm_flags, runtime_flags, link_flags]
@@ -176,8 +184,7 @@ def validate(name):
 
 
 def emit(allow_delta=False):
-    triple = subprocess.check_output(["clang", "-dumpmachine"], text=True).strip()
-    command = [compiler, "emit", "llvm", "--triple", triple, "--shards", "64"]
+    command = [compiler, "emit", "llvm", "--triple", host_triple(), "--shards", "64"]
     if allow_delta:
         selected = dirty_shard(command)
         if selected:
@@ -235,7 +242,7 @@ def publish(built):
         binary = Path(staging) / "compiler"
         if not reuse:
             paths = [shards / (name + ".o") for name in products]
-            subprocess.run(["clang", *link_flags, "-fuse-ld=lld", "-pthread",
+            subprocess.run(["clang", *link_flags, "-pthread",
                             *paths, "-lm", "-o", binary], check=True)
         if options.dev and previous.get("source") != source_key:
             save_sources()

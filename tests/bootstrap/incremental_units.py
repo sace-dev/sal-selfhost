@@ -17,6 +17,16 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def host_triple():
+    # On macOS -dumpmachine says darwin while Clang's own IR says macosx.
+    probe = subprocess.run(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
+                           input="", capture_output=True, text=True).stdout
+    for line in probe.splitlines():
+        if line.startswith("target triple ="):
+            return line.split('"')[1]
+    return subprocess.check_output(["clang", "-dumpmachine"], text=True).strip()
+
+
 def emission_key(compiler, identity, sources):
     state = hashlib.sha256(identity + compiler.read_bytes())
     for path in sources:

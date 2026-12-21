@@ -1,0 +1,285 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  record ForeignStatus
+    choiceType: MirType
+    successTag: Int64
+    failureTag: Int64
+    hasOutput: Bool
+    outputType: MirType
+    hasError: Bool
+    errorType: MirType
+  end
+
+  record ForeignInvocation
+    symbol: String
+    arguments: List<String>
+  end
+
+  function foreignView(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeSlice(_)
+        true
+      case MirTypeStringSlice
+        true
+      else
+        false
+    end
+  end
+
+  function findChoiceVariant(
+    variants: MirSeq<MirVariantDeclaration>,
+    suffix: String
+  ) returns Option<MirVariantDeclaration>
+    effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          if endsWith(variant.name, suffix)
+            return Some(variant)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function foreignStatus(module: LlvmIndex, valueType: MirType) returns Option<ForeignStatus> effects [alloc]
+  do
+    match valueType
+      case MirTypeChoice(name)
+        var successSuffix = ""
+        var failureSuffix = ""
+        if startsWith(name, "__sal_res_")
+          successSuffix = "__Ok"
+          failureSuffix = "__Err"
+        else if startsWith(name, "__sal_opt_")
+          successSuffix = "__Some"
+          failureSuffix = "__None"
+        else
+          return None
+        end
+        match indexedName(module.choices, name)
+          case None
+            return None
+          case Some(declaration)
+            match findChoiceVariant(declaration.variants, successSuffix)
+              case None
+                return None
+              case Some(successVariant)
+                match findChoiceVariant(declaration.variants, failureSuffix)
+                  case None
+                    return None
+                  case Some(failureVariant)
+                    var hasOutput = false
+                    var outputType = MirTypeUnit
+                    match successVariant.fields
+                      case MirCons(first, _)
+                        hasOutput = true
+                        outputType = unbox(first).valueType
+                      case MirNil
+                        let _ = 0
+                    end
+                    var hasError = false
+                    var errorType = MirTypeUnit
+                    match failureVariant.fields
+                      case MirCons(first, _)
+                        hasError = true
+                        errorType = unbox(first).valueType
+                      case MirNil
+                        let _ = 0
+                    end
+                    return Some(ForeignStatus(valueType, successVariant.tag, failureVariant.tag, hasOutput, outputType, hasError, errorType))
+                end
+            end
+        end
+      else
+        return None
+    end
+  end
+
+  function foreignParameterTypes(module: LlvmIndex, external: MirExtern) returns String effects [alloc]
+  do
+    let symbol = llvmForeignName(external.name)
+    let expandView = not startsWith(symbol, "native")
+    var cursor = external.parameters
+    let parts: List<String> = listNew()
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          if parameter.mode == MirModeEdit
+            listPush(parts, "ptr")
+          else if expandView and foreignView(parameter.valueType)
+            listPush(parts, "ptr")
+            listPush(parts, "i64")
+          else if parameter.valueType == MirTypeBool
+            listPush(parts, "i64")
+          else
+            listPush(parts, llvmType(parameter.valueType))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    match foreignStatus(module, external.returnType)
+      case Some(status)
+        if status.hasOutput
+          listPush(parts, "ptr")
+        end
+      case None
+        let _ = 0
+    end
+    return "(" + joinText(parts, ", ") + ")"
+  end
+
+  function foreignReturnType(module: LlvmIndex, returnType: MirType) returns String effects [alloc]
+  do
+    match foreignStatus(module, returnType)
+      case Some(_)
+        return "i32"
+      case None
+        if returnType == MirTypeBool
+          return "i64"
+        end
+        return llvmType(returnType)
+    end
+  end
+
+  function foreignDeclaration(module: LlvmIndex, external: MirExtern) returns String effects [alloc]
+  do
+    let symbol = llvmForeignName(external.name)
+    return "declare " + foreignReturnType(module, external.returnType) + " @" + symbol + foreignParameterTypes(module, external)
+  end
+
+  function emitForeignStatus(edit builder: LlvmBuilder, call: ForeignInvocation, status: ForeignStatus) returns String
+    effects [alloc]
+  do
+    let spelling = llvmType(status.choiceType)
+    let slot = allocateSlot(edit builder, spelling)
+    instruction(edit builder, "store " + spelling + " zeroinitializer, ptr " + slot)
+    let parts = listClone(call.arguments)
+    if status.hasOutput
+      let payload = llvmPayload(builder.module, status.choiceType, status.successTag)
+      let base = payloadPointer(edit builder, StructPointer(spelling, slot), payload)
+      let outputAddress = memberAddress(edit builder, base, 0)
+      listPush(parts, "ptr " + outputAddress)
+    end
+    let code = emitInvocation(edit builder, "i32", call.symbol + "(" + joinText(parts, ", ") + ")")
+    checkSticky(edit builder)
+    let succeeded = registerValue(edit builder, "icmp eq i32 " + code + ", 0")
+    let successLabel = freshName(edit builder)
+    let failureLabel = freshName(edit builder)
+    let joinLabel = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + succeeded + ", label %" + successLabel + ", label %" + failureLabel)
+    openBlock(edit builder, successLabel)
+    instruction(edit builder, "store i64 " + integerText(status.successTag) + ", ptr " + slot)
+    jumpTo(edit builder, joinLabel)
+    openBlock(edit builder, failureLabel)
+    instruction(edit builder, "store " + spelling + " zeroinitializer, ptr " + slot)
+    instruction(edit builder, "store i64 " + integerText(status.failureTag) + ", ptr " + slot)
+    if status.hasError
+      let failPayload = llvmPayload(builder.module, status.choiceType, status.failureTag)
+      let failBase = payloadPointer(edit builder, StructPointer(spelling, slot), failPayload)
+      let errorAddress = memberAddress(edit builder, failBase, 0)
+      let resized = integerResize(edit builder, LlvmValue(MirTypeInteger(MirInt32), code), status.errorType)
+      storeValue(edit builder, errorAddress, LlvmValue(status.errorType, resized))
+    end
+    jumpTo(edit builder, joinLabel)
+    openBlock(edit builder, joinLabel)
+    return loadValue(edit builder, LlvmValue(status.choiceType, slot))
+  end
+
+  function emitForeignCall(edit builder: LlvmBuilder, external: MirExtern, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    let symbol = llvmForeignName(external.name)
+    let expandView = not startsWith(symbol, "native")
+    var parameters = external.parameters
+    var cursor = arguments
+    let parts: List<String> = listNew()
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var mode = MirModeRead
+          var expectedType = MirTypeUnit
+          match parameters
+            case MirCons(first, rest)
+              mode = unbox(first).mode
+              expectedType = unbox(first).valueType
+              parameters = unbox(rest)
+            case MirNil
+              let _ = 0
+          end
+          match unbox(head)
+            case MirArgumentPlace(place)
+              let address = placeAddress(edit builder, place)
+              listPush(parts, "ptr " + address.operand)
+            case MirArgumentValue(expression)
+              if expandView and foreignView(expectedType)
+                let view = expressionValue(edit builder, expression)
+                let partsView = sliceParts(edit builder, view)
+                listPush(parts, "ptr " + partsView.address)
+                listPush(parts, "i64 " + partsView.length)
+              else if expectedType == MirTypeBool
+                let value = expressionValue(edit builder, expression)
+                let word = registerValue(edit builder, "zext i1 " + value.operand + " to i64")
+                listPush(parts, "i64 " + word)
+              else
+                let value = if mode == MirModeTake
+                  ownedExpression(edit builder, expression)
+                else
+                  readValue(edit builder, expression)
+                end
+                listPush(parts, typed(value))
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    match foreignStatus(builder.module, external.returnType)
+      case Some(status)
+        return emitForeignStatus(edit builder, ForeignInvocation(symbol, parts), status)
+      case None
+        let _ = 0
+    end
+    if external.returnType == MirTypeUnit
+      let _ = emitInvocation(edit builder, "void", symbol + "(" + joinText(parts, ", ") + ")")
+      checkSticky(edit builder)
+      return ""
+    end
+    if external.returnType == MirTypeBool
+      let raw = emitInvocation(edit builder, "i64", symbol + "(" + joinText(parts, ", ") + ")")
+      checkSticky(edit builder)
+      return registerValue(edit builder, "icmp ne i64 " + raw + ", 0")
+    end
+    let result = emitInvocation(edit builder, llvmType(external.returnType), symbol + "(" + joinText(parts, ", ") + ")")
+    checkSticky(edit builder)
+    return result
+  end
+end

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-SAL="/home/admin/.local/bin/sal"
+SAL_BIN="${SAL_BIN:-$(command -v sal || true)}"
+if [[ -z $SAL_BIN && -x ${HOME:-}/.local/bin/sal ]]; then
+  SAL_BIN="$HOME/.local/bin/sal"
+fi
+if ! command -v "$SAL_BIN" >/dev/null; then
+  echo "cannot find Stage 0 sal: put it on PATH or set SAL_BIN" >&2
+  exit 1
+fi
 if [ "$#" -gt 0 ]; then
   kernels=("$@")
 else
@@ -25,13 +32,13 @@ for k in "${kernels[@]}"; do
   tmp=$(mktemp -d "/tmp/sal_quint_${k}_XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   cp "$drv" "$tmp/${k}_mbt.qnt"
-  "$SAL" emit quint --module "${k}Model" "$src" -o "$tmp/${k}_model.qnt"
+  "$SAL_BIN" emit quint --module "${k}Model" "$src" -o "$tmp/${k}_model.qnt"
   quint typecheck "$tmp/${k}_model.qnt"
   quint typecheck "$tmp/${k}_mbt.qnt"
   quint run "$tmp/${k}_mbt.qnt" --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf="$tmp/trace_{seq}.itf.json" >/dev/null
   count=0
   for f in "$tmp"/trace_*.itf.json; do
-    "$SAL" test --replay "$f" "$src" >/dev/null
+    "$SAL_BIN" test --replay "$f" "$src" >/dev/null
     count=$((count + 1))
   done
   witnesses=$(grep -oE 'val[[:space:]]+NotYet[A-Za-z0-9_]*' "$drv" | awk '{print $2}' || true)

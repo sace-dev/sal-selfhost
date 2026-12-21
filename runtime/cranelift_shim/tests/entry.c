@@ -23,6 +23,17 @@ extern int64_t SAL_ENTRY(int64_t, int64_t, int64_t);
 
 // Exercise the same sticky invalid-handle fault a native bridge can return.
 int64_t nativeInvalidHandle(void) { return sal_rt_own_data(0); }
+int64_t nativeLiveAllocations(void) { return sal_rt_live_allocations(); }
+
+// Hosted calls return one owned reference, or a status and no reference.
+static int32_t owned_bytes(int64_t size, int64_t *output) {
+    static const char contents[64] = "hosted contents";
+    if (size < 0 || size > (int64_t)sizeof contents) return 2;
+    *output = sal_rt_bytes_from_slice(contents, size);
+    return 0;
+}
+int32_t sal_std_crypto_random_bytes(int64_t size, int64_t *output) { return owned_bytes(size, output); }
+int32_t sal_std_crypto_kem_keygen(int64_t size, int64_t *output) { return owned_bytes(size, output); }
 
 int main(int count, char **values) {
     if (count != ARITY + 1) return 2;

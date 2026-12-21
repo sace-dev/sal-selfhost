@@ -1,0 +1,83 @@
+# SAL Standard Library (`stdlib/`)
+
+The `stdlib/` tree contains **95 `.sal` modules** across **18 subsystems** plus the shared
+FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into two tiers:
+
+- **Pure SAL (9 subsystems, 59 files):** Implemented entirely in SAL with zero `sal_std_*`
+  host externs; runs across every backend (JIT, native AOT, LLVM, WASM, and source emitters)
+  and carries `test` + `law` suites. (`bytes/leak.sal` and `utf8/leak.sal` use the runtime
+  `sal_rt_live_allocations` counter only for allocation-leak regression tests.)
+- **Hosted FFI-backed (9 subsystems, 35 files):** Wraps audited `sal_std_*` C-ABI exports
+  provided by the host runtime (`sal-stdlib-ffi`) for OS syscalls, time, durable I/O, IPC,
+  subprocesses, post-quantum cryptography, TLS 1.3 / HTTP, and bundled SQLite.
+- **Shared FFI status codes (1 file):** `stdlib/ffi_codes.sal` defines `errOk()` through
+  `errLimit()` and domain-specific status constants in `namespace stdlib`.
+
+## Pure SAL Subsystems (59 files)
+
+| Subsystem | Namespace | Files | Public Fns | Tests + Laws | Summary |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `audio` | `stdlib.audio` | 3 | 21 | 9 + 0 | Waveforms (`sineOsc`, `triOsc`, `sawOsc`, `squareOsc`, `fmOsc`), deterministic noise, Q10 ADSR envelopes, mixing |
+| `bytes` | `stdlib.bytes` | 9 | 109 | 23 + 26 | `ByteWriter` / `ByteReader`, BE/LE integer codecs, LEB128 varints, length-prefixed framing, bounded wire types (`UInt24`, `Int24`, `UInt48`, `Port`) |
+| `encoding` | `stdlib.encoding` | 4 | 14 | 13 + 11 | Strict hex, Base64, and Base64url (padded and unpadded) encoders and decoders |
+| `gfx` | `stdlib.gfx` | 6 | 47 | 15 + 9 | RGBA color ops, 2D geometry, Bresenham/AA line rasterization, bitmap font rendering |
+| `hash` | `stdlib.hash` | 6 | 29 | 10 + 8 | Non-cryptographic hashes: xxHash64, SipHash-2-4, CRC32, FNV-1a |
+| `json` | `stdlib.json` | 10 | 53 | 35 + 6 | Strict RFC 8259 parser, `JsonDoc` builder, key sorting/deduplication, canonical and pretty stringifier |
+| `math` | `stdlib.math` | 4 | 25 | 11 + 8 | Integer/fixed-point arithmetic helpers and deterministic trigonometric approximations |
+| `text` | `stdlib.text` | 12 | 44 | 36 + 12 | Integer/hex/`Bool`/`Decimal` formatting and parsing, split/trim/pad/replace, ASCII case transforms |
+| `utf8` | `stdlib.utf8` | 5 | 22 | 12 + 15 | UTF-8 validation, `decodeAt`, fallible `fromBytes`, code-point encoding and counting |
+
+## Hosted FFI-Backed Subsystems (35 files)
+
+| Subsystem | Namespace | Files | `sal_std_*` Externs | Tests + Laws | Summary |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `crypto` | `stdlib.crypto`, `stdlib.crypto.compat` | 8 | 46 | 9 + 0 | Post-quantum KEM (`ML-KEM-768/1024`, `X25519MLKEM768`), signatures (`ML-DSA-65/87`, `SLH-DSA-128s`), SHA-3/SHAKE256/BLAKE3, ChaCha20-Poly1305/AES-256-GCM, linear `KeyRing` / `EphemeralNonce`, plus policy-gated classical `compat` |
+| `fs` | `stdlib.fs` | 5 | 44 | 15 + 0 | Atomic write-then-rename, directory traversal, linear `FileLock`, and durable `File` / `Dir` / `StagedWrite` / `SyncedWrite` APIs |
+| `http` | `stdlib.http` | 5 | 26 | 5 + 0 | HTTP/1.1 client and server with PQ-first TLS 1.3 (`X25519MLKEM768`) and `TlsInfo` inspection |
+| `ipc` | `stdlib.ipc` | 2 | 10 | 3 + 0 | Unix domain sockets via linear `UnixListener` and `UnixStream` with timeouts |
+| `log` | `stdlib.log` | 3 | 5 | 4 + 0 | Structured text and JSON-line logging, level filtering, and test capture (`Secret<T>` rejected) |
+| `os` | `stdlib.os` | 2 | 12 | 6 + 0 | CLI arguments, environment variables, working directory, stdio, exit, and shutdown polling |
+| `proc` | `stdlib.proc` | 2 | 14 | 5 + 0 | Deadlock-free `spawn` / `wait` / `runCapture` over linear `ChildProcess` handles |
+| `sqlite` | `stdlib.sqlite` | 5 | 29 | 9 + 0 | Bundled SQLite access via linear `Connection` and `Transaction` with typed `SqlValue` binding |
+| `time` | `stdlib.time` | 3 | 3 | 11 + 4 | Monotonic `Instant` / `Duration`, wall-clock Unix timestamps, sleep, and RFC 3339 UTC formatting |
+
+Totals: **95 files**, **584 public functions**, **189 `sal_std_*` externs**, **231 `test`s**, **99 `law`s**.
+
+## Host FFI & Security Boundaries
+
+- **Reserved `sal_std_*` namespace policy:** Only modules under `namespace stdlib.*` may declare
+  `sal_std_*` externs, each pinned to its audited subsystem namespace and mandatory semantic
+  effects (`io`, `log`, `net`, `alloc`) rather than a blanket `ffi` effect.
+- **`Secret<Bytes>` isolation:** Only `stdlib::crypto` externs accept or return `Secret<T>`.
+  The checker blocks secret values from flowing into `io`, `log`, `net`, `hw`, or `ffi`, and
+  runtime handles zeroize secret buffers on drop.
+- **Linear host handles:** Every OS, filesystem, socket, process, keyring, and database handle
+  is wrapped in a `must record` backed by monotonic non-reused host handles so double-close or
+  stale-handle access fails cleanly with `errInvalidHandle()`.
+
+## `--stdlib` Discovery and Usage
+
+Every `sal` subcommand except `fmt` accepts `--stdlib` or `--stdlib=<dir>`:
+
+1. Explicit path: `--stdlib=path/to/stdlib` loads all `.sal` files recursively in sorted order
+   (without following symlinks).
+2. Bare `--stdlib` resolves the first existing directory in order:
+   1. `$SAL_STDLIB_DIR` (if set, must exist)
+   2. `./stdlib`
+   3. `<exe_dir>/stdlib`
+   4. `<exe_dir>/../share/sal/stdlib`
+3. Files passed both on the command line and via `--stdlib` are deduplicated. Qualified
+   references such as `stdlib::bytes::bytesEquals` resolve automatically without an explicit
+   `use` when `--stdlib` is active; `pkg/resolve` also supports transitive reachability pruning
+   (`selectReachableStdlib`) for minimal module graphs.
+
+```sh
+# Type-check a program against the repository stdlib
+sal check --stdlib=stdlib app.sal
+
+# Run the entire standard library test and law suite
+sal test --stdlib=stdlib
+
+# Build a native object linked with stdlib FFI archives
+sal build --release --stdlib=stdlib --entry main app.sal -o app.o
+```
