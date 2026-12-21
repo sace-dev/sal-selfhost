@@ -37,6 +37,8 @@ pub(super) fn helpers(module: &mut ObjectModule) -> Result<Functions<'static>> {
 // Drops clear rooted slots in the following store. Keep live aliases valid.
 pub(super) fn symbol(name: &str) -> &str {
     match name {
+        "sal_rt_print_text" => "sal_rt_io_print_str",
+        "sal_rt_print_int" => "sal_rt_io_print_i64",
         "sal_rt_own_new" => "sal_dev_own_new",
         "sal_rt_own_get_word" => "sal_dev_own_get",
         "sal_rt_own_set_word" => "sal_dev_own_set",
@@ -65,6 +67,9 @@ pub(super) fn produces_handle(name: &str) -> bool {
     matches!(
         name,
         "sal_rt_own_new"
+            | "sal_dev_pack_wide"
+            | "sal_dev_decimal_signed"
+            | "sal_dev_decimal_unsigned"
             | "sal_rt_own_clone"
             | "sal_rt_list_new"
             | "sal_rt_list_clone"

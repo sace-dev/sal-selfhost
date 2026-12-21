@@ -17,8 +17,8 @@ RUNTIME = Path("runtime/c_shim")
 
 
 def compile_runtime(options, work):
-    inputs = [RUNTIME / f"sal_rt_{part}.c" for part in ("core", "collections", "values", "os")]
-    inputs.extend([SHIM / "roots.c", SHIM / "payload.c"])
+    inputs = [RUNTIME / f"sal_rt_{part}.c" for part in ("core", "collections", "os")]
+    inputs.extend([SHIM / "roots.c", SHIM / "payload.c", SHIM / "wide.c"])
     def compile_unit(source):
         output = work / (source.stem + ".o")
         invoke([*options.clang, "-c", source, "-o", output])
@@ -94,6 +94,10 @@ def main():
                 baseline(os.getenv("SAL_BIN", "sal"), source, case)
                 jobs.append((source, case))
         jobs.extend(probes(options.work))
+        for fixture in ("wide.sal", "decimal.sal"):
+            source = options.work / fixture
+            source.write_bytes((SHIM / "tests" / (fixture + ".in")).read_bytes())
+            jobs.extend((source, case) for case in cases(source))
         for source, case in jobs:
             run(options, (source, case.entry, case.arguments), case)
         print(f"PASS {len(jobs)} cases, 7 oracle files, traps {sorted({case.trap for _, case in jobs if case.trap})}")

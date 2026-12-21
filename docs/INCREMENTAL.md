@@ -19,7 +19,7 @@ checker. The native CLI also accepts the cache option on emit and build.
 Choose a trusted, private cache directory for one ordered list of inputs
 and compiler version. It holds source text. No daemon or checkout metadata
 is required. The checksums detect accidental damage. Clear the directory
-when changing compilers and bump `SAL-INDEX-1` for incompatible changes.
+when changing compilers and bump the index version for incompatible changes.
 
 1. A clean check writes a framed, checksummed `check.manifest`, the resolved
    signatures in `check.sali`, and individual copies in `sources/`. The
@@ -38,14 +38,36 @@ when changing compilers and bump `SAL-INDEX-1` for incompatible changes.
    closures and target sections. Compare exact framed header bytes, then
    compare body bytes and symbol hashes. Check changed declarations with
    their original lexical imports.
-4. A change to any header, including imports, types, visibility, contracts,
-   effects, law clauses or header trivia, triggers a full check. Unsupported
+4. In default mode a change to any header triggers a full check. This
+   includes imports, types, visibility, contracts, effects, law clauses and
+   header trivia. Unimported qualified references can cross modules. Unsupported
    interface shapes (units, aliases, interfaces and function-valued types)
    also take the cold path on edits. Corrupt or incompatible snapshots lose
    reuse. On diagnostics the ordinary checker supplies the original spans
    and error order. Failed checks never publish.
 
-**Incremental tests**
+## Strict imports
+
+```sh
+./build/sal3 check --strict-imports --cache-dir build/strict lib.sal app.sal
+bash tests/bootstrap/incremental_test.sh --verify-cache ./build/sal3
+```
+
+Strict checks use a distinct manifest version. Switching modes forces a
+cold check. On a body edit, the checker also validates explicit imports
+against the changed file's original syntax. A signature edit rebuilds
+the global declaration table from current headers and verified copies.
+Only edited files, files sharing a changed namespace and transitive
+importers need body checks. The work list follows alias-expanded imports,
+including symbol and variant uses, and visits cycles once. Concurrent
+body-only edits join the selection without propagating to their callers.
+
+Namespace moves and top-level declaration changes take the full path
+because they can change global name lookup. The verification command
+compares cold and cached diagnostics, exercises invalidation and recovery,
+and checks that failures preserve the last successful manifest.
+
+## Incremental tests
 
 ```sh
 bash tests/bootstrap/incremental_test.sh ./build/sal3 .sal-cache lib.sal app.sal
@@ -70,22 +92,6 @@ the bootstrap VM. For this suite the script looks for Stage 0 via `SAL_BIN`,
 compiler for both commands. Set `SAL_TEST_BIN` to select the test executable
 explicitly. The runner requires Python 3 and POSIX file locking.
 
-**Standalone timings**
-
-Linux x86_64, 317 compiler files at `cfdf9a565290`, optimized native checker
-and Stage 0 test runner. Times include process startup. Warm and edit times
-are medians of 11 checks or three test runs on a shared machine.
-
-| Command | Cold | Warm | One body edit |
-| --- | ---: | ---: | ---: |
-| Check | 2.33 s | 3.1 ms | 61 ms |
-| Incremental test | 35.23 s | 124 ms | 395 ms |
-
-The check changed the parser depth limit between 128 and 129. Under heavier
-load the edit median reached 77 ms. The test edit parenthesized a zero in
-`isValidSymbolId`. Only the interner suite ran (11 of 640 tests and laws).
-Changing the zero to one failed twice and preserved the last passing index.
-
 ## Native objects
 
 | Mode | Cache under the supplied directory | LLVM shards | C runtime | Link |
@@ -93,42 +99,46 @@ Changing the zero to one failed twice and preserved the last passing index.
 | `--dev` | `dev/` | `-O0` | `-O2` | lld, pthreads |
 | `--release` | `release/` | `-O2 -flto=thin` | `-O2 -flto=thin` | lld, pthreads, cached ThinLTO |
 
-Each mode locks its own cache. SHA-256 covers the compiler, ordered paths
-and bytes, target, flags and Clang version. A match plus 64 verified IR
-digests skips emission. Otherwise `emit llvm` checks the program, lowers it
-and emits all 64 shards once. Only changed or damaged objects recompile.
-C inputs include shim headers and included fragments. A successful link
-and a final input check precede atomic replacement of the executable.
+Each mode locks its cache and seals a manifest with SHA-256. The keys cover
+ordered SAL paths and content, compiler and tool binaries, driver, flags,
+C sources, headers and included fragments. Stable file stamps can reuse a
+digest. A stamp observed within two seconds of modification or inode change
+requires another read even if the next build runs much later. The driver
+verifies IR, object and executable identities before reusing a linked output.
+It checks inputs again before replacing the binary atomically.
 
-A function's qualified name selects its shard by FNV-1a modulo 64.
-Registers restart per function. Each shard carries the SAL declarations
-it calls, local ownership helpers and literals named by their exact bytes.
-Layout or interface changes can still affect several shards.
+On a miss the compiler writes 64 files with `--out-dir` while the driver
+validates previous objects. Clang reads changed shards directly by path.
+A function's qualified name selects a shard by FNV-1a modulo 64.
 
-## Measurements on Linux x86_64 (32 logical CPUs)
+For one edited file, dev builds ask `emit shard-delta` to compare the
+parsed sources and exact header bytes. The fast path accepts one closed
+integer return in a namespaced, parameterless, non-generic function with
+no contracts or target overrides. Both bodies must use only decimal digits,
+whitespace, parentheses and arithmetic with `+`, `-` or `*`. The driver
+emits both isolated versions with `--only-shard`, requires identical IR
+outside the definition and exactly one byte-identical old definition
+in the verified shard, then replaces it and recompiles that shard.
+Other changes and unsupported probes use full directory emission.
+An unsupported compiler still needs `--out-dir`. Dev caches retain source
+copies. Treat them as private.
 
-One run at `3093bdeafa5d` with 313 SAL files, 80,201 lines, 32 workers,
-Clang and lld 18.1.3 and a native sal3. Each edit started from the same
-cold build and cache.
-Times are driver seconds. Check covers input hashing. Emit includes type
-checking on misses and IR verification on hits.
+## Measurements on Linux x86_64
 
-| Mode | Build | Recompiled | Check | Emit | Objects | Link | Total |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dev | Cold | 64 | 0.017 | 0.928 | 1.072 | 0.045 | 2.062 |
-| Dev | Unchanged | 0 | 0.017 | 0.053 | 0.099 | 0.056 | 0.225 |
-| Dev | Same width | 1 | 0.016 | 0.945 | 0.250 | 0.060 | 1.271 |
-| Dev | Wider | 1 | 0.017 | 0.932 | 0.247 | 0.047 | 1.243 |
-| Dev | New literal | 1 | 0.017 | 0.921 | 0.173 | 0.049 | 1.160 |
-| Release | Cold | 64 | 0.023 | 0.976 | 2.444 | 5.757 | 9.200 |
-| Release | Unchanged | 0 | 0.017 | 0.053 | 0.098 | 0.109 | 0.276 |
-| Release | Same width | 1 | 0.017 | 0.955 | 0.448 | 4.537 | 5.957 |
-| Release | Wider | 1 | 0.023 | 0.951 | 0.456 | 4.719 | 6.149 |
-| Release | New literal | 1 | 0.017 | 0.981 | 0.288 | 0.102 | 1.389 |
+One shared 32-CPU machine, 335 compiler files, Clang and lld 18.1.3,
+optimized sal3 and the Stage 0 test runner. Wall times include startup.
+Cold is one run. Warm and edit times are medians of seven checks, three
+test runs and five dev builds.
 
-`maximumParseDepth` changed from 128 to 129 or `127 + 2`. The literal
-test added a discarded string to `depthExceededAt`, which optimization can
-eliminate. An additional unused function also changed just one shard.
-With `-O1` shards the cold and same-width dev builds took 5.693 and 1.893
-seconds, so dev uses `-O0`. Every output checked its full source set.
-Syntax and type errors preserved the previous executable.
+| Command | Cold | Warm | One body edit |
+| --- | ---: | ---: | ---: |
+| Cached check | 2.55 s | 4.1 ms | 40 ms |
+| Incremental test | 34.96 s | 145 ms | 482 ms |
+| Dev build | 2.80 s | 72 ms | 373 ms |
+
+The check and build alternated `maximumParseDepth` between `128` and
+`127 + 2`. Each edit compiled 1 of 64 shards. All 64 IR files matched a
+fresh full emit. Single-shard emission took 26–40 ms in that build run.
+Clang and linking accounted for most remaining time. Under heavier load
+a separate run reached 799 ms for the edit. The test edit parenthesized
+zero in `isValidSymbolId` and ran one suite with 11 tests and laws.

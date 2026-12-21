@@ -6,13 +6,16 @@ impl Body {
         let key = id()?;
         let slot = self.ctx.func.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            8,
-            3,
+            ty.bytes().max(8),
+            if ty == types::I128 { 4 } else { 3 },
         ));
         // Initialize on the unique entry path, even for slots allocated inside loops.
         let mut c = FuncCursor::new(&mut self.ctx.func).at_bottom(self.entry);
         let zero = c.ins().iconst(types::I64, 0);
         c.ins().stack_store(types::I64, zero, slot, 0);
+        if ty == types::I128 {
+            c.ins().stack_store(types::I64, zero, slot, 8);
+        }
         self.slots.insert(key, (slot, ty));
         Ok(key)
     }
@@ -53,6 +56,10 @@ impl Body {
         match t {
             types::F32 => self.cursor().ins().f32const(0.0),
             types::F64 => self.cursor().ins().f64const(0.0),
+            types::I128 => {
+                let zero = self.cursor().ins().iconst(types::I64, 0);
+                self.cursor().ins().iconcat(zero, zero)
+            }
             _ => self.cursor().ins().iconst(t, 0),
         }
     }

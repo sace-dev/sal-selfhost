@@ -29,8 +29,8 @@ typedef struct {
     int64_t length;
     uint32_t identifier;
     int64_t errors;
-    off_t bytes;
-    size_t module;
+    off_t bytes, source_offset;
+    FILE *spool;
 } CheckFile;
 
 typedef struct {
@@ -44,11 +44,12 @@ typedef struct {
 } CheckBatch;
 
 extern int64_t CHECK_ENTRY(nativeEmitParse)(int64_t, uint32_t);
-static void read_header(CheckFile *file, int64_t *layout, int emit) {
+static void store_snapshot(CheckFile *file);
+static void read_header(CheckFile *file, int64_t *layout) {
     file->source = nativeReadFile(file->name, file->length);
     if (file->source)
-        file->header = emit ? CHECK_ENTRY(nativeEmitParse)(file->source, file->identifier)
-                            : CHECK_ENTRY(nativeWorkerHeader)(file->source, file->identifier, layout);
+        file->header = CHECK_ENTRY(nativeWorkerHeader)(file->source, file->identifier, layout);
+    if (file->spool && file->source) store_snapshot(file);
 }
 
 static void *check_files(void *argument) {
@@ -63,7 +64,7 @@ static void *check_files(void *argument) {
         if (index >= batch->count) break;
         CheckFile *file = batch->dispatch[index];
         if (!batch->order) {
-            read_header(file, &layout, batch->entry != 0);
+            read_header(file, &layout);
             continue;
         }
         NativeStream local = batch->stream;
@@ -92,7 +93,7 @@ static int run_workers(CheckBatch *batch) {
     if (!batch->order) {
         int64_t layout = CHECK_ENTRY(nativeEmptyLayout)();
         for (size_t index = 0; index < batch->count; ++index)
-            read_header(batch->dispatch[index], &layout, batch->entry != 0);
+            read_header(batch->dispatch[index], &layout);
         nativeTextDrop(layout);
         return !sal_rt_has_arith_error();
     }

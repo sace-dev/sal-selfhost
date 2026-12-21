@@ -20,6 +20,7 @@ pub fn kind(tag: i64) -> Result<Type> {
         4 => Ok(types::F32),
         5 | 7 => Ok(types::I8),
         6 => Ok(types::I16),
+        8 => Ok(types::I128),
         _ => Err(BAD),
     }
 }

@@ -14,21 +14,13 @@ impl Frame<'_> {
             ["block_switch", index] => checked(self.body.switch(block(index)?))?,
             ["block_seal", index] => checked(self.body.seal(block(index)?))?,
             ["slot_new", index, kind] => {
-                return bind(&mut self.slots, index, checked(self.body.slot(number(kind)?))?);
-            }
-            ["root", index, policy] => {
-                let slot = get(&self.slots, index)?;
-                let mode = number(policy)?;
-                if !(1..=5).contains(&mode) || self.policies.insert(slot, mode).is_some() {
-                    return Err("bad root".into());
+                let slot = checked(self.body.slot(number(kind)?))?;
+                if *kind == "8" {
+                    self.wide_slots.insert(slot);
                 }
-                if mode > 1 {
-                    let pointer = checked(self.body.address(slot))?;
-                    let key = self.literal(number(index)? * 8 + mode)?;
-                    self.helper("sal_dev_secret_address", &[self.roots, key, pointer])?;
-                }
-                return Ok(());
+                return bind(&mut self.slots, index, slot);
             }
+            ["root", index, policy] => return self.register_root(index, policy),
             ["trace", source, index] => {
                 let handle = value(source)?;
                 let position = self.literal(number(index)?)?;
@@ -59,6 +51,10 @@ impl Frame<'_> {
             [operation, output, arguments @ ..] => {
                 checked(self.body.open())?;
                 let result = match (*operation, arguments) {
+                    ("const_i128", [text]) => self.wide_constant(text)?,
+                    ("int_binop" | "int_unop", [_, "128", ..]) => self.wide_operation(arguments)?,
+                    ("int_cast", ["128", ..] | [_, _, "128", ..]) => self.wide_cast(arguments)?,
+                    ("float_op", [tag, ..]) if number(tag)? >= 25 => self.math_call(arguments)?,
                     ("fn_param", [index]) => checked(self.body.param(number(index)?))?,
                     ("slot_load", [index]) => checked(self.body.load(get(&self.slots, index)?))?,
                     ("const_i64", [word, "1" | "3" | "5" | "6" | "7"]) => self.literal(number(word)?)?,

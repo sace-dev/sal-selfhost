@@ -11,6 +11,8 @@ mod frame;
 mod imports;
 mod operations;
 mod plan;
+mod wide;
+mod conversions;
 use frame::Frame;
 use plan::Plan;
 
@@ -22,6 +24,7 @@ fn number(token: &str) -> Result<i64> {
 fn host() -> Result<OwnedTargetIsa> {
     let mut flags = settings::builder();
     flags.set("is_pic", "true").map_err(|error| error.to_string())?;
+    flags.set("enable_llvm_abi_extensions", "true").map_err(|error| error.to_string())?;
     flags.set("opt_level", "none").map_err(|error| error.to_string())?;
     cranelift_native::builder()?.finish(settings::Flags::new(flags)).map_err(|error| error.to_string())
 }

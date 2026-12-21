@@ -1,11 +1,11 @@
-// One frozen plan, one private output buffer per active worker. Only the
+// One frozen plan, one private prefix per active worker. Only the
 // combined stream waits for preceding shard numbers. Directory writes never do.
-typedef struct { int64_t index; _Bool marked; } Shard;
-extern int64_t CHECK_ENTRY(nativeEmitShard)(int64_t, int64_t, const Shard *);
+#include "sal_emit_render.inc"
 
 typedef struct {
     const SalSnapshot *snapshot;
-    int64_t lookup, plans, count;
+    EmitBatch *batch;
+    int64_t plans, count;
     const char *directory;
     FILE *stream;
     atomic_size_t next;
@@ -14,39 +14,23 @@ typedef struct {
     int64_t turn;
 } ShardPool;
 
-static int publish_shard(const char *directory, int64_t index, EmitText body) {
-    size_t capacity = strlen(directory) + 40;
-    char *path = malloc(capacity);
-    if (!path) return 0;
-    int length = snprintf(path, capacity, "%s/shard_%04lld.ll", directory, (long long)index);
-    int written = length > 0 && (size_t)length < capacity &&
-                  nativeCachePublish(path, length, body.bytes, body.size);
-    free(path);
-    return written;
-}
-
 static int write_shard(ShardPool *pool, int64_t index) {
-    Shard shard = {index, !pool->directory && pool->count > 1};
-    int64_t output = CHECK_ENTRY(nativeEmitShard)(pool->lookup, pool->plans, &shard);
-    EmitText body = {0};
-    if (output) {
-        body.size = sal_rt_bytes_len(output);
-        body.bytes = (char *)(intptr_t)sal_rt_bytes_data(output);
-    }
-    int success = body.size > 0 && body.bytes && !sal_rt_has_arith_error();
+    Shard shard = {index, !pool->directory && pool->count > 1, 0};
+    shard.output = sal_rt_bytes_new();
+    int64_t parts = CHECK_ENTRY(nativeEmitShard)(pool->batch->program.lookup, pool->plans, &shard);
+    int success = parts && sal_rt_bytes_len(shard.output) > 0 && !sal_rt_has_arith_error();
     if (pool->directory) {
-        success = success && publish_shard(pool->directory, index, body);
+        success = success && publish_shard(pool->directory, pool->batch, &shard, parts);
     } else {
         pthread_mutex_lock(&pool->lock);
         while (success && pool->turn >= 0 && index != pool->turn)
             pthread_cond_wait(&pool->ready, &pool->lock);
         success = success && pool->turn >= 0 &&
-                  fwrite(body.bytes, 1, body.size, pool->stream) == (size_t)body.size;
+                  stream_shard(pool->stream, pool->batch, &shard, parts);
         pool->turn = success ? index + 1 : -1;
         pthread_cond_broadcast(&pool->ready);
         pthread_mutex_unlock(&pool->lock);
     }
-    nativeTextDrop(output);
     return success;
 }
 
@@ -57,7 +41,7 @@ static void *shard_worker(void *argument) {
         if (index >= (size_t)pool->count) return NULL;
         sal_rt_attach_immortal(pool->snapshot);
         int success = write_shard(pool, (int64_t)index);
-        // Reset also returns large backing slabs, including the rendered Bytes.
+        // Reset also returns large backing slabs, including the prefix.
         sal_rt_reset_runtime();
         if (!success) {
             atomic_store_explicit(&pool->next, pool->count, memory_order_relaxed);
@@ -90,8 +74,8 @@ static int run_shards(ShardPool *pool, size_t jobs) {
     return success;
 }
 
-static int output_shards(EmitRequest *request, int64_t lookup, int64_t plans) {
-    ShardPool pool = {.lookup = lookup, .plans = plans, .count = request->shards,
+static int output_shards(EmitRequest *request, EmitBatch *batch, int64_t plans) {
+    ShardPool pool = {.batch = batch, .plans = plans, .count = request->shards,
                       .directory = request->directory, .lock = PTHREAD_MUTEX_INITIALIZER,
                       .ready = PTHREAD_COND_INITIALIZER};
     atomic_init(&pool.next, 0);
@@ -103,7 +87,8 @@ static int output_shards(EmitRequest *request, int64_t lookup, int64_t plans) {
             free(path);
         }
     }
-    int success = (pool.directory || pool.stream) && run_shards(&pool, request->jobs);
+    int success = request->only >= 0 ? write_shard(&pool, request->only)
+                                     : (pool.directory || pool.stream) && run_shards(&pool, request->jobs);
     if (pool.stream && (pool.stream == stdout ? fflush(stdout) : fclose(pool.stream))) success = 0;
     pthread_cond_destroy(&pool.ready);
     pthread_mutex_destroy(&pool.lock);

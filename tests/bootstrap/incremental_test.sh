@@ -1,6 +1,96 @@
 #!/usr/bin/env bash
 # The native checker owns the parser, graph extraction and header boundary.
 set -euo pipefail
+verify_check_cache() {
+python3 -B - "$1" <<'PYTHON'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+compiler = Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory() as directory:
+    os.chdir(directory)
+    cache = Path("cache")
+    manifest = cache / "check.manifest"
+    interface = cache / "check.sali"
+    leaf, middle, client, other = paths = [Path(name + ".sal") for name in ("leaf", "middle", "client", "other")]
+    integer = "namespace leaf\nfunction value() returns Int do return 7 end\nend"
+    boolean = "namespace leaf\nfunction value() returns Bool do return true end\nend"
+    caller = "namespace middle\nuse leaf\nfunction amount() returns Int do return value() end\nend"
+    consumer = "namespace client\nuse middle\nfunction total() returns Int do return amount() end\nend"
+    leaf.write_text(integer)
+    middle.write_text(caller)
+    client.write_text(consumer)
+    other.write_text("namespace other\nfunction unrelated() do end\nend")
+
+    def probe(label, failure=None, strict=False, files=paths):
+        args = [compiler, "check", "--json", *(["--strict-imports"] if strict else [])]
+        prior = manifest.read_bytes() if manifest.exists() else None
+        cold = subprocess.run([*args, *files], capture_output=True)
+        cached = subprocess.run([*args, "--cache-dir", cache, *files], capture_output=True)
+        assert (cached.returncode, cached.stdout, cached.stderr) == (
+            cold.returncode, cold.stdout, cold.stderr), (label, cached, cold)
+        if failure:
+            assert cached.returncode == 1 and failure in cached.stderr, (label, cached)
+            assert manifest.read_bytes() == prior, label
+        else:
+            assert cached.returncode == 0 and manifest.is_file() and interface.stat().st_size, (label, cached)
+        print("PASS", label)
+
+    probe("cold")
+    stamp = manifest.stat()
+    probe("warm")
+    assert manifest.stat().st_ino == stamp.st_ino
+    leaf.write_text(integer.replace("7", "127 + 2"))
+    probe("wider edit")
+    prior = leaf.stat()
+    leaf.write_text(leaf.read_text().replace("127", "128"))
+    os.utime(leaf, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+    probe("same-width restored mtime")
+    leaf.write_text(integer.replace("7", "false"))
+    probe("bad body", b"leaf.sal")
+    probe("repeated failure", b"leaf.sal")
+    leaf.write_text(integer)
+    probe("repair")
+    interface.write_bytes(b"corrupt")
+    probe("interface corruption")
+    assert interface.read_bytes() != b"corrupt"
+    manifest.write_bytes(manifest.read_bytes()[:-1])
+    probe("truncated manifest")
+    (cache / "sources/0.source").unlink()
+    probe("missing copy")
+    probe("reordered inputs", files=paths[::-1])
+    probe("restored order")
+    leaf.write_text(boolean)
+    probe("signature", b"middle.sal")
+    leaf.write_text("namespace leaf\nfunction value(")
+    probe("invalid syntax", b"leaf.sal")
+    leaf.write_text(integer)
+    middle.write_text(caller.replace("use leaf\n", "").replace("value()", "leaf::value()"))
+    probe("ambient qualified call")
+    probe("strict rejects non-strict snapshot", b"3015", True)
+    middle.write_text(caller)
+    probe("strict cold", strict=True)
+    assert b"SAL-STRICT-1" in manifest.read_bytes()
+    probe("strict warm", strict=True)
+    leaf.write_text(boolean)
+    probe("strict leaf breaks middle", b"middle.sal", True)
+    middle.write_text(caller.replace("Int", "Bool"))
+    probe("strict middle breaks client", b"client.sal", True)
+    client.write_text(consumer.replace("Int", "Bool"))
+    probe("strict repaired chain", strict=True)
+    middle.write_text(caller.replace("Int", "Bool").replace("value()", "other::unrelated()"))
+    probe("strict body requires an import", b"3015", True)
+    middle.write_text(caller.replace("Int", "Bool"))
+    leaf.write_text(boolean.replace("true", "false"))
+    probe("strict body edit", strict=True)
+    probe("default after strict")
+    assert b"SAL-INDEX-1" in manifest.read_bytes()
+PYTHON
+}
+
 read_test_graph() {
 cat <<'PYTHON'
 import fcntl
@@ -217,5 +307,10 @@ with tempfile.TemporaryDirectory(dir=cache) as work:
     staged.replace(index)
 PYTHON
 }
+
+if [[ ${1:-} == --verify-cache && $# == 2 ]]; then
+    verify_check_cache "$2"
+    exit
+fi
 
 { read_test_graph; select_and_run_tests; } | python3 -B - "$(dirname "$0")" "$@"

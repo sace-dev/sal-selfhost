@@ -6,7 +6,7 @@ static void *parse_with_layout(void *argument) {
     CheckBatch *batch = argument;
     batch->layout = CHECK_ENTRY(nativeEmptyLayout)();
     size_t first = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);
-    read_header(batch->dispatch[first], &batch->layout, 0);
+    read_header(batch->dispatch[first], &batch->layout);
     if (!sal_rt_has_arith_error()) batch->snapshot = sal_rt_freeze_immortal();
     int success = batch->snapshot && run_workers(batch);
     sal_rt_pin_immortal();
