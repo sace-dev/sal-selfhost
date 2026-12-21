@@ -30,7 +30,7 @@ int64_t sal_rt_bytes_get(int64_t handle, int64_t index) {
 }
 
 int64_t sal_rt_bytes_set(int64_t handle, int64_t index, int64_t byte) {
-    Block *block = require_block(handle, BYTES);
+    Block *block = detach(handle, BYTES);
     if (!in_bounds(block, index)) return 0;
     if ((uint64_t)byte > UINT8_MAX) return sal_rt_set_trap(3);
     ((uint8_t *)block->data)[index] = (uint8_t)byte;
@@ -38,7 +38,7 @@ int64_t sal_rt_bytes_set(int64_t handle, int64_t index, int64_t byte) {
 }
 
 int64_t sal_rt_bytes_push(int64_t handle, int64_t byte) {
-    Block *block = require_block(handle, BYTES);
+    Block *block = detach(handle, BYTES);
     if ((uint64_t)byte > UINT8_MAX) return sal_rt_set_trap(3);
     if (!block || !reserve(block, block->length + 1)) return 0;
     ((uint8_t *)block->data)[block->length++] = (uint8_t)byte;
@@ -52,7 +52,7 @@ int64_t sal_rt_bytes_slice(int64_t handle, int64_t start, int64_t end) {
 }
 
 int64_t sal_rt_bytes_append(int64_t destination, int64_t source) {
-    Block *first = require_block(destination, BYTES);
+    Block *first = detach(destination, BYTES);
     Block *second = require_block(source, BYTES);
     if (!first || !second || !reserve(first, first->length + second->length)) return 0;
     memcpy((char *)first->data + first->length, second->data, second->length);

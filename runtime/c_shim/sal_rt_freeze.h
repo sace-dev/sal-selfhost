@@ -1,0 +1,18 @@
+#ifndef SAL_RT_FREEZE_H
+#define SAL_RT_FREEZE_H
+
+// The owner makes no runtime calls until all readers join. Fresh threads
+// borrow its snapshot until their own reset. Never export worker handles.
+typedef struct SalSnapshot SalSnapshot;
+const SalSnapshot *sal_rt_freeze_immortal(void);
+void sal_rt_attach_immortal(const SalSnapshot *snapshot);
+void sal_rt_thaw_immortal(void);
+
+#ifndef SAL_RT_CHECKED_SLOTS
+// A header parser transfers exclusive ownership of its pointer-based
+// allocations to the coordinator. Checked slots instead stay on the owner.
+typedef struct SalTransfer SalTransfer;
+SalTransfer *sal_rt_detach_arenas(void);
+void sal_rt_adopt_arenas(SalTransfer *transfer);
+#endif
+#endif

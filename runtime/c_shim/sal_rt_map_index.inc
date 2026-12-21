@@ -28,7 +28,9 @@ static MapIndex *map_index(Block *map) {
     if (map->length <= 8 || map->length > UINT32_MAX) return NULL;
     Buffer *buffer = (Buffer *)map->data - 1;
     MapIndex *table = buffer->index;
-    if (table && table->epoch == key_epoch) return table;
+    // Freeze validates indexes on the owner. Workers never install or
+    // invalidate one, even after scrubbing a private key.
+    if (map->references == UINT32_MAX || (table && table->epoch == key_epoch)) return table;
     discard_index(map);
     size_t count = 32;
     while (count < 2 * map->length) count *= 2;
@@ -39,6 +41,8 @@ static MapIndex *map_index(Block *map) {
     buffer->index = table;
     return table;
 }
+
+void prepare_map_index(Block *map) { (void)map_index(map); }
 
 static void index_last(Block *map) {
     MapIndex *table = ((Buffer *)map->data - 1)->index;

@@ -16,8 +16,8 @@ typedef struct {
 } Arena;
 
 const size_t inline_bytes[] = {0, 16, 32, 48, 64, 128, 256, 512, 1024, 2048};
-static Arena cells[sizeof(inline_bytes) / sizeof(inline_bytes[0])];
-static Arena backing[64];
+static _Thread_local Arena cells[sizeof(inline_bytes) / sizeof(inline_bytes[0])];
+static _Thread_local Arena backing[64];
 
 static void *bump_cell(Arena *arena, size_t stride) {
     Slab *slab = arena->head;
@@ -50,7 +50,7 @@ static inline void put_cell(Arena *arena, void *cell) {
 // Only the untyped map-key ABI needs to distinguish pointers from integers.
 // Index entire fixed-size handle slabs once, never individual allocations.
 enum { SLAB_BUCKETS = 4096 };
-static Slab *handle_slabs[SLAB_BUCKETS];
+static _Thread_local Slab *handle_slabs[SLAB_BUCKETS];
 #endif
 
 static inline void *take_handle(Arena *arena, size_t stride) {

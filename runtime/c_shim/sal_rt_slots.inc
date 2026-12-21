@@ -1,14 +1,14 @@
-Slot *sal_slot_pages[PAGE_SIZE];
-uint32_t sal_last_slot;
-static uint32_t first_free;
-static Slot *bump_current, *bump_end;
+_Thread_local Slot *sal_slot_pages[PAGE_SIZE];
+_Thread_local uint32_t sal_last_slot;
+static _Thread_local uint32_t first_free;
+static _Thread_local Slot *bump_current, *bump_end;
 
 // A generation belongs to a slot, not an allocation anywhere in the arena.
 // After freeing the table, restart above every generation it issued.
-static uint32_t generation_floor, highest_generation;
+static _Thread_local uint32_t generation_floor, highest_generation;
 
 static bool add_slot_page(void) {
-    if (sal_last_slot == UINT32_MAX || generation_floor == INT32_MAX)
+    if (sal_last_slot == (frozen_snapshot ? INT32_MAX : UINT32_MAX) || generation_floor == INT32_MAX)
         return sal_rt_set_trap(1);
     uint32_t page = (sal_last_slot + 1) >> PAGE_SHIFT;
     Slot *start = malloc(PAGE_SIZE * sizeof(Slot));
@@ -37,20 +37,15 @@ static inline int64_t bind_block(Block *block) {
     *slot = (Slot){.block = block, .generation = generation, .aliases = 0};
     ++live;
     strings += block->kind == STRING;
+    if (frozen_snapshot) index |= UINT32_C(1) << 31;
     return ((int64_t)generation << 32) | index;
 }
 
 static inline bool add_alias(Slot *slot) {
-    if (slot->aliases == UINT32_MAX) return sal_rt_set_trap(1);
+    if (slot->aliases == UINT32_MAX) return true;
+    if (slot->aliases == UINT32_MAX - 1) return sal_rt_set_trap(1);
     ++slot->aliases;
     return true;
-}
-
-static inline Slot *match_slot(int64_t handle) {
-    uint32_t index = (uint32_t)handle;
-    if (!index || index > sal_last_slot) return NULL;
-    Slot *slot = slot_at(index);
-    return slot->generation == (uint64_t)handle >> 32 ? slot : NULL;
 }
 
 int64_t retain_alias(int64_t handle, Kind kind) {
@@ -62,7 +57,7 @@ int64_t retain_alias(int64_t handle, Kind kind) {
 }
 
 static inline void redirect(int64_t handle, Block *copy) {
-    slot_at((uint32_t)handle)->block = copy;
+    slot_at(local_index(handle))->block = copy;
 }
 
 static void clear_storage(void) {
@@ -90,13 +85,14 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
     if (handle <= 0 || handle == keep) return 0;
     Slot *slot = match_slot(handle);
     if (!slot) return 0;
+    if (slot->aliases == UINT32_MAX) return 1;
     if (slot->aliases) { --slot->aliases; return 1; }
     Block *block = slot->block;
-    free_slot(slot, (uint32_t)handle);
+    free_slot(slot, local_index(handle));
     if (!block) return 1;
     strings -= block->kind == STRING;
     --live;
-    if (--block->references) return 1;
+    if (block->references == UINT32_MAX || --block->references) return 1;
     destroy_block(block);
     return 1;
 }
@@ -107,12 +103,13 @@ int64_t drop_block(int64_t handle, Kind kind) {
     if (!slot) return strict ? sal_rt_set_trap(1) : 0;
     Block *block = slot->block;
     if (block && block->kind != kind) return sal_rt_set_trap(1);
+    if (slot->aliases == UINT32_MAX) return 1;
     slot->block = NULL;
     if (slot->aliases) --slot->aliases;
-    else free_slot(slot, (uint32_t)handle);
+    else free_slot(slot, local_index(handle));
     if (!block) return strict ? sal_rt_set_trap(1) : 0;
     strings -= block->kind == STRING;
     --live;
-    if (!--block->references) destroy_block(block);
+    if (block->references != UINT32_MAX && !--block->references) destroy_block(block);
     return 1;
 }

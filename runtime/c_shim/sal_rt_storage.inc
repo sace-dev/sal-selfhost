@@ -5,6 +5,17 @@ Block *detach(int64_t handle, Kind kind) {
 }
 
 Block *detach_shared(int64_t handle, Block *block) {
+    if (block->references == UINT32_MAX) {
+#ifdef SAL_RT_CHECKED_SLOTS
+        bool borrowed = match_slot(handle)->aliases == UINT32_MAX;
+#else
+        bool borrowed = handle_cell(handle)->aliases == UINT32_MAX;
+#endif
+        if (borrowed) {
+            sal_rt_set_trap(1);
+            return NULL;
+        }
+    }
     Kind kind = block->kind;
     size_t count = block->length + (kind == OWN);
     Block *copy = allocate_block(kind, block->width, kind == OWN ? count : 0);
@@ -25,15 +36,18 @@ Block *detach_shared(int64_t handle, Block *block) {
         copy->drop = block->drop;
         visit_payload(copy, copy->retain);
     }
-    --block->references;
+    if (block->references != UINT32_MAX) --block->references;
     redirect(handle, copy);
     return copy;
 }
 
 void sal_rt_reset_runtime(void) {
+    sal_rt_thaw_immortal();
+    frozen_snapshot = NULL;
     clear_storage();
     free_arenas();
     live = strings = pending = 0;
+    key_epoch = 0;
 }
 
 bool in_bounds(Block *block, int64_t index) {

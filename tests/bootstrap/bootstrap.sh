@@ -88,12 +88,22 @@ auditor=tests/bootstrap/verify_determinism.py
 mkdir -p build
 work=$(mktemp -d build/bootstrap.XXXXXX)
 trap 'rm -rf "$work"' EXIT
+old_shards=()
 if [[ -n $seed ]]; then
     cp "$seed" "$work/seed"
     rm -f build/sal{3,4}{,.o,.ll}
+    old_shards=(build/sal{3,4}_shards)
 elif ! $standalone; then
+    old_shards=(build/sal{2,3}_shards)
     rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{,.o,.ll} build/probe{2,3}.o
 fi
+for folder in "${old_shards[@]}"; do
+    [[ ! -L $folder ]] || die "refusing symlinked $folder"
+    if [[ -d $folder ]]; then
+        rm -f "$folder"/shard_*.ll
+        rmdir "$folder" || die "unexpected files in $folder"
+    fi
+done
 
 load_sources() {
     sources_for "$1" > "$work/sources"
@@ -123,7 +133,16 @@ build_sal1() {
 }
 
 link_stage() {
-    clang ${lto:+"$lto"} ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -DSAL_SELFHOST "$bridge" "build/$1.o" "${runtime[@]}" -lm -o "build/$1"
+    local folder=$1
+    # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
+    printf '%s\n' "$folder"/*.ll "$bridge" "${runtime[@]}" | xargs -P "$jobs" -n 1 bash -c '
+        case $3 in
+            *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -x ir -c - -o "${3%.ll}.o" < "$3" ;;
+            *.c)  name=${3##*/}
+                  clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -std=c11 -pthread -DSAL_SELFHOST -c "$3" -o "$2/${name%.c}.o" ;;
+        esac
+    ' _ "$lto" "$folder"
+    (cd "$folder" && clang ${lto:+"$lto"} ${linker:+"$linker"} -O2 -pthread *.o -lm -o compiler)
 }
 
 emit_object() {
@@ -131,10 +150,56 @@ emit_object() {
     "$1" emit llvm --triple "$host_triple" "${sources[@]}" > "$work/module.ll"
     python3 "$auditor" --check-ll "$work/module.ll"
     mv "$work/module.ll" "build/$2.ll"
-    # A common stdin module name avoids embedding the stage number in objects.
-    local flags=
-    case $2 in sal*) flags=$lto ;; esac
-    clang ${flags:+"$flags"} -Wall -Wextra -Werror -O2 -x ir -c - -o "build/$2.o" < "build/$2.ll"
+    clang -Wall -Wextra -Werror -O2 -x ir -c - -o "build/$2.o" < "build/$2.ll"
+}
+
+split_shards() {
+    awk -v count="$shards" -v folder="$1" '
+        /^; === SAL_LLVM_SHARD / {
+            if ($0 != "; === SAL_LLVM_SHARD " seen+0 "/" count " ===") exit 1
+            if (seen && (!lines || close(file))) exit 1
+            lines = 0
+            file = sprintf("%s/shard_%04d.ll", folder, seen++)
+            next
+        }
+        !seen { exit 1 }
+        { print > file; lines++ }
+        END { if (!lines || seen != count || close(file)) exit 1 }
+    '
+}
+
+build_stage() {
+    local compiler=$1 stage=$2 folder="$work/$2"
+    local TIMEFORMAT="$2 clang + link: %3R seconds"
+    mkdir "$folder"
+    echo "$compiler -> build/$stage ($shards LLVM modules)"
+    if ((shards == 1)); then
+        "$compiler" emit llvm --triple "$host_triple" "${sources[@]}" > "$folder/shard_0000.ll"
+    else
+        "$compiler" emit llvm --shards "$shards" --triple "$host_triple" "${sources[@]}" | split_shards "$folder"
+    fi
+    printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 python3 "$auditor" --check-ll
+    time link_stage "$folder"
+    mv "$folder/compiler" "build/$stage"
+    if ((shards == 1)); then
+        mv "$folder/shard_0000.ll" "build/$stage.ll"
+        mv "$folder/shard_0000.o" "build/$stage.o"
+    else
+        rm "$folder"/*.o
+        mv "$folder" "build/${stage}_shards"
+    fi
+}
+
+compare_stages() {
+    local left
+    if ((shards == 1)); then
+        cmp "build/$1.ll" "build/$2.ll"
+    else
+        for left in "build/${1}_shards"/*.ll; do
+            cmp "$left" "build/${2}_shards/${left##*/}"
+        done
+    fi
+    python3 "$auditor" --compare "build/$1" "build/$2"
 }
 
 load_sources 4
@@ -145,25 +210,38 @@ fi
 # Probe a real link. A compiler accepting -flto may lack a linker plugin.
 lto=
 linker=
+jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 1)
+shards=${SAL_LLVM_SHARDS:-64}
+[[ $shards =~ ^[1-9][0-9]*$ ]] || die "SAL_LLVM_SHARDS must be a positive integer"
 if [[ ${ladder[0]} == 4 || $rung == full ]]; then
-    for candidate in "" -fuse-ld=lld; do
-        if clang -Werror -flto ${candidate:+"$candidate"} -x c - -o "$work/probe" \
-            <<< 'int main(void) { return 0; }' >/dev/null 2>&1; then
-            lto=-flto
-            linker=$candidate
-            break
-        fi
+    for candidate in -fuse-ld=lld ""; do
+        for mode in -flto=thin -flto; do
+            if clang -Werror "$mode" ${candidate:+"$candidate"} -x c - -o "$work/probe" \
+                <<< 'int main(void) { return 0; }' >/dev/null 2>&1; then
+                lto=$mode
+                linker=$candidate
+                break 2
+            fi
+        done
     done
     echo "Bootstrap optimization: -O2 ${lto:-without LTO} $linker"
 fi
 
 if [[ -n $seed ]]; then
-    emit_object "$work/seed" sal3
-    link_stage sal3
-    emit_object ./build/sal3 sal4
-    link_stage sal4
-    python3 "$auditor" --compare build/sal3.ll build/sal4.ll
-    python3 "$auditor" --compare build/sal3 build/sal4
+    compiler="$work/seed"
+    if ((shards > 1)) && ! "$compiler" emit llvm --shards 1 --help >/dev/null 2>&1; then
+        # Upgrade old seeds once without optimizing a giant monolithic module.
+        echo "Building temporary shard-capable compiler"
+        "$compiler" emit llvm --triple "$host_triple" "${sources[@]}" > "$work/upgrade.ll"
+        python3 "$auditor" --check-ll "$work/upgrade.ll"
+        clang -O0 -x ir -c "$work/upgrade.ll" -o "$work/upgrade.o"
+        compiler="$work/upgrade"
+        clang ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -DSAL_SELFHOST \
+            "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
+    fi
+    build_stage "$compiler" sal3
+    build_stage ./build/sal3 sal4
+    compare_stages sal3 sal4
     exit 0
 fi
 build_sal1 build/sal1
@@ -173,20 +251,12 @@ for level in "${ladder[@]}"; do
         emit_object ./build/sal1 "rung$level"
         bash tests/bootstrap/probe_rung.sh "$level"
     else
-        emit_object ./build/sal1 sal2
-        link_stage sal2
+        build_stage ./build/sal1 sal2
     fi
 done
 if [[ $rung == full || $rung == dev ]]; then
-    emit_object ./build/sal2 sal3
-    link_stage sal3
-    python3 "$auditor" --compare build/sal2.ll build/sal3.ll
-    python3 "$auditor" --compare build/sal2 build/sal3
-    if command -v sha256sum >/dev/null; then
-        sha256sum build/sal{2,3}{.ll,}
-    else
-        shasum -a 256 build/sal{2,3}{.ll,}
-    fi
+    build_stage ./build/sal2 sal3
+    compare_stages sal2 sal3
     if [[ $rung == dev ]]; then exit 0; fi
     SAL2=./build/sal2
     # A match result starts as an empty slot, not a live list to drop.

@@ -2,6 +2,7 @@
 #define SAL_INTERNAL_H
 
 #include "sal_rt.h"
+#include "sal_rt_freeze.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,8 @@ typedef struct Buffer {
     MapIndex *index;
 } Buffer;
 
+void prepare_map_index(Block *map);
+extern _Thread_local const SalSnapshot *frozen_snapshot;
 void free_data(Block *block);
 MapIndex *take_index(size_t count);
 void return_index(MapIndex *table);
@@ -62,7 +65,7 @@ static inline Block *require_block(int64_t handle, Kind kind) {
     return NULL;
 }
 
-extern uint64_t key_epoch;
+extern _Thread_local uint64_t key_epoch;
 Block *detach_shared(int64_t handle, Block *block);
 Block *detach(int64_t handle, Kind kind);
 int64_t new_block(Kind kind, size_t width);

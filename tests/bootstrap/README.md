@@ -58,19 +58,44 @@ error, return value and trap expectation. Wave 6 adds Wasm cross-checks and
 proofs via `--mode full` (the default `all` mode).
 Use a single writer: each live invocation
 replaces prior stage and rung outputs in `build/`. Compare on the same host
-with an unchanged compiler toolchain. Compiler stages use full LTO when
-a clang link probe succeeds, falling back to ordinary -O2 otherwise.
+with an unchanged compiler toolchain and shard count.
+
+Compiler stages use 64 LLVM modules by default. Set `SAL_LLVM_SHARDS=1`
+to keep one .ll and .o per stage. The number of workers follows `nproc`
+independently of module count. A link probe tries lld first, then the
+system linker, preferring ThinLTO to full LTO on each. If neither works
+the build uses plain -O2. Timings include Clang for all modules, bridge
+and runtime sources, plus the link. They exclude emission and auditing.
 
 For development, `--skip-rungs` builds sal1 and compares sal2 with sal3
 without the smaller probes or final oracle. With `--from-sal2 build/sal2`
 the driver skips Stage 0 and sal1, builds sal3 and sal4, and checks both
-IR and binaries for identity. The seed must already emit the current IR
-format. If code generation changed, a mismatch is expected on the first
-run. Rerun with the newly built sal3 as the seed. Both flags are compatible
+IR and binaries for identity. For sharded builds an older seed that
+lacks `--shards` first builds a temporary compiler using one -O0 module.
+Both measured stages then use the requested partition. A seed that already
+accepts the option must emit the current IR format. Both flags are compatible
 with each other and excluded from explicit `--rung` and `--build-sal1` runs.
 Use `--rung full` for release verification.
 
 ## Determinism
+
+Use `emit llvm --shards N` with a positive decimal count. Omitting the
+option or choosing 1 preserves the single-module format. For larger counts
+each module starts with `; === SAL_LLVM_SHARD k/N ===` (zero-based).
+Function index modulo N selects the owning module. Module zero owns the
+entry wrapper, ownership hooks, string storage and contiguous literal table.
+Compile each module separately and link all objects in shard order.
+
+The driver audits every module before compilation and compares matching
+shards byte for byte. For example, after a default full run use
+
+```sh
+python3 tests/bootstrap/verify_determinism.py --check-ll build/sal2_shards/shard_0000.ll
+cmp build/sal{2,3}_shards/shard_0000.ll
+python3 tests/bootstrap/verify_determinism.py --compare build/sal2 build/sal3
+```
+
+For `SAL_LLVM_SHARDS=1` use
 
 ```sh
 python3 tests/bootstrap/verify_determinism.py --check-ll build/sal2.ll

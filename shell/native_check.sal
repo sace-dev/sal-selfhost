@@ -21,6 +21,162 @@ namespace shell.native_entry
     parseOnly: Bool
   end
 
+  use frontend::check::table_index
+
+  use frontend::check::uses_scope
+
+  -- Stage 0 cannot box a container or put an Own inside a List. Keep
+  -- the trees and the flat indexes in separate, opaque runtime handles.
+  record NativeTrees
+    functions: FunctionEntrySeq
+    types: TypeEntrySeq
+    variants: VariantEntrySeq
+    functionTrie: FunctionTrie
+    typeTrie: TypeTrie
+    variantTrie: VariantTrie
+  end
+
+  record NativeIndexes
+    lawNames: List<String>
+    testNames: List<String>
+    owners: VariantOwnerIndex
+    mustNames: List<String>
+    functionHashes: Map<Int, Int>
+    typeHashes: Map<Int, Int>
+    variantHashes: Map<Int, Int>
+    shortValueHashes: Map<Int, Int>
+    shortTypeHashes: Map<Int, Int>
+    mustIndex: SeenNames
+    refined: Bool
+    imports: OpenIndex
+  end
+
+  record NativeStream
+    trees: Own<NativeTrees>
+    indexes: List<NativeIndexes>
+  end
+
+  record NativeHeader
+    moduleItem: types::ast_stmt::Module
+    parseOnly: Bool
+  end
+
+  record NativeHeaders
+    modules: Own<ModuleSeq>
+    nodes: List<ModuleNode>
+    parseOnly: Bool
+  end
+
+  function nativeEmptyHeaders(edit pending: NativeHeaders) effects [alloc]
+  do
+    pending = NativeHeaders(own(ModuleSeqNil), listNew(), false)
+  end
+
+  function nativeEmptyLayout() returns Own<types::ast_stmt::FieldDeclarationSeq> effects [alloc]
+  do
+    return own(types::ast_stmt::FieldDeclarationNil)
+  end
+
+  function nativeWorkerHeader(
+    source: String,
+    identifier: UInt32,
+    edit layout: Own<types::ast_stmt::FieldDeclarationSeq>
+  ) returns Own<NativeHeader>
+    effects [alloc]
+  do
+    let parsed = parseOwnedSource(source, identifier, true)
+    var cached = unbox(layout)
+    let header = shell::header_layout::compactHeaders(parsed.module, edit cached)
+    layout = own(cached)
+    return own(NativeHeader(header, listLength(parsed.diagnostics) > 0))
+  end
+
+  function nativeCollectHeader(edit pending: NativeHeaders, parsed: NativeHeader, path: String) effects [alloc]
+  do
+    listPush(pending.nodes, sourceModuleNode(parsed.moduleItem, path))
+    pending.modules = own(ModuleSeqCons(parsed.moduleItem, pending.modules))
+    pending.parseOnly = pending.parseOnly or parsed.parseOnly
+  end
+
+  function nativePrepareStream(edit pending: NativeHeaders, edit shared: NativeStream) returns List<Int> effects [alloc]
+  do
+    let graph = resolveModuleGraph(pending.nodes)
+    if pending.parseOnly or listLength(graph.diagnostics) > 0
+      return listNew()
+    end
+    var ordered = orderCheckModules(unbox(pending.modules), graph.order, listNew())
+    let stream = prepareStreamingCheck(edit ordered, true)
+    if listLength(stream.duplicatesAndUses) > 0
+      return listNew()
+    end
+    let table = stream.context.table
+    let index = table.symbolIndex
+    let trees = NativeTrees(
+      functions: table.functions,
+      types: table.types,
+      variants: table.variants,
+      functionTrie: index.functionTrie,
+      typeTrie: index.typeTrie,
+      variantTrie: index.variantTrie,
+    )
+    let indexes = NativeIndexes(
+      lawNames: table.lawNames,
+      testNames: table.testNames,
+      owners: table.variantOwners,
+      mustNames: table.mustCacheNames,
+      functionHashes: index.functionHashes,
+      typeHashes: index.typeHashes,
+      variantHashes: index.variantHashes,
+      shortValueHashes: index.shortValueHashes,
+      shortTypeHashes: index.shortTypeHashes,
+      mustIndex: index.mustNames,
+      refined: index.hasRefinedAliases,
+      imports: stream.imports,
+    )
+    shared = NativeStream(own(trees), listNew())
+    listPush(shared.indexes, indexes)
+    return graph.order
+  end
+
+  function nativeCheckWorkerFile(edit shared: NativeStream, source: String, identifier: UInt32) returns Int
+    effects [alloc]
+  do
+    let parsed = parseOwnedSource(source, identifier, false)
+    if listLength(parsed.diagnostics) > 0
+      return 1
+    end
+    let trees = unbox(shared.trees)
+    let indexes = listGet(shared.indexes, 0)
+    let index = SymbolIndex(
+      functionHashes: indexes.functionHashes,
+      typeHashes: indexes.typeHashes,
+      variantHashes: indexes.variantHashes,
+      shortValueHashes: indexes.shortValueHashes,
+      shortTypeHashes: indexes.shortTypeHashes,
+      functionTrie: trees.functionTrie,
+      typeTrie: trees.typeTrie,
+      variantTrie: trees.variantTrie,
+      mustNames: indexes.mustIndex,
+      hasRefinedAliases: indexes.refined,
+      heldFunctions: newTextIndex(),
+      possibleFunctions: newTextIndex(),
+    )
+    let table = SymbolTable(
+      functions: trees.functions,
+      types: trees.types,
+      variants: trees.variants,
+      lawNames: indexes.lawNames,
+      testNames: indexes.testNames,
+      variantOwners: indexes.owners,
+      mustCacheNames: indexes.mustNames,
+      mustCacheReady: true,
+      symbolIndex: index,
+    )
+    let context = newCheckContext(table, true)
+    let stream = StreamingCheck(context, indexes.imports, listNew(), listNew(), listNew(), 0)
+    return listLength(checkOneStreamModule(take stream, parsed.module))
+  end
+
   -- Neither source text nor lexer tokens escape this call.
   private function nativeParse(path: String, fileId: UInt32, headersOnly: Bool) returns Result<ParseResult, String>
     effects [alloc, ffi]
@@ -72,6 +228,23 @@ namespace shell.native_entry
   -- Reconstruct the graph from partial modules only on the error path.
   private function checkNativeFiles(take paths: List<String>) returns Result<CheckResult, String> effects [alloc, ffi]
   do
+    let batch = nativeBeginCheck(listLength(paths))
+    if batch != 0
+      var firstPath = newTextIndex()
+      for index in 0..listLength(paths)
+        let path = listGet(paths, index)
+        let previous = indexFirstText(edit firstPath, path, index)
+        let identifier = if previous < 0
+          index
+        else
+          previous
+        end
+        nativeQueuePath(batch, asStrSlice(path), identifier as UInt32)
+      end
+      if nativeParallelCheck(batch) == 1
+        return Ok(CheckResult(listNew(), 0))
+      end
+    end
     var plan = CheckPlan(listNew(), listNew(), false)
     var stream = try prepareNativeCheck(paths, edit plan)
     let failures: List<List<Diagnostic>> = listNew()

@@ -1,31 +1,10 @@
-static Arena handles;
+static _Thread_local Arena handles;
 
-// A slab can straddle two buckets. Only issued, stride-aligned live keys
-// qualify. Neither raw integers nor inline data addresses are safe to read.
-Block *key_block(int64_t key) {
-    if (key <= 0) return key < 0 ? literal_block(key) : NULL;
-    uintptr_t address = (uintptr_t)key & ~(uintptr_t)1;
-    if (address % 16) return NULL;
-    for (size_t offset = 0; offset < 2; ++offset) {
-        size_t bucket = (address / SLAB_BYTES - offset) % SLAB_BUCKETS;
-        for (Slab *slab = handle_slabs[bucket]; slab; slab = slab->next_bucket) {
-            uintptr_t distance = (uintptr_t)slab + SLAB_BYTES - address;
-            if (!distance || distance > SLAB_BYTES - sizeof(Slab) - slab->remaining ||
-                distance % slab->stride) continue;
-            if (slab->stride == sizeof(Cell)) {
-                Cell *cell = (Cell *)address;
-                return (key & 1) && cell->kind == OWN ? cell->block : NULL;
-            }
-            Block *block = (Block *)address;
-            if ((key & 1) || !block->references) return NULL;
-            return block->kind == STRING || block->kind == DECIMAL ? block : NULL;
-        }
-    }
-    return NULL;
-}
+#include "sal_rt_key_lookup.inc"
 
 static inline bool increment(uint32_t *count) {
-    if (*count == UINT32_MAX) return sal_rt_set_trap(1);
+    if (*count == UINT32_MAX) return true;
+    if (*count == UINT32_MAX - 1) return sal_rt_set_trap(1);
     ++*count;
     return true;
 }
@@ -74,6 +53,7 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
     Block *block;
     if (handle & 1) {
         Cell *cell = handle_cell(handle);
+        if (cell->aliases == UINT32_MAX) return 1;
         if (cell->aliases) {
             --cell->aliases;
             return 1;
@@ -83,10 +63,10 @@ int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
         put_cell(&handles, cell);
         if (!block) return 1;
         --live;
-        if (--block->references) return 1;
+        if (block->references == UINT32_MAX || --block->references) return 1;
     } else {
         block = (Block *)(uintptr_t)handle;
-        if (--block->references) return 1;
+        if (block->references == UINT32_MAX || --block->references) return 1;
         strings -= block->kind == STRING;
         --live;
     }
@@ -105,11 +85,12 @@ int64_t drop_block(int64_t handle, Kind kind) {
     Cell *cell = handle_cell(handle);
     if (cell->kind != kind) return sal_rt_set_trap(1);
     Block *block = cell->block;
+    if (cell->aliases == UINT32_MAX) return 1;
     cell->block = NULL;
     if (cell->aliases) --cell->aliases;
     else { cell->kind = STRING; put_cell(&handles, cell); }
     if (!block) return strict ? sal_rt_set_trap(1) : 0;
     --live;
-    if (!--block->references) destroy_block(block);
+    if (block->references != UINT32_MAX && !--block->references) destroy_block(block);
     return 1;
 }

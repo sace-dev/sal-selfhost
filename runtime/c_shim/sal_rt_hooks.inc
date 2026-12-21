@@ -17,6 +17,8 @@ void sal_rt_retain_value(void *address) {
     Slot *slot = match_slot(handle);
     if (!slot) {
         handle = 0;
+    } else if (slot->aliases == UINT32_MAX) {
+        return;
     } else if (!slot->block) {
         if (add_alias(slot)) return;
         handle = 0;
@@ -29,6 +31,7 @@ void sal_rt_retain_value(void *address) {
 #else
     if (handle & 1) {
         Cell *cell = handle_cell(handle);
+        if (cell->aliases == UINT32_MAX) return;
         if (cell->kind == OWN) handle = cell->block ? bind_clone(cell->block) : 0;
         else if (increment(&cell->aliases)) return;
         else handle = 0;
@@ -60,8 +63,8 @@ static void visit_payload(Block *block, SalValueHook visit) {
 // Use the dead block's retain field as an intrusive stack. A child released
 // inside a hook queues its own traversal instead of recursing on the C stack.
 static void destroy_block(Block *block) {
-    static Block *waiting;
-    static bool draining;
+    static _Thread_local Block *waiting;
+    static _Thread_local bool draining;
     if (!block->drop && block->kind != MAP) {
         recycle(block);
         return;

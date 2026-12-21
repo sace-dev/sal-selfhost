@@ -35,7 +35,7 @@ def entry_driver(case, options):
     """ if stage else ""
     if stage and case.scrub:
         cleanup += """
-        extern int sal_test_scrubbed;
+        extern _Thread_local int sal_test_scrubbed;
         if (!sal_test_scrubbed) return 4;
         """
     return f"""

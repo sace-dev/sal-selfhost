@@ -10,7 +10,9 @@ int64_t new_block(Kind kind, size_t width) {
 }
 
 static inline int64_t bind_clone(Block *block) {
-    if (block->references == UINT32_MAX) return sal_rt_set_trap(1);
+    // Explicit mutable clones still need a private redirectable cell.
+    if (block->references == UINT32_MAX) return bind_block(block);
+    if (block->references == UINT32_MAX - 1) return sal_rt_set_trap(1);
 #ifndef SAL_RT_CHECKED_SLOTS
     // A map owns another reference to a direct key, never a second cell.
     if (block->kind == STRING || block->kind == DECIMAL) {
@@ -26,5 +28,7 @@ static inline int64_t bind_clone(Block *block) {
 int64_t clone_block(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
     if (!block) return 0;
-    return handle < 0 ? handle : bind_clone(block);
+    if (handle < 0 || (block->references == UINT32_MAX && (kind == STRING || kind == DECIMAL)))
+        return handle;
+    return bind_clone(block);
 }
