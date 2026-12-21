@@ -42,15 +42,15 @@ static void clear_storage(void) {
 }
 
 int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
-    if (!handle || handle == keep) return 0;
-    Block *block = lookup(handle);
-    if (!block) return 0;
-    uint32_t index = (uint32_t)handle;
-    Slot *slot = slot_at(index);
+    if (handle <= 0 || handle == keep) return 0;
+    Slot *slot = live_slot(handle);
+    if (!slot) return 0;
     if (slot->aliases) {
         --slot->aliases;
         return 1;
     }
+    Block *block = slot->block;
+    uint32_t index = (uint32_t)handle;
     slot->block = NULL;
     slot->next = first_free;
     if (slot->generation < INT32_MAX) first_free = index;

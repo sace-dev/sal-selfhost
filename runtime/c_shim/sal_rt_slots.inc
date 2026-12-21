@@ -76,18 +76,26 @@ int64_t new_block(Kind kind, size_t width) {
     return bind_new(allocate_block(kind, width, 0));
 }
 
-int64_t retain_alias(int64_t handle, Kind kind) {
-    if (!require_block(handle, kind)) return 0;
-    Slot *slot = slot_at((uint32_t)handle);
+static inline bool add_alias(Slot *slot) {
     if (slot->aliases == UINT32_MAX) return sal_rt_set_trap(1);
     ++slot->aliases;
-    return handle;
+    return true;
+}
+
+int64_t retain_alias(int64_t handle, Kind kind) {
+    Slot *slot = live_slot(handle);
+    if (!slot || slot->block->kind != kind) return sal_rt_set_trap(1);
+    return add_alias(slot) ? handle : 0;
+}
+
+static inline int64_t bind_clone(Block *block) {
+    int64_t clone = bind_block(block);
+    if (clone) ++block->references;
+    return clone;
 }
 
 int64_t clone_block(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
     if (!block) return 0;
-    int64_t clone = bind_block(block);
-    if (clone) ++block->references;
-    return clone;
+    return handle < 0 ? handle : bind_clone(block);
 }

@@ -12,17 +12,16 @@ void sal_rt_set_hooks(int64_t handle, SalValueHook retain, SalValueHook drop) {
 void sal_rt_retain_value(void *address) {
     int64_t handle;
     memcpy(&handle, address, sizeof(handle));
-    if (!handle) return;
-    Block *block = lookup(handle);
-    if (!block) {
-        sal_rt_set_trap(1);
-        handle = 0;
-    } else if (block->kind == OWN) {
-        handle = clone_block(handle, OWN);
-    } else if (block->kind == BYTES) {
-        handle = copy_buffer(BYTES, block->data, block->length);
+    if (handle <= 0) return;
+    Slot *slot = live_slot(handle);
+    if (!slot) {
+        handle = sal_rt_set_trap(1);
     } else {
-        handle = retain_alias(handle, block->kind);
+        Block *block = slot->block;
+        if (block->kind == OWN) handle = bind_clone(block);
+        else if (block->kind == BYTES) handle = copy_buffer(BYTES, block->data, block->length);
+        else if (add_alias(slot)) return;
+        else handle = 0;
     }
     memcpy(address, &handle, sizeof(handle));
 }

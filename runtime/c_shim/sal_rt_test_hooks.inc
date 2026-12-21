@@ -1,4 +1,38 @@
+#include "sal_rt_internal.h"
+
+// Mirror the LLVM constant pool, including a nonzero descriptor offset.
+const Block sal_literal_blocks[] = {
+    {.data = "", .width = 1, .kind = STRING},
+    {.data = "abc", .length = 3, .width = 1, .kind = STRING},
+};
+const uint64_t sal_literal_count = 2;
+
+static void static_strings(void) {
+    int64_t literal = (int64_t)(uintptr_t)&sal_literal_blocks[1] | INT64_MIN;
+    int64_t alias = sal_rt_str_clone(literal);
+    sal_rt_retain_value(&alias);
+    assert(alias == literal && sal_rt_str_len(alias) == 3);
+    sal_rt_drop_value(&alias);
+    assert(!sal_rt_handle_release(literal, 0));
+    sal_rt_secret_scrub_str(literal);
+    assert(sal_rt_str_byte_at(literal, 0) == 'a');
+    assert(!sal_rt_live_strings() && !sal_rt_live_allocations());
+    int64_t map = sal_rt_map_new();
+    int64_t key = string("abc");
+    assert(sal_rt_map_set(map, literal, 17));
+    assert(sal_rt_map_get(map, key) == 17);
+    assert(sal_rt_map_set(map, literal + 1, 29));
+    assert(sal_rt_map_get(map, literal + 1) == 29);
+    assert(!sal_rt_map_has(map, -1));
+    release(key);
+    release(map);
+    assert(!sal_rt_live_allocations() && !sal_rt_has_arith_error());
+    sal_rt_reset_runtime();
+    assert(sal_rt_str_len(literal) == 3);
+}
+
 static void nested_values(void) {
+    static_strings();
     int64_t list = sal_rt_list_new();
     sal_rt_set_hooks(list, sal_rt_retain_value, sal_rt_drop_value);
     assert(sal_rt_list_push(list, string("first")));

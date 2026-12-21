@@ -51,11 +51,36 @@ static inline Slot *slot_at(uint32_t index) {
     return &sal_slot_pages[index >> PAGE_SHIFT][index & (PAGE_SIZE - 1)];
 }
 
-static inline Block *lookup(int64_t handle) {
+// A module's contiguous immutable Block array needs no startup registration.
+// Raw map keys can be negative integers. Reject nonmembers before dereferencing.
+#ifdef __APPLE__
+#define SAL_OPTIONAL __attribute__((weak_import))
+#else
+#define SAL_OPTIONAL __attribute__((weak))
+#endif
+extern const Block sal_literal_blocks[] SAL_OPTIONAL;
+extern const uint64_t sal_literal_count SAL_OPTIONAL;
+_Static_assert(STRING == 0 && sizeof(uintptr_t) == 8, "LLVM literal ABI");
+
+static inline Block *literal_block(int64_t handle) {
+    uintptr_t address = (uint64_t)handle & INT64_MAX;
+    uintptr_t offset = address - (uintptr_t)sal_literal_blocks;
+    if (!sal_literal_blocks || !&sal_literal_count || offset >= sal_literal_count * sizeof(Block))
+        return NULL;
+    return offset % sizeof(Block) == 0 ? (Block *)address : NULL;
+}
+
+static inline Slot *live_slot(int64_t handle) {
     uint32_t index = (uint32_t)handle;
     if (!index || index > sal_last_slot) return NULL;
     Slot *slot = slot_at(index);
-    return slot->generation == (uint64_t)handle >> 32 ? slot->block : NULL;
+    return slot->generation == (uint64_t)handle >> 32 && slot->block ? slot : NULL;
+}
+
+static inline Block *lookup(int64_t handle) {
+    if (handle < 0) return literal_block(handle);
+    Slot *slot = live_slot(handle);
+    return slot ? slot->block : NULL;
 }
 
 static inline Block *require_block(int64_t handle, Kind kind) {
