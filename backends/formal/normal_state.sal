@@ -1,0 +1,261 @@
+namespace backends.formal.normal
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_blocks
+
+  use backends::formal::terms
+
+  -- Shared normal form for the formal emitters.
+  --
+  -- Stage 1 FIR nests checks inside operands and repeats each checked operand in its own
+  -- condition, so a tree walk is exponential. Every emitter also needs calls and checks in
+  -- evaluation order. Normalization names every call, hoists every check once, renumbers
+  -- binders densely, and turns an early `return` into the value of its branch. The meaning,
+  -- the checks and their site numbers are unchanged.
+  record RenamedVariable
+    source: UInt32
+    value: FirExpression
+  end
+
+  record KnownSite
+    site: UInt32
+    value: FirExpression
+  end
+
+  record KnownCall
+    call: FirExpression
+    value: FirExpression
+  end
+
+  record NormalScope
+    renamed: FirSeq<RenamedVariable>
+    bindings: FirSeq<FirBinding>
+    steps: FirSeq<FirStep>
+    sites: FirSeq<KnownSite>
+    calls: FirSeq<KnownCall>
+    guards: FirSeq<FirExpression>
+  end
+
+  -- `remaining` bounds the code copied behind branches that only sometimes return.
+  -- `siteOffset` keeps site numbers unique when clauses lowered apart join one law.
+  record NormalState
+    module: FirModule
+    scope: NormalScope
+    nextVariable: UInt32
+    remaining: Int
+    siteOffset: UInt32
+    errors: List<String>
+  end
+
+  record GuardedFault
+    condition: FirExpression
+    fault: TrapCode
+  end
+
+  -- What still has to run after the current value: bind it, then evaluate `body`.
+  record Continuation
+    bindings: FirSeq<FirBinding>
+    body: FirExpression
+  end
+
+  function emptyScope() returns NormalScope
+  do
+    return NormalScope(FirNil, FirNil, FirNil, FirNil, FirNil, FirNil)
+  end
+
+  function newNormalState(moduleValue: FirModule) returns NormalState effects [alloc]
+  do
+    return NormalState(moduleValue, emptyScope(), 0, 4096, 0, listNew())
+  end
+
+  function unitValue() returns FirExpression
+  do
+    return FirExpressionLiteral(FirLiteralUnit)
+  end
+
+  -- Emitters drop a declaration with any error, so the value returned here is never used.
+  function rejectedTerm(edit state: NormalState, reason: String) returns FirExpression effects [alloc]
+  do
+    listPush(state.errors, reason)
+    return unitValue()
+  end
+
+  function freshBinding(edit state: NormalState, hint: String, valueType: FirType) returns FirBinding effects [alloc]
+  do
+    let binding = FirBinding(state.nextVariable, valueType, hint)
+    state.nextVariable = state.nextVariable + 1
+    state.scope.bindings = prepend(binding, state.scope.bindings)
+    return binding
+  end
+
+  function aliasVariable(edit state: NormalState, source: UInt32, value: FirExpression) effects [alloc]
+  do
+    state.scope.renamed = prepend(RenamedVariable(source, value), state.scope.renamed)
+  end
+
+  function renameBinding(edit state: NormalState, source: FirBinding) returns FirBinding effects [alloc]
+  do
+    let binding = freshBinding(edit state, source.hint, source.valueType)
+    aliasVariable(edit state, source.variableId, FirExpressionVariable(binding.variableId))
+    return binding
+  end
+
+  function renameBindings(edit state: NormalState, source: FirSeq<FirBinding>) returns FirSeq<FirBinding> effects [alloc]
+  do
+    var cursor = source
+    var bindings: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          bindings = prepend(renameBinding(edit state, unbox(head)), bindings)
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(bindings)
+  end
+
+  function renamedValue(edit state: NormalState, variableId: UInt32) returns FirExpression effects [alloc]
+  do
+    var cursor = state.scope.renamed
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if unbox(head).source == variableId
+            return unbox(head).value
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return rejectedTerm(edit state, "unbound variable " + integerText(variableId as Int))
+  end
+
+  function knownSiteValue(sites: FirSeq<KnownSite>, site: UInt32) returns Option<FirExpression> effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if unbox(head).site == site
+            return Some(unbox(head).value)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function knownCallValue(calls: FirSeq<KnownCall>, call: FirExpression) returns Option<FirExpression> effects [alloc]
+  do
+    var cursor = calls
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if unbox(head).call == call
+            return Some(unbox(head).value)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function pushStep(edit state: NormalState, step: FirStep) effects [alloc]
+  do
+    state.scope.steps = prepend(step, state.scope.steps)
+  end
+
+  function pushGuard(edit state: NormalState, site: UInt32, guard: GuardedFault) effects [alloc]
+  do
+    let number = site + state.siteOffset
+    state.scope.guards = prepend(guard.condition, state.scope.guards)
+    pushStep(edit state, GuardStep(number, guard.condition, guard.fault))
+  end
+
+  -- Values that cost nothing to repeat. A slot's initial value is one, so it disappears from
+  -- the result unless it is read.
+  function isAtomic(expression: FirExpression) returns Bool effects [alloc]
+  do
+    return match expression
+      case FirExpressionDefault(_)
+        true
+      case FirExpressionLiteral(_)
+        true
+      case FirExpressionVariable(_)
+        true
+      case FirExpressionField(base, _)
+        isAtomic(unbox(base))
+      else
+        false
+    end
+  end
+
+  -- Name a computation or a large term so later uses repeat only a variable.
+  function namedValue(edit state: NormalState, hint: String, value: FirExpression) returns FirExpression effects [alloc]
+  do
+    if isAtomic(value)
+      return value
+    end
+    match termType(TermScope(state.module, state.scope.bindings), value)
+      case Some(valueType)
+        let binding = freshBinding(edit state, hint, valueType)
+        pushStep(edit state, BindStep(prepend(binding, FirNil), value))
+        return FirExpressionVariable(binding.variableId)
+      case None
+        return rejectedTerm(edit state, "term without a type")
+    end
+  end
+
+  -- Whether evaluating this step can leave the whole function.
+  function mayReturn(expression: FirExpression) returns Bool effects [alloc]
+  do
+    var cursor = expression
+    while true
+      match cursor
+        case FirExpressionLet(_, value, body)
+          if mayReturn(unbox(value))
+            return true
+          end
+          cursor = unbox(body)
+        case FirExpressionCheck(_, _, _, continuation)
+          cursor = unbox(continuation)
+        case FirExpressionReturn(_)
+          return true
+        case FirExpressionIfThenElse(_, positive, negative)
+          if mayReturn(unbox(positive))
+            return true
+          end
+          cursor = unbox(negative)
+        case FirExpressionMatch(_, arms)
+          var members = arms
+          while true
+            match members
+              case FirNil
+                return false
+              case FirCons(head, tail)
+                if mayReturn(unbox(head).body)
+                  return true
+                end
+                members = unbox(tail)
+            end
+          end
+        else
+          return false
+      end
+    end
+    return false
+  end
+end

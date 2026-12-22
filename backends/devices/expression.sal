@@ -1,0 +1,260 @@
+namespace backends.devices.expression
+  use types::mir
+
+  use backends::devices::common
+
+  use backends::devices::glsl_expr
+
+  use backends::devices::gpu_expr
+
+  use backends::devices::names
+
+  use backends::devices::prepare
+
+  use backends::devices::st_expr
+
+  use backends::devices::st_support
+
+  use backends::devices::wgsl_expr
+
+  use util::text
+
+  function deviceType(edit writer: DeviceWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match writer.language
+      case LanguageStructuredText
+        plcType(edit writer, valueType)
+      case LanguageWgsl
+        wgslType(edit writer, valueType)
+      case LanguageGlsl
+        glslType(edit writer, valueType)
+    end
+  end
+
+  function deviceZero(edit writer: DeviceWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match writer.language
+      case LanguageStructuredText
+        plcZero(edit writer, valueType)
+      case LanguageWgsl
+        wgslZero(edit writer, valueType)
+      case LanguageGlsl
+        glslZero(edit writer, valueType)
+    end
+  end
+
+  -- `name` bound to `text` for the rest of the block. Structured Text declares it up front.
+  function bindText(edit writer: DeviceWriter, name: String, value: DeviceValue) effects [alloc]
+  do
+    let typeText = deviceType(edit writer, value.valueType)
+    match writer.language
+      case LanguageStructuredText
+        declareVariable(edit writer, name, typeText)
+        deviceLine(edit writer, name + " := " + value.text + ";")
+      case LanguageWgsl
+        deviceLine(edit writer, "var " + name + ": " + typeText + " = " + value.text + ";")
+      case LanguageGlsl
+        deviceLine(edit writer, typeText + " " + name + " = " + value.text + ";")
+    end
+  end
+
+  -- Evaluates `text` once, before the statement being printed, and names the result.
+  function hoistText(edit writer: DeviceWriter, value: DeviceValue) returns String effects [alloc]
+  do
+    let name = freshHold(edit writer)
+    bindText(edit writer, name, value)
+    return name
+  end
+
+  -- Raise the device fault when `condition` holds and leave the function at once.
+  function faultWhen(edit writer: DeviceWriter, condition: String, code: Int) effects [alloc]
+  do
+    writer.mayFault = true
+    if writer.language == LanguageStructuredText
+      openBlock(edit writer, "IF " + condition + " THEN")
+      raiseFault(edit writer, code)
+      closeBlock(edit writer, "END_IF;")
+      return
+    end
+    openBlock(edit writer, "if (" + condition + ") {")
+    raiseFault(edit writer, code)
+    closeBlock(edit writer, "}")
+  end
+
+  function raiseFault(edit writer: DeviceWriter, code: Int) effects [alloc]
+  do
+    writer.mayFault = true
+    if writer.language == LanguageStructuredText
+      deviceLine(edit writer, "SAL_FAULT := TRUE;")
+      deviceLine(edit writer, "SAL_FAULT_CODE := " + integerText(code) + ";")
+    else
+      deviceLine(edit writer, "sal_fault = 1u;")
+    end
+    leaveFunction(edit writer)
+  end
+
+  -- A bare exit: the zero value on a shading language, the untouched result on a PLC.
+  function leaveFunction(edit writer: DeviceWriter) effects [alloc]
+  do
+    let output = writer.returnType
+    if writer.language == LanguageStructuredText
+      deviceLine(edit writer, "RETURN;")
+    else if output == MirTypeUnit
+      deviceLine(edit writer, "return;")
+    else
+      let zero = deviceZero(edit writer, output)
+      deviceLine(edit writer, "return " + zero + ";")
+    end
+  end
+
+  private function propagateFault(edit writer: DeviceWriter, callee: String) effects [alloc]
+  do
+    if writer.language == LanguageStructuredText
+      deviceLine(edit writer, "IF SAL_FAULT THEN RETURN; END_IF;")
+    else if listHas(writer.faulting, callee)
+      writer.mayFault = true
+      openBlock(edit writer, "if (sal_fault != 0u) {")
+      leaveFunction(edit writer)
+      closeBlock(edit writer, "}")
+    end
+  end
+
+  record CallText
+    inputs: List<String>
+    shared: List<String>
+    copiesBack: List<String>
+  end
+
+  -- `edit` places: `VAR_IN_OUT` and `inout` take any variable path. A WGSL pointer must name a
+  -- whole variable, so a field goes through a copy that is written back after the call.
+  private function sharedArgument(edit writer: DeviceWriter, edit call: CallText, place: MirPlace) effects [alloc]
+  do
+    let path = placeText(writer, place)
+    if writer.language != LanguageWgsl
+      let bucket = if writer.language == LanguageGlsl
+        call.inputs
+      else
+        call.shared
+      end
+      listPush(bucket, path)
+      return
+    end
+    match place
+      case PlaceLocal(name, _)
+        if listHas(writer.pointers, name)
+          listPush(call.inputs, localText(writer, name))
+        else
+          listPush(call.inputs, "&" + path)
+        end
+      case PlaceField(_, _, valueType)
+        let copy = hoistText(edit writer, DeviceValue(valueType, path))
+        listPush(call.inputs, "&" + copy)
+        listPush(call.copiesBack, path + " = " + copy + ";")
+    end
+  end
+
+  -- Arrays only travel as `VAR_IN_OUT` on a PLC, so a copy is passed: the callee must not
+  -- see the caller's own array.
+  private function valueArgument(edit writer: DeviceWriter, edit call: CallText, value: MirExpression) effects [alloc]
+  do
+    let text = deviceExpression(edit writer, value)
+    match value.valueType
+      case MirTypeArray(_, _)
+        if writer.language == LanguageStructuredText
+          listPush(call.shared, hoistText(edit writer, DeviceValue(value.valueType, text)))
+          return
+        end
+      else
+        let _ = 0
+    end
+    listPush(call.inputs, text)
+  end
+
+  function deviceCall(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionCall(callee, arguments)
+        if findDefinition(writer.functions, callee) == None
+          return deviceFailure(edit writer, "call to " + callee)
+        end
+        var call = CallText(listNew(), listNew(), listNew())
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentPlace(place)
+                  sharedArgument(edit writer, edit call, place)
+                case MirArgumentValue(item)
+                  valueArgument(edit writer, edit call, item)
+              end
+              cursor = unbox(tail)
+          end
+        end
+        if writer.language == LanguageStructuredText
+          for index in 0..listLength(call.shared)
+            listPush(call.inputs, listGet(call.shared, index))
+          end
+          listPush(call.inputs, "SAL_FAULT")
+          listPush(call.inputs, "SAL_FAULT_CODE")
+        end
+        let text = deviceIdentifier(writer.language, callee) + "(" + joinText(call.inputs, ", ") + ")"
+        var output = ""
+        if value.valueType != MirTypeUnit
+          output = hoistText(edit writer, DeviceValue(value.valueType, text))
+        else if writer.language == LanguageStructuredText
+          output = hoistText(edit writer, DeviceValue(MirTypeBool, text))
+        else
+          deviceLine(edit writer, text + ";")
+        end
+        for index in 0..listLength(call.copiesBack)
+          deviceLine(edit writer, listGet(call.copiesBack, index))
+        end
+        propagateFault(edit writer, callee)
+        return output
+      else
+        return deviceFailure(edit writer, "call form")
+    end
+  end
+
+  -- Text of `value`. Calls, and operands a device would evaluate at compile time or in the wrong
+  -- order, are printed first as statements of their own; the shared lowering already made every
+  -- remaining operand a local or a literal.
+  function deviceExpression(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(name)
+        return placeText(writer, PlaceLocal(name, value.valueType))
+      case MirExpressionField(base, field)
+        let inner = deviceExpression(edit writer, unbox(base))
+        return inner + "." + deviceIdentifier(writer.language, field)
+      case MirExpressionZero
+        return deviceZero(edit writer, value.valueType)
+      case MirExpressionCall(_, _)
+        return deviceCall(edit writer, value)
+      else
+        if writer.language == LanguageStructuredText
+          return plcExpression(edit writer, value)
+        end
+        return gpuExpression(edit writer, value)
+    end
+  end
+
+  function expressionList(edit writer: DeviceWriter, items: MirSeq<MirExpression>) returns List<String> effects [alloc]
+  do
+    let texts: List<String> = listNew()
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(texts, deviceExpression(edit writer, unbox(head)))
+          cursor = unbox(tail)
+      end
+    end
+    return texts
+  end
+end

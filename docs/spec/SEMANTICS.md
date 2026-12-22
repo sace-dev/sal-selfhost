@@ -1,6 +1,6 @@
 # SAL Distilled Semantics Specification (`SEMANTICS.md`)
 
-Grounded 100% in Stage 0 Rust source (`crates/sal-core/src/{builtins.rs,builtins/*,checker/*}` and `crates/sal-mir/src/{mir.rs,mir/*,fir.rs}`) and verified live against `/home/admin/.local/bin/sal`.
+Grounded 100% in Stage 0 Rust source (`crates/sal-core/src/{builtins.rs,builtins/*,checker/*}` and `crates/sal-mir/src/{mir.rs,mir/*,fir.rs}`) and verified live against `sal`.
 
 ---
 

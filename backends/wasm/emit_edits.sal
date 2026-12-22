@@ -1,0 +1,230 @@
+namespace backends.wasm.emit_edits
+  use types::mir
+
+  use backends::wasm::layout
+
+  use backends::wasm::state
+
+  use backends::wasm::emit_places
+
+  use backends::wasm::emit_expr
+
+  -- Source names cannot contain this mark, so a program function never meets a
+  -- runtime routine of the same name.
+  function functionTarget(name: String) returns String effects [alloc]
+  do
+    return "@" + name
+  end
+
+  function sequenceItem<item>(items: MirSeq<item>, index: Int) returns Option<item> effects [alloc]
+  do
+    var cursor = items
+    var remaining = index
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          if remaining == 0
+            return Some(unbox(head))
+          end
+          remaining = remaining - 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- An edited place travels in a one-word box. Its value is moved there and
+  -- back, so the callee owns it and can change it without a copy.
+  record EditedPlace
+    cell: Int
+    holder: Int
+    offset: Int
+    kind: ValueKind
+  end
+
+  function moveOut(edit emitter: Emitter, place: MirPlace) returns EditedPlace effects [alloc]
+  do
+    let kind = valueKind(placeType(place))
+    var holder = -1
+    var offset = 0
+    match place
+      case PlaceLocal(name, _)
+        let slot = findSlot(edit emitter, name)
+        if kind == KindHandle and not slot.owned
+          reject(edit emitter, "edit of the borrowed value " + name)
+        end
+        holder = slot.number
+      case PlaceField(base, field, _)
+        offset = selectField(edit emitter, placeType(unbox(base)), field)
+        emitPrivate(edit emitter, unbox(base))
+        holder = takeLocal(edit emitter, KindHandle)
+        writeLocal(edit emitter, holder)
+    end
+    var words = 0
+    if kind == KindHandle
+      words = 1
+    end
+    let cell = allocateBlock(edit emitter, 8, words)
+    let edited = EditedPlace(cell, holder, offset, kind)
+    if kind == KindNone
+      return edited
+    end
+    readLocal(edit emitter, cell)
+    readLocal(edit emitter, holder)
+    if offset > 0
+      loadAt(edit emitter, kind, offset)
+    end
+    storeAt(edit emitter, kind, 16)
+    if kind == KindHandle
+      if offset > 0
+        readLocal(edit emitter, holder)
+        pushFlag(edit emitter, 0)
+        storeAt(edit emitter, kind, offset)
+      else
+        pushFlag(edit emitter, 0)
+        writeLocal(edit emitter, holder)
+      end
+    end
+    return edited
+  end
+
+  function moveBack(edit emitter: Emitter, edited: EditedPlace) effects [alloc]
+  do
+    if edited.kind != KindNone
+      if edited.offset > 0
+        readLocal(edit emitter, edited.holder)
+      end
+      readLocal(edit emitter, edited.cell)
+      loadAt(edit emitter, edited.kind, 16)
+      if edited.offset > 0
+        storeAt(edit emitter, edited.kind, edited.offset)
+        returnLocal(edit emitter, edited.holder)
+      else
+        writeLocal(edit emitter, edited.holder)
+      end
+    end
+    readLocal(edit emitter, edited.cell)
+    runtimeCall(edit emitter, "discard")
+    returnLocal(edit emitter, edited.cell)
+  end
+
+  function hasPlaces(arguments: MirSeq<MirArgument>) returns Bool effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(_)
+              return true
+            case MirArgumentValue(_)
+              cursor = unbox(tail)
+          end
+      end
+    end
+    return false
+  end
+
+  function takesArgument(parameters: MirSeq<MirParameter>, index: Int) returns Bool effects [alloc]
+  do
+    match sequenceItem(parameters, index)
+      case Some(parameter)
+        return parameter.mode == MirModeTake
+      case None
+        return false
+    end
+  end
+
+  -- Values are settled in locals first, before any place moves away.
+  function emitEditingCall(edit emitter: Emitter, routine: MirFunction, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    let numbers: List<Int> = listNew()
+    let edits: List<EditedPlace> = listNew()
+    var cursor = arguments
+    var index = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              let kind = valueKind(value.valueType)
+              emitOwned(edit emitter, value)
+              if kind == KindNone
+                listPush(numbers, -1)
+              else
+                let number = takeLocal(edit emitter, kind)
+                writeLocal(edit emitter, number)
+                let owned = kind == KindHandle and not takesArgument(routine.parameters, index)
+                pushSlot(edit emitter, Slot("", kind, number, owned, -1))
+                listPush(numbers, number)
+              end
+            case MirArgumentPlace(_)
+              listPush(numbers, -1)
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    cursor = arguments
+    index = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(place)
+              let edited = moveOut(edit emitter, place)
+              listPush(edits, edited)
+              listSet(numbers, index, edited.cell)
+            case MirArgumentValue(_)
+              let _ = index
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    for position in 0..listLength(numbers)
+      let number = listGet(numbers, position)
+      if number >= 0
+        readLocal(edit emitter, number)
+      end
+    end
+    runtimeCall(edit emitter, functionTarget(routine.name))
+    for position in 0..listLength(edits)
+      moveBack(edit emitter, listGet(edits, position))
+    end
+  end
+
+  function emitPlainCall(edit emitter: Emitter, routine: MirFunction, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var cursor = arguments
+    var index = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              if takesArgument(routine.parameters, index)
+                emitOwned(edit emitter, value)
+              else
+                emitBorrowed(edit emitter, value)
+              end
+            case MirArgumentPlace(_)
+              reject(edit emitter, "unexpected edit argument")
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    runtimeCall(edit emitter, functionTarget(routine.name))
+  end
+end

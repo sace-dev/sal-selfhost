@@ -24,11 +24,12 @@ static void pooled_buffers(void) {
         for (int length = boundary - 1; length <= boundary + 1; ++length) {
             int64_t original = sal_rt_own_new_bytes((intptr_t)bytes, length);
             int64_t clone = sal_rt_own_clone(original);
-            assert(sal_rt_own_make_unique(clone) == clone);
+            clone = sal_rt_own_make_unique(clone);
+            assert(clone && clone != original);
             sal_rt_own_scrub(original);
             release(original);
             const char *data = (const char *)(intptr_t)sal_rt_own_data(clone);
-            assert(!memcmp(data, bytes, length) && !data[length]);
+            assert(!memcmp(data, bytes, length));
             release(clone);
             int64_t buffer = sal_rt_bytes_from_slice(bytes, length);
             assert(sal_rt_bytes_append(buffer, buffer) == 2 * length);

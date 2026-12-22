@@ -1,0 +1,379 @@
+namespace backends.devices.prepare
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::check_lower
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use kernels::mir_verify
+
+  use backends::caps
+
+  use backends::devices::common
+
+  use backends::devices::frames
+
+  use backends::devices::legalize_statements
+
+  use backends::devices::names
+
+  use backends::devices::ordering
+
+  use util::text
+
+  private function armsExpanded(arms: MirSeq<MirArm>) returns Bool effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if checksExpanded(unbox(head).body)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- The pipeline hands device targets MIR whose checks are already expanded; its slots are the
+  -- only names that start with `$checked.`. Anything else still needs the shared lowering.
+  private function checksExpanded(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var expanded = false
+          match unbox(head)
+            case MirLet(name, _, _)
+              expanded = startsWith(name, "$checked.")
+            case MirIf(_, thenBody, elseBody)
+              expanded = checksExpanded(thenBody) or checksExpanded(elseBody)
+            case MirWhile(_, nested)
+              expanded = checksExpanded(nested)
+            case MirForRange(_, _, _, _, nested)
+              expanded = checksExpanded(nested)
+            case MirMatch(_, arms)
+              expanded = armsExpanded(arms)
+            else
+              expanded = false
+          end
+          if expanded
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function moduleExpanded(program: MirModule) returns Bool effects [alloc]
+  do
+    var cursor = program.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if checksExpanded(unbox(head).body)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function checkErrorText(reason: MirCheckError) returns String
+  do
+    return match reason
+      case ErrorMissingHeap
+        "heap allocation (no heap runtime on the device)"
+      case ErrorMissingInt128
+        "128-bit integers"
+      case ErrorMissingFloat64
+        "type Float64 (no 64-bit floats)"
+      case ErrorTypeMismatch
+        "ill-typed MIR"
+      case ErrorReadUninitialized
+        "MIR reading a local before it is bound"
+      else
+        "MIR that fails verification"
+    end
+  end
+
+  private function parametersProblem(target: TargetCapabilities, parameters: MirSeq<MirParameter>) returns String effects [alloc]
+  do
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let problem = capabilityProblem(target, parameter.valueType)
+          if problem != ""
+            return problem
+          end
+          if parameter.valueType == MirTypeUnit
+            return "Unit value type"
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+
+  private function choicesProblem(target: TargetCapabilities, choices: MirSeq<MirChoiceDeclaration>) returns String
+    effects [alloc]
+  do
+    let bare: MirSeq<MirField> = MirNil
+    var cursor = choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if target.id != TargetStructuredText
+            return "type choice " + declaration.name
+          end
+          var variants = declaration.variants
+          while true
+            match variants
+              case MirNil
+                break
+              case MirCons(variant, rest)
+                if unbox(variant).fields != bare
+                  return "choice " + declaration.name + " with payload variants"
+                end
+                variants = unbox(rest)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+
+  -- Everything the capability row and the zero-heap device subset exclude, by declaration.
+  private function deviceProblem(target: TargetCapabilities, program: MirModule) returns String effects [alloc]
+  do
+    match program.externs
+      case MirCons(head, _)
+        return "extern function " + unbox(head).name
+      case MirNil
+        let _ = 0
+    end
+    let bare: MirSeq<MirField> = MirNil
+    var records = program.records
+    while true
+      match records
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.fields == bare
+            return "empty record " + declaration.name
+          end
+          let problem = fieldsProblem(target, declaration.fields)
+          if problem != ""
+            return problem
+          end
+          records = unbox(tail)
+      end
+    end
+    var functions = program.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          let problem = parametersProblem(target, definition.parameters)
+          if problem != ""
+            return problem
+          end
+          let output = capabilityProblem(target, definition.returnType)
+          if output != ""
+            return output
+          end
+          functions = unbox(tail)
+      end
+    end
+    return choicesProblem(target, program.choices)
+  end
+
+  private function recordNameIn(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeRecord(name)
+        name
+      case MirTypeArray(element, _)
+        recordNameIn(unbox(element))
+      else
+        ""
+    end
+  end
+
+  private function orderedRecords(records: MirSeq<MirRecordDeclaration>) returns Result<MirSeq<MirRecordDeclaration>, String>
+    effects [alloc]
+  do
+    var graph = emptyGraph()
+    var cursor = records
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          listPush(graph.names, declaration.name)
+          var fields = declaration.fields
+          while true
+            match fields
+              case MirNil
+                break
+              case MirCons(field, rest)
+                addDependency(edit graph, declaration.name, recordNameIn(unbox(field).valueType))
+                fields = unbox(rest)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let order = dependencyOrder(graph)
+    if listLength(order) != listLength(graph.names)
+      return Err("recursive record type")
+    end
+    var reverse: MirSeq<MirRecordDeclaration> = MirNil
+    for index in 0..listLength(order)
+      match findRecordDeclaration(records, listGet(order, index))
+        case Some(declaration)
+          reverse = MirCons(own(declaration), own(reverse))
+        case None
+          return Err("unknown record type")
+      end
+    end
+    return Ok(orderedMir(reverse))
+  end
+
+  function findDefinition(functions: MirSeq<MirFunction>, name: String) returns Option<MirFunction> effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          if definition.name == name
+            return Some(definition)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  record OrderedCode
+    functions: MirSeq<MirFunction>
+    calls: DependencyGraph
+  end
+
+  private function orderedFunctions(functions: MirSeq<MirFunction>, narrowing: Bool) returns Result<OrderedCode, String>
+    effects [alloc]
+  do
+    var graph = emptyGraph()
+    var legal: MirSeq<MirFunction> = MirNil
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let prepared = legalFunction(unbox(head), narrowing)
+          let name = prepared.definition.name
+          listPush(graph.names, name)
+          for index in 0..listLength(prepared.callees)
+            addDependency(edit graph, name, listGet(prepared.callees, index))
+          end
+          legal = MirCons(own(prepared.definition), own(legal))
+          cursor = unbox(tail)
+      end
+    end
+    let order = dependencyOrder(graph)
+    if listLength(order) != listLength(graph.names)
+      return Err("recursive call")
+    end
+    var reverse: MirSeq<MirFunction> = MirNil
+    for index in 0..listLength(order)
+      match findDefinition(legal, listGet(order, index))
+        case Some(definition)
+          reverse = MirCons(own(definition), own(reverse))
+        case None
+          return Err("unknown function")
+      end
+    end
+    return Ok(OrderedCode(orderedMir(reverse), graph))
+  end
+
+  private function loweredForDevice(program: MirModule, target: TargetCapabilities) returns Result<MirModule, String>
+    effects [alloc]
+  do
+    var lowered = program
+    if not moduleExpanded(program)
+      match lowerCheckedOperations(program, target)
+        case Ok(expanded)
+          lowered = expanded
+        case Err(reason)
+          return Err(checkErrorText(reason))
+      end
+    end
+    let report = verifyMirModule(lowered, StageChecked, target)
+    if listLength(report.errors) > 0
+      let rejection = listGet(report.errors, 0)
+      return Err(checkErrorText(rejection.error) + " in function " + rejection.functionName)
+    end
+    return Ok(lowered)
+  end
+
+  -- Gate, lower, verify, legalize and order `program`. The error is the complete rejection.
+  function prepareDevice(program: MirModule, language: DeviceLanguage) returns Result<DeviceCode, String> effects [alloc]
+  do
+    let target = capabilitiesFor(targetOfLanguage(language))
+    let problem = deviceProblem(target, program)
+    if problem != ""
+      return Err(unsupportedText(language, problem))
+    end
+    match loweredForDevice(program, target)
+      case Err(reason)
+        return Err(unsupportedText(language, reason))
+      case Ok(lowered)
+        match orderedRecords(lowered.records)
+          case Err(reason)
+            return Err(unsupportedText(language, reason))
+          case Ok(records)
+            match orderedFunctions(lowered.functions, language != LanguageStructuredText)
+              case Err(reason)
+                return Err(unsupportedText(language, reason))
+              case Ok(code)
+                let prepared = DeviceCode(records, lowered.choices, code.functions)
+                let excess = stackProblem(prepared, code.calls, target.maximumStackBytes as Int)
+                if excess != ""
+                  return Err(unsupportedText(language, excess))
+                end
+                return Ok(prepared)
+            end
+        end
+    end
+  end
+end

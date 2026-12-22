@@ -25,6 +25,8 @@ namespace shell.native_entry
 
   use frontend::check::uses_scope
 
+  use frontend::check::prepare
+
   -- Stage 0 cannot box a container or put an Own inside a List. Keep
   -- the trees and the flat indexes in separate, opaque runtime handles.
   record NativeTrees
@@ -98,18 +100,8 @@ namespace shell.native_entry
     pending.parseOnly = pending.parseOnly or parsed.parseOnly
   end
 
-  function nativePrepareStream(edit pending: NativeHeaders, edit shared: NativeStream) returns List<Int> effects [alloc]
+  function nativeStream(table: SymbolTable, imports: OpenIndex) returns NativeStream effects [alloc]
   do
-    let graph = resolveModuleGraph(pending.nodes)
-    if pending.parseOnly or listLength(graph.diagnostics) > 0
-      return listNew()
-    end
-    var ordered = orderCheckModules(unbox(pending.modules), graph.order, listNew())
-    let stream = prepareStreamingCheck(edit ordered, true)
-    if listLength(stream.duplicatesAndUses) > 0
-      return listNew()
-    end
-    let table = stream.context.table
     let index = table.symbolIndex
     let trees = NativeTrees(
       functions: table.functions,
@@ -131,11 +123,91 @@ namespace shell.native_entry
       shortTypeHashes: index.shortTypeHashes,
       mustIndex: index.mustNames,
       refined: index.hasRefinedAliases,
-      imports: stream.imports,
+      imports: imports,
     )
-    shared = NativeStream(own(trees), listNew())
-    listPush(shared.indexes, indexes)
+    let stored: List<NativeIndexes> = listNew()
+    listPush(stored, indexes)
+    return NativeStream(own(trees), stored)
+  end
+
+  -- An empty order sends the command to the diagnostic path.
+  function nativeOrderHeaders(edit pending: NativeHeaders) returns List<Int> effects [alloc]
+  do
+    let graph = resolveModuleGraph(pending.nodes)
+    if pending.parseOnly or listLength(graph.diagnostics) > 0
+      return listNew()
+    end
+    pending.modules = own(orderCheckModules(unbox(pending.modules), graph.order, listNew()))
     return graph.order
+  end
+
+  function nativePrepareOrdered(edit pending: NativeHeaders, edit shared: NativeStream) returns Bool effects [alloc]
+  do
+    let prepared = prepareSignatures(unbox(pending.modules))
+    shared = nativeStream(prepared.table, prepared.imports)
+    return prepared.complete
+  end
+
+  function nativePrepareStream(edit pending: NativeHeaders, edit shared: NativeStream) returns List<Int> effects [alloc]
+  do
+    let order = nativeOrderHeaders(edit pending)
+    if listLength(order) == 0 or not nativePrepareOrdered(edit pending, edit shared)
+      return listNew()
+    end
+    return order
+  end
+
+  -- Each phase reads one frozen plan. Workers return new trees that the
+  -- coordinator adopts before it freezes the next phase.
+  record NativePlan
+    modules: Own<ModuleSeq>
+    names: NativeStream
+    imports: List<OpenIndex>
+  end
+
+  -- Headers without imports may already be settled.
+  function nativeHasUses(edit plan: NativePlan) returns Bool effects [alloc]
+  do
+    let imports: List<OpenIndex> = listNew()
+    listPush(imports, buildOpenIndex(ModuleSeqNil))
+    plan.imports = imports
+    return frontend::check::resolve::programHasUses(unbox(plan.modules))
+  end
+
+  function nativeOpenHeaders(edit plan: NativePlan) effects [alloc]
+  do
+    let imports: List<OpenIndex> = listNew()
+    listPush(imports, openSignatures(unbox(plan.modules)))
+    plan.imports = imports
+  end
+
+  function nativeNameHeaders(edit plan: NativePlan) effects [alloc]
+  do
+    plan.names = nativeStream(indexTypeNames(unbox(plan.modules)), buildOpenIndex(ModuleSeqNil))
+  end
+
+  function nativeResolveHeader(edit plan: NativePlan, header: NativeHeader) returns Own<NativeHeader> effects [alloc]
+  do
+    var context = newCheckContext(emitSymbolTable(plan.names), true)
+    let resolved = resolveSignatures(header.moduleItem, listGet(plan.imports, 0), edit context)
+    return own(NativeHeader(resolved, listLength(context.diagnostics) > 0))
+  end
+
+  function nativeStackHeader(edit pending: NativeHeaders, header: NativeHeader) effects [alloc]
+  do
+    pending.modules = own(ModuleSeqCons(header.moduleItem, pending.modules))
+    pending.parseOnly = pending.parseOnly or header.parseOnly
+  end
+
+  function nativeJoinParts(edit plan: NativePlan, edit parts: NativeParts, edit shared: NativeStream) returns Bool
+    effects [alloc]
+  do
+    let functions = FunctionPart(unbox(parts.functions), listGet(parts.functionIndexes, 0))
+    let types = TypePart(unbox(parts.types), listGet(parts.typeIndexes, 0))
+    let variants = VariantPart(unbox(parts.variants), listGet(parts.variantIndexes, 0))
+    let joined = joinSignatures(SignatureParts(functions, types, variants))
+    shared = nativeStream(joined.table, listGet(plan.imports, 0))
+    return joined.distinct
   end
 
   function nativeCheckWorkerFile(edit shared: NativeStream, source: String, identifier: UInt32) returns Int
@@ -145,35 +217,9 @@ namespace shell.native_entry
     if listLength(parsed.diagnostics) > 0
       return 1
     end
-    let trees = unbox(shared.trees)
-    let indexes = listGet(shared.indexes, 0)
-    let index = SymbolIndex(
-      functionHashes: indexes.functionHashes,
-      typeHashes: indexes.typeHashes,
-      variantHashes: indexes.variantHashes,
-      shortValueHashes: indexes.shortValueHashes,
-      shortTypeHashes: indexes.shortTypeHashes,
-      functionTrie: trees.functionTrie,
-      typeTrie: trees.typeTrie,
-      variantTrie: trees.variantTrie,
-      mustNames: indexes.mustIndex,
-      hasRefinedAliases: indexes.refined,
-      heldFunctions: newTextIndex(),
-      possibleFunctions: newTextIndex(),
-    )
-    let table = SymbolTable(
-      functions: trees.functions,
-      types: trees.types,
-      variants: trees.variants,
-      lawNames: indexes.lawNames,
-      testNames: indexes.testNames,
-      variantOwners: indexes.owners,
-      mustCacheNames: indexes.mustNames,
-      mustCacheReady: true,
-      symbolIndex: index,
-    )
-    let context = newCheckContext(table, true)
-    let stream = StreamingCheck(context, indexes.imports, listNew(), listNew(), listNew(), 0)
+    let imports = listGet(shared.indexes, 0).imports
+    let context = newCheckContext(emitSymbolTable(shared), true)
+    let stream = StreamingCheck(context, imports, listNew(), listNew(), listNew(), 0)
     return listLength(checkOneStreamModule(take stream, parsed.module))
   end
 

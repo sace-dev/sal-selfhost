@@ -1,0 +1,304 @@
+namespace backends.devices.legalize_statements
+  use types::mir
+
+  use types::span
+
+  use ir::mir_util
+
+  use backends::devices::folding
+
+  use backends::devices::legalize
+
+  use util::text
+
+  -- Slots the shared lowering invents for literals, loop bounds and checks. Only these narrow;
+  -- a declared `Int64` local stays 64-bit and is rejected by the shading languages.
+  private function compilerSlot(name: String) returns Bool
+  do
+    return startsWith(name, "$checked.") or startsWith(name, "saved$") or startsWith(name, "index$")
+  end
+
+  -- Narrowing `wrapping(a, b)` is sound only as the first half of a checked operation, where the
+  -- overflow trap that follows sees the narrowed width too.
+  private function overflowChecked(value: MirExpression, tail: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionWrapping(operator, _, _)
+        match tail
+          case MirCons(following, _)
+            match unbox(following)
+              case MirTrapIf(_, code)
+                return code == Overflow
+              case MirIf(condition, _, _)
+                match condition.kind
+                  case MirExpressionBinary(comparison, _, _)
+                    return operator == MirWrappingMultiply and comparison == MirOperatorNotEqual
+                  else
+                    return false
+                end
+              else
+                return false
+            end
+          case MirNil
+            return false
+        end
+      else
+        return true
+    end
+  end
+
+  private function readsElementOf(value: MirExpression, name: String) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == rawSpelling(RawArrayGet)
+          match fixedOperands(arguments)
+            case TwoOperands(array, _)
+              return array.kind == MirExpressionLocal(name)
+            else
+              return false
+          end
+        end
+      else
+        return false
+    end
+    return false
+  end
+
+  private function callsUser(value: MirExpression) returns Bool
+  do
+    match value.kind
+      case MirExpressionCall(_, _)
+        return true
+      else
+        return false
+    end
+  end
+
+  -- The lowering copies an array into a slot to read one element of it. The copy is redundant
+  -- when nothing between it and that read can write the array.
+  private function elementReadFollows(name: String, tail: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = tail
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, rest)
+          match unbox(head)
+            case MirLet(_, _, value)
+              if readsElementOf(value, name)
+                return true
+              end
+              if callsUser(value)
+                return false
+              end
+            case MirAssign(_, value)
+              return readsElementOf(value, name)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  return readsElementOf(value, name)
+                case None
+                  return false
+              end
+            case MirTrapIf(_, _)
+              let _ = 0
+            else
+              return false
+          end
+          cursor = unbox(rest)
+      end
+    end
+    return false
+  end
+
+  private function readsStoredPlace(value: MirExpression) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(_)
+        return true
+      case MirExpressionField(base, _)
+        return readsStoredPlace(unbox(base))
+      else
+        return false
+    end
+  end
+
+  -- True when the binding was absorbed as a forwarded copy and must not be printed.
+  private function forwardsCopy(edit state: LegalState, binding: MirStatement, tail: MirSeq<MirStatement>) returns Bool
+    effects [alloc]
+  do
+    match binding
+      case MirLet(name, valueType, value)
+        match valueType
+          case MirTypeArray(_, _)
+            if startsWith(name, "$checked.") and readsStoredPlace(value) and elementReadFollows(name, tail)
+              state.copies = MirCons(own(ForwardedCopy(name, value)), own(state.copies))
+              return true
+            end
+          else
+            return false
+        end
+      else
+        return false
+    end
+    return false
+  end
+
+  private function rememberNarrowed(edit state: LegalState, name: String, valueType: MirType) effects [alloc]
+  do
+    match valueType
+      case MirTypeInteger(width)
+        listPush(state.locals, NarrowedLocal(name, width))
+      else
+        return
+    end
+  end
+
+  private function legalArms(edit state: LegalState, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var cursor = arms
+    var reverse: MirSeq<MirArm> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var arm = unbox(head)
+          arm.body = legalBlock(edit state, arm.body)
+          reverse = MirCons(own(arm), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function legalLoop(edit state: LegalState, statement: MirStatement) returns MirStatement effects [alloc]
+  do
+    match statement
+      case MirForRange(name, valueType, start, finish, body)
+        let first = legalExpression(edit state, start)
+        let last = legalExpression(edit state, finish)
+        var counter = valueType
+        if state.narrowing and wideInteger(valueType) and shaderInteger(first.valueType) and first.valueType == last.valueType
+          counter = first.valueType
+          rememberNarrowed(edit state, name, counter)
+        end
+        return MirForRange(name, counter, first, last, legalBlock(edit state, body))
+      else
+        return statement
+    end
+  end
+
+  private function legalStatement(
+    edit state: LegalState,
+    statement: MirStatement,
+    tail: MirSeq<MirStatement>
+  ) returns MirStatement
+    effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        let legal = legalExpression(edit state, value)
+        var slotType = valueType
+        if state.narrowing and wideInteger(valueType) and shaderInteger(legal.valueType)
+          if compilerSlot(name) and overflowChecked(value, tail)
+            slotType = legal.valueType
+            rememberNarrowed(edit state, name, slotType)
+          end
+        end
+        return MirLet(name, slotType, legal)
+      case MirAssign(place, value)
+        return MirAssign(place, legalExpression(edit state, value))
+      case MirIf(condition, thenBody, elseBody)
+        let test = foldedCondition(legalExpression(edit state, condition))
+        let positive = legalBlock(edit state, thenBody)
+        return MirIf(test, positive, legalBlock(edit state, elseBody))
+      case MirWhile(condition, body)
+        let test = legalExpression(edit state, condition)
+        return MirWhile(test, legalBlock(edit state, body))
+      case MirForRange(_, _, _, _, _)
+        return legalLoop(edit state, statement)
+      case MirMatch(scrutinee, arms)
+        let subject = legalExpression(edit state, scrutinee)
+        return MirMatch(subject, legalArms(edit state, arms))
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            return MirReturn(Some(legalExpression(edit state, value)))
+          case None
+            return statement
+        end
+      case MirExpressionStatement(value)
+        return MirExpressionStatement(legalExpression(edit state, value))
+      case MirTrapIf(condition, code)
+        state.overflowGuard = code == Overflow
+        let test = foldedCondition(legalExpression(edit state, condition))
+        state.overflowGuard = false
+        return MirTrapIf(test, code)
+      else
+        return statement
+    end
+  end
+
+  private function prependReversed(items: MirSeq<MirStatement>, reverse: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var output = reverse
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          output = MirCons(head, own(output))
+          cursor = unbox(tail)
+      end
+    end
+    return output
+  end
+
+  private function legalBlock(edit state: LegalState, body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var cursor = body
+    var reverse: MirSeq<MirStatement> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          let rest = unbox(tail)
+          if not forwardsCopy(edit state, statement, rest)
+            let legal = legalStatement(edit state, statement, rest)
+            match decidedStatements(legal)
+              case Some(kept)
+                reverse = prependReversed(kept, reverse)
+              case None
+                reverse = MirCons(own(legal), own(reverse))
+                if alwaysTraps(legal)
+                  break
+                end
+            end
+          end
+          cursor = rest
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  -- `callees` lists the distinct functions the body calls, `$raw.*` places excluded.
+  record LegalFunction
+    definition: MirFunction
+    callees: List<String>
+  end
+
+  function legalFunction(definition: MirFunction, narrowing: Bool) returns LegalFunction effects [alloc]
+  do
+    var state = LegalState(narrowing, false, listNew(), MirNil, listNew())
+    var output = definition
+    output.body = legalBlock(edit state, definition.body)
+    return LegalFunction(output, state.callees)
+  end
+end

@@ -110,4 +110,4 @@ void sal_rt_secret_scrub_bytes(int64_t handle) {
     cells[block->group].has_private = true;
 }
 
-void sal_rt_own_scrub(int64_t handle) { scrub(handle, OWN); }
+#include "sal_rt_own.inc"

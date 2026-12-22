@@ -1,0 +1,285 @@
+namespace backends.wasm.layout
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use frontend::check::table
+
+  use backends::wasm::encode
+
+  -- Linear memory, from low to high addresses:
+  --      0  zeros, the target of the null handle
+  --  65536  free list heads, one i32 per size class
+  --  65664  scratch words for 128-bit division
+  --  65712  static blocks and tables, then the heap
+  function staticBase() returns Int
+  do
+    return 65712
+  end
+
+  -- Words of an aggregate that the zero region can stand in for.
+  function nullWords() returns Int
+  do
+    return 8190
+  end
+
+  -- How a value travels in locals and across calls. Integers up to 64 bits stay
+  -- sign- or zero-extended in an i64. Only handles carry a reference count.
+  choice ValueKind
+    KindNone
+    KindFlag
+    KindWord
+    KindSingle
+    KindDouble
+    KindHandle
+    KindUnsupported
+  end
+
+  -- `Own<T>` is immutable sharing and `Secret<T>` a compile-time qualifier.
+  -- Neither changes the representation, so both are erased here.
+  function storedType(valueType: MirType) returns MirType effects [alloc]
+  do
+    return match valueType
+      case MirTypeOwn(inner)
+        storedType(unbox(inner))
+      case MirTypeSecret(inner)
+        storedType(unbox(inner))
+      else
+        valueType
+    end
+  end
+
+  function valueKind(valueType: MirType) returns ValueKind effects [alloc]
+  do
+    return match storedType(valueType)
+      case MirTypeInteger(width)
+        if mirIntegerBits(width) == 128
+          KindHandle
+        else
+          KindWord
+        end
+      case MirTypeFloat32
+        KindSingle
+      case MirTypeFloat64
+        KindDouble
+      case MirTypeBool
+        KindFlag
+      case MirTypeUnit
+        KindNone
+      case MirTypeHandle
+        KindWord
+      case MirTypeContainer(name, _)
+        if name == "Id"
+          KindWord
+        else if name == "List" or name == "Map"
+          KindHandle
+        else
+          KindUnsupported
+        end
+      else
+        KindHandle
+    end
+  end
+
+  function managed(valueType: MirType) returns Bool effects [alloc]
+  do
+    return valueKind(valueType) == KindHandle
+  end
+
+  function wasmType(kind: ValueKind) returns WasmType
+  do
+    return match kind
+      case KindWord
+        WasmInt64
+      case KindSingle
+        WasmFloat32
+      case KindDouble
+        WasmFloat64
+      else
+        WasmInt32
+    end
+  end
+
+  -- Static data grows upward from `staticBase`. Equal blocks share one address.
+  record StaticData
+    octets: Bytes
+    addresses: TextIndex
+  end
+
+  record StaticBlock
+    managedWords: Int
+    length: Int
+    payload: Bytes
+  end
+
+  function emptyData() returns StaticData effects [alloc]
+  do
+    return StaticData(bytesNew(), newTextIndex())
+  end
+
+  function dataEnd(data: StaticData) returns Int
+  do
+    return staticBase() + bytesLength(data.octets)
+  end
+
+  function placeOctets(edit data: StaticData, key: String, content: Bytes) returns Int effects [alloc]
+  do
+    let known = textPosition(data.addresses, key)
+    if known >= 0
+      return known
+    end
+    while bytesLength(data.octets) % 8 != 0
+      appendOctet(edit data.octets, 0)
+    end
+    let address = dataEnd(data)
+    let _ = bytesAppend(data.octets, content)
+    let _ = indexFirstText(edit data.addresses, key, address)
+    return address
+  end
+
+  -- A negative count exempts a static block from counting and release.
+  function placeBlock(edit data: StaticData, key: String, block: StaticBlock) returns Int effects [alloc]
+  do
+    var content = bytesNew()
+    appendLittleEndian(edit content, 2147483648, 4)
+    appendLittleEndian(edit content, 0, 4)
+    appendLittleEndian(edit content, block.managedWords as UInt64, 4)
+    appendLittleEndian(edit content, block.length as UInt64, 4)
+    let _ = bytesAppend(content, block.payload)
+    return placeOctets(edit data, key, content)
+  end
+
+  function placeText(edit data: StaticData, text: String) returns Int effects [alloc]
+  do
+    if text == ""
+      return 0
+    end
+    return placeBlock(edit data, "text " + text, StaticBlock(0, stringLength(text), bytesFromString(text)))
+  end
+
+  -- Words of a static number, or null when all of them are zero.
+  function placeWords(edit data: StaticData, first: UInt128, scale: Int) returns Int effects [alloc]
+  do
+    if first == 0 and scale <= 0
+      return 0
+    end
+    var payload = bytesNew()
+    appendLittleEndian(edit payload, (first & 18446744073709551615) as UInt64, 8)
+    appendLittleEndian(edit payload, (first >> 64) as UInt64, 8)
+    var key = "wide " + unsignedText(first)
+    if scale >= 0
+      key = "decimal " + unsignedText(first) + " " + integerText(scale)
+      appendLittleEndian(edit payload, scale as UInt64, 8)
+    end
+    return placeBlock(edit data, key, StaticBlock(0, 0, payload))
+  end
+
+  function wideBits(value: Int128) returns UInt128
+  do
+    if value >= 0
+      return value as UInt128
+    end
+    return wrappingSub(0 as UInt128, (-(value + 1)) as UInt128 + 1)
+  end
+
+  -- The decimal digits of a literal, already checked by the frontend. Trailing
+  -- fractional zeros are dropped, as the other targets do.
+  record DecimalText
+    coefficient: UInt128
+    scale: Int
+    valid: Bool
+  end
+
+  function decimalText(text: String) returns DecimalText
+  do
+    var coefficient: UInt128 = 0
+    var scale = 0
+    var exponent = 0
+    var index = 0
+    var fraction = false
+    let negative = byteAt(text, 0) == 45
+    if negative
+      index = 1
+    end
+    while index < stringLength(text) and byteAt(text, index) != 101 and byteAt(text, index) != 69
+      let digit = byteAt(text, index)
+      if digit == 46
+        fraction = true
+      else
+        if coefficient >= 10000000000000000000000000000000000
+          return DecimalText(0, 0, false)
+        end
+        coefficient = coefficient * 10 + (digit - 48) as UInt128
+        if fraction
+          scale = scale + 1
+        end
+      end
+      index = index + 1
+    end
+    index = index + 1
+    let sign = byteAt(text, index)
+    if sign == 45 or sign == 43
+      index = index + 1
+    end
+    while index < stringLength(text) and exponent < 1000
+      exponent = exponent * 10 + byteAt(text, index) - 48
+      index = index + 1
+    end
+    if sign == 45
+      exponent = -exponent
+    end
+    scale = scale - exponent
+    while scale > 0 and coefficient % 10 == 0
+      coefficient = coefficient / 10
+      scale = scale - 1
+    end
+    while scale < 0 and coefficient < 10000000000000000000000000000000000
+      coefficient = coefficient * 10
+      scale = scale + 1
+    end
+    if scale > 28 or coefficient >= 10000000000000000000000000000000000
+      return DecimalText(0, 0, false)
+    end
+    if negative
+      coefficient = wrappingSub(0 as UInt128, coefficient)
+    end
+    return DecimalText(coefficient, scale, true)
+  end
+
+  test "handles, scalars and unsupported containers classify by stored type" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    assert(valueKind(word) == KindWord)
+    assert(valueKind(MirTypeOwn(own(word))) == KindWord)
+    assert(valueKind(MirTypeInteger(MirUInt128)) == KindHandle)
+    assert(valueKind(MirTypeSecret(own(MirTypeString))) == KindHandle)
+    assert(valueKind(MirTypeContainer("Queue", MirNil)) == KindUnsupported)
+    assert(valueKind(MirTypeUnit) == KindNone)
+  end
+
+  test "static blocks are immortal, aligned and shared" effects [alloc]
+  do
+    var data = emptyData()
+    let first = placeText(edit data, "abc")
+    assertEq(first, staticBase())
+    assertEq(bytesHex(data.octets), "00000080000000000000000003000000616263")
+    let second = placeWords(edit data, 5, -1)
+    assertEq(second, staticBase() + 24)
+    assertEq(placeText(edit data, "abc"), first)
+    assertEq(placeText(edit data, ""), 0)
+    assertEq(placeWords(edit data, 0, 0), 0)
+    assertEq(dataEnd(data), staticBase() + 56)
+  end
+
+  test "decimal literals normalize and reject what no decimal can hold" effects [alloc]
+  do
+    assert(decimalText("1.50") == DecimalText(15, 1, true))
+    assert(decimalText("2e3") == DecimalText(2000, 0, true))
+    assert(decimalText("12.5e-2") == DecimalText(125, 3, true))
+    assert(decimalText("-0.07") == DecimalText(wideBits(-7), 2, true))
+    assert(not decimalText("1e40").valid)
+    assert(not decimalText("0.00000000000000000000000000001").valid)
+  end
+end

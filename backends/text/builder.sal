@@ -1,0 +1,335 @@
+namespace backends.text.builder
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::text::common
+
+  use backends::text::usage
+
+  -- A managed local or temporary that must be released when its scope ends.
+  record OwnedValue
+    place: String
+    release: String
+  end
+
+  -- One routine is emitted at a time. `types` and `helpers` grow only when a body
+  -- asks for them, so an emitted file never contains an unused definition.
+  record SourceBuilder
+    language: TextLanguage
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    routines: MirNameIndex<MirFunction>
+    externals: MirNameIndex<MirExtern>
+    types: TextWriter
+    helpers: TextWriter
+    output: TextWriter
+    defined: MirNameIndex<Bool>
+    traits: MirNameIndex<Bool>
+    errors: List<String>
+    names: MirNameIndex<String>
+    taken: MirNameIndex<Bool>
+    storage: MirNameIndex<MirType>
+    references: MirNameIndex<Bool>
+    usage: NameUsage
+    following: MirSeq<MirStatement>
+    returnType: MirType
+    serial: Int
+    owners: List<OwnedValue>
+    ownerCount: Int
+    loopFloor: Int
+    blockFloor: Int
+    released: List<String>
+    releasedCount: Int
+  end
+
+  function newBuilder(language: TextLanguage) returns SourceBuilder effects [alloc]
+  do
+    return SourceBuilder(
+      language: language,
+      records: MirNameEmpty,
+      choices: MirNameEmpty,
+      routines: MirNameEmpty,
+      externals: MirNameEmpty,
+      types: newWriter(0),
+      helpers: newWriter(0),
+      output: newWriter(0),
+      defined: MirNameEmpty,
+      traits: MirNameEmpty,
+      errors: listNew(),
+      names: MirNameEmpty,
+      taken: MirNameEmpty,
+      storage: MirNameEmpty,
+      references: MirNameEmpty,
+      usage: emptyUsage(),
+      following: MirNil,
+      returnType: MirTypeUnit,
+      serial: 0,
+      owners: listNew(),
+      ownerCount: 0,
+      loopFloor: 0,
+      blockFloor: 0,
+      released: listNew(),
+      releasedCount: 0,
+    )
+  end
+
+  function loadDeclarations(edit builder: SourceBuilder, module: MirModule) effects [alloc]
+  do
+    builder.records = indexRecords(module.records)
+    builder.choices = indexChoices(module.choices)
+    builder.routines = indexFunctions(module.functions)
+    builder.externals = indexExterns(module.externs)
+  end
+
+  -- Emission continues with a harmless operand so one run reports every problem.
+  function rejectSource(edit builder: SourceBuilder, reason: String) returns String effects [alloc]
+  do
+    listPush(builder.errors, reason)
+    return "0"
+  end
+
+  function line(edit builder: SourceBuilder, content: String) effects [alloc]
+  do
+    writeLine(edit builder.output, content)
+  end
+
+  -- Forget the previous routine. Generated definitions stay.
+  function enterRoutine(edit builder: SourceBuilder, routine: MirFunction) effects [alloc]
+  do
+    builder.names = MirNameEmpty
+    builder.taken = MirNameEmpty
+    builder.storage = MirNameEmpty
+    builder.references = MirNameEmpty
+    builder.usage = scopeUsage(routine.body)
+    builder.returnType = routine.returnType
+    builder.serial = 0
+    builder.ownerCount = 0
+    builder.loopFloor = 0
+    builder.releasedCount = 0
+  end
+
+  function availableName(edit builder: SourceBuilder, stem: String) returns String effects [alloc]
+  do
+    var candidate = stem
+    var attempt = 1
+    while isSome(indexedName(builder.routines, candidate)) or not claimName(edit builder.taken, candidate)
+      attempt = attempt + 1
+      candidate = stem + "_" + integerText(attempt)
+    end
+    return candidate
+  end
+
+  -- MIR local names are unique per scope, so one spelling per name is enough.
+  function bindLocal(edit builder: SourceBuilder, name: String, valueType: MirType) returns String effects [alloc]
+  do
+    indexName(edit builder.storage, name, own(valueType))
+    match indexedName(builder.names, name)
+      case Some(existing)
+        return existing
+      case None
+        var stem = localStem(builder.language, name, false)
+        if flagSet(builder.taken, stem) or isSome(indexedName(builder.routines, stem))
+          stem = localStem(builder.language, name, true)
+        end
+        let spelling = availableName(edit builder, stem)
+        indexName(edit builder.names, name, own(spelling))
+        return spelling
+    end
+  end
+
+  -- Usage inside the scope of the local being declared.
+  function localUsage(builder: SourceBuilder, name: String) returns NameUsage effects [alloc]
+  do
+    if flagSet(builder.usage.repeated, name)
+      return scopeUsage(builder.following)
+    end
+    return builder.usage
+  end
+
+  function localSpelling(edit builder: SourceBuilder, name: String) returns String effects [alloc]
+  do
+    match indexedName(builder.names, name)
+      case Some(existing)
+        return existing
+      case None
+        return rejectSource(edit builder, "unknown local " + name)
+    end
+  end
+
+  function temporaryName(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    builder.serial = builder.serial + 1
+    return "sal_v" + integerText(builder.serial)
+  end
+
+  -- Redirect statements produced while evaluating an operand. The caller decides
+  -- where they belong once it knows whether there are any.
+  function beginCapture(edit builder: SourceBuilder, deeper: Int) returns TextWriter effects [alloc]
+  do
+    let outer = builder.output
+    builder.output = newWriter(outer.depth + deeper)
+    return outer
+  end
+
+  function endCapture(edit builder: SourceBuilder, outer: TextWriter) returns String effects [alloc]
+  do
+    let captured = writtenText(builder.output)
+    builder.output = outer
+    return captured
+  end
+
+  function pushOwner(edit builder: SourceBuilder, owner: OwnedValue) effects [alloc]
+  do
+    if builder.ownerCount < listLength(builder.owners)
+      listSet(builder.owners, builder.ownerCount, owner)
+    else
+      listPush(builder.owners, owner)
+    end
+    builder.ownerCount = builder.ownerCount + 1
+  end
+
+  -- Explicit drops earlier on this path. A nested block forgets its own on exit.
+  function alreadyReleased(builder: SourceBuilder, place: String) returns Bool effects [alloc]
+  do
+    for index in 0..builder.releasedCount
+      if listGet(builder.released, index) == place
+        return true
+      end
+    end
+    return false
+  end
+
+  function markReleased(edit builder: SourceBuilder, place: String) effects [alloc]
+  do
+    if builder.releasedCount < listLength(builder.released)
+      listSet(builder.released, builder.releasedCount, place)
+    else
+      listPush(builder.released, place)
+    end
+    builder.releasedCount = builder.releasedCount + 1
+  end
+
+  -- Position of an owned place, or -1 when this routine does not own it.
+  function ownerPosition(builder: SourceBuilder, place: String) returns Int effects [alloc]
+  do
+    for index in 0..builder.ownerCount
+      if listGet(builder.owners, index).place == place
+        return index
+      end
+    end
+    return -1
+  end
+
+  function pendingRelease(builder: SourceBuilder) returns Bool effects [alloc]
+  do
+    for index in 0..builder.ownerCount
+      if not alreadyReleased(builder, listGet(builder.owners, index).place)
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Newest first. `kept` names a value whose ownership moves to the caller.
+  function releaseOwners(edit builder: SourceBuilder, floor: Int, kept: String) effects [alloc]
+  do
+    var index = builder.ownerCount
+    while index > floor
+      index = index - 1
+      let owner = listGet(builder.owners, index)
+      if owner.place != kept and not alreadyReleased(builder, owner.place)
+        line(edit builder, owner.release)
+      end
+    end
+  end
+
+  function ownsPlace(builder: SourceBuilder, place: String) returns Bool effects [alloc]
+  do
+    return ownerPosition(builder, place) >= 0
+  end
+
+  -- `Secret<T>` is a qualifier: arithmetic and layout follow the wrapped type.
+  function plainType(valueType: MirType) returns MirType effects [alloc]
+  do
+    var current = valueType
+    while true
+      match current
+        case MirTypeSecret(inner)
+          current = unbox(inner)
+        else
+          break
+      end
+    end
+    return current
+  end
+
+  -- Pool identifiers are plain words even though MIR spells them as containers.
+  function handleType(valueType: MirType) returns Bool effects [alloc]
+  do
+    match valueType
+      case MirTypeContainer(name, _)
+        return name != "Id"
+      case MirTypeString
+        return true
+      case MirTypeBytes
+        return true
+      case MirTypeDecimal
+        return true
+      case MirTypeOwn(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  function scalarKey(valueType: MirType) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeInteger(width)
+        let bits = integerText(mirIntegerBits(width) as Int)
+        if mirIntegerSigned(width)
+          return "i" + bits
+        end
+        return "u" + bits
+      case MirTypeFloat32
+        return "f32"
+      case MirTypeFloat64
+        return "f64"
+      case MirTypeBool
+        return "bool"
+      case MirTypeUnit
+        return "unit"
+      else
+        return ""
+    end
+  end
+
+  function integerType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(_)
+        true
+      else
+        false
+    end
+  end
+
+  function wordType() returns MirType
+  do
+    return MirTypeInteger(MirInt64)
+  end
+
+  -- A place is an expression that happens to be assignable.
+  function placeExpression(place: MirPlace) returns MirExpression effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, valueType)
+        MirExpression(MirExpressionLocal(name), valueType)
+      case PlaceField(base, field, valueType)
+        MirExpression(MirExpressionField(own(placeExpression(unbox(base))), field), valueType)
+    end
+  end
+end

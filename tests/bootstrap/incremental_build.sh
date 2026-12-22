@@ -126,7 +126,7 @@ def fragment(command, index, symbol, source, label):
     subprocess.run([*command, "--out-dir", folder, "--only-shard", str(index), path],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     data = (folder / (names[index] + ".ll")).read_bytes()
-    start = data.index(b"define i64 @sal_fn_" + symbol + b"() {\n")
+    start = data.index(b"define i64 @sal_fn_" + symbol + b"() ")  # attributes such as #0 may follow
     end = data.index(b"\n}\n", start) + 3
     return data[:start], data[start:end], data[end:]
 

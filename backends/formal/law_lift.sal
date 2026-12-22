@@ -1,0 +1,238 @@
+namespace backends.formal.laws
+  use types::fir
+
+  use types::span
+
+  use types::diag
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use util::text
+
+  use frontend::check::driver
+
+  use frontend::check::table
+
+  use ir::fir_types
+
+  use ir::fir_lower
+
+  use ir::lower_state
+
+  use ir::lower_ast
+
+  use backends::caps
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  record LiftState
+    module: FirModule
+    sites: FirSeq<ObligationSite>
+    nextSite: UInt32
+    errors: List<String>
+  end
+
+  record ClauseSource
+    carrier: String
+    part: SitePart
+    span: Span
+  end
+
+  -- Carrier sites move behind the ones already recorded and name the clause they came from.
+  function formalAddSites(edit state: LiftState, source: FirSeq<ObligationSite>, part: SitePart) effects [alloc]
+  do
+    let offset = state.nextSite
+    var cursor = source
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var site = unbox(head)
+          site.id = site.id + offset
+          site.part = part
+          state.sites = prepend(site, state.sites)
+          state.nextSite = state.nextSite + 1
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function ensuresSite(edit state: LiftState, clause: ClauseSource) returns UInt32 effects [alloc]
+  do
+    let number = state.nextSite
+    let site = ObligationSite(number, SiteEnsures, clause.part, None, Some(clause.span))
+    state.sites = prepend(site, state.sites)
+    state.nextSite = number + 1
+    return number
+  end
+
+  function liftClause(edit state: LiftState, source: ClauseSource) returns Option<FirClause> effects [alloc]
+  do
+    match findFunction(state.module, source.carrier)
+      case None
+        listPush(state.errors, "clause `" + source.carrier + "` was not lowered")
+        return None
+      case Some(carrier)
+        var normal = newNormalState(state.module)
+        normal.siteOffset = state.nextSite
+        formalAddSites(edit state, carrier.sites, source.part)
+        let index = match source.part
+          case PartRequires(number)
+            number
+          case PartEnsures(number)
+            number
+          case PartBody
+            0
+        end
+        var lifted = normalClause(edit normal, FirClause(index, None, parameterBindings(carrier), carrier.body))
+        match source.part
+          case PartEnsures(_)
+            lifted.site = Some(ensuresSite(edit state, source))
+          else
+            let _ = 0
+        end
+        if listLength(normal.errors) > 0
+          listPush(state.errors, "clause `" + source.carrier + "`: " + listGet(normal.errors, 0))
+          return None
+        end
+        return Some(lifted)
+    end
+  end
+
+  -- A law is lifted whole or not at all: a law missing a clause would prove something else.
+  function liftLaw(edit state: LiftState, frame: LawFrame) returns Option<FirLaw> effects [alloc]
+  do
+    let owner = qualifyName(nameSeqJoin(frame.path, "::"), frame.law.name)
+    state.sites = FirNil
+    state.nextSite = 0
+    var preconditions: FirSeq<FirClause> = FirNil
+    var postconditions: FirSeq<FirClause> = FirNil
+    var cursor = frame.law.clauses
+    while true
+      match cursor
+        case LawClauseNil
+          break
+        case LawClauseCons(clause, tail)
+          match clause
+            case LawRequires(_, span)
+              let number = sequenceLength(preconditions)
+              let carrier = owner + carrierPrefix(ClauseRequires) + integerText(number)
+              match liftClause(edit state, ClauseSource(carrier, PartRequires(number as UInt32), span))
+                case Some(lifted)
+                  preconditions = prepend(lifted, preconditions)
+                case None
+                  return None
+              end
+            case LawEnsures(_, span)
+              let number = sequenceLength(postconditions)
+              let carrier = owner + carrierPrefix(ClauseEnsures) + integerText(number)
+              match liftClause(edit state, ClauseSource(carrier, PartEnsures(number as UInt32), span))
+                case Some(lifted)
+                  postconditions = prepend(lifted, postconditions)
+                case None
+                  return None
+              end
+            case LawLet(_, _, _, _)
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let parameters = match postconditions
+      case FirCons(head, _)
+        unbox(head).parameters
+      case FirNil
+        listPush(state.errors, "law `" + owner + "` has no ensures clause")
+        return None
+    end
+    return Some(FirLaw(
+      name: owner,
+      parameters: parameters,
+      requiresClauses: orderedFir(preconditions),
+      letBindings: FirNil,
+      ensuresClauses: orderedFir(postconditions),
+      sites: orderedFir(state.sites),
+      proofMode: proofHintMode(frame.law.proofHint),
+    ))
+  end
+
+  function withoutCarriers(functions: FirSeq<FirFunction>) returns FirSeq<FirFunction> effects [alloc]
+  do
+    var cursor = functions
+    var kept: FirSeq<FirFunction> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if not containsText(unbox(head).name, "$requires") and not containsText(unbox(head).name, "$ensures")
+            kept = FirCons(head, own(kept))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(kept)
+  end
+
+  -- Check, lower and lift a whole program. `errors` names everything that was left out;
+  -- a caller that ignores it would treat an unproved law as proved.
+  function lowerFormalProgram(modules: ModuleSeq, nativeWords: Bool) returns FirResult effects [alloc]
+  do
+    var frames: FirSeq<LawFrame> = FirNil
+    let expanded = withCarriers(modules, edit frames)
+    var program = checkProgramFull(expanded, nativeWords)
+    if listLength(program.diagnostics) > 0
+      return rejectedProgram(program.diagnostics)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetVm), ProofMir)
+    let lowered = lowerFir(lowerProgram(edit program, take request))
+    let errors = listClone(lowered.errors)
+    var state = LiftState(lowered.module, FirNil, 0, errors)
+    var laws: FirSeq<FirLaw> = FirNil
+    var cursor = frames
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match liftLaw(edit state, unbox(head))
+            case Some(law)
+              laws = prepend(law, laws)
+            case None
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var result = lowered.module
+    result.functions = withoutCarriers(result.functions)
+    result.laws = laws
+    return FirResult(result, state.errors)
+  end
+
+  function rejectedProgram(diagnostics: List<Diagnostic>) returns FirResult effects [alloc]
+  do
+    let messages: List<String> = listNew()
+    for index in 0..listLength(diagnostics)
+      listPush(messages, listGet(diagnostics, index).message)
+    end
+    return FirResult(FirModule(FirNil, FirNil, FirNil, FirNil), messages)
+  end
+
+  function lowerFormalSource(source: String, nativeWords: Bool) returns FirResult effects [alloc]
+  do
+    var diagnostics: List<Diagnostic> = listNew()
+    let parsed = parseSourceFile(source, 0 as UInt32, edit diagnostics)
+    if listLength(diagnostics) > 0
+      return rejectedProgram(diagnostics)
+    end
+    return lowerFormalProgram(ModuleSeqCons(parsed, own(ModuleSeqNil)), nativeWords)
+  end
+end

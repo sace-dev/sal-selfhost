@@ -1,0 +1,360 @@
+namespace backends.devices.gpu_expr
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  use backends::devices::expression
+
+  use backends::devices::folding
+
+  use backends::devices::glsl_expr
+
+  use backends::devices::literals
+
+  use backends::devices::names
+
+  use backends::devices::wgsl_expr
+
+  use util::text
+
+  private function signedType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        mirIntegerSigned(width)
+      else
+        false
+    end
+  end
+
+  private function floatLiteral(edit writer: DeviceWriter, number: Float64) returns String effects [alloc]
+  do
+    let glsl = writer.language == LanguageGlsl
+    if number != number or number - number != 0.0
+      var bits = "0x7fc00000u"
+      if number > 0.0
+        bits = "0x7f800000u"
+      else if number < 0.0
+        bits = "0xff800000u"
+      end
+      if glsl
+        return "uintBitsToFloat(" + bits + ")"
+      end
+      return "bitcast<f32>(" + bits + ")"
+    end
+    let digits = decimalReal(number, true)
+    if glsl
+      return digits
+    end
+    return digits + "f"
+  end
+
+  function gpuInteger(edit writer: DeviceWriter, number: Int128, valueType: MirType) returns String effects [alloc]
+  do
+    if valueType == MirTypeInteger(MirUInt32)
+      return signedNumber(number) + "u"
+    end
+    if valueType != MirTypeInteger(MirInt32)
+      return deviceFailure(edit writer, "integer literal " + signedNumber(number) + " of type " + typeDescription(valueType))
+    end
+    let glsl = writer.language == LanguageGlsl
+    if number == -2147483648
+      if glsl
+        return "(-2147483647 - 1)"
+      end
+      return "i32(-2147483648)"
+    end
+    if glsl
+      return signedNumber(number)
+    end
+    return signedNumber(number) + "i"
+  end
+
+  -- Shader compilers evaluate a constant expression themselves and reject one that overflows,
+  -- wrapping or not. Reading a literal through a variable keeps the operation at run time.
+  private function runtimeOperand(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    let text = deviceExpression(edit writer, value)
+    match integerLiteral(value)
+      case Some(_)
+        return hoistText(edit writer, DeviceValue(value.valueType, text))
+      case None
+        return text
+    end
+  end
+
+  -- Two literals never reach the shader as one constant expression.
+  private function runtimePair(edit writer: DeviceWriter, pair: DevicePair) returns DeviceTexts effects [alloc]
+  do
+    let left = if isNone(integerLiteral(pair.right))
+      deviceExpression(edit writer, pair.left)
+    else
+      runtimeOperand(edit writer, pair.left)
+    end
+    return DeviceTexts(left, deviceExpression(edit writer, pair.right))
+  end
+
+  private function gpuBinary(edit writer: DeviceWriter, operator: MirBinaryOperator, pair: DevicePair) returns String
+    effects [alloc]
+  do
+    let symbol = match operator
+      case MirOperatorAdd
+        "+"
+      case MirOperatorSubtract
+        "-"
+      case MirOperatorMultiply
+        "*"
+      case MirOperatorDivide
+        "/"
+      case MirOperatorEqual
+        "=="
+      case MirOperatorNotEqual
+        "!="
+      case MirOperatorLess
+        "<"
+      case MirOperatorLessEqual
+        "<="
+      case MirOperatorGreater
+        ">"
+      case MirOperatorGreaterEqual
+        ">="
+      case MirOperatorAnd
+        "&&"
+      case MirOperatorOr
+        "||"
+      case MirOperatorBitAnd
+        "&"
+      case MirOperatorBitOr
+        "|"
+      case MirOperatorBitXor
+        "^"
+      else
+        deviceFailure(edit writer, "unlowered operator")
+    end
+    let valueType = pair.left.valueType
+    if valueType != pair.right.valueType
+      return deviceFailure(edit writer, "operator " + symbol + " on mixed operand types " + typeDescription(valueType) + " and " + typeDescription(pair.right.valueType))
+    end
+    if shaderScalar(valueType) < 0
+      return deviceFailure(edit writer, "operator " + symbol + " on type " + typeDescription(valueType))
+    end
+    let left = deviceExpression(edit writer, pair.left)
+    let right = deviceExpression(edit writer, pair.right)
+    if operator == MirOperatorDivide
+      requireFeature(edit writer, "sal_div_f32")
+      return "sal_div_f32(" + left + ", " + right + ")"
+    end
+    return "(" + left + " " + symbol + " " + right + ")"
+  end
+
+  private function gpuUnary(edit writer: DeviceWriter, operator: MirUnaryOperator, operand: MirExpression) returns String
+    effects [alloc]
+  do
+    let inner = deviceExpression(edit writer, operand)
+    return match operator
+      case MirOperatorNot
+        "(!" + inner + ")"
+      case MirOperatorBitNot
+        "(~" + inner + ")"
+      case MirOperatorNegate
+        "(-" + inner + ")"
+    end
+  end
+
+  -- Quotients truncate. GLSL leaves `%` undefined for negative operands and Vulkan drivers get
+  -- WGSL's wrong for them, so a signed remainder is rebuilt from the quotient.
+  private function gpuQuotient(edit writer: DeviceWriter, intrinsic: RawIntrinsic, pair: DevicePair) returns String
+    effects [alloc]
+  do
+    let texts = runtimePair(edit writer, pair)
+    let quotient = "(" + texts.left + " / " + texts.right + ")"
+    if intrinsic == RawDivide
+      return quotient
+    end
+    if signedType(pair.left.valueType)
+      return "(" + texts.left + " - " + quotient + " * " + texts.right + ")"
+    end
+    return "(" + texts.left + " % " + texts.right + ")"
+  end
+
+  private function castText(edit writer: DeviceWriter, target: MirType, text: String) returns String effects [alloc]
+  do
+    return deviceType(edit writer, target) + "(" + text + ")"
+  end
+
+  private function gpuShift(edit writer: DeviceWriter, intrinsic: RawIntrinsic, pair: DevicePair) returns String effects [alloc]
+  do
+    let word = MirTypeInteger(MirUInt32)
+    let texts = runtimePair(edit writer, pair)
+    let count = if signedType(pair.right.valueType)
+      castText(edit writer, word, texts.right)
+    else
+      texts.right
+    end
+    if intrinsic == RawShiftLeft
+      return "(" + texts.left + " << " + count + ")"
+    end
+    if intrinsic == RawShiftRight
+      return "(" + texts.left + " >> " + count + ")"
+    end
+    var bits = texts.left
+    if signedType(pair.left.valueType)
+      bits = castText(edit writer, word, texts.left)
+    end
+    var forward = " << "
+    var backward = " >> "
+    if intrinsic == RawRotateRight
+      forward = " >> "
+      backward = " << "
+    end
+    let rotated = "((" + bits + forward + count + ") | (" + bits + backward + "((32u - " + count + ") % 32u)))"
+    if signedType(pair.left.valueType)
+      return castText(edit writer, pair.left.valueType, rotated)
+    end
+    return rotated
+  end
+
+  private function gpuCast(edit writer: DeviceWriter, operand: MirExpression, target: MirType) returns String effects [alloc]
+  do
+    let source = operand.valueType
+    if source == target
+      return deviceExpression(edit writer, operand)
+    end
+    let text = runtimeOperand(edit writer, operand)
+    return castText(edit writer, target, text)
+  end
+
+  -- Whether a float misses the integer range. Integers and booleans never do.
+  private function gpuOutOfRange(edit writer: DeviceWriter, pair: DevicePair) returns String effects [alloc]
+  do
+    if pair.left.valueType != MirTypeFloat32
+      return "false"
+    end
+    var helper = ""
+    if pair.right.valueType == MirTypeInteger(MirInt32)
+      helper = "sal_out_of_i32"
+    else if pair.right.valueType == MirTypeInteger(MirUInt32)
+      helper = "sal_out_of_u32"
+    end
+    if helper == ""
+      return deviceFailure(edit writer, "cast from Float32 to " + typeDescription(pair.right.valueType))
+    end
+    requireFeature(edit writer, helper)
+    return helper + "(" + deviceExpression(edit writer, pair.left) + ")"
+  end
+
+  private function gpuRuntime(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        match classifyRaw(symbol)
+          case Some(intrinsic)
+            match fixedOperands(arguments)
+              case OneOperand(operand)
+                return gpuCast(edit writer, operand, value.valueType)
+              case TwoOperands(first, second)
+                let pair = DevicePair(first, second)
+                if intrinsic == RawDivide or intrinsic == RawRemainder
+                  return gpuQuotient(edit writer, intrinsic, pair)
+                end
+                if intrinsic == RawCastOutOfRange
+                  return gpuOutOfRange(edit writer, pair)
+                end
+                if intrinsic == RawArrayGet
+                  let array = deviceExpression(edit writer, first)
+                  return array + "[" + deviceExpression(edit writer, second) + "]"
+                end
+                return gpuShift(edit writer, intrinsic, pair)
+              else
+                return deviceFailure(edit writer, "intrinsic " + symbol)
+            end
+          case None
+            return deviceFailure(edit writer, "runtime builtin " + symbol)
+        end
+      else
+        return deviceFailure(edit writer, "expression form")
+    end
+  end
+
+  -- Constructor arguments in declaration order; the operands are already evaluated.
+  private function gpuRecord(edit writer: DeviceWriter, name: String, fields: MirSeq<MirFieldInitializer>) returns String
+    effects [alloc]
+  do
+    let texts: List<String> = listNew()
+    match findRecordDeclaration(writer.records, name)
+      case Some(declaration)
+        var cursor = declaration.fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match initializerOf(fields, unbox(head).name)
+                case Some(value)
+                  listPush(texts, deviceExpression(edit writer, value))
+                case None
+                  return deviceFailure(edit writer, "partial record " + name)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case None
+        return deviceFailure(edit writer, "record " + name)
+    end
+    return deviceIdentifier(writer.language, name) + "(" + joinText(texts, ", ") + ")"
+  end
+
+  function gpuExpression(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionInteger(number)
+        return gpuInteger(edit writer, number, value.valueType)
+      case MirExpressionFloat(number)
+        return floatLiteral(edit writer, number)
+      case MirExpressionBool(truth)
+        if truth
+          return "true"
+        end
+        return "false"
+      case MirExpressionArrayLiteral(elements)
+        let texts = expressionList(edit writer, elements)
+        return deviceType(edit writer, value.valueType) + "(" + joinText(texts, ", ") + ")"
+      case MirExpressionUnary(operator, operand)
+        return gpuUnary(edit writer, operator, unbox(operand))
+      case MirExpressionBinary(operator, left, right)
+        return gpuBinary(edit writer, operator, DevicePair(unbox(left), unbox(right)))
+      case MirExpressionWrapping(operator, left, right)
+        let texts = runtimePair(edit writer, DevicePair(unbox(left), unbox(right)))
+        let symbol = match operator
+          case MirWrappingAdd
+            " + "
+          case MirWrappingSubtract
+            " - "
+          case MirWrappingMultiply
+            " * "
+        end
+        return "(" + texts.left + symbol + texts.right + ")"
+      case MirExpressionBitCount(operation, operand)
+        let inner = runtimeOperand(edit writer, unbox(operand))
+        let bits = castText(edit writer, MirTypeInteger(MirUInt32), inner)
+        if writer.language == LanguageGlsl
+          return glslBitCount(edit writer, operation, bits)
+        end
+        return wgslBitCount(operation, bits)
+      case MirExpressionFloatMath(operator, arguments)
+        let texts = expressionList(edit writer, arguments)
+        if writer.language == LanguageGlsl
+          return glslMath(edit writer, operator, texts)
+        end
+        return wgslMath(edit writer, operator, texts)
+      case MirExpressionRecord(name, fields)
+        return gpuRecord(edit writer, name, fields)
+      case MirExpressionRuntime(_, _, _)
+        return gpuRuntime(edit writer, value)
+      else
+        return deviceFailure(edit writer, "expression of type " + typeDescription(value.valueType))
+    end
+  end
+end

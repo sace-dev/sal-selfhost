@@ -1,0 +1,280 @@
+namespace backends.formal.quint
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_names
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  use backends::formal::order
+
+  use backends::formal::output
+
+  function clauseFault(callee: String, clause: UInt32) returns String effects [alloc]
+  do
+    return callee + ".requires." + integerText(clause as Int)
+  end
+
+  -- Whether evaluating `expression` can end in a fault.
+  function canFault(state: QuintState, expression: FirExpression) returns Bool effects [alloc]
+  do
+    var pending = prepend(expression, FirNil)
+    while true
+      match pending
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let current = unbox(head)
+          pending = unbox(tail)
+          var faults = false
+          match current
+            case FirExpressionCheck(_, _, _, _)
+              faults = true
+            case FirExpressionCall(callee, _)
+              faults = listHas(state.faulting, callee)
+            case FirExpressionRequires(callee, clause, _)
+              faults = listHas(state.faulting, clauseFault(callee, clause))
+            else
+              let _ = 0
+          end
+          if faults
+            return true
+          end
+          pushOperands(edit pending, current)
+      end
+    end
+    return false
+  end
+
+  record QuintBinder
+    name: String
+    split: String
+  end
+
+  function quintBinder(edit state: QuintState, names: FirSeq<FirBinding>) returns QuintBinder effects [alloc]
+  do
+    state.bindings = scopeWith(state.bindings, names)
+    match names
+      case FirNil
+        return QuintBinder("_", "")
+      case FirCons(head, _)
+        if sequenceLength(names) == 1
+          return QuintBinder(quintVariable(unbox(head)), "")
+        end
+        let packed = "packed_" + integerText(unbox(head).variableId as Int)
+        var split = ""
+        var cursor = names
+        var index = 1
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(name, tail)
+              split = split + "val " + quintVariable(unbox(name)) + " = " + packed + "._" + integerText(index) + "\n    "
+              index = index + 1
+              cursor = unbox(tail)
+          end
+        end
+        return QuintBinder(packed, split)
+    end
+  end
+
+  function quintSite(state: QuintState, site: UInt32) returns String effects [alloc]
+  do
+    let kind = match siteOf(state.sites, site)
+      case Some(source)
+        siteText(source.kind)
+      case None
+        "Site"
+    end
+    return "SalFault(\"" + kind + "@" + state.owner + "." + integerText(site as Int) + "\")"
+  end
+
+  record QuintStep
+    computation: String
+    name: String
+  end
+
+  -- Continue with the value of `step`, or stop at its fault.
+  function quintChain(step: QuintStep, rest: String) returns String effects [alloc]
+  do
+    let opening = "match (" + step.computation + ") {\n    | SalFault(fault) => SalFault(fault)\n    | SalOk("
+    return opening + step.name + ") => " + rest + "\n    }"
+  end
+
+  -- `expression` as a computation of type `SalR`.
+  function quintRun(edit state: QuintState, expression: FirExpression) returns String effects [alloc]
+  do
+    if not canFault(state, expression)
+      return "SalOk(" + quintTerm(edit state, expression) + ")"
+    end
+    match expression
+      case FirExpressionLet(names, value, body)
+        let outer = state.bindings
+        let mayStop = canFault(state, unbox(value))
+        let first = if mayStop
+          quintRun(edit state, unbox(value))
+        else
+          quintTerm(edit state, unbox(value))
+        end
+        let binder = quintBinder(edit state, names)
+        let rest = binder.split + quintRun(edit state, unbox(body))
+        state.bindings = outer
+        if mayStop
+          return quintChain(QuintStep(first, binder.name), "{\n    " + rest + "\n    }")
+        end
+        return "{\n    val " + binder.name + " = " + first + "\n    " + rest + "\n    }"
+      case FirExpressionCheck(site, condition, _, continuation)
+        let fault = quintSite(state, site)
+        if canFault(state, unbox(condition))
+          let test = quintRun(edit state, unbox(condition))
+          let checked = "checked_" + integerText(site as Int)
+          let rest = quintRun(edit state, unbox(continuation))
+          return quintChain(QuintStep(test, checked), "if (" + checked + ") " + rest + " else " + fault)
+        end
+        let test = quintTerm(edit state, unbox(condition))
+        return "if (" + test + ") " + quintRun(edit state, unbox(continuation)) + " else " + fault
+      case FirExpressionIfThenElse(condition, positive, negative)
+        let test = quintTerm(edit state, unbox(condition))
+        let left = quintRun(edit state, unbox(positive))
+        return "if (" + test + ") " + left + "\n    else " + quintRun(edit state, unbox(negative))
+      case FirExpressionMatch(scrutinee, arms)
+        return quintMatch(edit state, QuintMatch(unbox(scrutinee), true), arms)
+      case FirExpressionCall(callee, arguments)
+        return quintApply(quintFunction(callee), quintCall(edit state, callee, arguments))
+      case FirExpressionRequires(callee, clause, arguments)
+        return quintApply(quintClause(callee, clause), quintCall(edit state, callee, arguments))
+      else
+        return quintRejected(edit state, "loop, quantifier or early return")
+    end
+  end
+
+  function quintClause(callee: String, clause: UInt32) returns String effects [alloc]
+  do
+    return quintFunction(callee) + "__requires_" + integerText(clause as Int)
+  end
+
+  function quintCall(edit state: QuintState, callee: String, arguments: FirSeq<FirExpression>) returns List<String>
+    effects [alloc]
+  do
+    if not listHas(state.defined, callee)
+      listPush(state.errors, "calls `" + callee + "`, which has no definition here")
+    end
+    return quintTerms(edit state, arguments)
+  end
+
+  record QuintMatch
+    subject: FirExpression
+    isComputation: Bool
+  end
+
+  function quintArmBody(edit state: QuintState, source: QuintMatch, body: FirExpression) returns String effects [alloc]
+  do
+    if source.isComputation
+      return quintRun(edit state, body)
+    end
+    return quintTerm(edit state, body)
+  end
+
+  function quintMatch(edit state: QuintState, source: QuintMatch, arms: FirSeq<FirArm>) returns String effects [alloc]
+  do
+    let subjectType = unwrapOr(termType(TermScope(state.module, state.bindings), source.subject), FirTypeUnit)
+    let owner = choiceNameOf(subjectType)
+    if owner == ""
+      return quintTestMatch(edit state, source, arms)
+    end
+    var text = "match (" + quintTerm(edit state, source.subject) + ") {"
+    var cursor = arms
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let outer = state.bindings
+          let opening = quintArmPattern(edit state, owner, unbox(head).pattern)
+          text = text + "\n    | " + opening + quintArmBody(edit state, source, unbox(head).body) + "\n    }"
+          state.bindings = outer
+          cursor = unbox(tail)
+      end
+    end
+    return text + "\n    }"
+  end
+
+  -- The pattern of one arm and the names it takes, up to the arm's braced body.
+  function quintArmPattern(edit state: QuintState, owner: String, pattern: FirPattern) returns String effects [alloc]
+  do
+    match pattern
+      case FirPatternVariant(variant, tag, bindings)
+        let name = quintVariantName(owner, variant)
+        let declared = constructedVariant(state.module, owner, Some(FirVariantReference(variant, tag)))
+        let fieldCount = match declared
+          case Some(member)
+            sequenceLength(member.fields)
+          case None
+            0
+        end
+        if fieldCount == 0
+          return name + " => {\n    "
+        end
+        state.bindings = scopeWith(state.bindings, patternVariables(pattern))
+        match bindings
+          case FirNil
+            return name + "(_) => {\n    "
+          case FirCons(first, _)
+            let payload = "payload_" + integerText(unbox(first).binding.variableId as Int)
+            var text = name + "(" + payload + ") => {\n    "
+            var cursor = bindings
+            while true
+              match cursor
+                case FirNil
+                  break
+                case FirCons(head, tail)
+                  let field = payload + ".f_" + unbox(head).field
+                  text = text + "val " + quintVariable(unbox(head).binding) + " = " + field + "\n    "
+                  cursor = unbox(tail)
+              end
+            end
+            return text
+        end
+      else
+        return "_ => {\n    "
+    end
+  end
+
+  -- Integer and `Bool` patterns as tests. The last arm needs none: SAL matches are exhaustive.
+  function quintTestMatch(edit state: QuintState, source: QuintMatch, arms: FirSeq<FirArm>) returns String effects [alloc]
+  do
+    match arms
+      case FirNil
+        return quintRejected(edit state, "match without an arm")
+      case FirCons(head, tail)
+        let body = quintArmBody(edit state, source, unbox(head).body)
+        if sequenceLength(unbox(tail)) == 0
+          return body
+        end
+        let subject = quintTerm(edit state, source.subject)
+        let test = match unbox(head).pattern
+          case FirPatternInteger(number)
+            subject + " == " + signedText(number)
+          case FirPatternBool(flag)
+            if flag
+              subject
+            else
+              "not(" + subject + ")"
+            end
+          case FirPatternWildcard
+            "true"
+          case FirPatternVariant(_, _, _)
+            quintRejected(edit state, "variant pattern on a value of another type")
+        end
+        return "(if (" + test + ") " + body + "\n    else " + quintTestMatch(edit state, source, unbox(tail)) + ")"
+    end
+  end
+end

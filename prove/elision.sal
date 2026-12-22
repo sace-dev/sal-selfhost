@@ -1,0 +1,271 @@
+namespace prove.elision
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use kernels::elide
+
+  use ir::mir_util
+
+  use ir::fir_print
+
+  use ir::elide_apply
+
+  use util::text
+
+  use prove::types
+
+  use prove::callees
+
+  use prove::keys
+
+  use prove::hmac
+
+  use prove::driver
+
+  -- Turns a report into the facts `ir::elide_apply` accepts. Only `ensures`
+  -- checks are offered: they are explicit traps in lowered MIR, and the callee
+  -- still checks its own `requires` on entry.
+  record ContractTrap
+    index: Int
+    block: Int
+    statement: MirStatement
+  end
+
+  record TrapScan
+    reverse: MirSeq<ContractTrap>
+    position: Int
+    count: Int
+  end
+
+  private function scanArms(edit scan: TrapScan, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanTraps(edit scan, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- One-based preorder over every statement, as `ir::elide_apply` counts them.
+  private function scanTraps(edit scan: TrapScan, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let block = scan.position
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          scan.position = scan.position + 1
+          match statement
+            case MirTrapIf(_, code)
+              if code == Contract
+                scan.reverse = MirCons(own(ContractTrap(scan.position, block, statement)), own(scan.reverse))
+                scan.count = scan.count + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              scanTraps(edit scan, thenBody)
+              scanTraps(edit scan, elseBody)
+            case MirWhile(_, inner)
+              scanTraps(edit scan, inner)
+            case MirForRange(_, _, _, _, inner)
+              scanTraps(edit scan, inner)
+            case MirMatch(_, arms)
+              scanArms(edit scan, arms)
+            else
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function ensuresQuery(trust: kernels::elide::FactTrust, isGeneric: Bool) returns ElideQuery
+  do
+    return ElideQuery(
+      trust: trust,
+      target: ElideEnsuresClause,
+      allowSmt: false,
+      signatureValid: true,
+      firHashMatch: true,
+      isGeneric: isGeneric,
+      ownClauseProved: true,
+      isExported: true,
+      allModuleCurrent: false,
+      allCallersProved: false,
+      entriesResolved: false,
+      hasKeptRequires: true,
+      callSiteProved: false,
+      keptEnsuresOld: false,
+      bodyAligned: true,
+      siteElidable: false,
+      variantClause: false,
+    )
+  end
+
+  record ProvedRoutine
+    concrete: FirFunction
+    trust: kernels::elide::FactTrust
+  end
+
+  -- Lowering checks each `requires` once on entry and every `ensures`, in
+  -- order, before each return. Any other shape yields no site.
+  private function ensuresSites(proved: ProvedRoutine, body: MirSeq<MirStatement>) returns MirSeq<ProvedSite> effects [alloc]
+  do
+    let entry = firCount(proved.concrete.requiresClauses)
+    let exits = firCount(proved.concrete.ensuresClauses)
+    var scan = TrapScan(MirNil, 0, 0)
+    scanTraps(edit scan, body)
+    if exits == 0 or scan.count <= entry or (scan.count - entry) % exits != 0
+      return MirNil
+    end
+    let name = proved.concrete.name
+    let query = ensuresQuery(proved.trust, containsText(name, "<"))
+    var sites: MirSeq<ProvedSite> = MirNil
+    var cursor = orderedMir(scan.reverse)
+    var slot = 0
+    var block = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let trap = unbox(head)
+          if slot == 0 or slot >= entry and (slot - entry) % exits == 0
+            block = trap.block
+          end
+          if trap.block != block
+            return MirNil
+          end
+          if slot >= entry
+            sites = MirCons(own(ProvedSite(name, trap.index, trap.statement, query)), own(sites))
+          end
+          slot = slot + 1
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(sites)
+  end
+
+  record FactCursor
+    facts: List<ProvedFact>
+    position: Int
+  end
+
+  -- Facts come in module order. A function counts only when every one of its
+  -- obligations is proved, and it's no better than its weakest proof.
+  private function routineTrust(edit cursor: FactCursor, concrete: FirFunction) returns kernels::elide::FactTrust effects [alloc]
+  do
+    var trust = FactCertified
+    var proved = 0
+    while cursor.position < listLength(cursor.facts)
+      let fact = listGet(cursor.facts, cursor.position)
+      if fact.owner.kind != OwnerFunction or fact.owner.name != concrete.name
+        break
+      end
+      if fact.trust == TrustSmt
+        trust = FactSmtChecked
+      end
+      proved = proved + 1
+      cursor.position = cursor.position + 1
+    end
+    if proved != firCount(concrete.sites)
+      return FactUnproved
+    end
+    return trust
+  end
+
+  -- `executable` is the lowered module before elision, from the same checked
+  -- program as `moduleValue`. Without a secret there is no signature, and
+  -- `ir::elide_apply` then removes nothing.
+  -- @sace-calls placesText
+  function elisionFacts(inputs: ElisionInputs, secret: String) returns ProvedFactSet effects [alloc]
+  do
+    let routines = indexFunctions(inputs.executable.functions)
+    var facts = FactCursor(listClone(inputs.report.facts), 0)
+    var sites: MirSeq<ProvedSite> = MirNil
+    let hashes: List<String> = listNew()
+    let places: List<String> = listNew()
+    var cursor = inputs.moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          let trust = routineTrust(edit facts, concrete)
+          match indexedName(routines, concrete.name)
+            case Some(routine)
+              if trust != FactUnproved
+                let found = ensuresSites(ProvedRoutine(concrete, trust), routine.body)
+                let placed = placesText(found)
+                if placed != ""
+                  listPush(hashes, framedField("function", concrete.name) + framedField("hash", firFunctionHash(inputs.moduleValue, concrete)))
+                  listPush(places, placed)
+                  sites = reverseOnto(orderedMir(found), sites)
+                end
+              end
+            case None
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if secret == "" or listLength(places) == 0
+      return noProvedFacts()
+    end
+    let hash = joinText(hashes, "")
+    let signature = hmacText(secret, "SAL-FACT-MAC\n" + hash + joinText(places, ""))
+    return ProvedFactSet(hash, hash, signature, Some(signature), sites)
+  end
+
+  record ElisionInputs
+    moduleValue: FirModule
+    report: ProveReport
+    executable: MirModule
+  end
+
+  function contractTrapCount(executable: MirModule) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var scan = TrapScan(MirNil, 0, 0)
+          scanTraps(edit scan, unbox(head).body)
+          total = total + scan.count
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function placesText(sites: MirSeq<ProvedSite>) returns String effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    var cursor = sites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          listPush(parts, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          cursor = unbox(tail)
+      end
+    end
+    return joinText(parts, "")
+  end
+end

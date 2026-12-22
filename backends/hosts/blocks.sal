@@ -1,0 +1,271 @@
+namespace backends.hosts.blocks
+  use types::mir
+
+  use ir::mir_util
+
+  use util::intern
+
+  use util::text
+
+  use backends::hosts::format
+
+  use backends::hosts::names
+
+  use backends::hosts::types
+
+  use backends::hosts::operands
+
+  use backends::hosts::places
+
+  use backends::hosts::aggregates
+
+  use backends::hosts::expression
+
+  use backends::hosts::syntax
+
+  use backends::hosts::statement
+
+  use backends::hosts::patterns
+
+  -- `break` inside a Swift or JavaScript switch leaves the switch. Loops get a
+  -- label only when a nested match actually breaks out of them.
+  function emitLoop(edit state: HostState, header: String, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let outer = state.writer.code
+    let label = state.breakLabel
+    let inside = state.insideMatch
+    state.writer.code = bytesNew()
+    state.breakLabel = ""
+    state.insideMatch = false
+    state.writer.depth = state.writer.depth + 1
+    emitBlock(edit state, body)
+    state.writer.depth = state.writer.depth - 1
+    let inner = state.writer.code
+    state.writer.code = outer
+    if state.breakLabel == ""
+      openBlock(edit state.writer, header)
+    else
+      openBlock(edit state.writer, state.breakLabel + ": " + header)
+    end
+    let _ = bytesAppend(state.writer.code, inner)
+    closeBlock(edit state.writer, "")
+    state.breakLabel = label
+    state.insideMatch = inside
+  end
+
+  function emitBlock(edit state: HostState, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          emitStatement(edit state, statement)
+          if endsPath(statement)
+            break
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Nothing after these can run, and Swift warns about such code.
+  function endsPath(statement: MirStatement) returns Bool
+  do
+    return match statement
+      case MirReturn(_)
+        true
+      case MirBreak
+        true
+      case MirContinue
+        true
+      case MirTrapIf(condition, _)
+        condition.kind == MirExpressionBool(true)
+      else
+        false
+    end
+  end
+
+  function endsBlock(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if endsPath(unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function emitIf(edit state: HostState, condition: MirExpression, branches: HostBranches) effects [alloc]
+  do
+    let predicate = hostExpression(edit state, condition)
+    let language = state.language
+    if hasStatements(branches.thenBody)
+      openBlock(edit state.writer, conditionText(language, "if", predicate))
+      emitBlock(edit state, branches.thenBody)
+      if hasStatements(branches.elseBody)
+        state.writer.depth = state.writer.depth - 1
+        openBlock(edit state.writer, "} else")
+        emitBlock(edit state, branches.elseBody)
+      end
+    else
+      openBlock(edit state.writer, conditionText(language, "if", "!" + predicate))
+      emitBlock(edit state, branches.elseBody)
+    end
+    closeBlock(edit state.writer, "")
+  end
+
+  record HostBranches
+    thenBody: MirSeq<MirStatement>
+    elseBody: MirSeq<MirStatement>
+  end
+
+  function hasStatements(body: MirSeq<MirStatement>) returns Bool
+  do
+    return match body
+      case MirNil
+        false
+      case MirCons(_, _)
+        true
+    end
+  end
+
+  -- The host collects dropped values itself, so only dropped secrets need code.
+  function emitStatement(edit state: HostState, statement: MirStatement) effects [alloc]
+  do
+    let language = state.language
+    match statement
+      case MirLet(name, valueType, value)
+        emitLet(edit state, MirBinding(name, "", valueType), value)
+      case MirAssign(place, value)
+        let stored = storedText(edit state, place, value)
+        let held = heldText(state, storedType(place), stored)
+        let command = placeStore(edit state, place, held)
+        emitCommand(edit state, command)
+      case MirArraySet(place, index, value)
+        let pair = hostPair(edit state, index, value)
+        emitArraySet(edit state, place, pair)
+      case MirIf(condition, thenBody, elseBody)
+        emitIf(edit state, condition, HostBranches(thenBody, elseBody))
+      case MirWhile(condition, body)
+        let predicate = hostExpression(edit state, condition)
+        emitLoop(edit state, conditionText(language, "while", predicate), body)
+      case MirForRange(name, valueType, rangeStart, rangeEnd, body)
+        let limits = hostPair(edit state, rangeStart, rangeEnd)
+        let header = rangeHeader(edit state, MirBinding(name, "", valueType), limits)
+        emitLoop(edit state, header, body)
+      case MirBreak
+        emitBreak(edit state)
+      case MirContinue
+        emitCommand(edit state, "continue")
+      case MirMatch(scrutinee, arms)
+        emitMatch(edit state, scrutinee, arms)
+      case MirReturn(returned)
+        emitReturn(edit state, returned)
+      case MirExpressionStatement(value)
+        emitEffect(edit state, value)
+      case MirTrapIf(condition, code)
+        if condition.kind == MirExpressionBool(true)
+          emitCommand(edit state, trapText(language, code))
+          return
+        end
+        let predicate = hostExpression(edit state, condition)
+        openBlock(edit state.writer, conditionText(language, "if", predicate))
+        emitCommand(edit state, trapText(language, code))
+        closeBlock(edit state.writer, "")
+      case MirDrop(place)
+        if isHostSecret(storedType(place))
+          let target = placeRead(edit state, place)
+          if state.holdsSecrets
+            emitCommand(edit state, "salRelease(salHeld, " + target + ")")
+          else
+            emitCommand(edit state, target + ".scrub()")
+          end
+        end
+    end
+  end
+
+  -- Evaluate the scrutinee once. Kotlin smart casts need an immutable name.
+  function matchSubject(edit state: HostState, scrutinee: MirExpression) returns String effects [alloc]
+  do
+    let text = bareText(hostExpression(edit state, scrutinee))
+    match scrutinee.kind
+      case MirExpressionLocal(name)
+        if not isSome(tryInternId(state.borrowed, name)) and not isSome(tryInternId(state.mutated, name))
+          return text
+        end
+      else
+        let _ = text
+    end
+    let typeName = hostType(edit state, scrutinee.valueType)
+    let name = temporaryName(edit state, "subject")
+    let language = state.language
+    emitCommand(edit state, bindingText(language, HostBinding(name, typeName, text, false)))
+    return name
+  end
+
+  function emitMatch(edit state: HostState, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    let subject = matchSubject(edit state, scrutinee)
+    let choiceName = subjectChoice(scrutinee)
+    let outer = state.insideMatch
+    state.insideMatch = true
+    let header = if state.language == HostSwift
+      "switch " + subject
+    else if state.language == HostKotlin
+      "when (" + subject + ")"
+    else if choiceName != ""
+      "switch (" + subject + ".$case)"
+    else
+      "switch (" + subject + ")"
+    end
+    openBlock(edit state.writer, header)
+    var seen: List<String> = listNew()
+    var closed = false
+    var cursor = sharedArms(state, choiceName, arms)
+    while not closed
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          closed = arm.pattern == MirPatternWildcard
+          emitArm(edit state, ArmSubject(subject, choiceName, scrutinee.valueType), arm)
+          rememberPattern(edit seen, arm.pattern)
+          cursor = unbox(tail)
+      end
+    end
+    if not closed and not coversSubject(state, choiceName, listLength(seen))
+      emitArm(edit state, ArmSubject(subject, choiceName, scrutinee.valueType), unmatchedArm())
+    end
+    closeBlock(edit state.writer, "")
+    state.insideMatch = outer
+  end
+
+  function emitArm(edit state: HostState, subject: ArmSubject, arm: MirArm) effects [alloc]
+  do
+    emitArmHeader(edit state, subject, arm.pattern)
+    let start = bytesLength(state.writer.code)
+    emitBlock(edit state, arm.body)
+    if state.language == HostSwift
+      if bytesLength(state.writer.code) == start
+        emitLine(edit state.writer, "break")
+      end
+      state.writer.depth = state.writer.depth - 1
+      return
+    end
+    if state.language == HostJavaScript and not endsBlock(arm.body)
+      emitLine(edit state.writer, "break;")
+    end
+    closeBlock(edit state.writer, "")
+  end
+end

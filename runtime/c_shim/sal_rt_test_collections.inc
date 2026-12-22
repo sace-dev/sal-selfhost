@@ -84,7 +84,8 @@ static void indexed_maps(void) {
     assert(sal_rt_map_set(map, scaled, 23));
     assert(sal_rt_map_len(map) == 10003 && sal_rt_map_get(map, half) == 23);
     assert(sal_rt_map_get(map, equal) == 13);
-    assert(sal_rt_own_make_unique(record));
+    record = sal_rt_own_make_unique(record);
+    assert(record);
     sal_rt_own_scrub(record);
     assert(sal_rt_map_get(map, other) == 17 && !sal_rt_map_has(map, record));
     int64_t clone = sal_rt_map_clone(map);

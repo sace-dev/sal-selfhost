@@ -76,7 +76,7 @@ def main(tmp):
     probes = list(cases(tmp))
     test = tmp / "live.sal"
     test.write_text("\n".join(driver(probes)))
-    inputs = [p for d in "types kernels util diag frontend ir backends pkg runtime shell".split()
+    inputs = [p for d in "types kernels util diag frontend ir prove backends pkg runtime shell".split()
               for p in sorted((ROOT / d).rglob("*.sal"))]
     run = subprocess.run(["sal", "test", "--filter", "live replay", *inputs, test],
                          capture_output=True, text=True)

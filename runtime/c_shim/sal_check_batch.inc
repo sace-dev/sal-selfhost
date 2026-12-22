@@ -49,20 +49,25 @@ void nativeQueuePath(int64_t handle, const char *data, int64_t length, uint32_t 
         qsort(batch->dispatch, batch->count, sizeof(*batch->dispatch), largest_first);
 }
 
-static int prepare_stream(CheckBatch *batch) {
-    NativeHeaders headers = {0};
-    CHECK_ENTRY(nativeEmptyHeaders)(&headers);
-    for (size_t index = 0; index < batch->count; ++index) {
-        CheckFile *file = &batch->files[index];
-        const void *parsed = (const void *)(intptr_t)sal_rt_own_data(file->header);
-        CHECK_ENTRY(nativeCollectHeader)(&headers, parsed, file->path);
-        nativeTextDrop(file->header);
-        file->header = 0;
-    }
-    batch->order = CHECK_ENTRY(nativePrepareStream)(&headers, &batch->stream);
-    nativeTextDrop(headers.modules);
-    nativeTextDrop(headers.nodes);
-    return !sal_rt_has_arith_error() && sal_rt_list_len(batch->order) == (int64_t)batch->count;
+static void body_task(CheckBatch *batch, size_t index, int64_t *layout) {
+    (void)layout;
+    CheckFile *file = batch->dispatch[index];
+    NativeStream local = batch->stream;
+    file->errors = CHECK_ENTRY(nativeCheckWorkerFile)(&local, file->source, file->identifier);
+}
+
+// Every handle except the CLI's own paths lives and dies with this thread.
+// A fault here never leaves the caller's arena half updated.
+static void *coordinate_check(void *argument) {
+    CheckBatch *batch = argument;
+    // Even one reader needs fresh TLS to rewind independently of the owner.
+    batch->success = read_headers(batch) && prepare_stream(batch) &&
+                     run_phase(batch, (CheckPhase){body_task, batch->count, 0, 1});
+    for (size_t index = 0; index < batch->count; ++index)
+        if (batch->files[index].errors) batch->success = 0;
+    close_pool(batch);
+    sal_rt_reset_runtime();
+    return NULL;
 }
 
 // The normal diagnostic renderer owns phase ordering and parse-only recovery.
@@ -70,28 +75,11 @@ static int prepare_stream(CheckBatch *batch) {
 // partial set of diagnostics, including when thread creation fails.
 int64_t nativeParallelCheck(int64_t handle) {
     CheckBatch *batch = (CheckBatch *)(intptr_t)handle;
-    int parsed = batch->queued == batch->count && parse_headers(batch);
-    int success = 0;
-    if (parsed && prepare_stream(batch)) {
-        // Even one reader needs fresh TLS to rewind independently of the owner.
-        batch->snapshot = sal_rt_freeze_immortal();
-        success = batch->snapshot && run_workers(batch);
-        sal_rt_thaw_immortal();
-    }
-    nativeTextDrop(batch->stream.trees);
-    nativeTextDrop(batch->stream.indexes);
-    nativeTextDrop(batch->order);
-    for (size_t index = 0; index < batch->count; ++index) {
-        CheckFile *file = &batch->files[index];
-        if (file->errors) success = 0;
-        nativeTextDrop(file->path);
-        // A failed worker may already have reset its arena. In that case
-        // reclaim adopted slabs in bulk at process exit, never touch stale handles.
-        if (parsed) {
-            nativeTextDrop(file->source);
-            nativeTextDrop(file->header);
-        }
-    }
+    pthread_t coordinator;
+    if (batch->queued == batch->count && !start_worker(&coordinator, coordinate_check, batch) &&
+        pthread_join(coordinator, NULL)) abort();
+    int64_t success = batch->success;
+    for (size_t index = 0; index < batch->count; ++index) nativeTextDrop(batch->files[index].path);
     free(batch->dispatch);
     free(batch);
     return success;

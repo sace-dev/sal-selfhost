@@ -1,0 +1,386 @@
+namespace backends.wasm.wasm_emit
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use backends::caps
+
+  use frontend::check::table
+
+  use backends::wasm::encode
+
+  use backends::wasm::opcodes
+
+  use backends::wasm::library
+
+  use backends::wasm::assembler
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::state
+
+  use backends::wasm::runtime_symbols
+
+  use backends::wasm::signatures
+
+  use backends::wasm::emit_edits
+
+  use backends::wasm::emit_stmt
+
+  -- Functions in index order: imports, then program functions, then the runtime
+  -- routines they reach, in the order of their first use. Nothing depends on a
+  -- clock, an address or a hash order, so equal modules give equal bytes.
+  record ModuleBuilder
+    typeKeys: TextIndex
+    typeCount: Int
+    types: Bytes
+    imports: Bytes
+    importCount: Int
+    functionTypes: Bytes
+    functionCount: Int
+    exports: Bytes
+    exportCount: Int
+    numbers: TextIndex
+    store: CodeStore
+  end
+
+  function newBuilder() returns ModuleBuilder effects [alloc]
+  do
+    return ModuleBuilder(
+      typeKeys: newTextIndex(),
+      typeCount: 0,
+      types: bytesNew(),
+      imports: bytesNew(),
+      importCount: 0,
+      functionTypes: bytesNew(),
+      functionCount: 0,
+      exports: bytesNew(),
+      exportCount: 0,
+      numbers: newTextIndex(),
+      store: emptyStore(),
+    )
+  end
+
+  function runtimeLibrary() returns RoutineLibrary effects [alloc]
+  do
+    var library = emptyLibrary()
+    backends::wasm::memory::blockRoutines(edit library)
+    backends::wasm::memory::releaseRoutines(edit library)
+    backends::wasm::collections::listRoutines(edit library)
+    backends::wasm::collections::bytesRoutines(edit library)
+    backends::wasm::collections::textRoutines(edit library)
+    backends::wasm::maps::mapRoutines(edit library)
+    backends::wasm::maps::mapUpdateRoutines(edit library)
+    backends::wasm::integers::integerRoutines(edit library)
+    backends::wasm::integers::wideCheckedRoutines(edit library)
+    backends::wasm::wide::wideRoutines(edit library)
+    backends::wasm::wide::wideDivisionRoutines(edit library)
+    backends::wasm::wide::wideFloatRoutines(edit library)
+    backends::wasm::decimals::decimalRoutines(edit library)
+    backends::wasm::decimals::decimalConversionRoutines(edit library)
+    backends::wasm::decimals::decimalFloatRoutines(edit library)
+    backends::wasm::floats::floatRoutines(edit library)
+    backends::wasm::floats::floatTurnRoutines(edit library)
+    backends::wasm::floats::floatAngleRoutines(edit library)
+    backends::wasm::floats::floatPowerRoutines(edit library)
+    return library
+  end
+
+  function typeNumber(edit builder: ModuleBuilder, signature: WasmSignature) returns Int effects [alloc]
+  do
+    let content = signatureOctets(signature)
+    let key = bytesHex(content)
+    let known = textPosition(builder.typeKeys, key)
+    if known >= 0
+      return known
+    end
+    let number = builder.typeCount
+    let _ = indexFirstText(edit builder.typeKeys, key, number)
+    let _ = bytesAppend(builder.types, content)
+    builder.typeCount = number + 1
+    return number
+  end
+
+  function exportItem(edit builder: ModuleBuilder, name: String, item: ExportItem) effects [alloc]
+  do
+    appendName(edit builder.exports, name)
+    appendOctet(edit builder.exports, item.kind)
+    appendCount(edit builder.exports, item.number)
+    builder.exportCount = builder.exportCount + 1
+  end
+
+  record ExportItem
+    kind: Int
+    number: Int
+  end
+
+  function numberFunction(edit builder: ModuleBuilder, target: String, signature: WasmSignature) returns Int
+    effects [alloc]
+  do
+    let number = builder.importCount + builder.functionCount
+    let kind = typeNumber(edit builder, signature)
+    appendCount(edit builder.functionTypes, kind)
+    let _ = indexFirstText(edit builder.numbers, target, number)
+    builder.functionCount = builder.functionCount + 1
+    return number
+  end
+
+  -- Imports take the lowest numbers, so they are collected before any other.
+  function addImports(edit builder: ModuleBuilder, edit emitter: Emitter) effects [alloc]
+  do
+    let targets = builder.store.code.targets
+    for index in 0..listLength(targets)
+      let target = listGet(targets, index)
+      if not startsWith(target, "!") or textPosition(builder.numbers, target) >= 0
+        continue
+      end
+      let name = stringSlice(target, 1, stringLength(target))
+      let signature = importSignature(edit emitter, name)
+      let kind = typeNumber(edit builder, signature)
+      appendName(edit builder.imports, "env")
+      appendName(edit builder.imports, name)
+      appendOctet(edit builder.imports, 0)
+      appendCount(edit builder.imports, kind)
+      let number = builder.importCount
+      let _ = indexFirstText(edit builder.numbers, target, number)
+      builder.importCount = number + 1
+    end
+  end
+
+  function addRoutine(edit builder: ModuleBuilder, edit emitter: Emitter, source: RoutineSource) effects [alloc]
+  do
+    let routine = assembleRoutine(source, emitter.opcodes)
+    if routine.problem != ""
+      reject(edit emitter, routine.problem)
+      return
+    end
+    let _ = numberFunction(edit builder, source.name, routine.signature)
+    storeBody(edit builder.store, routine.locals, routine.code)
+  end
+
+  -- Assemble the runtime routines that the program reaches, and no others. Each
+  -- one can add targets of its own to the end of the walk.
+  function addRoutines(edit builder: ModuleBuilder, edit emitter: Emitter) effects [alloc]
+  do
+    let library = runtimeLibrary()
+    let roots = words(hostRoutines())
+    var position = 0
+    while position < listLength(roots) + listLength(builder.store.code.targets) and emitter.problem == ""
+      let name = if position < listLength(roots)
+        listGet(roots, position)
+      else
+        listGet(builder.store.code.targets, position - listLength(roots))
+      end
+      position = position + 1
+      if textPosition(builder.numbers, name) >= 0
+        continue
+      end
+      match findRoutine(library, name)
+        case Some(source)
+          addRoutine(edit builder, edit emitter, source)
+        case None
+          reject(edit emitter, "unknown function " + name)
+      end
+    end
+  end
+
+  function countedSection(edit output: Bytes, section: WasmSection, vector: CountedVector) effects [alloc]
+  do
+    if vector.count == 0
+      return
+    end
+    var framed = bytesNew()
+    appendCount(edit framed, vector.count)
+    let _ = bytesAppend(framed, vector.content)
+    appendSection(edit output, section, framed)
+  end
+
+  record CountedVector
+    count: Int
+    content: Bytes
+  end
+
+  -- The heap starts at the first free multiple of 16 after the static data.
+  function globalSection(heapStart: Int) returns Bytes effects [alloc]
+  do
+    var content = bytesNew()
+    for index in 0..3
+      appendOctet(edit content, 127)
+      appendOctet(edit content, 1)
+      appendOctet(edit content, 65)
+      if index == 0
+        appendSigned(edit content, heapStart)
+      else
+        appendSigned(edit content, -(index % 2))
+      end
+      appendOctet(edit content, 11)
+    end
+    return content
+  end
+
+  function dataSection(data: StaticData) returns CountedVector effects [alloc]
+  do
+    var content = bytesNew()
+    if bytesLength(data.octets) == 0
+      return CountedVector(0, content)
+    end
+    appendOctet(edit content, 0)
+    appendOctet(edit content, 65)
+    appendSigned(edit content, staticBase())
+    appendOctet(edit content, 11)
+    appendCount(edit content, bytesLength(data.octets))
+    let _ = bytesAppend(content, data.octets)
+    return CountedVector(1, content)
+  end
+
+  function renderModule(builder: ModuleBuilder, data: StaticData) returns Bytes effects [alloc]
+  do
+    let heapStart = (dataEnd(data) + 15) / 16 * 16
+    var memory = bytesNew()
+    appendOctet(edit memory, 0)
+    appendCount(edit memory, heapStart / 65536 + 1)
+    var code = bytesNew()
+    appendBodies(edit code, builder.store, builder.numbers)
+    var output = moduleHeader()
+    let count = builder.functionCount
+    countedSection(edit output, SectionType, CountedVector(builder.typeCount, builder.types))
+    countedSection(edit output, SectionImport, CountedVector(builder.importCount, builder.imports))
+    countedSection(edit output, SectionFunction, CountedVector(count, builder.functionTypes))
+    countedSection(edit output, SectionMemory, CountedVector(1, memory))
+    countedSection(edit output, SectionGlobal, CountedVector(3, globalSection(heapStart)))
+    countedSection(edit output, SectionExport, CountedVector(builder.exportCount, builder.exports))
+    countedSection(edit output, SectionCode, CountedVector(count, code))
+    countedSection(edit output, SectionData, dataSection(data))
+    return output
+  end
+
+  function indexCallables(edit emitter: Emitter, functions: MirSeq<MirFunction>, externs: MirSeq<MirExtern>)
+    effects [alloc]
+  do
+    emitter.functions = indexFunctions(functions)
+    emitter.externs = indexExterns(externs)
+  end
+
+  function indexLayouts(
+    edit emitter: Emitter,
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>
+  )
+    effects [alloc]
+  do
+    emitter.layouts = moduleLayouts(edit emitter.data, records, choices)
+  end
+
+  function reservedExport(name: String) returns Bool
+  do
+    return name == "memory" or startsWith(name, "sal_")
+  end
+
+  function addFunctions(edit builder: ModuleBuilder, edit emitter: Emitter, functions: MirSeq<MirFunction>)
+    effects [alloc]
+  do
+    var cursor = functions
+    while emitter.problem == ""
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let body = emitRoutine(edit emitter, unbox(head))
+          if emitter.problem != ""
+            emitter.problem = unbox(head).name + ": " + emitter.problem
+          end
+          storeBody(edit builder.store, body.locals, body.code)
+          cursor = unbox(tail)
+      end
+    end
+    addImports(edit builder, edit emitter)
+    cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let number = numberFunction(edit builder, functionTarget(routine.name), functionSignature(routine))
+          if reservedExport(routine.name)
+            reject(edit emitter, "reserved export name " + routine.name)
+          end
+          if not startsWith(routine.name, "__sal")
+            exportItem(edit builder, routine.name, ExportItem(0, number))
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Runtime routines that the host may call, exported with the prefix `sal_`.
+  function hostRoutines() returns String
+  do
+    return "allocate release trap_code live_blocks"
+  end
+
+  function exportRuntime(edit builder: ModuleBuilder) effects [alloc]
+  do
+    exportItem(edit builder, "memory", ExportItem(2, 0))
+    let names = words(hostRoutines())
+    for index in 0..listLength(names)
+      let name = listGet(names, index)
+      let number = textPosition(builder.numbers, name)
+      exportItem(edit builder, "sal_" + name, ExportItem(0, number))
+    end
+  end
+
+  -- The pipeline target that keeps overflow, bounds and cast checks implicit.
+  -- This backend then emits them itself, in far less code than spelled out.
+  function wasmTarget() returns TargetCapabilities
+  do
+    var target = capabilitiesFor(TargetWasm)
+    target.hasCheckedOperations = true
+    return target
+  end
+
+  function verifiedModule(module: MirModule) returns String effects [alloc]
+  do
+    let explicitReport = verifyMirModule(module, StageChecked, capabilitiesFor(TargetWasm))
+    if listLength(explicitReport.errors) == 0
+      return ""
+    end
+    let implicitReport = verifyMirModule(module, StageChecked, wasmTarget())
+    if listLength(implicitReport.errors) == 0
+      return ""
+    end
+    return "invalid MIR in " + listGet(implicitReport.errors, 0).functionName
+  end
+
+  -- Encode a checked module as a WebAssembly 1.0 binary. Its checks may be
+  -- explicit (`capabilitiesFor(TargetWasm)`) or implicit (`wasmTarget()`). A trap
+  -- stores its code, readable through `sal_trap_code`, and stops the instance.
+  function emitWasmBytes(module: MirModule) returns Result<Bytes, String> effects [alloc]
+  do
+    let rejection = verifiedModule(module)
+    if rejection != ""
+      return Err(rejection)
+    end
+    var emitter = newEmitter()
+    emitter.opcodes = opcodeTable()
+    emitter.symbols = symbolIndex()
+    indexCallables(edit emitter, module.functions, module.externs)
+    indexLayouts(edit emitter, module.records, module.choices)
+    var builder = newBuilder()
+    addFunctions(edit builder, edit emitter, module.functions)
+    addRoutines(edit builder, edit emitter)
+    if emitter.problem != ""
+      return Err(emitter.problem)
+    end
+    exportRuntime(edit builder)
+    return Ok(renderModule(builder, emitter.data))
+  end
+end

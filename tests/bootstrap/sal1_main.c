@@ -32,6 +32,7 @@ void nativeErrorLine(const char *data, int64_t length) {
 }
 
 #include "../../runtime/c_shim/sal_cache_io.inc"
+#include "../../runtime/c_shim/sal_artifact_io.inc"
 
 static _Thread_local int requested_jobs;
 

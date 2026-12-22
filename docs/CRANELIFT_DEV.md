@@ -91,7 +91,7 @@ the same input order and target triple for both. The comparison generates
 LLVM text as test output only.
 
 ```bash
-mapfile -t files < <(find types kernels util diag frontend pkg ir backends runtime shell -name '*.sal' | LC_ALL=C sort)
+mapfile -t files < <(find types kernels util diag frontend pkg ir prove backends runtime shell -name '*.sal' | LC_ALL=C sort)
 build/sal_clif check "${files[@]}"
 bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal_clif --diff
 for compiler in sal3 sal_clif; do

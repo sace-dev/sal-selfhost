@@ -39,6 +39,24 @@ static void static_strings(void) {
     assert(sal_rt_str_len(literal) == 3);
 }
 
+static int64_t boxed_word(int64_t handle) { return *(int64_t *)(intptr_t)sal_rt_own_data(handle); }
+
+static void aliased_boxes(void) {
+    int64_t box = sal_rt_own_new(13), alias = sal_rt_own_retain(box), snapshot = box;
+    sal_rt_retain_value(&snapshot);
+    assert(alias == box && snapshot == box && sal_rt_live_allocations() == 1);
+    int64_t edited = sal_rt_own_make_unique(snapshot);
+    assert(edited != box && sal_rt_live_allocations() == 2);
+    assert(sal_rt_own_make_unique(edited) == edited);
+    *(int64_t *)(intptr_t)sal_rt_own_data(edited) = 21;
+    assert(boxed_word(edited) == 21 && boxed_word(box) == 13);
+    assert(sal_rt_own_drop(box) && boxed_word(alias) == 13);
+    assert(sal_rt_own_make_unique(alias) == alias);
+    release(alias);
+    release(edited);
+    assert(!sal_rt_live_allocations() && !sal_rt_has_arith_error());
+}
+
 static void nested_values(void) {
     static_strings();
     int64_t list = sal_rt_list_new();
@@ -72,7 +90,8 @@ static void nested_values(void) {
         sal_rt_set_hooks(root, sal_rt_retain_value, sal_rt_drop_value);
     }
     int64_t snapshot_root = sal_rt_own_clone(root);
-    assert(sal_rt_own_make_unique(snapshot_root));
+    snapshot_root = sal_rt_own_make_unique(snapshot_root);
+    assert(snapshot_root && snapshot_root != root);
     release(root);
     assert(sal_rt_live_strings() == 1);
     release(snapshot_root);

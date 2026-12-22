@@ -1,0 +1,224 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  function placeOperand(edit builder: SourceBuilder, place: MirPlace) returns TextOperand effects [alloc]
+  do
+    return borrowedValue(edit builder, placeExpression(place)).operand
+  end
+
+  function addressText(place: TextOperand) returns String effects [alloc]
+  do
+    if startsWith(place.text, "*") and place.strength == BindsPrefix
+      return stringSlice(place.text, 1, stringLength(place.text))
+    end
+    return "&" + groupedText(place, BindsPostfix)
+  end
+
+  function viewType(valueType: MirType) returns Bool effects [alloc]
+  do
+    return match plainType(valueType)
+      case MirTypeSlice(_)
+        true
+      case MirTypeStringSlice
+        true
+      else
+        false
+    end
+  end
+
+  -- Declare a foreign C function once. Views flatten to a pointer and a length;
+  -- types without a C spelling of their own are refused.
+  function foreignSymbol(edit builder: SourceBuilder, external: MirExtern) returns String effects [alloc]
+  do
+    let symbol = llvmForeignName(external.name)
+    if startsWith(symbol, "sal_rt_") or not claimName(edit builder.defined, "extern " + symbol)
+      return symbol
+    end
+    let formals: List<String> = listNew()
+    var cursor = external.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let formal = unbox(head)
+          if viewType(formal.valueType)
+            let element = match plainType(formal.valueType)
+              case MirTypeSlice(inner)
+                cType(edit builder, unbox(inner)) + " *"
+              else
+                "const uint8_t *"
+            end
+            listPush(formals, element)
+            listPush(formals, "int64_t")
+          else if scalarKey(plainType(formal.valueType)) != ""
+            listPush(formals, cType(edit builder, formal.valueType))
+          else
+            listPush(formals, rejectSource(edit builder, "unsupported foreign parameter of " + external.name))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(formals) == 0
+      listPush(formals, "void")
+    end
+    if scalarKey(plainType(external.returnType)) == ""
+      let _ = rejectSource(edit builder, "unsupported foreign result of " + external.name)
+    end
+    let result = cResultType(edit builder, external.returnType)
+    writeLine(edit builder.types, "extern " + result + " " + symbol + "(" + joinText(formals, ", ") + ");\n")
+    return symbol
+  end
+
+  function cResultType(edit builder: SourceBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    if plainType(valueType) == MirTypeUnit
+      return "void"
+    end
+    return cType(edit builder, valueType)
+  end
+
+  function functionSymbol(name: String) returns String effects [alloc]
+  do
+    return "sal_fn_" + llvmName(name)
+  end
+
+  function callArguments(
+    edit builder: SourceBuilder,
+    arguments: MirSeq<MirArgument>,
+    parameters: MirSeq<MirParameter>
+  ) returns OperandList
+    effects [alloc]
+  do
+    var pending = newOperands()
+    var cursor = arguments
+    var formals = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var taking = false
+          match formals
+            case MirCons(first, rest)
+              taking = unbox(first).mode == MirModeTake
+              formals = unbox(rest)
+            case MirNil
+              let _ = 0
+          end
+          match unbox(head)
+            case MirArgumentPlace(place)
+              let address = addressText(placeOperand(edit builder, place))
+              listPush(pending.items, PendingOperand("", pendingAtom(address, EffectNone), ""))
+            case MirArgumentValue(value)
+              appendOperand(edit builder, edit pending, OperandDemand(value, taking))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return pending
+  end
+
+  function callValue(edit builder: SourceBuilder, callee: String, arguments: MirSeq<MirArgument>) returns PendingValue
+    effects [alloc]
+  do
+    match indexedName(builder.externals, callee)
+      case Some(external)
+        let symbol = foreignSymbol(edit builder, external)
+        let pending = callArguments(edit builder, arguments, MirNil)
+        let values = settleOperands(edit builder, pending)
+        let flattened: List<PendingValue> = listNew()
+        var formals = external.parameters
+        for index in 0..listLength(values)
+          let value = listGet(values, index)
+          var formalType = MirTypeUnit
+          match formals
+            case MirCons(first, rest)
+              formalType = unbox(first).valueType
+              formals = unbox(rest)
+            case MirNil
+              let _ = 0
+          end
+          if viewType(formalType)
+            let view = stableValue(edit builder, value, formalType)
+            listPush(flattened, pendingAtom(memberText(view.operand, "data"), view.effect))
+            listPush(flattened, pendingAtom(memberText(view.operand, "length"), view.effect))
+          else
+            listPush(flattened, value)
+          end
+        end
+        return invocation(symbol, flattened, EffectMutates)
+      case None
+        match indexedName(builder.routines, callee)
+          case Some(routine)
+            let pending = callArguments(edit builder, arguments, routine.parameters)
+            let values = settleOperands(edit builder, pending)
+            return invocation(functionSymbol(callee), values, EffectMutates)
+          case None
+            return pendingAtom(rejectSource(edit builder, "unknown callee " + callee), EffectNone)
+        end
+    end
+  end
+
+  record ElementStore
+    sequence: MirExpression
+    index: MirExpression
+    value: MirExpression
+  end
+
+  -- The new value is complete before the bounds test, and the test before the old
+  -- element is released.
+  function storeElement(edit builder: SourceBuilder, store: ElementStore) returns PendingValue effects [alloc]
+  do
+    let elementType = store.value.valueType
+    let base = borrowedValue(edit builder, store.sequence)
+    var pending = newOperands()
+    appendOperand(edit builder, edit pending, OperandDemand(store.index, false))
+    appendOperand(edit builder, edit pending, OperandDemand(store.value, true))
+    let values = settleOperands(edit builder, pending)
+    let position = listGet(values, 0)
+    var value = listGet(values, 1)
+    let parts = sequenceParts(edit builder, base.operand, store.sequence.valueType)
+    let spelling = cType(edit builder, elementType)
+    let bounded = literalWithin(store.index, parts.length)
+    let release = valueHook(edit builder, elementType, "drop")
+    if not bounded and effectRank(value.effect) >= 2 or release != ""
+      value = spillValue(edit builder, value, spelling)
+    end
+    let subscript = if bounded
+      position.operand.text
+    else
+      indexHelper(edit builder) + "(" + indexText(edit builder, position, store.index.valueType) + ", " + parts.length + ")"
+    end
+    let element = parts.data + "[" + subscript + "]"
+    if release == ""
+      line(edit builder, element + " = " + value.operand.text + ";")
+    else
+      let slot = temporaryName(edit builder)
+      line(edit builder, spelling + " *" + slot + " = &" + element + ";")
+      line(edit builder, release + "(" + slot + ");")
+      line(edit builder, "*" + slot + " = " + value.operand.text + ";")
+    end
+    return base
+  end
+
+  function sliceStore(edit builder: SourceBuilder, operands: MirSeq<MirExpression>) returns PendingValue effects [alloc]
+  do
+    match fixedOperands(operands)
+      case ThreeOperands(sequence, index, value)
+        return storeElement(edit builder, ElementStore(sequence, index, value))
+      else
+        return pendingAtom(rejectSource(edit builder, "invalid slice assignment"), EffectNone)
+    end
+  end
+end

@@ -1,0 +1,269 @@
+namespace backends.wasm.conversions
+  use types::mir
+
+  use backends::wasm::layout
+
+  use backends::wasm::state
+
+  use backends::wasm::values
+
+  function floating(kind: ValueKind) returns Bool
+  do
+    return kind == KindSingle or kind == KindDouble
+  end
+
+  function pushSigned(edit emitter: Emitter, shape: IntegerShape) effects [alloc]
+  do
+    if shape.signed
+      pushFlag(edit emitter, 1)
+    else
+      pushFlag(edit emitter, 0)
+    end
+  end
+
+  function widen(edit emitter: Emitter, shape: IntegerShape) effects [alloc]
+  do
+    if shape.signed
+      let low = takeLocal(edit emitter, KindWord)
+      keepLocal(edit emitter, low)
+      readLocal(edit emitter, low)
+      pushWord(edit emitter, 63)
+      instruction(edit emitter, "i64.shr_s")
+      returnLocal(edit emitter, low)
+    else
+      pushWord(edit emitter, 0)
+    end
+    runtimeCall(edit emitter, "wide_new")
+  end
+
+  -- An in-range integer becomes the integer type `target`.
+  function convertInteger(edit emitter: Emitter, source: IntegerShape, target: IntegerShape) returns Bool effects [alloc]
+  do
+    if source.bits == 128 and target.bits < 128
+      loadAt(edit emitter, KindWord, 16)
+    else if source.bits < 128 and target.bits == 128
+      widen(edit emitter, source)
+      return true
+    end
+    return false
+  end
+
+  function convertToDecimal(edit emitter: Emitter, source: MirType) returns Bool effects [alloc]
+  do
+    let shape = integerShape(source)
+    if shape.bits == 0
+      if valueKind(source) == KindSingle
+        instruction(edit emitter, "f64.promote_f32")
+      end
+      runtimeCall(edit emitter, "decimal_from_float")
+    else if shape.bits < 128 and (shape.signed or shape.bits < 64)
+      pushWord(edit emitter, 0)
+      runtimeCall(edit emitter, "decimal_from_scaled")
+    else
+      if shape.bits == 64
+        widen(edit emitter, shape)
+        keepTemporary(edit emitter)
+      end
+      pushSigned(edit emitter, shape)
+      runtimeCall(edit emitter, "decimal_from_wide")
+    end
+    return true
+  end
+
+  function convertDecimal(edit emitter: Emitter, target: MirType) returns Bool effects [alloc]
+  do
+    let shape = integerShape(target)
+    if shape.bits == 0
+      runtimeCall(edit emitter, "decimal_to_float")
+      if valueKind(target) == KindSingle
+        instruction(edit emitter, "f32.demote_f64")
+      end
+      return false
+    end
+    if shape.bits < 128
+      pushWord(edit emitter, shape.bits)
+      pushSigned(edit emitter, shape)
+      runtimeCall(edit emitter, "decimal_to_word")
+      return false
+    end
+    runtimeCall(edit emitter, "decimal_to_wide")
+    if not shape.signed
+      keepTemporary(edit emitter)
+      runtimeCall(edit emitter, "require_unsigned")
+    end
+    return true
+  end
+
+  function convertFloat(edit emitter: Emitter, source: ValueKind, target: MirType) returns Bool effects [alloc]
+  do
+    let shape = integerShape(target)
+    let kind = valueKind(target)
+    if shape.bits == 0
+      if source == KindSingle and kind == KindDouble
+        instruction(edit emitter, "f64.promote_f32")
+      else if source == KindDouble and kind == KindSingle
+        instruction(edit emitter, "f32.demote_f64")
+      end
+      return false
+    end
+    if source == KindSingle
+      instruction(edit emitter, "f64.promote_f32")
+    end
+    if shape.bits == 128
+      runtimeCall(edit emitter, "float_to_wide")
+      return true
+    end
+    instruction(edit emitter, "i64.trunc_f64" + signedSuffix(shape.signed and shape.bits <= 64))
+    return false
+  end
+
+  function convertToFloat(edit emitter: Emitter, source: IntegerShape, kind: ValueKind) effects [alloc]
+  do
+    if source.bits < 128
+      instruction(edit emitter, kindPrefix(kind) + "convert_i64" + signedSuffix(source.signed))
+      return
+    end
+    pushSigned(edit emitter, source)
+    if kind == KindSingle
+      pushFlag(edit emitter, 1)
+    else
+      pushFlag(edit emitter, 0)
+    end
+    runtimeCall(edit emitter, "wide_to_float")
+    if kind == KindSingle
+      instruction(edit emitter, "f32.demote_f64")
+    end
+  end
+
+  -- Convert the value on the stack after its range guard. Returns whether the
+  -- result is a handle of its own rather than the operand itself.
+  function emitConversion(edit emitter: Emitter, source: MirType, target: MirType) returns Bool effects [alloc]
+  do
+    let sourceShape = integerShape(source)
+    let targetShape = integerShape(target)
+    let sourceDecimal = storedType(source) == MirTypeDecimal
+    let targetDecimal = storedType(target) == MirTypeDecimal
+    if sourceDecimal and targetDecimal
+      return false
+    end
+    if targetDecimal
+      return convertToDecimal(edit emitter, source)
+    end
+    if sourceDecimal
+      return convertDecimal(edit emitter, target)
+    end
+    if floating(valueKind(source))
+      return convertFloat(edit emitter, valueKind(source), target)
+    end
+    if sourceShape.bits == 0
+      reject(edit emitter, "unsupported conversion")
+      return false
+    end
+    if floating(valueKind(target))
+      convertToFloat(edit emitter, sourceShape, valueKind(target))
+      return false
+    end
+    return convertInteger(edit emitter, sourceShape, targetShape)
+  end
+
+  function powerOfTwo(exponent: Int) returns Float64
+  do
+    var result = 1.0
+    for _ in 0..exponent
+      result = result * 2.0
+    end
+    return result
+  end
+
+  -- Whether the value on the stack has no counterpart in `target`. Conversions
+  -- from and to Decimal check themselves, with the same trap.
+  function emitRangeCheck(edit emitter: Emitter, source: MirType, target: MirType) effects [alloc]
+  do
+    let shape = integerShape(target)
+    let kind = valueKind(source)
+    if shape.bits == 0 or not floating(kind)
+      instruction(edit emitter, "drop")
+      pushFlag(edit emitter, 0)
+      return
+    end
+    if kind == KindSingle
+      instruction(edit emitter, "f64.promote_f32")
+    end
+    if shape.signed
+      pushFloat(edit emitter, -powerOfTwo(shape.bits - 1), KindDouble)
+      pushFloat(edit emitter, powerOfTwo(shape.bits - 1), KindDouble)
+    else
+      pushFloat(edit emitter, 0.0, KindDouble)
+      pushFloat(edit emitter, powerOfTwo(shape.bits), KindDouble)
+    end
+    runtimeCall(edit emitter, "float_outside")
+  end
+
+  function floatInstruction(operator: MirFloatOperation) returns String
+  do
+    return match operator
+      case MirFloatSquareRoot
+        "sqrt"
+      case MirFloatAbsolute
+        "abs"
+      case MirFloatFloor
+        "floor"
+      case MirFloatCeiling
+        "ceil"
+      case MirFloatTruncate
+        "trunc"
+      else
+        ""
+    end
+  end
+
+  function floatRoutine(operator: MirFloatOperation) returns String
+  do
+    return match operator
+      case MirFloatMinimum
+        "float_minimum"
+      case MirFloatMaximum
+        "float_maximum"
+      case MirFloatSine
+        "float_sine"
+      case MirFloatCosine
+        "float_sine"
+      case MirFloatTangent
+        "float_tangent"
+      case MirFloatExponential
+        "float_exponential"
+      case MirFloatNaturalLog
+        "float_logarithm"
+      case MirFloatArcTangent2
+        "float_arc_tangent"
+      case MirFloatPower
+        "float_power"
+      else
+        ""
+    end
+  end
+
+  -- Operands were pushed as binary64 unless WebAssembly has the instruction.
+  function emitFloatMath(edit emitter: Emitter, operator: MirFloatOperation, kind: ValueKind) effects [alloc]
+  do
+    let name = floatInstruction(operator)
+    if name != ""
+      instruction(edit emitter, kindPrefix(kind) + name)
+      return
+    end
+    let target = floatRoutine(operator)
+    if target == ""
+      reject(edit emitter, "texture sampling has no WebAssembly form")
+      return
+    end
+    if operator == MirFloatSine
+      pushFlag(edit emitter, 0)
+    else if operator == MirFloatCosine
+      pushFlag(edit emitter, 1)
+    end
+    runtimeCall(edit emitter, target)
+    if kind == KindSingle
+      instruction(edit emitter, "f32.demote_f64")
+    end
+  end
+end

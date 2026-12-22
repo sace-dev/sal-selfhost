@@ -94,5 +94,6 @@ int64_t sal_rt_list_set(int64_t handle, int64_t index, int64_t value) {
     return 1;
 }
 
+#include "sal_rt_elements.inc"
 #include "sal_rt_map.inc"
 #include "sal_rt_buffers.inc"

@@ -1,0 +1,276 @@
+namespace prove.smt
+  use util::text
+
+  use shell::proc
+
+  use frontend::lexer::literals
+
+  use prove::solver
+
+  use prove::syntax
+
+  -- Heads of the top-level commands. Nesting may be deep in a query, so this
+  -- only counts parentheses. `None` when the text isn't a list of commands.
+  private function commandHeads(script: String) returns Option<List<String>> effects [alloc]
+  do
+    var reader = newSyntaxReader(script)
+    let heads: List<String> = listNew()
+    var depth = 0
+    var isHead = false
+    while true
+      let token = nextSyntax(edit reader)
+      if token == "" or reader.isBroken
+        break
+      end
+      if token == "("
+        if isHead
+          return None
+        end
+        depth = depth + 1
+        isHead = depth == 1
+      else if token == ")"
+        depth = depth - 1
+        if depth < 0 or isHead
+          return None
+        end
+      else
+        if depth == 0
+          return None
+        end
+        if isHead
+          listPush(heads, token)
+          isHead = false
+        end
+      end
+    end
+    if depth != 0 or reader.isBroken
+      return None
+    end
+    return Some(heads)
+  end
+
+  -- Why a script can't be trusted to ask one question, or "". One final
+  -- `check-sat` over plain declarations and assertions means its only answer
+  -- speaks about every assertion.
+  function queryProblem(script: String) returns String effects [alloc]
+  do
+    match commandHeads(script)
+      case None
+        return "malformed SMT-LIB query"
+      case Some(heads)
+        let count = listLength(heads)
+        if count == 0 or listGet(heads, count - 1) != "check-sat"
+          return "the query must end with check-sat"
+        end
+        let allowed = words("set-logic set-option set-info declare-const declare-fun declare-sort declare-datatype declare-datatypes define-fun define-fun-rec define-const define-sort assert")
+        for index in 0..count - 1
+          if not listHas(allowed, listGet(heads, index))
+            return "unexpected SMT-LIB command " + listGet(heads, index)
+          end
+        end
+        return ""
+    end
+  end
+
+  -- `-model` prints a model after `sat` only, so an `unsat` run has no error.
+  function planSmt(query: SolverQuery, fileName: String, limits: SolverLimits) returns SolverPlan effects [alloc]
+  do
+    let flags: List<String> = listNew()
+    listPush(flags, "-model")
+    listPush(flags, "-T:" + integerText(max(limits.seconds, 1)))
+    listPush(flags, "-memory:" + integerText(max(limits.megabytes, 64)))
+    return plannedRun(query, query.script, PlanInput(fileName, flags))
+  end
+
+  choice ModelValue
+    ModelInteger(negative: Bool, magnitude: UInt128)
+    ModelBits(bits: UInt128, width: Int)
+    ModelBool(flag: Bool)
+    ModelOther(text: String)
+  end
+
+  record ModelBinding
+    name: String
+    value: ModelValue
+  end
+
+  choice SmtAnswer
+    SmtUnsat
+    SmtSat(model: List<ModelBinding>)
+    SmtUnknown(reason: String)
+    SmtInvalid(reason: String)
+  end
+
+  -- `#xff` or `#b1010`, up to 128 bits.
+  private function bitsValue(text: String) returns ModelValue effects [alloc]
+  do
+    let isHex = startsWith(text, "#x")
+    let digits = stringLength(text) - 2
+    let step = if isHex
+      4
+    else
+      1
+    end
+    if digits < 1 or digits * step > 128
+      return ModelOther(text)
+    end
+    let prefix = if isHex
+      "0x"
+    else
+      "0b"
+    end
+    return match parseIntegerMagnitude(prefix + stringSlice(text, 2, stringLength(text)))
+      case Some(bits)
+        ModelBits(bits, digits * step)
+      case None
+        ModelOther(text)
+    end
+  end
+
+  private function isDecimal(text: String) returns Bool
+  do
+    for index in 0..stringLength(text)
+      let byte = stringByteAt(text, index)
+      if byte < 48 or byte > 57
+        return false
+      end
+    end
+    return stringLength(text) > 0
+  end
+
+  function modelValue(node: SyntaxNode) returns ModelValue effects [alloc]
+  do
+    let text = syntaxText(node)
+    if text == "true" or text == "false"
+      return ModelBool(text == "true")
+    end
+    if startsWith(text, "#x") or startsWith(text, "#b")
+      return bitsValue(text)
+    end
+    let items = syntaxItems(node)
+    let isNegative = listLength(items) == 2 and syntaxWord(items, 0) == "-"
+    let digits = if isNegative
+      syntaxWord(items, 1)
+    else
+      text
+    end
+    if isDecimal(digits)
+      match parseIntegerMagnitude(digits)
+        case Some(magnitude)
+          return ModelInteger(isNegative, magnitude)
+        case None
+          return ModelOther(text)
+      end
+    end
+    return ModelOther(text)
+  end
+
+  private function plainSymbol(text: String) returns String effects [alloc]
+  do
+    let size = stringLength(text)
+    if size > 1 and startsWith(text, "|") and endsWith(text, "|")
+      return stringSlice(text, 1, size - 1)
+    end
+    return text
+  end
+
+  -- Constants of `((define-fun name () Sort value) ...)`. Z3 before 4.8.10 and
+  -- other solvers put `model` first. Functions with parameters are skipped.
+  private function modelBindings(group: SyntaxNode) returns List<ModelBinding> effects [alloc]
+  do
+    let bindings: List<ModelBinding> = listNew()
+    let definitions = syntaxItems(group)
+    for index in 0..listLength(definitions)
+      let parts = syntaxItems(listGet(definitions, index))
+      if listLength(parts) == 5 and syntaxWord(parts, 0) == "define-fun" and listLength(syntaxItems(listGet(parts, 2))) == 0
+        listPush(bindings, ModelBinding(plainSymbol(syntaxWord(parts, 1)), modelValue(listGet(parts, 4))))
+      end
+    end
+    return bindings
+  end
+
+  function modelText(model: List<ModelBinding>) returns String effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    for index in 0..listLength(model)
+      let binding = listGet(model, index)
+      let value = match binding.value
+        case ModelInteger(negative, magnitude)
+          if negative
+            "-" + unsignedText(magnitude)
+          else
+            unsignedText(magnitude)
+          end
+        case ModelBits(bits, width)
+          unsignedText(bits) + ":" + integerText(width)
+        case ModelBool(flag)
+          if flag
+            "true"
+          else
+            "false"
+          end
+        case ModelOther(text)
+          text
+      end
+      listPush(parts, binding.name + " = " + value)
+    end
+    return joinText(parts, ", ")
+  end
+
+  -- Exactly one answer. Any error report voids the run, wherever it stands: a
+  -- rejected assertion would otherwise leave an easier question behind.
+  function parseSmtOutput(output: String) returns SmtAnswer effects [alloc]
+  do
+    var reader = newSyntaxReader(output)
+    let nodes = readSyntax(edit reader, 0)
+    if reader.isBroken
+      return SmtInvalid("malformed solver output")
+    end
+    for index in 0..listLength(nodes)
+      let items = syntaxItems(listGet(nodes, index))
+      if syntaxWord(items, 0) == "error"
+        return SmtInvalid("solver error " + syntaxWord(items, 1))
+      end
+    end
+    let answer = syntaxWord(nodes, 0)
+    let count = listLength(nodes)
+    if answer == "unsat" and count == 1
+      return SmtUnsat
+    end
+    if answer == "sat" and count == 1
+      return SmtSat(listNew())
+    end
+    if answer == "sat" and count == 2 and syntaxWord(nodes, 1) == ""
+      return SmtSat(modelBindings(listGet(nodes, 1)))
+    end
+    if answer == "unknown" and count <= 2
+      return SmtUnknown("the solver gave up")
+    end
+    if answer == "timeout" and count == 1
+      return SmtUnknown("solver timeout")
+    end
+    return SmtInvalid("unexpected solver output")
+  end
+
+  -- The process result decides first: only a clean exit can prove anything.
+  function readSmtOutcome(outcome: ProcessOutcome) returns SmtAnswer effects [alloc]
+  do
+    return match outcome.status
+      case ProcessTimedOut
+        SmtUnknown("solver timeout")
+      case ProcessToolMissing
+        SmtUnknown("solver not found")
+      case ProcessSucceeded
+        parseSmtOutput(outcome.standardOutput)
+      case ProcessFailed
+        match parseSmtOutput(outcome.standardOutput)
+          case SmtInvalid(reason)
+            SmtInvalid(reason)
+          case SmtUnknown(reason)
+            SmtUnknown(reason)
+          else
+            SmtInvalid("the solver exited with a failure")
+        end
+    end
+  end
+end

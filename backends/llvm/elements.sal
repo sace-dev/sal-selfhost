@@ -1,0 +1,223 @@
+namespace backends.llvm.emit_expr
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::storage
+
+  function fieldsStayInline(edit builder: LlvmBuilder, fields: MirSeq<MirField>) returns Option<Bool> effects [alloc]
+  do
+    var cursor = fields
+    var sized = false
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match inlineStorage(edit builder, unbox(head).valueType)
+            case Some(found)
+              sized = sized or found
+            case None
+              return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return Some(sized)
+  end
+
+  function variantsStayInline(edit builder: LlvmBuilder, variants: MirSeq<MirVariantDeclaration>) returns Option<Bool>
+    effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if fieldsStayInline(edit builder, unbox(head).fields) == None
+            return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return Some(true)
+  end
+
+  function namedStorage(edit builder: LlvmBuilder, valueType: MirType) returns Option<Bool> effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(_)
+        let fields = llvmRecordFields(builder.module, valueType)
+        return fieldsStayInline(edit builder, fields)
+      case MirTypeChoice(name)
+        match indexedName(builder.module.choices, name)
+          case Some(item)
+            return variantsStayInline(edit builder, item.variants)
+          case None
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  -- None marks a value with a handle, which needs ownership hooks, or with a
+  -- secret, which needs scrubbing. Some tells whether the value has any bytes.
+  -- The hook index caches named types under keys that no hook uses.
+  function inlineStorage(edit builder: LlvmBuilder, valueType: MirType) returns Option<Bool> effects [alloc]
+  do
+    var key = "inline_choice_"
+    match valueType
+      case MirTypeInteger(_)
+        return Some(true)
+      case MirTypeBool
+        return Some(true)
+      case MirTypeFloat32
+        return Some(true)
+      case MirTypeFloat64
+        return Some(true)
+      case MirTypeUnit
+        return Some(false)
+      case MirTypeArray(element, length)
+        match inlineStorage(edit builder, unbox(element))
+          case Some(sized)
+            return Some(sized and length > 0)
+          case None
+            return None
+        end
+      case MirTypeRecord(name)
+        key = "inline_record_" + name
+      case MirTypeChoice(name)
+        key = key + name
+      else
+        return None
+    end
+    match indexedName(builder.module.hooks, key)
+      case Some(found)
+        return if found == "handles"
+          None
+        else
+          Some(found == "bytes")
+        end
+      case None
+        let _ = 0
+    end
+    let storage = namedStorage(edit builder, valueType)
+    var found = "handles"
+    if storage == Some(true)
+      found = "bytes"
+    else if storage == Some(false)
+      found = "empty"
+    end
+    indexName(edit builder.module.hooks, key, own(found))
+    return storage
+  end
+
+  -- A list keeps these elements in its own buffer instead of one box each.
+  function inlineElement(edit builder: LlvmBuilder, valueType: MirType) returns Bool effects [alloc]
+  do
+    return boxedListElement(valueType) and inlineStorage(edit builder, valueType) == Some(true)
+  end
+
+  function listSlot(edit builder: LlvmBuilder, operation: String, arguments: String) returns String effects [alloc]
+  do
+    let symbol = "sal_rt_list_" + operation
+    if operation == "append_slot"
+      requestDeclaration(edit builder, "i64 @" + symbol + "(i64, i64)")
+    else
+      requestDeclaration(edit builder, "i64 @" + symbol + "(i64, i64, i64)")
+    end
+    return emitInvocation(edit builder, "i64", symbol + "(" + arguments + ")")
+  end
+
+  -- The address is valid only until the next call that can edit or release the
+  -- list. A failed read returns zero after it sets the sticky trap.
+  function listElement(edit builder: LlvmBuilder, valueType: MirType, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match arguments
+      case MirCons(head, tail)
+        match unbox(tail)
+          case MirCons(index, _)
+            let list = expressionValue(edit builder, readArgument(unbox(head), unbox(tail)))
+            let position = expressionValue(edit builder, unbox(index))
+            let place = typed(list) + ", i64 " + wordOperand(edit builder, position)
+            if inlineElement(edit builder, valueType)
+              let slot = listSlot(edit builder, "slot", place + ", i64 " + llvmSize(valueType))
+              return checkedDataAddress(edit builder, slot)
+            end
+            let box = emitInvocation(edit builder, "i64", "sal_rt_list_get(" + place + ")")
+            let data = emitInvocation(edit builder, "i64", "sal_rt_own_data(i64 " + box + ")")
+            return checkedDataAddress(edit builder, data)
+          case MirNil
+            return llvmError(edit builder, "expected a list and an index")
+        end
+      case MirNil
+        return llvmError(edit builder, "expected a list and an index")
+    end
+  end
+
+  function itemAddress(edit builder: LlvmBuilder, expression: MirExpression) returns String effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionField(base, field)
+        let source = unbox(base)
+        let parent = itemAddress(edit builder, source)
+        if parent == ""
+          return ""
+        end
+        let index = llvmFieldIndex(llvmRecordFields(builder.module, source.valueType), field)
+        if index < 0
+          return llvmError(edit builder, "missing field " + field)
+        end
+        return memberAddress(edit builder, StructPointer(llvmType(source.valueType), parent), index)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "sal_rt_list_get" and boxedListElement(expression.valueType)
+          return listElement(edit builder, expression.valueType, arguments)
+        end
+        return ""
+      else
+        return ""
+    end
+  end
+
+  -- Read an element, or one field of it, and own only what was read. An empty
+  -- operand means the expression does not start at a list element.
+  function elementValue(edit builder: LlvmBuilder, expression: MirExpression) returns LlvmValue effects [alloc]
+  do
+    if ir::verify_state::secretStorage(expression.valueType)
+      return LlvmValue(expression.valueType, "")
+    end
+    let address = itemAddress(edit builder, expression)
+    if address == ""
+      return LlvmValue(expression.valueType, "")
+    end
+    let loaded = registerValue(edit builder, "load " + llvmType(expression.valueType) + ", ptr " + address + ", align 1")
+    return storedValue(edit builder, LlvmValue(expression.valueType, loaded))
+  end
+
+  -- A field read borrows from its base. A field of a list element is owned by
+  -- a temporary instead, because the list can change before the value is used.
+  function fieldValue(edit builder: LlvmBuilder, expression: MirExpression) returns String effects [alloc]
+  do
+    let element = elementValue(edit builder, expression)
+    if element.operand == ""
+      let address = expressionAddress(edit builder, expression)
+      return loadValue(edit builder, address)
+    end
+    if valueHooks(edit builder, element.valueType) != ""
+      let slot = spillValue(edit builder, element)
+      trackSlot(edit builder, LlvmValue(element.valueType, slot), true)
+    end
+    return element.operand
+  end
+end

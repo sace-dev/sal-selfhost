@@ -1,0 +1,420 @@
+namespace backends.text.c11
+  use types::mir
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- The right operand may need statements of its own. They must not run when the
+  -- left one already decides, so only then does the operator become a branch.
+  function logicalValue(
+    edit builder: SourceBuilder,
+    operator: MirBinaryOperator,
+    expression: MirExpression
+  ) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(_, left, right)
+        let first = borrowedValue(edit builder, unbox(left))
+        let floor = builder.ownerCount
+        let outer = beginCapture(edit builder, 1)
+        let second = borrowedValue(edit builder, unbox(right))
+        let releases = builder.ownerCount
+        let setup = endCapture(edit builder, outer)
+        let negated = PendingValue(TextOperand("!" + groupedText(first.operand, BindsPrefix), BindsPrefix), first.effect)
+        if setup == "" and releases == floor
+          let lead = if operator == MirOperatorImplies
+            negated
+          else
+            first
+          end
+          let symbol = if operator == MirOperatorAnd
+            "&&"
+          else
+            "||"
+          end
+          return PendingValue(infixText(lead.operand, symbol, second.operand), strongerEffect(first.effect, second.effect))
+        end
+        let name = temporaryName(edit builder)
+        let seed = if operator == MirOperatorImplies
+          negated
+        else
+          first
+        end
+        line(edit builder, "bool " + name + " = " + seed.operand.text + ";")
+        let condition = if operator == MirOperatorAnd
+          name
+        else
+          "!" + name
+        end
+        openBrace(edit builder.output, "if (" + condition + ")")
+        writeText(edit builder.output, setup)
+        line(edit builder, name + " = " + second.operand.text + ";")
+        releaseOwners(edit builder, floor, "")
+        builder.ownerCount = floor
+        closeBrace(edit builder.output, "")
+        return pendingAtom(name, EffectNone)
+      else
+        return pendingAtom(rejectSource(edit builder, "expected a logical operator"), EffectNone)
+    end
+  end
+
+  function binaryValue(
+    edit builder: SourceBuilder,
+    operator: MirBinaryOperator,
+    expression: MirExpression
+  ) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(_, left, right)
+        let first = unbox(left)
+        let values = borrowedPair(edit builder, first, unbox(right))
+        let operandType = plainType(first.valueType)
+        match operandType
+          case MirTypeInteger(_)
+            return integerBinary(edit builder, BinaryRequest(operator, operandType), values)
+          case MirTypeDecimal
+            return decimalBinary(edit builder, operator, values)
+          case MirTypeString
+            return textBinary(edit builder, operator, values)
+          case MirTypeBytes
+            return bytesBinary(edit builder, operator, values)
+          case MirTypeStringSlice
+            return viewBinary(edit builder, operator, values)
+          case MirTypeChoice(_)
+            let tags: List<PendingValue> = listNew()
+            for index in 0..2
+              let value = listGet(values, index)
+              listPush(tags, pendingAtom(groupedText(value.operand, BindsPostfix) + ".tag", value.effect))
+            end
+            return scalarBinary(edit builder, BinaryRequest(operator, wordType()), tags)
+          else
+            return scalarBinary(edit builder, BinaryRequest(operator, operandType), values)
+        end
+      else
+        return pendingAtom(rejectSource(edit builder, "expected a binary operator"), EffectNone)
+    end
+  end
+
+  record BinaryRequest
+    operator: MirBinaryOperator
+    valueType: MirType
+  end
+
+  -- Casts undo the promotion to `int`, which would change how comparisons read it.
+  function integerBinary(
+    edit builder: SourceBuilder,
+    request: BinaryRequest,
+    values: List<PendingValue>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    let operator = request.operator
+    let operation = arithmeticName(operator)
+    match request.valueType
+      case MirTypeInteger(width)
+        if operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+          return shiftValue(edit builder, operation, ShiftRequest(values, request.valueType))
+        end
+        if operation != ""
+          return invocation(checkedOperation(edit builder, operation, width), values, EffectTraps)
+        end
+        if operator == MirOperatorBitAnd or operator == MirOperatorBitOr or operator == MirOperatorBitXor
+          let combined = scalarBinary(edit builder, request, values)
+          if mirIntegerBits(width) >= 32
+            return combined
+          end
+          return PendingValue(TextOperand("(" + cIntegerType(width) + ")(" + combined.operand.text + ")", BindsPrefix), combined.effect)
+        end
+      else
+        let _ = 0
+    end
+    return scalarBinary(edit builder, request, values)
+  end
+
+  -- Comparing a name with itself is a warning even when the program means it, so one
+  -- side goes through a temporary.
+  function scalarBinary(
+    edit builder: SourceBuilder,
+    request: BinaryRequest,
+    values: List<PendingValue>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    let operator = request.operator
+    var first = listGet(values, 0)
+    let second = listGet(values, 1)
+    let effect = strongerEffect(first.effect, second.effect)
+    if floating(request.valueType) and operator == MirOperatorRemainder
+      let _ = claimName(edit builder.defined, "math")
+      let name = if request.valueType == MirTypeFloat32
+        "fmodf"
+      else
+        "fmod"
+      end
+      return invocation(name, values, EffectNone)
+    end
+    let symbol = operatorText(operator)
+    if symbol == ""
+      return pendingAtom(rejectSource(edit builder, "unsupported operator for " + typeKey(request.valueType)), EffectNone)
+    end
+    if comparisonOperator(operator) and first.operand.text == second.operand.text
+      first = spillTyped(edit builder, first, request.valueType)
+    end
+    return PendingValue(infixText(first.operand, symbol, second.operand), effect)
+  end
+
+  -- The runtime offers equality and "less"; the other orders follow by swapping.
+  function derivedComparison(operator: MirBinaryOperator, values: List<PendingValue>, less: String) returns PendingValue
+    effects [alloc]
+  do
+    let first = listGet(values, 0)
+    let second = listGet(values, 1)
+    let effect = strongerEffect(first.effect, second.effect)
+    let swapped = operator == MirOperatorGreater or operator == MirOperatorLessEqual
+    let operands = if swapped
+      second.operand.text + ", " + first.operand.text
+    else
+      first.operand.text + ", " + second.operand.text
+    end
+    let expected = if operator == MirOperatorNotEqual or operator == MirOperatorLessEqual or operator == MirOperatorGreaterEqual
+      " == 0"
+    else
+      " != 0"
+    end
+    return PendingValue(TextOperand(less + "(" + operands + ")" + expected, BindsComparison), effect)
+  end
+
+  function textBinary(
+    edit builder: SourceBuilder,
+    operator: MirBinaryOperator,
+    values: List<PendingValue>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    if operator == MirOperatorAdd
+      let joined = invocation("sal_rt_str_concat", values, EffectTraps)
+      return pendingAtom(checkedText(edit builder, joined.operand.text), joined.effect)
+    end
+    if equalityOperator(operator)
+      return derivedComparison(operator, values, "sal_rt_str_eq")
+    end
+    return derivedComparison(operator, values, "sal_rt_str_lt")
+  end
+
+  function decimalBinary(
+    edit builder: SourceBuilder,
+    operator: MirBinaryOperator,
+    values: List<PendingValue>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    if equalityOperator(operator)
+      return derivedComparison(operator, values, "sal_rt_dec_eq")
+    end
+    if comparisonOperator(operator)
+      return derivedComparison(operator, values, "sal_rt_dec_lt")
+    end
+    if operator != MirOperatorAdd and operator != MirOperatorSubtract and operator != MirOperatorMultiply
+      return pendingAtom(rejectSource(edit builder, "decimal division is not in the runtime ABI"), EffectNone)
+    end
+    let result = invocation("sal_rt_dec_" + arithmeticName(operator), values, EffectTraps)
+    return pendingAtom(checkedText(edit builder, result.operand.text), result.effect)
+  end
+
+  -- Unsigned bytes first, then length.
+  function bytesBinary(
+    edit builder: SourceBuilder,
+    operator: MirBinaryOperator,
+    values: List<PendingValue>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    if equalityOperator(operator)
+      return derivedComparison(operator, values, "sal_rt_bytes_eq")
+    end
+    let handle = cType(edit builder, MirTypeBytes)
+    if claimName(edit builder.defined, "sal_bytes_less")
+      let body = beginHelper(edit builder)
+      line(edit builder, "int64_t leftLength = sal_rt_bytes_len(left);")
+      line(edit builder, "int64_t rightLength = sal_rt_bytes_len(right);")
+      line(edit builder, "int64_t shared = leftLength < rightLength ? leftLength : rightLength;")
+      line(edit builder, "int order = 0;")
+      openBrace(edit builder.output, "if (shared > 0)")
+      line(edit builder, "order = memcmp((const void *)(intptr_t)sal_rt_bytes_data(left), (const void *)(intptr_t)sal_rt_bytes_data(right), (size_t)shared);")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return order < 0 || (order == 0 && leftLength < rightLength);")
+      finishHelper(edit builder, body, "static int sal_bytes_less(" + handle + " left, " + handle + " right)")
+    end
+    return derivedComparison(operator, values, "sal_bytes_less")
+  end
+
+  function viewBinary(
+    edit builder: SourceBuilder,
+    operator: MirBinaryOperator,
+    values: List<PendingValue>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    if not equalityOperator(operator)
+      return pendingAtom(rejectSource(edit builder, "string slices only compare for equality"), EffectNone)
+    end
+    let equal = invocation(viewEqualHelper(edit builder), values, EffectReads)
+    if operator == MirOperatorEqual
+      return equal
+    end
+    return PendingValue(TextOperand("!" + equal.operand.text, BindsPrefix), equal.effect)
+  end
+
+  function unaryValue(
+    edit builder: SourceBuilder,
+    operator: MirUnaryOperator,
+    operand: MirExpression
+  ) returns PendingValue
+    effects [alloc]
+  do
+    let value = borrowedValue(edit builder, operand)
+    let operandType = plainType(operand.valueType)
+    if operator == MirOperatorNot
+      return PendingValue(TextOperand("!" + groupedText(value.operand, BindsPrefix), BindsPrefix), value.effect)
+    end
+    match operandType
+      case MirTypeInteger(width)
+        if operator == MirOperatorNegate
+          let name = checkedOperation(edit builder, "sub", width)
+          return pendingAtom(name + "(0, " + value.operand.text + ")", strongerEffect(EffectTraps, value.effect))
+        end
+        return PendingValue(TextOperand("(" + cIntegerType(width) + ")~" + groupedText(value.operand, BindsPrefix), BindsPrefix), value.effect)
+      case MirTypeDecimal
+        return pendingAtom(decimalHelper(edit builder, "negate") + "(" + value.operand.text + ")", strongerEffect(EffectTraps, value.effect))
+      else
+        if operator != MirOperatorNegate or not floating(operandType)
+          return pendingAtom(rejectSource(edit builder, "unsupported unary operand " + typeKey(operandType)), EffectNone)
+        end
+        return PendingValue(TextOperand("-" + groupedText(value.operand, BindsPostfix), BindsPrefix), value.effect)
+    end
+  end
+
+  -- `value` and `count` are already settled; the count may have any integer type.
+  function shiftValue(edit builder: SourceBuilder, operation: String, request: ShiftRequest) returns PendingValue
+    effects [alloc]
+  do
+    match plainType(request.valueType)
+      case MirTypeInteger(width)
+        let value = listGet(request.values, 0)
+        let count = listGet(request.values, 1)
+        let turned = "(uint64_t)" + groupedText(count.operand, BindsPrefix)
+        let text = checkedOperation(edit builder, operation, width) + "(" + value.operand.text + ", " + turned + ")"
+        return pendingAtom(text, strongerEffect(EffectTraps, combinedEffect(request.values)))
+      else
+        return pendingAtom(rejectSource(edit builder, "shift of a non-integer"), EffectNone)
+    end
+  end
+
+  record ShiftRequest
+    values: List<PendingValue>
+    valueType: MirType
+  end
+
+  function wrappingValue(
+    edit builder: SourceBuilder,
+    operator: MirWrappingOperator,
+    request: ShiftRequest
+  ) returns PendingValue
+    effects [alloc]
+  do
+    match plainType(request.valueType)
+      case MirTypeInteger(width)
+        let symbol = match operator
+          case MirWrappingAdd
+            " + "
+          case MirWrappingSubtract
+            " - "
+          case MirWrappingMultiply
+            " * "
+        end
+        let carrier = "(" + unsignedCarrier(width) + ")"
+        let first = carrier + groupedText(listGet(request.values, 0).operand, BindsPrefix)
+        let second = carrier + groupedText(listGet(request.values, 1).operand, BindsPrefix)
+        let text = "(" + cIntegerType(width) + ")(" + first + symbol + second + ")"
+        return PendingValue(TextOperand(text, BindsPrefix), combinedEffect(request.values))
+      else
+        return pendingAtom(rejectSource(edit builder, "wrapping arithmetic on a non-integer"), EffectNone)
+    end
+  end
+
+  function countValue(edit builder: SourceBuilder, kind: MirBitCountKind, operand: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    let value = borrowedValue(edit builder, operand)
+    match plainType(operand.valueType)
+      case MirTypeInteger(width)
+        return pendingAtom(countHelper(edit builder, kind, width) + "(" + value.operand.text + ")", value.effect)
+      else
+        return pendingAtom(rejectSource(edit builder, "bit count of a non-integer"), EffectNone)
+    end
+  end
+
+  function mathFunction(operator: MirFloatOperation) returns String
+  do
+    return match operator
+      case MirFloatSquareRoot
+        "sqrt"
+      case MirFloatAbsolute
+        "fabs"
+      case MirFloatFloor
+        "floor"
+      case MirFloatCeiling
+        "ceil"
+      case MirFloatTruncate
+        "trunc"
+      case MirFloatMinimum
+        "fmin"
+      case MirFloatMaximum
+        "fmax"
+      case MirFloatSine
+        "sin"
+      case MirFloatCosine
+        "cos"
+      case MirFloatTangent
+        "tan"
+      case MirFloatExponential
+        "exp"
+      case MirFloatNaturalLog
+        "log"
+      case MirFloatPower
+        "pow"
+      case MirFloatArcTangent2
+        "atan2"
+      else
+        ""
+    end
+  end
+
+  function floatMathValue(
+    edit builder: SourceBuilder,
+    operator: MirFloatOperation,
+    expression: MirExpression
+  ) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionFloatMath(_, operands)
+        var name = mathFunction(operator)
+        if name == ""
+          return pendingAtom(rejectSource(edit builder, "texture sampling requires a device target"), EffectNone)
+        end
+        if plainType(expression.valueType) == MirTypeFloat32
+          name = name + "f"
+        end
+        let _ = claimName(edit builder.defined, "math")
+        return invocation(name, borrowedOperands(edit builder, operands), EffectNone)
+      else
+        return pendingAtom(rejectSource(edit builder, "expected float math"), EffectNone)
+    end
+  end
+end

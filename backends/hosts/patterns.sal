@@ -1,0 +1,281 @@
+namespace backends.hosts.patterns
+  use types::mir
+
+  use ir::mir_util
+
+  use util::intern
+
+  use util::text
+
+  use backends::hosts::format
+
+  use backends::hosts::names
+
+  use backends::hosts::types
+
+  use backends::hosts::literals
+
+  use backends::hosts::operands
+
+  use backends::hosts::places
+
+  use backends::hosts::aggregates
+
+  use backends::hosts::expression
+
+  use backends::hosts::syntax
+
+  use backends::hosts::statement
+
+  use backends::hosts::swift_statement
+
+  record ArmSubject
+    name: String
+    choiceName: String
+    valueType: MirType
+  end
+
+  record ArmBindings
+    fields: List<String>
+    locals: List<String>
+    anyMutable: Bool
+  end
+
+  function unmatchedArm() returns MirArm effects [alloc]
+  do
+    let always = mirExpressionOf(MirExpressionBool(true), MirTypeBool)
+    let fault = MirTrapIf(always, types::span::Contract)
+    return MirArm(MirPatternWildcard, MirCons(own(fault), own(MirNil)))
+  end
+
+  function rememberPattern(edit seen: List<String>, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(name, _, _)
+        insertSortedUnique(edit seen, name)
+      case MirPatternBool(flag)
+        if flag
+          insertSortedUnique(edit seen, "true")
+        else
+          insertSortedUnique(edit seen, "false")
+        end
+      else
+        return
+    end
+  end
+
+  function coversSubject(state: HostState, choiceName: String, count: Int) returns Bool effects [alloc]
+  do
+    if choiceName == ""
+      return count == 2
+    end
+    match indexedName(state.choices, choiceName)
+      case Some(declaration)
+        var expected = 0
+        var cursor = declaration.variants
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(_, tail)
+              expected = expected + 1
+              cursor = unbox(tail)
+          end
+        end
+        return expected == count
+      case None
+        return false
+    end
+  end
+
+  -- `return false`, directly or through one named local.
+  function returnsFalse(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var name = ""
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(local, _, value)
+              if name != "" or value.kind != MirExpressionBool(false)
+                return false
+              end
+              name = local
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  let named = name != "" and value.kind == MirExpressionLocal(name)
+                  return named or value.kind == MirExpressionBool(false)
+                case None
+                  return false
+              end
+            else
+              return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function isRefusal(arm: MirArm) returns Bool effects [alloc]
+  do
+    return match arm.pattern
+      case MirPatternVariant(_, _, _)
+        returnsFalse(arm.body)
+      else
+        false
+    end
+  end
+
+  -- Derived equality lists every pair of variants. Sharing one default arm for
+  -- the unequal pairs keeps it linear, which the JVM method limit requires.
+  function sharedArms(state: HostState, choiceName: String, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var refusal: MirSeq<MirArm> = MirNil
+    var kept: MirSeq<MirArm> = MirNil
+    var shared = 0
+    var count = 0
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          count = count + 1
+          if isRefusal(arm)
+            shared = shared + 1
+            refusal = MirCons(own(MirArm(MirPatternWildcard, arm.body)), own(MirNil))
+          else
+            kept = MirCons(head, own(kept))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if shared < 2 or not coversSubject(state, choiceName, count)
+      return arms
+    end
+    return reverseOnto(kept, refusal)
+  end
+
+  function subjectChoice(scrutinee: MirExpression) returns String effects [alloc]
+  do
+    return match secretPayload(scrutinee.valueType)
+      case MirTypeChoice(name)
+        name
+      else
+        ""
+    end
+  end
+
+  function armBindings(edit state: HostState, bindings: MirSeq<MirBinding>) returns ArmBindings effects [alloc]
+  do
+    let fields: List<String> = listNew()
+    let locals: List<String> = listNew()
+    var anyMutable = false
+    var cursor = bindings
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let binding = unbox(head)
+          let _ = hostType(edit state, binding.valueType)
+          listPush(fields, memberName(state, binding.field))
+          listPush(locals, declareLocal(edit state, binding.local))
+          anyMutable = anyMutable or isSome(tryInternId(state.mutated, binding.local))
+          cursor = unbox(tail)
+      end
+    end
+    return ArmBindings(fields, locals, anyMutable)
+  end
+
+  function literalPattern(edit state: HostState, subject: ArmSubject, pattern: MirPattern) returns String effects [alloc]
+  do
+    match pattern
+      case MirPatternInteger(value)
+        if state.language == HostSwift
+          return wideIntegerText(value)
+        end
+        return bareText(integerLiteral(edit state, value, secretPayload(subject.valueType)))
+      case MirPatternBool(flag)
+        return if flag
+          "true"
+        else
+          "false"
+        end
+      else
+        return rejectHost(edit state, "malformed literal pattern")
+    end
+  end
+
+  function armLocal(language: HostLanguage, binding: HostBinding) returns String effects [alloc]
+  do
+    let keyword = if binding.isMutable and language == HostKotlin
+      "var "
+    else if binding.isMutable
+      "let "
+    else if language == HostKotlin
+      "val "
+    else
+      "const "
+    end
+    return keyword + binding.name + " = " + binding.value
+  end
+
+  -- Write the case label, then bind the payload the way each host does it.
+  function emitArmHeader(edit state: HostState, subject: ArmSubject, pattern: MirPattern) effects [alloc]
+  do
+    let language = state.language
+    var label = ""
+    var bound = ArmBindings(listNew(), listNew(), false)
+    match pattern
+      case MirPatternWildcard
+        label = if language == HostKotlin
+          "else"
+        else
+          "default"
+        end
+      case MirPatternVariant(variant, tag, bindings)
+        bound = armBindings(edit state, bindings)
+        let name = variantName(state, subject.choiceName, variant)
+        if language == HostSwift
+          let payload = choiceVariant(edit state, subject.choiceName, tag).fields
+          let declared = fieldNames(state, payload)
+          let line = swiftCase(HostCase(name, declared, bound.fields, bound.locals, bound.anyMutable))
+          emitLine(edit state.writer, line)
+          state.writer.depth = state.writer.depth + 1
+          return
+        end
+        label = if language == HostKotlin
+          "is " + globalName(edit state, subject.choiceName) + "." + name
+        else
+          "case " + quotedText(language, name)
+        end
+      else
+        label = literalPattern(edit state, subject, pattern)
+        if language != HostKotlin
+          label = "case " + label
+        end
+    end
+    if language == HostSwift
+      emitLine(edit state.writer, label + ":")
+      state.writer.depth = state.writer.depth + 1
+      return
+    end
+    if language == HostKotlin
+      label = label + " ->"
+    else
+      label = label + ":"
+    end
+    openBlock(edit state.writer, label)
+    for index in 0..listLength(bound.fields)
+      let value = subject.name + "." + listGet(bound.fields, index)
+      emitCommand(edit state, armLocal(language, HostBinding(listGet(bound.locals, index), "", value, bound.anyMutable)))
+    end
+  end
+end

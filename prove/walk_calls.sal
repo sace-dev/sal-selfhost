@@ -1,0 +1,230 @@
+namespace prove.walk_calls
+  use types::fir
+
+  use util::text
+
+  use ir::mir_util
+
+  use prove::terms
+
+  use prove::atoms
+
+  use prove::formula
+
+  use prove::entail
+
+  use prove::symbolic
+
+  use prove::primitives
+
+  use prove::walk
+
+  use prove::walk_state
+
+  -- A function body or clause ends in an exit. Its caller sees a value.
+  private function returnedValues(edit walker: Walker, outcomes: List<Outcome>, valueType: FirType) returns List<Outcome>
+    effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    for index in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, index)
+      if outcome.signal == FlowNext or outcome.signal == FlowBreak
+        giveUp(edit walker, "loop exit outside a loop")
+      end
+      listPush(results, valueOutcome(typedValue(edit walker.table, outcome.value, valueType), outcome.facts))
+    end
+    return results
+  end
+
+  -- `parameters` bound in order. Extra values are ignored; a missing one stops
+  -- the walk when it is read.
+  function clauseOutcomes(edit walker: Walker, clause: FirClause, row: Operands) returns List<Outcome> effects [alloc]
+  do
+    var scope = -1
+    var cursor = clause.parameters
+    var index = 0
+    while index < listLength(row.values)
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          scope = bindVariable(edit walker, scope, BoundValue(unbox(head), listGet(row.values, index)))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    let outcomes = evaluate(edit walker, clause.body, Frame(scope, row.facts))
+    return returnedValues(edit walker, outcomes, FirTypeBool)
+  end
+
+  -- The callee's own sites belong to the callee. Here they only cut off paths.
+  private function enterCallee(edit walker: Walker, callee: String) returns Bool effects [alloc]
+  do
+    let previous = walker.isRecording
+    walker.isRecording = false
+    let active = listClone(walker.active)
+    listPush(active, callee)
+    walker.active = active
+    return previous
+  end
+
+  private function leaveCallee(edit walker: Walker, wasRecording: Bool) effects [alloc]
+  do
+    let active: List<String> = listNew()
+    for index in 0..listLength(walker.active) - 1
+      listPush(active, listGet(walker.active, index))
+    end
+    walker.active = active
+    walker.isRecording = wasRecording
+  end
+
+  function hasEditParameter(concrete: FirFunction) returns Bool effects [alloc]
+  do
+    var cursor = concrete.parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if unbox(head).isEdit
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function bodyOutcomes(edit walker: Walker, concrete: FirFunction, row: Operands) returns List<Outcome> effects [alloc]
+  do
+    var scope = -1
+    var cursor = concrete.parameters
+    var index = 0
+    while index < listLength(row.values)
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          scope = bindVariable(edit walker, scope, BoundValue(unbox(head).binding, listGet(row.values, index)))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    let outcomes = evaluate(edit walker, concrete.body, Frame(scope, row.facts))
+    return returnedValues(edit walker, outcomes, concrete.returnType)
+  end
+
+  -- Uses the contract of a call that isn't expanded. A callee either proves
+  -- its `ensures` or checks them at run time, so they hold when it returns.
+  private function contractOutcomes(edit walker: Walker, concrete: FirFunction, row: Operands) returns List<Outcome>
+    effects [alloc]
+  do
+    let applied = appliedValue(edit walker.table, "call " + concrete.name, row.values)
+    let result = typedValue(edit walker.table, applied, concrete.returnType)
+    var paths: List<PathFacts> = listNew()
+    listPush(paths, row.facts)
+    if not hasEditParameter(concrete) and not listHas(walker.active, concrete.name) and listLength(walker.active) < walker.inlineDepth + 2
+      let values = listClone(row.values)
+      listPush(values, result)
+      let wasRecording = enterCallee(edit walker, concrete.name)
+      var cursor = concrete.ensuresClauses
+      while true
+        match cursor
+          case FirNil
+            break
+          case FirCons(head, tail)
+            let clause = unbox(head)
+            let extended: List<PathFacts> = listNew()
+            for index in 0..listLength(paths)
+              let conditions = clauseOutcomes(edit walker, clause, Operands(values, listGet(paths, index)))
+              let survivors = assumedPaths(edit walker, conditions)
+              for slot in 0..listLength(survivors)
+                listPush(extended, listGet(survivors, slot))
+              end
+            end
+            paths = extended
+            cursor = unbox(tail)
+        end
+      end
+      leaveCallee(edit walker, wasRecording)
+    end
+    var results: List<Outcome> = listNew()
+    for index in 0..listLength(paths)
+      listPush(results, valueOutcome(result, listGet(paths, index)))
+    end
+    return limitedOutcomes(edit walker, results, row.facts)
+  end
+
+  private function expandedCall(edit walker: Walker, concrete: FirFunction, row: Operands) returns List<Outcome> effects [alloc]
+  do
+    let isOpen = concrete.name == walker.owner or listHas(walker.active, concrete.name)
+    if isOpen or concrete.hasTargetOverrides or hasEditParameter(concrete) or listLength(walker.active) >= walker.inlineDepth
+      return contractOutcomes(edit walker, concrete, row)
+    end
+    let wasRecording = enterCallee(edit walker, concrete.name)
+    let outcomes = bodyOutcomes(edit walker, concrete, row)
+    leaveCallee(edit walker, wasRecording)
+    return limitedOutcomes(edit walker, outcomes, row.facts)
+  end
+
+  function callOutcomes(edit walker: Walker, callee: String, rows: List<Operands>) returns List<Outcome> effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    let target = indexedName(walker.functions, callee)
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      match target
+        case Some(concrete)
+          appendOutcomes(edit results, expandedCall(edit walker, concrete, row))
+        case None
+          let value = appliedValue(edit walker.table, "call " + callee, row.values)
+          listPush(results, valueOutcome(value, row.facts))
+      end
+    end
+    return results
+  end
+
+  private function clauseAt(clauses: FirSeq<FirClause>, index: UInt32) returns Option<FirClause> effects [alloc]
+  do
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          if clause.index == index
+            return Some(clause)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- Truth of one callee precondition at a call site.
+  function requiresOutcomes(edit walker: Walker, reference: CalleeReference, rows: List<Operands>) returns List<Outcome>
+    effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    var target: Option<FirClause> = None
+    match indexedName(walker.functions, reference.functionName)
+      case Some(concrete)
+        target = clauseAt(concrete.requiresClauses, reference.clauseIndex)
+      case None
+        let _ = 0
+    end
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      match target
+        case Some(clause)
+          let wasRecording = enterCallee(edit walker, reference.functionName)
+          appendOutcomes(edit results, clauseOutcomes(edit walker, clause, row))
+          leaveCallee(edit walker, wasRecording)
+        case None
+          listPush(results, valueOutcome(freshValue(edit walker.table), row.facts))
+      end
+    end
+    return results
+  end
+end

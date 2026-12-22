@@ -1,0 +1,303 @@
+namespace backends.wasm.emit_calls
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use backends::wasm::encode
+
+  use backends::wasm::layout
+
+  use backends::wasm::state
+
+  use backends::wasm::values
+
+  use backends::wasm::runtime_symbols
+
+  use backends::wasm::emit_places
+
+  use backends::wasm::emit_edits
+
+  use backends::wasm::emit_expr
+
+  record CallSite
+    callee: String
+    arguments: MirSeq<MirArgument>
+    valueType: MirType
+  end
+
+  record RuntimeSite
+    symbol: String
+    arguments: MirSeq<MirExpression>
+    valueType: MirType
+  end
+
+  -- Source names cannot contain this mark, so an import never meets a routine.
+  function importTarget(name: String) returns String effects [alloc]
+  do
+    return "!" + name
+  end
+
+  -- Adapt a routine result to the type the program expects. An element is
+  -- retained, since its container may change before the element is used.
+  function finishRuntime(edit emitter: Emitter, output: String, valueType: MirType) returns Bool effects [alloc]
+  do
+    let kind = valueKind(valueType)
+    if output == "e"
+      unpackWord(edit emitter, kind)
+      if kind == KindHandle
+        runtimeCall(edit emitter, "retain")
+        return true
+      end
+      return false
+    end
+    if output == "h"
+      return true
+    end
+    if kind == KindNone
+      instruction(edit emitter, "drop")
+    else if output == "l" and kind == KindFlag
+      pushWord(edit emitter, 0)
+      instruction(edit emitter, "i64.ne")
+    else if output == "i" and kind == KindWord
+      instruction(edit emitter, "i64.extend_i32_u")
+    else if kind == KindHandle
+      reject(edit emitter, "unexpected runtime result type")
+    end
+    return false
+  end
+
+  function emitOperand(edit emitter: Emitter, mode: Int, value: MirExpression) effects [alloc]
+  do
+    if mode == 111
+      emitOwned(edit emitter, value)
+      packWord(edit emitter, valueKind(value.valueType))
+    else if mode == 112
+      emitBorrowed(edit emitter, value)
+      packWord(edit emitter, valueKind(value.valueType))
+    else if mode == 119
+      emitWord(edit emitter, value)
+    else
+      emitBorrowed(edit emitter, value)
+    end
+  end
+
+  -- The managed map of a new container, and the key kind of a new map.
+  function emitContainer(edit emitter: Emitter, valueType: MirType) returns Bool effects [alloc]
+  do
+    match storedType(valueType)
+      case MirTypeContainer(name, arguments)
+        match arguments
+          case MirCons(head, tail)
+            let first = unbox(head)
+            if name == "List"
+              if managed(first)
+                pushFlag(edit emitter, 1)
+              else
+                pushFlag(edit emitter, 0)
+              end
+              runtimeCall(edit emitter, "list_new")
+              return true
+            end
+            let second = unwrapOr(sequenceItem(unbox(tail), 0), MirTypeUnit)
+            emitMapKind(edit emitter, first, second)
+            runtimeCall(edit emitter, "map_new")
+            return true
+          case MirNil
+            let _ = name
+        end
+      else
+        let _ = valueType
+    end
+    reject(edit emitter, "container without an element type")
+    return true
+  end
+
+  function emitMapKind(edit emitter: Emitter, key: MirType, value: MirType) effects [alloc]
+  do
+    var words = 0
+    if managed(key) and managed(value)
+      words = 1
+    else if managed(key)
+      words = 2
+    else if managed(value)
+      words = 3
+    end
+    pushFlag(edit emitter, words)
+    let kind = valueKind(key)
+    if kind == KindWord or kind == KindFlag
+      pushFlag(edit emitter, 0)
+    else if integerShape(key).bits == 128
+      pushFlag(edit emitter, 1)
+    else if storedType(key) == MirTypeString
+      pushFlag(edit emitter, 2)
+    else
+      reject(edit emitter, "unsupported map key type")
+    end
+  end
+
+  function emitPrint(edit emitter: Emitter, value: MirExpression, name: String) returns Bool effects [alloc]
+  do
+    emitBorrowed(edit emitter, value)
+    if name == "print_text"
+      emitSpan(edit emitter)
+    end
+    callTarget(edit emitter.code, importTarget(name))
+    return false
+  end
+
+  -- Replace the text on the stack by its address and byte count.
+  function emitSpan(edit emitter: Emitter) effects [alloc]
+  do
+    let text = takeLocal(edit emitter, KindHandle)
+    keepLocal(edit emitter, text)
+    pushFlag(edit emitter, 16)
+    instruction(edit emitter, "i32.add")
+    readLocal(edit emitter, text)
+    loadAt(edit emitter, KindHandle, 12)
+    returnLocal(edit emitter, text)
+  end
+
+  -- An explicit drop only evaluates a borrowed part, which its owner releases.
+  function emitRuntime(edit emitter: Emitter, site: RuntimeSite) returns Bool effects [alloc]
+  do
+    let symbol = site.symbol
+    match site.arguments
+      case MirNil
+        if symbol == "sal_rt_list_new" or symbol == "sal_rt_map_new"
+          return emitContainer(edit emitter, site.valueType)
+        end
+      case MirCons(head, tail)
+        let first = unbox(head)
+        if forwardsOperand(symbol)
+          return emitExpression(edit emitter, first)
+        end
+        if dropsOperand(symbol)
+          match first.kind
+            case MirExpressionLocal(name)
+              emitDrop(edit emitter, PlaceLocal(name, first.valueType))
+            else
+              emitBorrowed(edit emitter, first)
+              instruction(edit emitter, "drop")
+          end
+          return false
+        end
+        if symbol == "sal_rt_print_text" or symbol == "sal_rt_print_int"
+          return emitPrint(edit emitter, first, stringSlice(symbol, 7, stringLength(symbol)))
+        end
+        if symbol == "sal_rt_slice_set"
+          let index = unwrapOr(sequenceItem(unbox(tail), 0), first)
+          let value = unwrapOr(sequenceItem(unbox(tail), 1), first)
+          emitElementStore(edit emitter, ir::lower_operators::concretePlace(first), ElementStore(index, value, false))
+          if site.valueType != MirTypeUnit
+            return emitExpression(edit emitter, first)
+          end
+          return false
+        end
+    end
+    match indexedName(emitter.symbols, symbol)
+      case Some(shape)
+        var cursor = site.arguments
+        for position in 0..stringLength(shape.operands)
+          match cursor
+            case MirCons(head, tail)
+              emitOperand(edit emitter, byteAt(shape.operands, position), unbox(head))
+              cursor = unbox(tail)
+            case MirNil
+              reject(edit emitter, "missing operand of " + symbol)
+          end
+        end
+        runtimeCall(edit emitter, shape.target)
+        return finishRuntime(edit emitter, shape.output, site.valueType)
+      case None
+        reject(edit emitter, "unsupported runtime operation " + symbol)
+        return false
+    end
+  end
+
+  function argumentValues(arguments: MirSeq<MirArgument>) returns MirSeq<MirExpression> effects [alloc]
+  do
+    var reverse: MirSeq<MirExpression> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              reverse = MirCons(own(value), own(reverse))
+            case MirArgumentPlace(place)
+              reverse = MirCons(own(placeExpression(place)), own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  -- Imported functions see scalars, and text as an address and a byte count.
+  function emitForeignCall(edit emitter: Emitter, site: CallSite) returns Bool effects [alloc]
+  do
+    var cursor = argumentValues(site.arguments)
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = unbox(head)
+          emitBorrowed(edit emitter, value)
+          if managed(value.valueType)
+            emitSpan(edit emitter)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    callTarget(edit emitter.code, importTarget(site.callee))
+    return false
+  end
+
+  function emitCall(edit emitter: Emitter, site: CallSite) returns Bool effects [alloc]
+  do
+    let callee = site.callee
+    if classifyRaw(callee) == Some(RawStore)
+      match site.arguments
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(place)
+              let missing = MirExpression(MirExpressionZero, MirTypeUnit)
+              let values = argumentValues(unbox(tail))
+              let index = unwrapOr(sequenceItem(values, 0), missing)
+              let value = unwrapOr(sequenceItem(values, 1), missing)
+              emitElementStore(edit emitter, place, ElementStore(index, value, true))
+              return false
+            case MirArgumentValue(_)
+              let _ = callee
+          end
+        case MirNil
+          let _ = callee
+      end
+      reject(edit emitter, "malformed store")
+      return false
+    end
+    match indexedName(emitter.functions, callee)
+      case Some(routine)
+        if hasPlaces(site.arguments)
+          emitEditingCall(edit emitter, routine, site.arguments)
+        else
+          emitPlainCall(edit emitter, routine, site.arguments)
+        end
+        return managed(site.valueType)
+      case None
+        let _ = callee
+    end
+    if startsWith(callee, "sal_rt_")
+      return emitRuntime(edit emitter, RuntimeSite(callee, argumentValues(site.arguments), site.valueType))
+    end
+    if isNone(indexedName(emitter.externs, callee))
+      reject(edit emitter, "unknown function " + callee)
+    end
+    return emitForeignCall(edit emitter, site)
+  end
+end

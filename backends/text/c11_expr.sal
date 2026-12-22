@@ -1,0 +1,329 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- The sequence and index of an element read; anything else yields no operands.
+  function elementOperands(expression: MirExpression) returns MirSeq<MirExpression> effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionArrayGet(array, index)
+        return MirCons(array, own(MirCons(index, own(MirNil))))
+      case MirExpressionView(operator, operands)
+        if operator == MirViewSliceGet
+          return operands
+        end
+      else
+        return MirNil
+    end
+    return MirNil
+  end
+
+  -- Text usable wherever the value is only looked at. A temporary that owns
+  -- something is named and released with its statement.
+  function borrowedValue(edit builder: SourceBuilder, expression: MirExpression) returns PendingValue effects [alloc]
+  do
+    match inPlaceValue(edit builder, expression)
+      case Some(value)
+        return value
+      case None
+        let value = computedValue(edit builder, expression)
+        if not managedType(edit builder, expression.valueType)
+          return value
+        end
+        let named = spillTyped(edit builder, value, expression.valueType)
+        ownPlace(edit builder, expression.valueType, named.operand.text)
+        return named
+    end
+  end
+
+  -- Storage that can be read without producing a new value.
+  function inPlaceValue(edit builder: SourceBuilder, expression: MirExpression) returns Option<PendingValue>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        return Some(PendingValue(localPlace(edit builder, name), EffectReads))
+      case MirExpressionField(base, field)
+        return Some(fieldValue(edit builder, unbox(base), field))
+      else
+        match fixedOperands(elementOperands(expression))
+          case TwoOperands(sequence, index)
+            return Some(elementValue(edit builder, sequence, index))
+          else
+            return None
+        end
+    end
+  end
+
+  -- Text whose value the consumer must release exactly once.
+  function ownedValue(edit builder: SourceBuilder, expression: MirExpression) returns PendingValue effects [alloc]
+  do
+    match inPlaceValue(edit builder, expression)
+      case Some(source)
+        if not managedType(edit builder, expression.valueType)
+          return source
+        end
+        return pendingAtom(copiedText(edit builder, expression.valueType, source.operand.text), source.effect)
+      case None
+        return computedValue(edit builder, expression)
+    end
+  end
+
+  function localPlace(edit builder: SourceBuilder, name: String) returns TextOperand effects [alloc]
+  do
+    let spelling = localSpelling(edit builder, name)
+    if flagSet(builder.references, name)
+      return TextOperand("*" + spelling, BindsPrefix)
+    end
+    return atomOperand(spelling)
+  end
+
+  -- `base.field`, or `base->field` through an `edit` parameter.
+  function memberText(base: TextOperand, field: String) returns String effects [alloc]
+  do
+    if startsWith(base.text, "*") and base.strength == BindsPrefix
+      return stringSlice(base.text, 1, stringLength(base.text)) + "->" + fieldName(field)
+    end
+    return groupedText(base, BindsPostfix) + "." + fieldName(field)
+  end
+
+  function fieldValue(edit builder: SourceBuilder, base: MirExpression, field: String) returns PendingValue
+    effects [alloc]
+  do
+    let owner = borrowedValue(edit builder, base)
+    return pendingAtom(memberText(owner.operand, field), owner.effect)
+  end
+
+  function computedValue(edit builder: SourceBuilder, expression: MirExpression) returns PendingValue effects [alloc]
+  do
+    let valueType = expression.valueType
+    match expression.kind
+      case MirExpressionInteger(value)
+        return integerValue(edit builder, value, valueType)
+      case MirExpressionFloat(value)
+        let _ = claimName(edit builder.defined, "math")
+        return PendingValue(floatLiteral(value, plainType(valueType)), EffectNone)
+      case MirExpressionBool(value)
+        if value
+          return pendingAtom("true", EffectNone)
+        end
+        return pendingAtom("false", EffectNone)
+      case MirExpressionString(value)
+        return pendingAtom(stringLiteral(edit builder, value), EffectNone)
+      case MirExpressionDecimalLiteral(text)
+        return decimalLiteral(edit builder, text)
+      case MirExpressionZero
+        return PendingValue(zeroText(edit builder, valueType), EffectNone)
+      case MirExpressionArrayLiteral(elements)
+        return arrayLiteral(edit builder, elements, valueType)
+      case MirExpressionUnary(operator, operand)
+        return unaryValue(edit builder, operator, unbox(operand))
+      case MirExpressionBinary(operator, _, _)
+        if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+          return logicalValue(edit builder, operator, expression)
+        end
+        return binaryValue(edit builder, operator, expression)
+      case MirExpressionCast(operand)
+        return castValue(edit builder, unbox(operand), valueType)
+      case MirExpressionRotate(rotateLeft, value, count)
+        let operation = if rotateLeft
+          "rotl"
+        else
+          "rotr"
+        end
+        let pair = borrowedPair(edit builder, unbox(value), unbox(count))
+        return shiftValue(edit builder, operation, ShiftRequest(pair, valueType))
+      case MirExpressionBitCount(kind, operand)
+        return countValue(edit builder, kind, unbox(operand))
+      case MirExpressionWrapping(operator, left, right)
+        let pair = borrowedPair(edit builder, unbox(left), unbox(right))
+        return wrappingValue(edit builder, operator, ShiftRequest(pair, valueType))
+      case MirExpressionFloatMath(operator, _)
+        return floatMathValue(edit builder, operator, expression)
+      case MirExpressionRecord(_, fields)
+        let site = AggregateSite(cType(edit builder, valueType), "", "")
+        return aggregateValue(edit builder, fields, site)
+      case MirExpressionVariant(_, tag, fields)
+        let site = AggregateSite(cType(edit builder, valueType), ".tag = " + integerText(tag), ".as." + variantMember(tag))
+        return aggregateValue(edit builder, fields, site)
+      case MirExpressionView(operator, operands)
+        return viewValue(edit builder, operator, operands)
+      case MirExpressionCall(callee, arguments)
+        return callValue(edit builder, callee, arguments)
+      case MirExpressionRuntime(_, _, _)
+        return runtimeValue(edit builder, expression)
+      case MirExpressionOwnNew(value)
+        let inner = unbox(value)
+        let content = ownedValue(edit builder, inner)
+        return pendingAtom(boxedText(edit builder, inner.valueType, content.operand.text), EffectMutates)
+      case MirExpressionUnbox(boxed, _)
+        return unboxValue(edit builder, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        return cloneValue(edit builder, unbox(value))
+      else
+        return ownedValue(edit builder, expression)
+    end
+  end
+
+  function integerValue(edit builder: SourceBuilder, value: Int128, valueType: MirType) returns PendingValue
+    effects [alloc]
+  do
+    match plainType(valueType)
+      case MirTypeInteger(width)
+        return PendingValue(integerLiteral(value, width), EffectNone)
+      else
+        return pendingAtom(rejectSource(edit builder, "integer literal of type " + typeKey(valueType)), EffectNone)
+    end
+  end
+
+  function stringLiteral(edit builder: SourceBuilder, value: String) returns String effects [alloc]
+  do
+    let handle = cType(edit builder, MirTypeString)
+    if claimName(edit builder.defined, "sal_text")
+      let call = checkedText(edit builder, "sal_rt_str_from_utf8_owned((intptr_t)data, length)")
+      let body = beginHelper(edit builder)
+      line(edit builder, "return " + call + ";")
+      finishHelper(edit builder, body, "static " + handle + " sal_text(const char *data, int64_t length)")
+    end
+    return "sal_text(" + quotedText(LanguageC11, value) + ", " + integerText(stringLength(value)) + ")"
+  end
+
+  function decimalLiteral(edit builder: SourceBuilder, text: String) returns PendingValue effects [alloc]
+  do
+    let call = "sal_rt_dec_from_str(" + quotedText(LanguageC11, text) + ", " + integerText(stringLength(text)) + ")"
+    return pendingAtom(checkedText(edit builder, call), EffectTraps)
+  end
+
+  function zeroText(edit builder: SourceBuilder, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    match plainType(valueType)
+      case MirTypeBool
+        return atomOperand("false")
+      case MirTypeFloat32
+        return atomOperand("0.0f")
+      case MirTypeFloat64
+        return atomOperand("0.0")
+      case MirTypeRecord(_)
+        return aggregateZero(edit builder, valueType)
+      case MirTypeChoice(_)
+        return aggregateZero(edit builder, valueType)
+      case MirTypeArray(_, _)
+        return aggregateZero(edit builder, valueType)
+      case MirTypeSlice(_)
+        return aggregateZero(edit builder, valueType)
+      case MirTypeStringSlice
+        return aggregateZero(edit builder, valueType)
+      else
+        return atomOperand("0")
+    end
+  end
+
+  function aggregateZero(edit builder: SourceBuilder, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    return atomOperand("(" + cType(edit builder, valueType) + "){0}")
+  end
+
+  record AggregateSite
+    layout: String
+    header: String
+    path: String
+  end
+
+  function aggregateValue(
+    edit builder: SourceBuilder,
+    fields: MirSeq<MirFieldInitializer>,
+    site: AggregateSite
+  ) returns PendingValue
+    effects [alloc]
+  do
+    var pending = newOperands()
+    let labels: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          listPush(labels, site.path + "." + fieldName(field.name) + " = ")
+          appendOperand(edit builder, edit pending, OperandDemand(field.value, true))
+          cursor = unbox(tail)
+      end
+    end
+    let values = settleOperands(edit builder, pending)
+    let parts: List<String> = listNew()
+    if site.header != ""
+      listPush(parts, site.header)
+    end
+    for index in 0..listLength(values)
+      listPush(parts, listGet(labels, index) + listGet(values, index).operand.text)
+    end
+    if listLength(parts) == 0
+      listPush(parts, "0")
+    end
+    return pendingAtom("(" + site.layout + "){" + joinText(parts, ", ") + "}", combinedEffect(values))
+  end
+
+  function arrayLiteral(
+    edit builder: SourceBuilder,
+    elements: MirSeq<MirExpression>,
+    valueType: MirType
+  ) returns PendingValue
+    effects [alloc]
+  do
+    var pending = newOperands()
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          appendOperand(edit builder, edit pending, OperandDemand(unbox(head), true))
+          cursor = unbox(tail)
+      end
+    end
+    let values = settleOperands(edit builder, pending)
+    if listLength(values) == 0
+      return PendingValue(aggregateZero(edit builder, valueType), EffectNone)
+    end
+    let layout = cType(edit builder, valueType)
+    return pendingAtom("(" + layout + "){{" + operandTexts(values) + "}}", combinedEffect(values))
+  end
+
+  -- The copy holds its own references, so a consumed box is released like any
+  -- other temporary.
+  function unboxValue(edit builder: SourceBuilder, boxed: MirExpression) returns PendingValue effects [alloc]
+  do
+    let handle = borrowedValue(edit builder, boxed)
+    match plainType(boxed.valueType)
+      case MirTypeOwn(inner)
+        return pendingAtom(unboxedText(edit builder, unbox(inner), handle.operand.text), strongerEffect(EffectTraps, handle.effect))
+      else
+        return pendingAtom(rejectSource(edit builder, "unbox requires Own"), EffectNone)
+    end
+  end
+
+  -- A list copy detaches into a snapshot. Maps and everything else share.
+  function cloneValue(edit builder: SourceBuilder, value: MirExpression) returns PendingValue effects [alloc]
+  do
+    let source = borrowedValue(edit builder, value)
+    let detached = match value.valueType
+      case MirTypeContainer(name, _)
+        name == "List"
+      else
+        false
+    end
+    if detached
+      let copy = checkedText(edit builder, "sal_rt_list_clone(" + source.operand.text + ")")
+      return pendingAtom(copy, strongerEffect(EffectTraps, source.effect))
+    end
+    return pendingAtom(copiedText(edit builder, value.valueType, source.operand.text), source.effect)
+  end
+end

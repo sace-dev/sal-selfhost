@@ -94,6 +94,7 @@ int64_t drop_block(int64_t handle, Kind kind) {
     if (!(handle & 1)) return sal_rt_set_trap(1);
     Cell *cell = handle_cell(handle);
     if (cell->kind != kind) return sal_rt_set_trap(1);
+    if (kind == OWN) return release_cell(cell);
     Block *block = cell->block;
     if (cell->aliases == UINT32_MAX) return 1;
     cell->block = NULL;

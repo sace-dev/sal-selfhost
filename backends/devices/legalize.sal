@@ -1,0 +1,380 @@
+namespace backends.devices.legalize
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::check_lower_guards
+
+  use backends::devices::common
+
+  use backends::devices::folding
+
+  use util::text
+
+  record NarrowedLocal
+    name: String
+    width: MirIntegerWidth
+  end
+
+  record ForwardedCopy
+    name: String
+    source: MirExpression
+  end
+
+  -- One walk over checked MIR prepares it for a device printer: it records every callee, reads
+  -- array elements in place, and (for the 32-bit shading languages) narrows untyped literals.
+  record LegalState
+    narrowing: Bool
+    overflowGuard: Bool
+    locals: List<NarrowedLocal>
+    copies: MirSeq<ForwardedCopy>
+    callees: List<String>
+  end
+
+  function wideInteger(valueType: MirType) returns Bool
+  do
+    return valueType == MirTypeInteger(MirInt64)
+  end
+
+  function shaderInteger(valueType: MirType) returns Bool
+  do
+    return valueType == MirTypeInteger(MirInt32) or valueType == MirTypeInteger(MirUInt32)
+  end
+
+  private function representable(width: MirIntegerWidth, number: Int128) returns Bool
+  do
+    return number >= minimumValue(width) and number <= largestValue(width)
+  end
+
+  -- An untyped literal becomes `Int32`, or `UInt32` when only that holds it.
+  private function narrowLiteral(number: Int128, original: MirExpression) returns MirExpression effects [alloc]
+  do
+    if representable(MirInt32, number)
+      return integerOf(MirTypeInteger(MirInt32), number)
+    end
+    if representable(MirUInt32, number)
+      return integerOf(MirTypeInteger(MirUInt32), number)
+    end
+    return original
+  end
+
+  private function narrowedType(state: LegalState, name: String, original: MirType) returns MirType effects [alloc]
+  do
+    for index in 0..listLength(state.locals)
+      let entry = listGet(state.locals, index)
+      if entry.name == name
+        return MirTypeInteger(entry.width)
+      end
+    end
+    return original
+  end
+
+  -- A comparison operand widened only to meet an `Int64` length keeps its own 32-bit type.
+  private function withoutWidening(value: MirExpression) returns MirExpression effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == rawSpelling(RawCast) and wideInteger(value.valueType)
+          match fixedOperands(arguments)
+            case OneOperand(operand)
+              if shaderInteger(operand.valueType)
+                return operand
+              end
+            else
+              return value
+          end
+        end
+      else
+        return value
+    end
+    return value
+  end
+
+  -- `literal` retyped to `target` when it fits. In an overflow guard the 64-bit minimum stands
+  -- for the minimum of the type actually divided.
+  private function retypedLiteral(state: LegalState, literal: MirExpression, target: MirType) returns MirExpression
+    effects [alloc]
+  do
+    match literal.kind
+      case MirExpressionInteger(number)
+        match target
+          case MirTypeInteger(width)
+            if representable(width, number)
+              return integerOf(target, number)
+            end
+            if state.overflowGuard and number == minimumValue(MirInt64)
+              return integerOf(target, minimumValue(width))
+            end
+          else
+            return literal
+        end
+      else
+        return literal
+    end
+    return literal
+  end
+
+  private function unifiedPair(state: LegalState, pair: DevicePair) returns DevicePair effects [alloc]
+  do
+    if pair.left.valueType == pair.right.valueType
+      return pair
+    end
+    let left = retypedLiteral(state, pair.left, pair.right.valueType)
+    if left.valueType == pair.right.valueType
+      return DevicePair(left, pair.right)
+    end
+    return DevicePair(pair.left, retypedLiteral(state, pair.right, pair.left.valueType))
+  end
+
+  -- Every 32-bit value compares the same way with a literal no 32-bit value reaches.
+  private function outsideComparison(operator: MirBinaryOperator, pair: DevicePair) returns Option<Bool> effects [alloc]
+  do
+    var above = false
+    match pair.right.kind
+      case MirExpressionInteger(number)
+        if not shaderInteger(pair.left.valueType)
+          return None
+        end
+        above = number > 0
+      else
+        match pair.left.kind
+          case MirExpressionInteger(number)
+            if not shaderInteger(pair.right.valueType)
+              return None
+            end
+            above = number < 0
+          else
+            return None
+        end
+    end
+    return match operator
+      case MirOperatorEqual
+        Some(false)
+      case MirOperatorNotEqual
+        Some(true)
+      case MirOperatorLess
+        Some(above)
+      case MirOperatorLessEqual
+        Some(above)
+      case MirOperatorGreater
+        Some(not above)
+      case MirOperatorGreaterEqual
+        Some(not above)
+      else
+        None
+    end
+  end
+
+  private function legalBinary(edit state: LegalState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(operator, first, second)
+        let left = legalExpression(edit state, unbox(first))
+        let right = legalExpression(edit state, unbox(second))
+        var pair = DevicePair(left, right)
+        var output = expression.valueType
+        if state.narrowing
+          if output == MirTypeBool
+            pair = DevicePair(withoutWidening(pair.left), withoutWidening(pair.right))
+          end
+          pair = unifiedPair(state, pair)
+          if output == MirTypeBool and pair.left.valueType != pair.right.valueType
+            match outsideComparison(operator, pair)
+              case Some(truth)
+                return mirExpressionOf(MirExpressionBool(truth), MirTypeBool)
+              case None
+                output = MirTypeBool
+            end
+          end
+          if wideInteger(output)
+            output = pair.left.valueType
+          end
+        end
+        return mirExpressionOf(MirExpressionBinary(operator, own(pair.left), own(pair.right)), output)
+      else
+        return expression
+    end
+  end
+
+  private function legalWrapping(edit state: LegalState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionWrapping(operator, first, second)
+        let left = legalExpression(edit state, unbox(first))
+        let right = legalExpression(edit state, unbox(second))
+        let pair = unifiedPair(state, DevicePair(left, right))
+        var output = expression.valueType
+        if wideInteger(output)
+          output = pair.left.valueType
+        end
+        return mirExpressionOf(MirExpressionWrapping(operator, own(pair.left), own(pair.right)), output)
+      else
+        return expression
+    end
+  end
+
+  private function forwardedArray(state: LegalState, array: MirExpression) returns MirExpression effects [alloc]
+  do
+    match array.kind
+      case MirExpressionLocal(name)
+        var cursor = state.copies
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let entry = unbox(head)
+              if entry.name == name
+                return entry.source
+              end
+              cursor = unbox(tail)
+          end
+        end
+      else
+        return array
+    end
+    return array
+  end
+
+  -- `$raw.*` intrinsics. Shifts and rotates keep their width: narrowing one would move bits.
+  private function legalRuntime(edit state: LegalState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        let operandsLegal = legalOperands(edit state, arguments)
+        var output = expression.valueType
+        var values = operandsLegal
+        match fixedOperands(operandsLegal)
+          case OneOperand(value)
+            if symbol == rawSpelling(RawCast) and value.valueType == output
+              return value
+            end
+          case TwoOperands(first, second)
+            if symbol == rawSpelling(RawArrayGet)
+              values = operands(forwardedArray(state, first), second)
+            else if state.narrowing and (symbol == rawSpelling(RawDivide) or symbol == rawSpelling(RawRemainder))
+              let pair = unifiedPair(state, DevicePair(first, second))
+              values = operands(pair.left, pair.right)
+              if wideInteger(output)
+                output = pair.left.valueType
+              end
+            end
+          else
+            values = operandsLegal
+        end
+        return mirExpressionOf(MirExpressionRuntime(symbol, values, checked), output)
+      else
+        return expression
+    end
+  end
+
+  private function legalOperands(edit state: LegalState, items: MirSeq<MirExpression>) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var cursor = items
+    var reverse: MirSeq<MirExpression> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          reverse = MirCons(own(legalExpression(edit state, unbox(head))), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function legalFields(edit state: LegalState, fields: MirSeq<MirFieldInitializer>) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    var cursor = fields
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let value = legalExpression(edit state, field.value)
+          reverse = MirCons(own(MirFieldInitializer(field.name, value)), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function legalArguments(edit state: LegalState, items: MirSeq<MirArgument>) returns MirSeq<MirArgument> effects [alloc]
+  do
+    var cursor = items
+    var reverse: MirSeq<MirArgument> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var argument = unbox(head)
+          match argument
+            case MirArgumentValue(value)
+              argument = MirArgumentValue(legalExpression(edit state, value))
+            case MirArgumentPlace(_)
+              let _ = 0
+          end
+          reverse = MirCons(own(argument), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  -- Bit counts are narrowed without a check: a count never exceeds the operand width.
+  function legalExpression(edit state: LegalState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    var output = expression.valueType
+    var kind = expression.kind
+    match expression.kind
+      case MirExpressionInteger(number)
+        if state.narrowing and wideInteger(output)
+          return narrowLiteral(number, expression)
+        end
+        return expression
+      case MirExpressionLocal(name)
+        if state.narrowing and wideInteger(output)
+          output = narrowedType(state, name, output)
+        end
+      case MirExpressionField(base, field)
+        kind = MirExpressionField(own(legalExpression(edit state, unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        kind = MirExpressionArrayLiteral(legalOperands(edit state, elements))
+      case MirExpressionUnary(operator, operand)
+        let inner = legalExpression(edit state, unbox(operand))
+        if wideInteger(output)
+          output = inner.valueType
+        end
+        kind = MirExpressionUnary(operator, own(inner))
+      case MirExpressionBinary(_, _, _)
+        return legalBinary(edit state, expression)
+      case MirExpressionWrapping(_, _, _)
+        return legalWrapping(edit state, expression)
+      case MirExpressionBitCount(operation, operand)
+        if state.narrowing and wideInteger(output) and shaderInteger(unbox(operand).valueType)
+          output = MirTypeInteger(MirInt32)
+        end
+        kind = MirExpressionBitCount(operation, own(legalExpression(edit state, unbox(operand))))
+      case MirExpressionFloatMath(operator, arguments)
+        kind = MirExpressionFloatMath(operator, legalOperands(edit state, arguments))
+      case MirExpressionRecord(name, fields)
+        kind = MirExpressionRecord(name, legalFields(edit state, fields))
+      case MirExpressionVariant(name, tag, fields)
+        kind = MirExpressionVariant(name, tag, legalFields(edit state, fields))
+      case MirExpressionCall(callee, arguments)
+        insertSortedUnique(edit state.callees, callee)
+        kind = MirExpressionCall(callee, legalArguments(edit state, arguments))
+      case MirExpressionRuntime(_, _, _)
+        return legalRuntime(edit state, expression)
+      else
+        return expression
+    end
+    return mirExpressionOf(kind, output)
+  end
+end

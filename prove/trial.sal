@@ -1,0 +1,231 @@
+namespace prove.trial
+  use types::fir
+
+  use backends::vm::value
+
+  use prove::types
+
+  use prove::source
+
+  use prove::machine
+
+  use prove::execute
+
+  use prove::execute_calls
+
+  use prove::walk_calls
+
+  -- A function or law as something that runs on concrete arguments. `body` is
+  -- empty for a law.
+  record TrialSubject
+    owner: ProofOwner
+    parameters: FirSeq<FirBinding>
+    requiresClauses: FirSeq<FirClause>
+    ensuresClauses: FirSeq<FirClause>
+    definitions: FirSeq<FirLetBinding>
+    body: FirSeq<FirFunction>
+  end
+
+  function functionSubject(concrete: FirFunction) returns TrialSubject effects [alloc]
+  do
+    let promises: FirSeq<FirClause> = if hasEditParameter(concrete)
+      FirNil
+    else
+      concrete.ensuresClauses
+    end
+    return TrialSubject(ProofOwner(OwnerFunction, concrete.name), parameterBindings(concrete.parameters), concrete.requiresClauses, promises, FirNil, FirCons(own(concrete), own(FirNil)))
+  end
+
+  function lawSubject(statement: FirLaw) returns TrialSubject effects [alloc]
+  do
+    let owner = ProofOwner(OwnerLaw, statement.name)
+    return TrialSubject(owner, statement.parameters, statement.requiresClauses, statement.ensuresClauses, statement.letBindings, FirNil)
+  end
+
+  choice TrialOutcome
+    TrialPassed
+    TrialDiscarded(progress: Int)
+    TrialFailed(sites: List<Int>)
+    TrialStopped(reason: String)
+  end
+
+  private function oneFailure(site: Int) returns TrialOutcome effects [alloc]
+  do
+    let sites: List<Int> = listNew()
+    listPush(sites, site)
+    return TrialFailed(sites)
+  end
+
+  -- How far the arguments got through the `requires`: clauses met, then steps
+  -- spent in the one that failed. A conjunction that fails later spends more.
+  private function discarded(machine: Machine, clause: Int, fuel: Int) returns Option<TrialOutcome>
+  do
+    return Some(TrialDiscarded(clause * 100000 + fuel - machine.fuel))
+  end
+
+  -- `None` when the arguments satisfy every `requires`. A law's clauses are
+  -- assumptions, so a fault in one only discards the input.
+  private function admission(edit machine: Machine, subject: TrialSubject, values: List<VmValue>) returns Option<TrialOutcome>
+    effects [alloc]
+  do
+    var cursor = subject.requiresClauses
+    var count = 0
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let fuel = machine.fuel
+          let outcome = runClause(edit machine, unbox(head), values)
+          match outcome
+            case EvaluatedFault(site)
+              if subject.owner.kind == OwnerFunction
+                return Some(oneFailure(site))
+              end
+              return discarded(machine, count, fuel)
+            case EvaluatedStopped(reason)
+              return Some(TrialStopped(reason))
+            else
+              if not isTruth(outcome)
+                return discarded(machine, count, fuel)
+              end
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  record Extension
+    values: List<VmValue>
+    exit: Option<TrialOutcome>
+  end
+
+  private function extended(values: List<VmValue>, outcome: Evaluated) returns Extension effects [alloc]
+  do
+    return match outcome
+      case EvaluatedValue(value)
+        let longer = listClone(values)
+        listPush(longer, value)
+        Extension(longer, None)
+      case EvaluatedFault(site)
+        Extension(values, Some(oneFailure(site)))
+      case EvaluatedStopped(reason)
+        Extension(values, Some(TrialStopped(reason)))
+      else
+        Extension(values, Some(TrialStopped("exit outside a body")))
+    end
+  end
+
+  -- Arguments followed by the result, or by each law `let`.
+  private function promisedValues(edit machine: Machine, subject: TrialSubject, values: List<VmValue>) returns Extension
+    effects [alloc]
+  do
+    match subject.body
+      case FirCons(head, _)
+        let outcome = runBody(edit machine, unbox(head), values)
+        return extended(values, outcome)
+      case FirNil
+        let _ = 0
+    end
+    var known = values
+    machine.slots = listNew()
+    bindSlots(edit machine, subject.parameters, values)
+    var cursor = subject.definitions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let definition = unbox(head)
+          let outcome = runExpression(edit machine, definition.expression)
+          let longer = extended(known, outcome)
+          if isSome(longer.exit)
+            return longer
+          end
+          known = longer.values
+          bindSlot(edit machine, definition.binding, listGet(known, listLength(known) - 1))
+          cursor = unbox(tail)
+      end
+    end
+    return Extension(known, None)
+  end
+
+  -- Every broken `ensures` of one run. Clauses don't lean on each other.
+  private function brokenPromises(edit machine: Machine, subject: TrialSubject, values: List<VmValue>) returns TrialOutcome
+    effects [alloc]
+  do
+    let sites: List<Int> = listNew()
+    var stopped = ""
+    var cursor = subject.ensuresClauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          let outcome = runClause(edit machine, clause, values)
+          match outcome
+            case EvaluatedFault(site)
+              listPush(sites, site)
+            case EvaluatedStopped(reason)
+              stopped = reason
+            else
+              match clause.site
+                case Some(site)
+                  if not isTruth(outcome)
+                    listPush(sites, site as Int)
+                  end
+                case None
+                  let _ = 0
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(sites) > 0
+      return TrialFailed(sites)
+    end
+    if stopped != ""
+      return TrialStopped(stopped)
+    end
+    return TrialPassed
+  end
+
+  function runTrial(edit machine: Machine, subject: TrialSubject, values: List<VmValue>) returns TrialOutcome
+    effects [alloc]
+  do
+    machine.slots = listNew()
+    machine.depth = 0
+    machine.fuel = 20000
+    match admission(edit machine, subject, values)
+      case Some(outcome)
+        return outcome
+      case None
+        let _ = 0
+    end
+    let promised = promisedValues(edit machine, subject, values)
+    match promised.exit
+      case Some(outcome)
+        return outcome
+      case None
+        return brokenPromises(edit machine, subject, promised.values)
+    end
+  end
+
+  function failsAt(outcome: TrialOutcome, site: Int) returns Bool
+  do
+    return match outcome
+      case TrialFailed(sites)
+        for index in 0..listLength(sites)
+          if listGet(sites, index) == site
+            return true
+          end
+        end
+        false
+      else
+        false
+    end
+  end
+end

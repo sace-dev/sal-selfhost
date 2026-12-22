@@ -1,0 +1,219 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- A bounds-checked subscript. Literal indices of fixed arrays need no test.
+  function indexHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    if claimName(edit builder.defined, "sal_index")
+      let body = beginHelper(edit builder)
+      trapWhen(edit builder, "index < 0 || index >= length", 5)
+      line(edit builder, "return index;")
+      finishHelper(edit builder, body, "static int64_t sal_index(int64_t index, int64_t length)")
+    end
+    return "sal_index"
+  end
+
+  -- Indices outside the signed 64-bit range stay out of range after conversion.
+  function indexText(edit builder: SourceBuilder, value: PendingValue, valueType: MirType) returns String effects [alloc]
+  do
+    match plainType(valueType)
+      case MirTypeInteger(width)
+        if magnitudeBits(width) <= 63
+          return value.operand.text
+        end
+        let name = "sal_word_" + scalarKey(plainType(valueType))
+        if claimName(edit builder.defined, name)
+          var condition = "value > INT64_MAX"
+          if mirIntegerSigned(width)
+            condition = "value < 0 || " + condition
+          end
+          let body = beginHelper(edit builder)
+          line(edit builder, "return " + condition + " ? -1 : (int64_t)value;")
+          finishHelper(edit builder, body, "static int64_t " + name + "(" + cIntegerType(width) + " value)")
+        end
+        return name + "(" + value.operand.text + ")"
+      else
+        return rejectSource(edit builder, "index of type " + typeKey(valueType))
+    end
+  end
+
+  record SequenceParts
+    data: String
+    length: String
+  end
+
+  -- `value` must be cheap to repeat: its text appears in the base and the bound.
+  function sequenceParts(edit builder: SourceBuilder, value: TextOperand, valueType: MirType) returns SequenceParts
+    effects [alloc]
+  do
+    match plainType(valueType)
+      case MirTypeArray(_, length)
+        return SequenceParts(memberText(value, "items"), integerText(length as Int))
+      case MirTypeSlice(_)
+        return SequenceParts(memberText(value, "data"), memberText(value, "length"))
+      case MirTypeStringSlice
+        return SequenceParts(memberText(value, "data"), memberText(value, "length"))
+      else
+        return SequenceParts(rejectSource(edit builder, "cannot index " + typeKey(valueType)), "0")
+    end
+  end
+
+  function literalWithin(index: MirExpression, length: String) returns Bool effects [alloc]
+  do
+    return match index.kind
+      case MirExpressionInteger(value)
+        value >= 0 and value < 4294967296 and digitsBelow(llvmInteger(value), length)
+      else
+        false
+    end
+  end
+
+  -- Numeric comparison of two canonical decimal numerals; false for other text.
+  function digitsBelow(smaller: String, larger: String) returns Bool effects [alloc]
+  do
+    let first = stringByteAt(larger, 0)
+    if first < 48 or first > 57
+      return false
+    end
+    if stringLength(smaller) != stringLength(larger)
+      return stringLength(smaller) < stringLength(larger)
+    end
+    return smaller < larger
+  end
+
+  function elementValue(edit builder: SourceBuilder, sequence: MirExpression, index: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    let values = borrowedPair(edit builder, sequence, index)
+    var base = listGet(values, 0)
+    if inlineSequence(sequence)
+      base = stableValue(edit builder, base, sequence.valueType)
+    end
+    let parts = sequenceParts(edit builder, base.operand, sequence.valueType)
+    let position = listGet(values, 1)
+    if literalWithin(index, parts.length)
+      return pendingAtom(parts.data + "[" + position.operand.text + "]", base.effect)
+    end
+    let offset = indexText(edit builder, position, index.valueType)
+    let text = parts.data + "[" + indexHelper(edit builder) + "(" + offset + ", " + parts.length + ")]"
+    return pendingAtom(text, strongerEffect(EffectTraps, strongerEffect(base.effect, position.effect)))
+  end
+
+  -- Anything but storage must be named before its text may be repeated.
+  function inlineSequence(sequence: MirExpression) returns Bool
+  do
+    return match sequence.kind
+      case MirExpressionLocal(_)
+        false
+      case MirExpressionField(_, _)
+        false
+      else
+        true
+    end
+  end
+
+  function viewEqualHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    if claimName(edit builder.defined, "sal_view_equal")
+      let view = cType(edit builder, MirTypeStringSlice)
+      let body = beginHelper(edit builder)
+      line(edit builder, "return left.length == right.length && (left.length == 0 || memcmp(left.data, right.data, (size_t)left.length) == 0);")
+      finishHelper(edit builder, body, "static bool sal_view_equal(" + view + " left, " + view + " right)")
+    end
+    return "sal_view_equal"
+  end
+
+  -- An empty view may hold a null pointer, and offsetting that is undefined even by
+  -- zero.
+  function subsliceHelper(edit builder: SourceBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    let view = cType(edit builder, valueType)
+    let name = "sal_part_" + typeKey(plainType(valueType))
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      trapWhen(edit builder, "start < 0 || end < start || end > view.length", 5)
+      openBrace(edit builder.output, "if (end > start)")
+      line(edit builder, "view.data += start;")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "view.length = end - start;")
+      line(edit builder, "return view;")
+      finishHelper(edit builder, body, "static " + view + " " + name + "(" + view + " view, int64_t start, int64_t end)")
+    end
+    return name
+  end
+
+  function wholeSlice(edit builder: SourceBuilder, source: MirExpression) returns PendingValue effects [alloc]
+  do
+    match plainType(source.valueType)
+      case MirTypeArray(element, length)
+        var base = borrowedValue(edit builder, source)
+        if inlineSequence(source)
+          base = spillTyped(edit builder, base, source.valueType)
+        end
+        let view = cType(edit builder, MirTypeSlice(element))
+        let text = "(" + view + "){" + memberText(base.operand, "items") + ", " + integerText(length as Int) + "}"
+        return pendingAtom(text, base.effect)
+      else
+        return borrowedValue(edit builder, source)
+    end
+  end
+
+  function textView(edit builder: SourceBuilder, source: MirExpression) returns PendingValue effects [alloc]
+  do
+    let value = borrowedValue(edit builder, source)
+    let handle = cType(edit builder, MirTypeString)
+    let view = cType(edit builder, MirTypeStringSlice)
+    if claimName(edit builder.defined, "sal_view_text")
+      let body = beginHelper(edit builder)
+      line(edit builder, "return (" + view + "){(const uint8_t *)(intptr_t)sal_rt_str_data(text), sal_rt_str_len(text)};")
+      finishHelper(edit builder, body, "static " + view + " sal_view_text(" + handle + " text)")
+    end
+    return pendingAtom("sal_view_text(" + value.operand.text + ")", strongerEffect(EffectReads, value.effect))
+  end
+
+  function viewValue(
+    edit builder: SourceBuilder,
+    operator: MirViewOperation,
+    operands: MirSeq<MirExpression>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    match fixedOperands(operands)
+      case OneOperand(first)
+        if operator == MirViewAsSlice
+          return wholeSlice(edit builder, first)
+        end
+        if operator == MirViewAsStringSlice
+          return textView(edit builder, first)
+        end
+        let value = borrowedValue(edit builder, first)
+        let parts = sequenceParts(edit builder, value.operand, first.valueType)
+        return pendingAtom(parts.length, value.effect)
+      case TwoOperands(first, second)
+        if operator == MirViewStringEquals
+          let pair = borrowedPair(edit builder, first, second)
+          return invocation(viewEqualHelper(edit builder), pair, EffectReads)
+        end
+        let element = elementValue(edit builder, first, second)
+        return PendingValue(TextOperand("(int64_t)" + element.operand.text, BindsPrefix), element.effect)
+      case ThreeOperands(first, second, third)
+        let values = borrowedOperands(edit builder, operands)
+        let start = indexText(edit builder, listGet(values, 1), second.valueType)
+        let finish = indexText(edit builder, listGet(values, 2), third.valueType)
+        let text = subsliceHelper(edit builder, first.valueType) + "(" + listGet(values, 0).operand.text + ", " + start + ", " + finish + ")"
+        return pendingAtom(text, strongerEffect(EffectTraps, combinedEffect(values)))
+      case InvalidArity
+        return pendingAtom(rejectSource(edit builder, "invalid view operands"), EffectNone)
+    end
+  end
+end

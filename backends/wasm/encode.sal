@@ -1,0 +1,392 @@
+namespace backends.wasm.encode
+  use util::text
+
+  -- WebAssembly 1.0 binary format: every multi-byte count is LEB128 and every
+  -- section is an identifier, a byte size and its content.
+  choice WasmSection
+    SectionType
+    SectionImport
+    SectionFunction
+    SectionMemory
+    SectionGlobal
+    SectionExport
+    SectionCode
+    SectionData
+  end
+
+  -- Value types as they appear in signatures and local declarations.
+  choice WasmType
+    WasmInt32
+    WasmInt64
+    WasmFloat32
+    WasmFloat64
+  end
+
+  record FloatFormat
+    exponentBits: Int
+    fractionBits: Int
+  end
+
+  -- Code whose calls still name their target. Function numbers exist only once
+  -- every reachable routine is known, so `appendBodies` splices them in last.
+  record CodeFragment
+    octets: Bytes
+    offsets: List<Int>
+    targets: List<String>
+  end
+
+  function sectionNumber(section: WasmSection) returns Int
+  do
+    return match section
+      case SectionType
+        1
+      case SectionImport
+        2
+      case SectionFunction
+        3
+      case SectionMemory
+        5
+      case SectionGlobal
+        6
+      case SectionExport
+        7
+      case SectionCode
+        10
+      case SectionData
+        11
+    end
+  end
+
+  function typeCode(valueType: WasmType) returns Int
+  do
+    return match valueType
+      case WasmInt32
+        127
+      case WasmInt64
+        126
+      case WasmFloat32
+        125
+      case WasmFloat64
+        124
+    end
+  end
+
+  function appendOctet(edit output: Bytes, value: Int) effects [alloc]
+  do
+    let _ = bytesPush(output, value as UInt8)
+  end
+
+  function appendUnsigned(edit output: Bytes, value: UInt64) effects [alloc]
+  do
+    var remaining = value
+    while remaining >= 128
+      appendOctet(edit output, (remaining & 127 | 128) as Int)
+      remaining = remaining >> 7
+    end
+    appendOctet(edit output, remaining as Int)
+  end
+
+  function appendCount(edit output: Bytes, count: Int) effects [alloc]
+  do
+    appendUnsigned(edit output, count as UInt64)
+  end
+
+  -- The shift is arithmetic. Encoding stops once bit six repeats the sign.
+  function appendSigned(edit output: Bytes, value: Int64) effects [alloc]
+  do
+    var remaining = value
+    while remaining < -64 or remaining > 63
+      appendOctet(edit output, remaining & 127 | 128)
+      remaining = remaining >> 7
+    end
+    appendOctet(edit output, remaining & 127)
+  end
+
+  function appendLittleEndian(edit output: Bytes, value: UInt64, width: Int) effects [alloc]
+  do
+    var remaining = value
+    for _ in 0..width
+      appendOctet(edit output, (remaining & 255) as Int)
+      remaining = remaining >> 8
+    end
+  end
+
+  function appendName(edit output: Bytes, name: String) effects [alloc]
+  do
+    appendCount(edit output, stringLength(name))
+    let _ = bytesAppend(output, bytesFromString(name))
+  end
+
+  function appendSection(edit output: Bytes, section: WasmSection, content: Bytes) effects [alloc]
+  do
+    appendOctet(edit output, sectionNumber(section))
+    appendCount(edit output, bytesLength(content))
+    let _ = bytesAppend(output, content)
+  end
+
+  -- `\0asm` followed by version 1.
+  function moduleHeader() returns Bytes effects [alloc]
+  do
+    let header = bytesNew()
+    var output = header
+    appendLittleEndian(edit output, 1836278016, 4)
+    appendLittleEndian(edit output, 1, 4)
+    return output
+  end
+
+  function singleFormat() returns FloatFormat
+  do
+    return FloatFormat(8, 23)
+  end
+
+  function doubleFormat() returns FloatFormat
+  do
+    return FloatFormat(11, 52)
+  end
+
+  -- IEEE-754 bits of `value`, which must already be exact in `format`.
+  function floatBits(value: Float64, format: FloatFormat) returns UInt64
+  do
+    let bias = (1 << (format.exponentBits - 1) as UInt32) - 1
+    let special = (2 * bias + 1) as UInt64 << format.fractionBits as UInt32
+    if value != value
+      return special | 1 as UInt64 << (format.fractionBits - 1) as UInt32
+    end
+    var sign: UInt64 = 0
+    if value < 0.0 or value == 0.0 and 1.0 / value < 0.0
+      sign = 1 as UInt64 << (format.exponentBits + format.fractionBits) as UInt32
+    end
+    var magnitude = f64Abs(value)
+    if magnitude == 0.0
+      return sign
+    end
+    var exponent = bias
+    while magnitude >= 2.0 and exponent <= 2 * bias
+      magnitude = magnitude / 2.0
+      exponent = exponent + 1
+    end
+    if exponent > 2 * bias
+      return sign | special
+    end
+    while magnitude < 1.0 and exponent > 1
+      magnitude = magnitude * 2.0
+      exponent = exponent - 1
+    end
+    -- A subnormal keeps its leading zero and the all-zero exponent.
+    if magnitude < 1.0
+      exponent = 0
+    else
+      magnitude = magnitude - 1.0
+    end
+    for _ in 0..format.fractionBits
+      magnitude = magnitude * 2.0
+    end
+    return sign | exponent as UInt64 << format.fractionBits as UInt32 | magnitude as UInt64
+  end
+
+  -- All function bodies of a module in order.
+  record CodeStore
+    code: CodeFragment
+    ends: List<Int>
+  end
+
+  function emptyStore() returns CodeStore effects [alloc]
+  do
+    return CodeStore(emptyFragment(), listNew())
+  end
+
+  -- Add a body: its local declarations, grouped in runs, then its code.
+  function storeBody(edit store: CodeStore, locals: List<WasmType>, body: CodeFragment) effects [alloc]
+  do
+    var runs = bytesNew()
+    var count = 0
+    var index = 0
+    while index < listLength(locals)
+      let kind = listGet(locals, index)
+      let first = index
+      while index < listLength(locals) and listGet(locals, index) == kind
+        index = index + 1
+      end
+      appendCount(edit runs, index - first)
+      appendOctet(edit runs, typeCode(kind))
+      count = count + 1
+    end
+    appendCount(edit store.code.octets, count)
+    let _ = bytesAppend(store.code.octets, runs)
+    let start = bytesLength(store.code.octets)
+    let _ = bytesAppend(store.code.octets, body.octets)
+    for call in 0..listLength(body.offsets)
+      listPush(store.code.offsets, start + listGet(body.offsets, call))
+      listPush(store.code.targets, listGet(body.targets, call))
+    end
+    appendOctet(edit store.code.octets, 11)
+    listPush(store.ends, bytesLength(store.code.octets))
+  end
+
+  function emptyFragment() returns CodeFragment effects [alloc]
+  do
+    return CodeFragment(bytesNew(), listNew(), listNew())
+  end
+
+  function operation(edit code: CodeFragment, value: Int) effects [alloc]
+  do
+    appendOctet(edit code.octets, value)
+  end
+
+  -- An opcode with one unsigned immediate: locals, globals and branches.
+  function indexed(edit code: CodeFragment, value: Int, index: Int) effects [alloc]
+  do
+    appendOctet(edit code.octets, value)
+    appendCount(edit code.octets, index)
+  end
+
+  function constantWord32(edit code: CodeFragment, value: Int) effects [alloc]
+  do
+    appendOctet(edit code.octets, 65)
+    appendSigned(edit code.octets, value)
+  end
+
+  function constantWord64(edit code: CodeFragment, value: Int64) effects [alloc]
+  do
+    appendOctet(edit code.octets, 66)
+    appendSigned(edit code.octets, value)
+  end
+
+  function constantSingle(edit code: CodeFragment, value: Float64) effects [alloc]
+  do
+    appendOctet(edit code.octets, 67)
+    appendLittleEndian(edit code.octets, floatBits(value as Float32 as Float64, singleFormat()), 4)
+  end
+
+  function constantDoubleBits(edit code: CodeFragment, value: UInt64) effects [alloc]
+  do
+    appendOctet(edit code.octets, 68)
+    appendLittleEndian(edit code.octets, value, 8)
+  end
+
+  function callTarget(edit code: CodeFragment, target: String) effects [alloc]
+  do
+    appendOctet(edit code.octets, 16)
+    listPush(code.offsets, bytesLength(code.octets))
+    listPush(code.targets, target)
+  end
+
+  -- Append every function body with its size. `ends` closes each body within the
+  -- shared code, and the final function numbers follow their call opcodes.
+  function appendBodies(edit output: Bytes, store: CodeStore, numbers: frontend::check::table::TextIndex) effects [alloc]
+  do
+    let code = store.code
+    var start = 0
+    var call = 0
+    for row in 0..listLength(store.ends)
+      let finish = listGet(store.ends, row)
+      var body = bytesNew()
+      while call < listLength(code.offsets) and listGet(code.offsets, call) <= finish
+        let offset = listGet(code.offsets, call)
+        let _ = bytesAppend(body, bytesSlice(code.octets, start, offset))
+        let number = frontend::check::table::textPosition(numbers, listGet(code.targets, call))
+        appendCount(edit body, max(number, 0))
+        start = offset
+        call = call + 1
+      end
+      let _ = bytesAppend(body, bytesSlice(code.octets, start, finish))
+      start = finish
+      appendCount(edit output, bytesLength(body))
+      let _ = bytesAppend(output, body)
+    end
+  end
+
+  function bytesHex(data: Bytes) returns String effects [alloc]
+  do
+    let digits = "0123456789abcdef"
+    let output = bytesNew()
+    for index in 0..bytesLength(data)
+      let octet = bytesGet(data, index) as Int
+      let _ = bytesPush(output, stringByteAt(digits, octet / 16) as UInt8)
+      let _ = bytesPush(output, stringByteAt(digits, octet % 16) as UInt8)
+    end
+    return bytesToString(output)
+  end
+
+  function unsignedHex(value: UInt64) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    appendUnsigned(edit output, value)
+    return bytesHex(output)
+  end
+
+  function signedHex(value: Int64) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    appendSigned(edit output, value)
+    return bytesHex(output)
+  end
+
+  test "module header is the WebAssembly 1.0 magic and version" effects [alloc]
+  do
+    assertEq(bytesHex(moduleHeader()), "0061736d01000000")
+  end
+
+  test "LEB128 matches the published edge encodings" effects [alloc]
+  do
+    assertEq(unsignedHex(0), "00")
+    assertEq(unsignedHex(127), "7f")
+    assertEq(unsignedHex(128), "8001")
+    assertEq(unsignedHex(624485), "e58e26")
+    assertEq(unsignedHex(4294967295), "ffffffff0f")
+    assertEq(unsignedHex(18446744073709551615), "ffffffffffffffffff01")
+    assertEq(signedHex(0), "00")
+    assertEq(signedHex(63), "3f")
+    assertEq(signedHex(64), "c000")
+    assertEq(signedHex(-1), "7f")
+    assertEq(signedHex(-64), "40")
+    assertEq(signedHex(-65), "bf7f")
+    assertEq(signedHex(-123456), "c0bb78")
+    assertEq(signedHex(-2147483648), "8080808078")
+    assertEq(signedHex(9223372036854775807), "ffffffffffffffffff00")
+    assertEq(signedHex(-9223372036854775807 - 1), "8080808080808080807f")
+  end
+
+  test "IEEE-754 bits cover both formats and their edges" effects [alloc]
+  do
+    let zero = 0.0
+    assertEq(floatBits(1.0, doubleFormat()), 4607182418800017408)
+    assertEq(floatBits(-2.5, doubleFormat()), 13836183955189006336)
+    assertEq(floatBits(zero, doubleFormat()), 0)
+    assertEq(floatBits(-zero, doubleFormat()), 9223372036854775808)
+    assertEq(floatBits(1.0 / zero, doubleFormat()), 9218868437227405312)
+    assertEq(floatBits(-1.0 / zero, doubleFormat()), 18442240474082181120)
+    assertEq(floatBits(zero / zero, doubleFormat()), 9221120237041090560)
+    assertEq(floatBits(1.7976931348623157e308, doubleFormat()), 9218868437227405311)
+    assertEq(floatBits(2.2250738585072014e-308, doubleFormat()), 4503599627370496)
+    assertEq(floatBits(5.0e-324, doubleFormat()), 1)
+    assertEq(floatBits(1.0, singleFormat()), 1065353216)
+    assertEq(floatBits(-0.5, singleFormat()), 3204448256)
+    assertEq(floatBits(1.0 / zero, singleFormat()), 2139095040)
+    assertEq(floatBits(1.401298464324817e-45, singleFormat()), 1)
+  end
+
+  test "sections and call sites are framed after their content is known" effects [alloc]
+  do
+    var output = bytesNew()
+    appendSection(edit output, SectionExport, bytesFromString("abc"))
+    assertEq(bytesHex(output), "0703616263")
+    var code = emptyFragment()
+    callTarget(edit code, "later")
+    operation(edit code, 26)
+    callTarget(edit code, "first")
+    let locals: List<WasmType> = listNew()
+    var store = emptyStore()
+    storeBody(edit store, locals, code)
+    listPush(locals, WasmInt32)
+    listPush(locals, WasmInt32)
+    listPush(locals, WasmInt64)
+    storeBody(edit store, locals, code)
+    var numbers = frontend::check::table::newTextIndex()
+    let _ = frontend::check::table::indexFirstText(edit numbers, "first", 1)
+    let _ = frontend::check::table::indexFirstText(edit numbers, "later", 300)
+    var bodies = bytesNew()
+    appendBodies(edit bodies, store, numbers)
+    assertEq(bytesHex(bodies), "080010ac021a10010b0c02027f017e10ac021a10010b")
+  end
+end

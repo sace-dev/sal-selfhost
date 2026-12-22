@@ -10,10 +10,10 @@ static void buffers(void) {
     fault(5);
     int64_t part = sal_rt_bytes_slice(bytes, 0, 3);
     assert(!sal_rt_bytes_to_str(part));
-    fault(4);
+    fault(3);
     int64_t invalid = sal_rt_bytes_from_slice("\xed\xa0\x80", 3);
     assert(!sal_rt_bytes_to_str(invalid));
-    fault(4);
+    fault(3);
     int64_t buffer = sal_rt_bytes_new();
     assert(sal_rt_bytes_push(buffer, 1) == 1);
     assert(sal_rt_bytes_set(buffer, 0, 2));
@@ -30,16 +30,19 @@ static void buffers(void) {
 
     char data[] = "secret";
     int64_t box = sal_rt_own_new_bytes((intptr_t)data, sizeof(data));
-    int64_t clone = sal_rt_own_clone(box);
+    int64_t clone = sal_rt_own_retain(box);
     assert(sal_rt_own_data(box) == sal_rt_own_data(clone));
-    assert(sal_rt_own_make_unique(box) == box);
-    assert(sal_rt_own_data(box) != sal_rt_own_data(clone));
+    sal_rt_own_scrub(clone);
+    assert(!strcmp((char *)(intptr_t)sal_rt_own_data(box), data));
+    box = sal_rt_own_make_unique(box);
+    assert(box != clone && sal_rt_own_data(box) != sal_rt_own_data(clone));
     sal_rt_own_scrub(box);
     assert(!*(char *)(intptr_t)sal_rt_own_data(box));
     assert(!strcmp((char *)(intptr_t)sal_rt_own_data(clone), data));
     sal_rt_zeroize_mem((intptr_t)data, sizeof(data));
     assert(!data[0] && !data[5]);
-    assert(sal_rt_own_drop(box) && sal_rt_own_drop(clone));
+    const char *shared = (const char *)(intptr_t)sal_rt_own_data(clone);
+    assert(sal_rt_own_drop(box) && sal_rt_own_drop(clone) && !*shared && !shared[5]);
 }
 
 static void decimals(void) {

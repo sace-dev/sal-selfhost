@@ -23,9 +23,16 @@ int64_t sal_rt_bytes_from_str(int64_t handle) {
     return view_string(&source, handle) ? copy_buffer(BYTES, source.data, source.length) : 0;
 }
 
+// Bytes that are not UTF-8 are a failed conversion: trap 3, as on the VM and
+// Stage 0. Text from a foreign pointer keeps trap 4.
 int64_t sal_rt_bytes_to_str(int64_t handle) {
     Block *block = require_block(handle, BYTES);
-    return block ? sal_rt_str_from_utf8((intptr_t)block->data, block->length) : 0;
+    if (!block) return 0;
+    int64_t earlier = sal_rt_has_arith_error();
+    int64_t result = sal_rt_str_from_utf8((intptr_t)block->data, block->length);
+    if (result || earlier || sal_rt_has_arith_error() != 4) return result;
+    sal_rt_take_arith_error();
+    return sal_rt_set_trap(3);
 }
 
 int64_t sal_rt_bytes_get(int64_t handle, int64_t index) {
@@ -72,17 +79,4 @@ int64_t sal_rt_bytes_eq(int64_t left, int64_t right) {
     Block *second = require_block(right, BYTES);
     if (!first || !second || first->length != second->length) return 0;
     return !first->length || !memcmp(first->data, second->data, first->length);
-}
-
-int64_t sal_rt_own_new(int64_t word) { return copy_buffer(OWN, &word, sizeof(word)); }
-int64_t sal_rt_own_clone(int64_t handle) { return clone_block(handle, OWN); }
-int64_t sal_rt_own_drop(int64_t handle) { return drop_block(handle, OWN); }
-
-int64_t sal_rt_own_data(int64_t handle) {
-    Block *block = require_block(handle, OWN);
-    return block ? (intptr_t)block->data : 0;
-}
-
-int64_t sal_rt_own_make_unique(int64_t handle) {
-    return detach(handle, OWN) ? handle : 0;
 }

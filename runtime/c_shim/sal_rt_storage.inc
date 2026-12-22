@@ -17,7 +17,8 @@ Block *detach_shared(int64_t handle, Block *block) {
         }
     }
     Kind kind = block->kind;
-    size_t count = block->length + (kind == OWN);
+    // Even an empty box needs an address. Only strings carry a terminator.
+    size_t count = kind == OWN && !block->length ? 1 : block->length;
     Block *copy = allocate_block(kind, block->width, kind == OWN ? count : 0);
     if (!copy) return NULL;
     if (!reserve(copy, count)) {
@@ -29,7 +30,6 @@ Block *detach_shared(int64_t handle, Block *block) {
         copy->flags |= SAL_FLAG_PRIVATE;
         cells[copy->group].has_private = true;
     }
-    if (kind == OWN) ((uint8_t *)copy->data)[block->length] = 0;
     if (copy->length) memcpy(copy->data, block->data, copy->length * copy->width);
     if (kind == MAP && !clone_keys(copy)) {
         recycle(copy);
@@ -65,20 +65,22 @@ bool valid_range(Block *block, int64_t start, int64_t end) {
 }
 
 static Block *SAL_COLD large_buffer(Block *block, size_t bytes) {
-    if (!grow_buffer(block, bytes)) {
-        recycle(block);
-        return NULL;
-    }
-    block->length = bytes - 1;
+    if (grow_buffer(block, bytes)) return block;
+    recycle(block);
+    return NULL;
+}
+
+static inline Block *sized_block(Kind kind, size_t size, size_t bytes) {
+    Block *block = allocate_block(kind, 1, bytes);
+    if (SAL_UNLIKELY(!block)) return NULL;
+    if (SAL_UNLIKELY(!block->group && !large_buffer(block, bytes))) return NULL;
+    block->length = size;
     return block;
 }
 
 static inline Block *new_buffer(Kind kind, size_t size) {
-    size_t bytes = size + 1;
-    Block *block = allocate_block(kind, 1, bytes);
-    if (SAL_UNLIKELY(!block)) return NULL;
-    if (SAL_UNLIKELY(!block->group && !large_buffer(block, bytes))) return NULL;
-    ((uint8_t *)block->data)[size] = 0;
+    Block *block = sized_block(kind, size, size + 1);
+    if (SAL_LIKELY(block)) ((uint8_t *)block->data)[size] = 0;
     return block;
 }
 
@@ -92,12 +94,11 @@ int64_t copy_buffer(Kind kind, const void *source, int64_t size) {
 // Keep the payload copy visible to ThinLTO. Generated callers know the
 // record size, and Own storage never needs the worker-arena dispatch.
 static Block *SAL_NOINLINE new_own_buffer(size_t size, size_t group) {
-    if (SAL_UNLIKELY(!group || !cells[group].spare)) return new_buffer(OWN, size);
+    if (SAL_UNLIKELY(!group || !cells[group].spare)) return sized_block(OWN, size, size + !size);
     Block *block = take_cell(&cells[group], sizeof(Block) + inline_bytes[group], true);
     // A recycled inline cell already has storage immediately after its header.
     *block = (Block){.kind = OWN, .width = 1, .group = group, .references = 1,
                      .data = block + 1, .length = size};
-    ((uint8_t *)block->data)[size] = 0;
     return block;
 }
 
@@ -106,7 +107,7 @@ __attribute__((always_inline))
 #endif
 int64_t SAL_HOT sal_rt_own_new_bytes(int64_t pointer, int64_t size) {
     if (SAL_UNLIKELY(size < 0 || (size && !pointer))) return sal_rt_set_trap(5);
-    Block *block = new_own_buffer(size, cell_group((size_t)size + 1));
+    Block *block = new_own_buffer(size, cell_group((size_t)size + !size));
     if (block && size) memcpy(block->data, (const void *)(intptr_t)pointer, size);
     return bind_new(block);
 }

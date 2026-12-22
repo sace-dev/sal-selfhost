@@ -1,0 +1,370 @@
+namespace backends.devices.statements
+  use types::mir
+
+  use types::span
+
+  use ir::mir_util
+
+  use backends::devices::branches
+
+  use backends::devices::common
+
+  use backends::devices::expression
+
+  use backends::devices::folding
+
+  use backends::devices::gpu_checks
+
+  use backends::devices::gpu_expr
+
+  use backends::devices::names
+
+  use backends::devices::st_expr
+
+  private function writeBinding(edit writer: DeviceWriter, name: String, value: MirExpression) effects [alloc]
+  do
+    let fresh = declareLocal(edit writer, name)
+    let local = localText(writer, name)
+    if writer.language == LanguageStructuredText
+      if fresh
+        let typeText = deviceType(edit writer, value.valueType)
+        declareVariable(edit writer, local, typeText)
+      end
+      plcStore(edit writer, local, value)
+      return
+    end
+    let text = deviceExpression(edit writer, value)
+    bindText(edit writer, local, DeviceValue(value.valueType, text))
+  end
+
+  private function writeLet(edit writer: DeviceWriter, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        if valueType == MirTypeUnit
+          writeEffect(edit writer, value)
+          return
+        end
+        if value.valueType != valueType
+          let _ = deviceFailure(edit writer, "binding a " + typeDescription(value.valueType) + " value as " + typeDescription(valueType))
+          return
+        end
+        writeBinding(edit writer, name, value)
+      else
+        return
+    end
+  end
+
+  -- `$raw.store(place, index, value)`: the element store left after its bounds check.
+  private function writeElement(edit writer: DeviceWriter, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var place: Option<MirPlace> = None
+    var operands: MirSeq<MirExpression> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(target)
+              place = Some(target)
+            case MirArgumentValue(value)
+              operands = MirCons(own(value), own(operands))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    match place
+      case Some(target)
+        match fixedOperands(operands)
+          case TwoOperands(value, index)
+            let array = placeText(writer, target)
+            if writer.language == LanguageStructuredText
+              let slot = plcElement(edit writer, array, index)
+              plcStore(edit writer, slot, value)
+              return
+            end
+            let slot = deviceExpression(edit writer, index)
+            let text = deviceExpression(edit writer, value)
+            deviceLine(edit writer, array + "[" + slot + "] = " + text + ";")
+            return
+          else
+            let _ = 0
+        end
+      case None
+        let _ = 0
+    end
+    let _ = deviceFailure(edit writer, "element store form")
+  end
+
+  -- A statement-position value matters only for its calls: everything else is pure by now.
+  private function writeEffect(edit writer: DeviceWriter, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionCall(callee, arguments)
+        if callee == rawSpelling(RawStore)
+          writeElement(edit writer, arguments)
+        else
+          let _ = deviceCall(edit writer, value)
+        end
+      case MirExpressionField(base, _)
+        writeEffect(edit writer, unbox(base))
+      else
+        return
+    end
+  end
+
+  private function callsInside(value: MirExpression) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionCall(_, _)
+        return true
+      case MirExpressionField(base, _)
+        return callsInside(unbox(base))
+      else
+        return false
+    end
+  end
+
+  -- A condition that needs statements of its own moves into the body, where they run again
+  -- before every iteration.
+  private function writeWhile(edit writer: DeviceWriter, condition: MirExpression, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let plc = writer.language == LanguageStructuredText
+    let hoisted = callsInside(condition)
+    let test = if hoisted
+      if plc
+        "TRUE"
+      else
+        "true"
+      end
+    else
+      deviceExpression(edit writer, condition)
+    end
+    if plc
+      openBlock(edit writer, "WHILE " + test + " DO")
+    else
+      openBlock(edit writer, "while (" + test + ") {")
+    end
+    if hoisted
+      let truth = deviceExpression(edit writer, condition)
+      if plc
+        deviceLine(edit writer, "IF NOT " + truth + " THEN EXIT; END_IF;")
+      else
+        openCondition(edit writer, "!" + truth)
+        deviceLine(edit writer, "break;")
+        closeBlock(edit writer, "}")
+      end
+    end
+    writeStatements(edit writer, body)
+    closeStatement(edit writer, "END_WHILE;")
+  end
+
+  -- On a PLC a hidden cursor steps before the body, so `CONTINUE` cannot skip the step, and
+  -- stepping a cursor below the bound never overflows.
+  private function writeRange(edit writer: DeviceWriter, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(name, valueType, start, finish, body)
+        let counterType = deviceType(edit writer, valueType)
+        if start.valueType != valueType or finish.valueType != valueType
+          let _ = deviceFailure(edit writer, "loop bounds of another type than " + typeDescription(valueType))
+        end
+        let first = deviceExpression(edit writer, start)
+        let last = deviceExpression(edit writer, finish)
+        let fresh = declareLocal(edit writer, name)
+        let counter = localText(writer, name)
+        if writer.language == LanguageStructuredText
+          if fresh
+            declareVariable(edit writer, counter, counterType)
+          end
+          let cursor = hoistText(edit writer, DeviceValue(valueType, first))
+          openBlock(edit writer, "WHILE " + cursor + " < " + last + " DO")
+          deviceLine(edit writer, counter + " := " + cursor + ";")
+          deviceLine(edit writer, cursor + " := " + cursor + " + 1;")
+        else
+          var head = counterType + " " + counter
+          if writer.language == LanguageWgsl
+            head = "var " + counter + ": " + counterType
+          end
+          let step = gpuInteger(edit writer, 1, valueType)
+          openBlock(edit writer, "for (" + head + " = " + first + "; " + counter + " < " + last + "; " + counter + " = " + counter + " + " + step + ") {")
+        end
+        writeStatements(edit writer, body)
+        closeStatement(edit writer, "END_WHILE;")
+      else
+        return
+    end
+  end
+
+  private function writeReturn(edit writer: DeviceWriter, returned: Option<MirExpression>) effects [alloc]
+  do
+    match returned
+      case Some(value)
+        if writer.returnType == MirTypeUnit
+          writeEffect(edit writer, value)
+        else if value.valueType != writer.returnType
+          let expected = typeDescription(writer.returnType)
+          let _ = deviceFailure(edit writer, "returning a " + typeDescription(value.valueType) + " value as " + expected)
+        else if writer.language == LanguageStructuredText
+          let output = writer.functionName
+          plcStore(edit writer, output, value)
+        else
+          let text = deviceExpression(edit writer, value)
+          deviceLine(edit writer, "return " + text + ";")
+          return
+        end
+      case None
+        let _ = 0
+    end
+    if writer.language == LanguageStructuredText
+      deviceLine(edit writer, "RETURN;")
+    else
+      deviceLine(edit writer, "return;")
+    end
+  end
+
+  private function writeStatement(edit writer: DeviceWriter, statement: MirStatement) effects [alloc]
+  do
+    let plc = writer.language == LanguageStructuredText
+    match statement
+      case MirLet(_, _, _)
+        writeLet(edit writer, statement)
+      case MirAssign(place, value)
+        if value.valueType == MirTypeUnit
+          writeEffect(edit writer, value)
+        else if value.valueType != placeType(place)
+          let _ = deviceFailure(edit writer, "assigning a " + typeDescription(value.valueType) + " value to " + typeDescription(placeType(place)))
+        else if plc
+          let destination = placeText(writer, place)
+          plcStore(edit writer, destination, value)
+        else
+          let text = deviceExpression(edit writer, value)
+          let destination = placeText(writer, place)
+          deviceLine(edit writer, destination + " = " + text + ";")
+        end
+      case MirIf(_, _, _)
+        writeIf(edit writer, statement)
+      case MirWhile(condition, body)
+        writeWhile(edit writer, condition, body)
+      case MirForRange(_, _, _, _, _)
+        writeRange(edit writer, statement)
+      case MirBreak
+        if plc
+          deviceLine(edit writer, "EXIT;")
+        else
+          deviceLine(edit writer, "break;")
+        end
+      case MirContinue
+        if plc
+          deviceLine(edit writer, "CONTINUE;")
+        else
+          deviceLine(edit writer, "continue;")
+        end
+      case MirMatch(scrutinee, arms)
+        writeMatch(edit writer, scrutinee, arms)
+      case MirReturn(returned)
+        writeReturn(edit writer, returned)
+      case MirExpressionStatement(value)
+        writeEffect(edit writer, value)
+      case MirTrapIf(condition, code)
+        if alwaysTraps(statement)
+          raiseFault(edit writer, trapCodeNumber(code) as Int)
+          return
+        end
+        let test = if plc
+          deviceExpression(edit writer, condition)
+        else
+          gpuFaultTest(edit writer, condition, code)
+        end
+        faultWhen(edit writer, test, trapCodeNumber(code) as Int)
+      case MirArraySet(_, _, _)
+        let _ = deviceFailure(edit writer, "unchecked array store")
+      case MirDrop(_)
+        let _ = deviceFailure(edit writer, "Own<T> drops")
+    end
+  end
+
+  -- IEC wants a statement between two keywords, and MatIEC refuses the empty one in `CASE`,
+  -- so an empty body assigns the fault flag to itself.
+  function writeStatements(edit writer: DeviceWriter, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let nothing: MirSeq<MirStatement> = MirNil
+    if body == nothing and writer.language == LanguageStructuredText
+      deviceLine(edit writer, "SAL_FAULT := SAL_FAULT;")
+    end
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          writeStatement(edit writer, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function endsInReturn(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var last = false
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          last = match unbox(head)
+            case MirReturn(_)
+              true
+            else
+              alwaysTraps(unbox(head))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return last
+  end
+
+  -- Statements of `definition` in a fresh per-function state, `depth` blocks deep.
+  -- Shader compilers want a final return even when every path already returned.
+  function writeBody(edit writer: DeviceWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    writer.buffer = bytesNew()
+    writer.depth = 1
+    writer.serial = 0
+    writer.localKeys = listNew()
+    writer.localNames = listNew()
+    writer.declarations = listNew()
+    writer.pointers = listNew()
+    writer.mayFault = false
+    writer.returnType = definition.returnType
+    writer.functionName = deviceIdentifier(writer.language, definition.name)
+    var cursor = definition.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let _ = declareLocal(edit writer, parameter.name)
+          if writer.language == LanguageWgsl and parameter.mode == MirModeEdit
+            listPush(writer.pointers, parameter.name)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if writer.language == LanguageStructuredText
+      deviceLine(edit writer, "IF SAL_FAULT THEN RETURN; END_IF;")
+    end
+    writeStatements(edit writer, definition.body)
+    if definition.returnType != MirTypeUnit and writer.language != LanguageStructuredText and not endsInReturn(definition.body)
+      leaveFunction(edit writer)
+    end
+    if writer.mayFault
+      listPush(writer.faulting, definition.name)
+    end
+    return bytesToString(writer.buffer)
+  end
+end

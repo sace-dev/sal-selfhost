@@ -1,0 +1,311 @@
+namespace backends.hosts.statement
+  use types::mir
+
+  use types::span
+
+  use ir::mir_util
+
+  use util::intern
+
+  use util::text
+
+  use backends::hosts::format
+
+  use backends::hosts::names
+
+  use backends::hosts::types
+
+  use backends::hosts::literals
+
+  use backends::hosts::operands
+
+  use backends::hosts::places
+
+  use backends::hosts::expression
+
+  use backends::hosts::syntax
+
+  use backends::hosts::writes
+
+  use backends::hosts::swift_statement
+
+  use backends::hosts::kotlin_statement
+
+  use backends::hosts::javascript_statement
+
+  function emitCommand(edit state: HostState, command: String) effects [alloc]
+  do
+    if state.language == HostJavaScript
+      emitLine(edit state.writer, command + ";")
+    else
+      emitLine(edit state.writer, command)
+    end
+  end
+
+  function bindingText(language: HostLanguage, binding: HostBinding) returns String effects [alloc]
+  do
+    return match language
+      case HostSwift
+        swiftBinding(binding)
+      case HostKotlin
+        kotlinBinding(binding)
+      case HostJavaScript
+        javascriptBinding(binding)
+    end
+  end
+
+  function trapText(language: HostLanguage, code: TrapCode) returns String effects [alloc]
+  do
+    let spelling = match language
+      case HostSwift
+        swiftTrapCode(code)
+      case HostKotlin
+        kotlinTrapCode(code)
+      case HostJavaScript
+        javascriptTrapCode(code)
+    end
+    return "salTrap(" + spelling + ")"
+  end
+
+  function conditionText(language: HostLanguage, keyword: String, condition: String) returns String effects [alloc]
+  do
+    if language == HostSwift
+      return keyword + " " + bareText(condition)
+    end
+    return keyword + " (" + bareText(condition) + ")"
+  end
+
+  -- Track a secret local, so that a trap anywhere in the function wipes it.
+  function heldText(state: HostState, valueType: MirType, text: String) returns String effects [alloc]
+  do
+    if state.holdsSecrets and isHostSecret(valueType)
+      return "salHold(salHeld, " + text + ")"
+    end
+    return text
+  end
+
+  -- The binding decides whether its value is secret, not the operand.
+  function emitLet(edit state: HostState, binding: MirBinding, value: MirExpression) effects [alloc]
+  do
+    let typeName = hostType(edit state, binding.valueType)
+    var text = ""
+    if value.kind == MirExpressionZero
+      text = zeroLiteral(edit state, binding.valueType)
+    else
+      text = hostExpression(edit state, value)
+      if isHostSecret(binding.valueType) and not isHostSecret(value.valueType)
+        text = "salSecret(" + bareText(text) + ")"
+      end
+    end
+    let name = declareLocal(edit state, binding.local)
+    let isMutable = isSome(tryInternId(state.mutated, binding.local))
+    let language = state.language
+    let held = heldText(state, binding.valueType, bareText(text))
+    emitCommand(edit state, bindingText(language, HostBinding(name, typeName, held, isMutable)))
+  end
+
+  -- Rebuilding a frozen record reads it again, so any operand that could
+  -- itself write through a borrow is evaluated into a temporary first.
+  function storedText(edit state: HostState, place: MirPlace, value: MirExpression) returns String effects [alloc]
+  do
+    let text = bareText(hostExpression(edit state, value))
+    match value.kind
+      case MirExpressionCall(_, _)
+        let _ = text
+      case MirExpressionInteger(_)
+        return text
+      case MirExpressionLocal(_)
+        return text
+      else
+        let _ = text
+    end
+    match place
+      case PlaceLocal(_, _)
+        return text
+      case PlaceField(_, _, valueType)
+        if state.language == HostSwift
+          return text
+        end
+        let typeName = hostType(edit state, valueType)
+        let name = temporaryName(edit state, "stored")
+        let language = state.language
+        emitCommand(edit state, bindingText(language, HostBinding(name, typeName, text, false)))
+        return name
+    end
+  end
+
+  function emitArraySet(edit state: HostState, place: MirPlace, pair: HostPair) effects [alloc]
+  do
+    let index = bareText(wordText(state.language, pair.left))
+    let value = bareText(pair.right.text)
+    let target = placeRead(edit state, place)
+    if state.language == HostSwift
+      emitCommand(edit state, "salArraySet(&" + target + ", " + index + ", " + value + ")")
+      return
+    end
+    var helper = "salArraySet"
+    if state.language == HostJavaScript
+      match storedType(place)
+        case MirTypeSlice(_)
+          helper = "salSliceSet"
+        else
+          let _ = place
+      end
+    end
+    let rebuilt = helper + "(" + target + ", " + index + ", " + value + ")"
+    let command = placeStore(edit state, place, rebuilt)
+    emitCommand(edit state, command)
+  end
+
+  function storedType(place: MirPlace) returns MirType effects [alloc]
+  do
+    return match place
+      case PlaceLocal(_, valueType)
+        valueType
+      case PlaceField(_, _, valueType)
+        valueType
+    end
+  end
+
+  -- Slice writes and raw stores name their target as an operand or a place.
+  function emitElementWrite(edit state: HostState, value: MirExpression) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol != "sal_rt_slice_set"
+          return false
+        end
+        match fixedOperands(arguments)
+          case ThreeOperands(target, index, item)
+            match target.kind
+              case MirExpressionLocal(name)
+                let pair = hostPair(edit state, index, item)
+                emitArraySet(edit state, PlaceLocal(name, target.valueType), pair)
+              else
+                let _ = rejectHost(edit state, "unsupported slice destination")
+            end
+          else
+            let _ = rejectHost(edit state, "malformed slice store")
+        end
+        return true
+      case MirExpressionCall(callee, arguments)
+        if classifyRaw(callee) != Some(RawStore)
+          return false
+        end
+        match arguments
+          case MirCons(target, rest)
+            match unbox(target)
+              case MirArgumentPlace(place)
+                let values = argumentValues(unbox(rest))
+                match fixedOperands(values)
+                  case TwoOperands(index, item)
+                    let pair = hostPair(edit state, index, item)
+                    emitArraySet(edit state, place, pair)
+                    return true
+                  else
+                    let _ = callee
+                end
+              else
+                let _ = callee
+            end
+          case MirNil
+            let _ = callee
+        end
+        let _ = rejectHost(edit state, "malformed raw store")
+        return true
+      else
+        return false
+    end
+  end
+
+  function argumentValues(arguments: MirSeq<MirArgument>) returns MirSeq<MirExpression> effects [alloc]
+  do
+    var cursor = arguments
+    var reverse: MirSeq<MirExpression> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              reverse = MirCons(own(value), own(reverse))
+            case MirArgumentPlace(_)
+              return MirNil
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function emitEffect(edit state: HostState, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionZero
+        return
+      case MirExpressionLocal(_)
+        return
+      else
+        if emitElementWrite(edit state, value)
+          return
+        end
+    end
+    let text = bareText(hostExpression(edit state, value))
+    if state.language == HostSwift and value.valueType != MirTypeUnit
+      emitCommand(edit state, "_ = " + text)
+    else
+      emitCommand(edit state, text)
+    end
+  end
+
+  function emitReturn(edit state: HostState, returned: Option<MirExpression>) effects [alloc]
+  do
+    match returned
+      case Some(value)
+        if state.returnType != MirTypeUnit
+          let text = hostExpression(edit state, value)
+          var result = bareText(text)
+          if isHostSecret(state.returnType) and not isHostSecret(value.valueType)
+            result = "salSecret(" + result + ")"
+          end
+          emitCommand(edit state, "return " + result)
+          return
+        end
+        emitEffect(edit state, value)
+      case None
+        let _ = returned
+    end
+    emitCommand(edit state, "return")
+  end
+
+  function emitBreak(edit state: HostState) effects [alloc]
+  do
+    if not state.insideMatch or state.language == HostKotlin
+      emitCommand(edit state, "break")
+      return
+    end
+    if state.breakLabel == ""
+      let label = temporaryName(edit state, "loop")
+      state.breakLabel = label
+    end
+    let command = "break " + state.breakLabel
+    emitCommand(edit state, command)
+  end
+
+  function rangeHeader(edit state: HostState, binding: MirBinding, limits: HostPair) returns String effects [alloc]
+  do
+    let _ = hostType(edit state, binding.valueType)
+    let name = declareLocal(edit state, binding.local)
+    let language = state.language
+    if language == HostKotlin
+      return kotlinRange(HostBounds(name, limits.left.text, limits.right.text), binding.valueType)
+    end
+    let bounds = HostBounds(name, bareText(limits.left.text), bareText(limits.right.text))
+    if language == HostSwift
+      return swiftRange(bounds)
+    end
+    let limit = temporaryName(edit state, "limit")
+    return javascriptRange(bounds, limit)
+  end
+end

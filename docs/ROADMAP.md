@@ -21,21 +21,21 @@ Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandat
 
 ### Exit Gate Commands (Docs, Patterns & Oracle — Live Now)
 ```bash
-/home/admin/.local/bin/sal check docs/patterns/*.sal
-/home/admin/.local/bin/sal test docs/patterns/*.sal
-/home/admin/.local/bin/sal prove --solver rust --no-cache docs/patterns/01_tier0_bounds.sal
+sal check docs/patterns/*.sal
+sal test docs/patterns/*.sal
+sal prove --solver rust --no-cache docs/patterns/01_tier0_bounds.sal
 python3 tests/oracle/check_kernel_prove.py docs/patterns/02_lean_loop_and_law.sal docs/patterns/04_mvs_edit_and_cow_own_tree.sal docs/patterns/05_quint_state_machine_and_replay.sal
 # Expected: 12/12 core proved, 1 skipped (`logShiftedPort` thin `effects [io]` shell, tested via `sal test`):
-/home/admin/.local/bin/sal prove --solver auto --no-cache docs/patterns/03_core_vs_shell.sal
-/home/admin/.local/bin/sal emit quint --module CowPoolModel -o docs/patterns/cow_pool_model.qnt docs/patterns/05_quint_state_machine_and_replay.sal && quint typecheck docs/patterns/cow_pool_model.qnt && quint typecheck docs/patterns/05_quint_cow_slot.qnt
+sal prove --solver auto --no-cache docs/patterns/03_core_vs_shell.sal
+sal emit quint --module CowPoolModel -o docs/patterns/cow_pool_model.qnt docs/patterns/05_quint_state_machine_and_replay.sal && quint typecheck docs/patterns/cow_pool_model.qnt && quint typecheck docs/patterns/05_quint_cow_slot.qnt
 rm -f /tmp/cow_slot_*.itf.json && quint run docs/patterns/05_quint_cow_slot.qnt --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf=/tmp/cow_slot_{seq}.itf.json && rm -f docs/patterns/cow_pool_model.qnt
-for f in /tmp/cow_slot_*.itf.json; do /home/admin/.local/bin/sal test --replay "$f" docs/patterns/05_quint_state_machine_and_replay.sal || exit 1; done
+for f in /tmp/cow_slot_*.itf.json; do sal test --replay "$f" docs/patterns/05_quint_state_machine_and_replay.sal || exit 1; done
 bash tests/oracle/run_oracle.sh
 ```
 
 **Full Phase 0 Gate (Once Core Types & Seam Contracts Slices Land):**
 ```bash
-/home/admin/.local/bin/sal check types/*.sal backends/caps.sal runtime/abi.sal docs/patterns/*.sal
+sal check types/*.sal backends/caps.sal runtime/abi.sal docs/patterns/*.sal
 ```
 *(Any post-bootstrap language/prover temptations discovered along the way are parked in `docs/DEFERRED_TO_SAL2.md`.)*
 **Blind Red-Team Audit Gate:** Verify zero guessed syntax/ABI claims vs Stage 0 (`sgp --repo sal`), zero unverified `xfail_stage0` entries, and all containers `<= 450` lines.
@@ -73,10 +73,10 @@ bash tests/oracle/run_oracle.sh
 ```bash
 python3 tests/oracle/check_kernel_prove.py kernels/*.sal
 for k in cow pool mvs; do
-  /home/admin/.local/bin/sal emit quint --module "${k}Model" "kernels/${k}.sal" -o "tests/kernels/${k}_model.qnt" && quint typecheck "tests/kernels/${k}_model.qnt"
+  sal emit quint --module "${k}Model" "kernels/${k}.sal" -o "tests/kernels/${k}_model.qnt" && quint typecheck "tests/kernels/${k}_model.qnt"
   rm -f "/tmp/${k}_"*.itf.json
   quint run "tests/kernels/${k}_mbt.qnt" --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf="/tmp/${k}_{seq}.itf.json" && rm -f "tests/kernels/${k}_model.qnt"
-  for f in "/tmp/${k}_"*.itf.json; do /home/admin/.local/bin/sal test --replay "$f" "kernels/${k}.sal" || exit 1; done
+  for f in "/tmp/${k}_"*.itf.json; do sal test --replay "$f" "kernels/${k}.sal" || exit 1; done
 done
 ```
 **Blind Red-Team Audit Gate:** Confirm zero `sorry`/axioms in generated Lean, planted Quint negative invariants fail as expected, and `kernels/elide.sal` fails closed on every negative case.
@@ -97,7 +97,7 @@ done
 ### Exit Gate Commands
 ```bash
 bash tests/oracle/run_oracle.sh --mode check --compiler "$SAL1_CHECK" --diff
-/home/admin/.local/bin/sal check --stdlib frontend/**/*.sal diag/*.sal pkg/*.sal
+sal check --stdlib frontend/**/*.sal diag/*.sal pkg/*.sal
 # Stage 0 95-file stdlib parity check:
 "$SAL1_CHECK" check --stdlib <stage0-stdlib-files>
 ```
@@ -117,7 +117,7 @@ bash tests/oracle/run_oracle.sh --mode check --compiler "$SAL1_CHECK" --diff
 
 ### Exit Gate Commands
 ```bash
-/home/admin/.local/bin/sal prove --solver rust ir/*.sal backends/vm/*.sal
+sal prove --solver rust ir/*.sal backends/vm/*.sal
 bash tests/oracle/run_oracle.sh --compiler "$SAL1_VM" --diff
 ```
 **Blind Red-Team Audit Gate:** Verify every MIR module passes `kernels/mir_verify.sal` after every stage; verify VM traps match exact `TrapCode` 1..6 and zero memory/handle leaks on CoW/Own/Secret tests.
@@ -153,7 +153,7 @@ bash tests/oracle/run_oracle.sh --compiler "$SAL1_CRANELIFT" --diff
 ### Fixed-Point Bootstrap & Exit Gate Commands
 ```bash
 # Stage 0 compiles sal-selfhost -> sal1.o, linked with C11 runtime + entry shim (`sal_main`) -> build/sal1
-/home/admin/.local/bin/sal build --target native --release <sal_selfhost_srcs> -o build/sal1.o
+sal build --target native --release <sal_selfhost_srcs> -o build/sal1.o
 clang -O2 build/sal1.o runtime/c_shim/*.c -o build/sal1
 # Stage 1 compiles sal-selfhost -> sal2.o -> build/sal2
 ./build/sal1 build --target native --release <sal_selfhost_srcs> -o build/sal2.o

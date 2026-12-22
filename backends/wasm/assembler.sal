@@ -1,0 +1,388 @@
+namespace backends.wasm.assembler
+  use util::text
+
+  use frontend::check::table
+
+  use backends::wasm::encode
+
+  use backends::wasm::opcodes
+
+  use backends::wasm::library
+
+  -- Assemble folded text into stack code. See `library.sal` for the dialect.
+  record AssembledRoutine
+    signature: WasmSignature
+    locals: List<WasmType>
+    code: CodeFragment
+    problem: String
+  end
+
+  record WasmSignature
+    parameters: List<WasmType>
+    results: List<WasmType>
+  end
+
+  record TextReader
+    tokens: List<String>
+    position: Int
+    names: TextIndex
+    opcodes: OpcodeTable
+    code: CodeFragment
+    depth: Int
+    loopDepth: Int
+    problem: String
+  end
+
+  function typeLetter(letter: String) returns WasmType
+  do
+    if letter == "l"
+      return WasmInt64
+    end
+    if letter == "f"
+      return WasmFloat32
+    end
+    if letter == "d"
+      return WasmFloat64
+    end
+    return WasmInt32
+  end
+
+  function readLines(edit reader: TextReader, lines: List<String>) effects [alloc]
+  do
+    for row in 0..listLength(lines)
+      let text = listGet(lines, row)
+      var start = 0
+      for index in 0..stringLength(text)
+        let octet = byteAt(text, index)
+        if octet == 32 or octet == 40 or octet == 41
+          if start < index
+            listPush(reader.tokens, stringSlice(text, start, index))
+          end
+          if octet != 32
+            listPush(reader.tokens, stringSlice(text, index, index + 1))
+          end
+          start = index + 1
+        end
+      end
+      if start < stringLength(text)
+        listPush(reader.tokens, stringSlice(text, start, stringLength(text)))
+      end
+    end
+  end
+
+  function peekToken(reader: TextReader) returns String effects [alloc]
+  do
+    if reader.position < listLength(reader.tokens)
+      return listGet(reader.tokens, reader.position)
+    end
+    return ""
+  end
+
+  function takeToken(edit reader: TextReader) returns String effects [alloc]
+  do
+    let token = peekToken(reader)
+    if token == "" and reader.problem == ""
+      reader.problem = "unexpected end of routine"
+    end
+    reader.position = reader.position + 1
+    return token
+  end
+
+  -- Decimal or hexadecimal digits as 64 bits, negated on a leading minus.
+  function literalBits(text: String) returns UInt64
+  do
+    var bits: UInt64 = 0
+    var base: UInt64 = 10
+    var index = 0
+    let negative = byteAt(text, 0) == 45
+    if negative
+      index = 1
+    end
+    if startsWith(text, "0x")
+      base = 16
+      index = 2
+    end
+    while index < stringLength(text) and byteAt(text, index) != 76
+      let octet = byteAt(text, index)
+      let digit = if octet >= 97
+        octet - 87
+      else if octet >= 65
+        octet - 55
+      else
+        octet - 48
+      end
+      bits = wrappingAdd(wrappingMul(bits, base), digit as UInt64)
+      index = index + 1
+    end
+    if negative
+      bits = wrappingSub(0, bits)
+    end
+    return bits
+  end
+
+  function signedBits(bits: UInt64) returns Int64
+  do
+    if bits > 9223372036854775807
+      return (bits - 9223372036854775808) as Int64 - 9223372036854775807 - 1
+    end
+    return bits as Int64
+  end
+
+  function localNumber(edit reader: TextReader, name: String) returns Int effects [alloc]
+  do
+    let position = textPosition(reader.names, name)
+    if position < 0 and reader.problem == ""
+      reader.problem = "unknown name " + name
+    end
+    return max(position, 0)
+  end
+
+  function assembleAtom(edit reader: TextReader, token: String) effects [alloc]
+  do
+    let first = byteAt(token, 0)
+    if first == 45 or first >= 48 and first <= 57
+      if endsWith(token, "L")
+        constantWord64(edit reader.code, signedBits(literalBits(token)))
+      else
+        constantWord32(edit reader.code, signedBits(literalBits(token)))
+      end
+      return
+    end
+    let local = localNumber(edit reader, token)
+    indexed(edit reader.code, 32, local)
+  end
+
+  function assembleUntilClose(edit reader: TextReader) effects [alloc]
+  do
+    while reader.problem == "" and peekToken(reader) != ")"
+      assembleForm(edit reader)
+    end
+    let _ = takeToken(edit reader)
+  end
+
+  function assembleOperator(edit reader: TextReader, name: String) effects [alloc]
+  do
+    let code = opcodeNumber(reader.opcodes, name)
+    if code < 0
+      reader.problem = "unknown instruction " + name
+      return
+    end
+    if code >= 40 and code <= 62
+      let offset = literalBits(takeToken(edit reader)) as Int
+      assembleUntilClose(edit reader)
+      operation(edit reader.code, code)
+      operation(edit reader.code, accessAlignment(name))
+      appendCount(edit reader.code.octets, offset)
+      return
+    end
+    assembleUntilClose(edit reader)
+    operation(edit reader.code, code)
+    if code == 63 or code == 64
+      operation(edit reader.code, 0)
+    end
+  end
+
+  function enterBlock(edit reader: TextReader, opcode: Int) effects [alloc]
+  do
+    operation(edit reader.code, opcode)
+    operation(edit reader.code, 64)
+    reader.depth = reader.depth + 1
+  end
+
+  function leaveBlock(edit reader: TextReader) effects [alloc]
+  do
+    operation(edit reader.code, 11)
+    reader.depth = reader.depth - 1
+  end
+
+  -- `(while condition body...)`: `break` leaves the outer block and `continue`
+  -- returns to the loop header.
+  function assembleWhile(edit reader: TextReader) effects [alloc]
+  do
+    let outer = reader.loopDepth
+    enterBlock(edit reader, 2)
+    reader.loopDepth = reader.depth
+    enterBlock(edit reader, 3)
+    assembleForm(edit reader)
+    operation(edit reader.code, 69)
+    indexed(edit reader.code, 13, 1)
+    assembleUntilClose(edit reader)
+    indexed(edit reader.code, 12, 0)
+    leaveBlock(edit reader)
+    leaveBlock(edit reader)
+    reader.loopDepth = outer
+  end
+
+  function assembleIf(edit reader: TextReader) effects [alloc]
+  do
+    assembleForm(edit reader)
+    enterBlock(edit reader, 4)
+    while reader.problem == "" and peekToken(reader) != ")"
+      if peekToken(reader) == "(" and listGet(reader.tokens, reader.position + 1) == "else"
+        reader.position = reader.position + 2
+        operation(edit reader.code, 5)
+        assembleUntilClose(edit reader)
+      else
+        assembleForm(edit reader)
+      end
+    end
+    let _ = takeToken(edit reader)
+    leaveBlock(edit reader)
+  end
+
+  function assembleChoose(edit reader: TextReader) effects [alloc]
+  do
+    let kind = typeLetter(takeToken(edit reader))
+    assembleForm(edit reader)
+    operation(edit reader.code, 4)
+    operation(edit reader.code, typeCode(kind))
+    reader.depth = reader.depth + 1
+    assembleForm(edit reader)
+    operation(edit reader.code, 5)
+    assembleForm(edit reader)
+    leaveBlock(edit reader)
+    let _ = takeToken(edit reader)
+  end
+
+  function assembleControl(edit reader: TextReader, name: String) returns Bool effects [alloc]
+  do
+    if name == "if"
+      assembleIf(edit reader)
+    else if name == "while"
+      assembleWhile(edit reader)
+    else if name == "choose"
+      assembleChoose(edit reader)
+    else if name == "break"
+      indexed(edit reader.code, 12, reader.depth - reader.loopDepth)
+      let _ = takeToken(edit reader)
+    else if name == "continue"
+      indexed(edit reader.code, 12, reader.depth - reader.loopDepth - 1)
+      let _ = takeToken(edit reader)
+    else if name == "trapif"
+      assembleForm(edit reader)
+      enterBlock(edit reader, 4)
+      assembleUntilClose(edit reader)
+      callTarget(edit reader.code, "trap")
+      leaveBlock(edit reader)
+    else
+      return false
+    end
+    return true
+  end
+
+  -- Forms that name a local, a global or a routine before their operands.
+  function assembleNamed(edit reader: TextReader, name: String) returns Bool effects [alloc]
+  do
+    if name == "set" or name == "tee"
+      let target = takeToken(edit reader)
+      let local = localNumber(edit reader, target)
+      assembleUntilClose(edit reader)
+      let opcode = if name == "set"
+        33
+      else
+        34
+      end
+      indexed(edit reader.code, opcode, local)
+    else if name == "call"
+      let target = takeToken(edit reader)
+      assembleUntilClose(edit reader)
+      callTarget(edit reader.code, target)
+    else if name == "global"
+      let global = globalNumber(takeToken(edit reader))
+      indexed(edit reader.code, 35, global)
+      let _ = takeToken(edit reader)
+    else if name == "setglobal"
+      let global = globalNumber(takeToken(edit reader))
+      assembleUntilClose(edit reader)
+      indexed(edit reader.code, 36, global)
+    else if name == "f64"
+      let bits = literalBits(takeToken(edit reader))
+      constantDoubleBits(edit reader.code, bits)
+      let _ = takeToken(edit reader)
+    else
+      return false
+    end
+    return true
+  end
+
+  function assembleForm(edit reader: TextReader) effects [alloc]
+  do
+    let token = takeToken(edit reader)
+    if token != "("
+      assembleAtom(edit reader, token)
+      return
+    end
+    let name = takeToken(edit reader)
+    if not assembleControl(edit reader, name) and not assembleNamed(edit reader, name)
+      assembleOperator(edit reader, name)
+    end
+  end
+
+  -- Three mutable i32 globals: the heap top, the last trap code and the number
+  -- of live heap blocks.
+  function globalNumber(name: String) returns Int
+  do
+    if name == "heap"
+      return 0
+    end
+    if name == "fault"
+      return 1
+    end
+    return 2
+  end
+
+  function assembleRoutine(source: RoutineSource, opcodes: OpcodeTable) returns AssembledRoutine effects [alloc]
+  do
+    let signature = WasmSignature(listNew(), listNew())
+    let locals: List<WasmType> = listNew()
+    var reader = TextReader(listNew(), 0, newTextIndex(), opcodes, emptyFragment(), 0, 0, "")
+    readLines(edit reader, source.lines)
+    var section = 0
+    var count = 0
+    let entries = words(source.header)
+    for index in 0..listLength(entries)
+      let entry = listGet(entries, index)
+      if entry == ">"
+        section = 1
+      else if entry == ";"
+        section = 2
+      else if section == 1
+        listPush(signature.results, typeLetter(entry))
+      else
+        let parts = splitText(entry, ":")
+        let kind = typeLetter(listGet(parts, 1))
+        let _ = indexFirstText(edit reader.names, listGet(parts, 0), count)
+        count = count + 1
+        if section == 0
+          listPush(signature.parameters, kind)
+        else
+          listPush(locals, kind)
+        end
+      end
+    end
+    while reader.problem == "" and reader.position < listLength(reader.tokens)
+      assembleForm(edit reader)
+    end
+    if reader.problem != ""
+      reader.problem = source.name + ": " + reader.problem
+    end
+    return AssembledRoutine(signature, locals, reader.code, reader.problem)
+  end
+
+  function assembledHex(header: String, text: String) returns String effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    listPush(lines, text)
+    let result = assembleRoutine(RoutineSource("sample", header, lines), opcodeTable())
+    if result.problem != ""
+      return result.problem
+    end
+    return bytesHex(result.code.octets)
+  end
+
+  test "folded text assembles to stack code" effects [alloc]
+  do
+    assertEq(assembledHex("left:i right:i > i", "(i32.add left right)"), "200020016a")
+    assertEq(assembledHex("block:i ; word:l", "(set word (i64.load 16 block))(i64.store 8 block (i64.add word -1L))"), "2000290310210120002001427f7c370308")
+  end
+end

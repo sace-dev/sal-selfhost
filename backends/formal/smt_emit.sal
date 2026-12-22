@@ -1,0 +1,301 @@
+namespace backends.formal.smt
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  use backends::formal::order
+
+  use backends::formal::output
+
+  record SmtDocument
+    state: SmtState
+    definitions: String
+    obligations: List<FormalObligation>
+    skipped: List<SkippedDeclaration>
+  end
+
+  function defineFunction(edit document: SmtDocument, concrete: FirFunction) effects [alloc]
+  do
+    let owner = "fn." + concrete.name
+    let clauses = smtDefineClauses(edit document.state, owner + ".requires", concrete.requiresClauses)
+    let definition = SmtDefinition(owner, parameterBindings(concrete), formalResultType(concrete), concrete.body)
+    let body = smtDefine(edit document.state, definition)
+    if isAccepted(edit document.state.errors, edit document.skipped, concrete.name)
+      listPush(document.state.defined, concrete.name)
+      document.definitions = document.definitions + clauses + body
+    end
+  end
+
+  -- Facts every value of a type has but its sort does not express.
+  function domainFact(binding: FirBinding) returns String effects [alloc]
+  do
+    let size = "(seq.len " + smtVariable(binding) + ")"
+    return match binding.valueType
+      case FirTypeDecimal
+        "(|sal.decimal.fits| " + smtVariable(binding) + ")"
+      case FirTypeArray(_, length)
+        "(= " + size + " " + integerText(length as Int) + ")"
+      case FirTypeSlice(_)
+        "(<= " + size + " 9223372036854775807)"
+      case FirTypeList(_)
+        "(<= " + size + " 9223372036854775807)"
+      case FirTypeBytes
+        "(<= " + size + " 9223372036854775807)"
+      case FirTypeString
+        "(<= " + size + " 9223372036854775807)"
+      else
+        "true"
+    end
+  end
+
+  -- Declare `parameters` as arbitrary values and return their names.
+  function goalParameters(edit goals: SmtGoals, parameters: FirSeq<FirBinding>) returns List<String> effects [alloc]
+  do
+    let names: List<String> = listNew()
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          let sort = smtSort(edit goals.state, binding.valueType)
+          goalLine(edit goals, "(declare-const " + smtVariable(binding) + " " + sort + ")")
+          goalAssume(edit goals, domainFact(binding))
+          listPush(names, smtVariable(binding))
+          cursor = unbox(tail)
+      end
+    end
+    goals.state.bindings = scopeWith(FirNil, parameters)
+    return names
+  end
+
+  -- A caller's view of the `requires` clauses: they hold for `arguments`.
+  function assumeRequires(edit goals: SmtGoals, concrete: FirFunction, arguments: List<String>) effects [alloc]
+  do
+    var cursor = concrete.requiresClauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let name = smtClauseName(concrete.name, unbox(head).index)
+          if listHas(goals.state.faulting, name)
+            goalAssume(edit goals, smtApply(name + ".valid", arguments))
+          end
+          goalAssume(edit goals, smtApply(name, arguments))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- The fact that `clause` evaluates to true without a fault. Its locals become constants
+  -- in the current scope, so the solver meets each call once.
+  function flatClause(edit goals: SmtGoals, clause: FirClause, arguments: List<String>) returns String effects [alloc]
+  do
+    let outer = goals.state.bindings
+    var parameters = clause.parameters
+    for index in 0..listLength(arguments)
+      match parameters
+        case FirCons(head, tail)
+          goalBind(edit goals, prepend(unbox(head), FirNil), listGet(arguments, index))
+          parameters = unbox(tail)
+        case FirNil
+          listPush(goals.state.errors, "clause with missing parameters")
+      end
+    end
+    var fact = "true"
+    var cursor = clause.body
+    while true
+      match cursor
+        case FirExpressionLet(names, value, next)
+          fact = smtAnd(fact, smtValid(edit goals.state, unbox(value)))
+          let term = smtValue(edit goals.state, unbox(value))
+          goalBind(edit goals, names, term)
+          cursor = unbox(next)
+        case FirExpressionCheck(_, condition, _, continuation)
+          fact = smtAnd(fact, smtHolds(edit goals.state, unbox(condition)))
+          cursor = unbox(continuation)
+        else
+          break
+      end
+    end
+    fact = smtAnd(fact, smtHolds(edit goals.state, cursor))
+    goals.state.bindings = outer
+    return fact
+  end
+
+  function proveClauses(edit goals: SmtGoals, clauses: FirSeq<FirClause>, arguments: List<String>) effects [alloc]
+  do
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          let name = goals.owner + ".ensures." + integerText(clause.index as Int)
+          let obligation = FormalObligation(name, goals.owner, PartEnsures(clause.index), None, "")
+          let context = goals.context
+          let fact = flatClause(edit goals, clause, arguments)
+          goalCheck(edit goals, obligation, fact)
+          goals.context = context
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Arguments of an `ensures` clause: final parameters, entry values of edits, the result.
+  function ensuresArguments(concrete: FirFunction, arity: Int) returns List<String> effects [alloc]
+  do
+    let arguments: List<String> = listNew()
+    let entries: List<String> = listNew()
+    var cursor = concrete.parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let name = smtVariable(unbox(head).binding)
+          if unbox(head).isEdit
+            listPush(entries, name)
+            let selector = "|tuple." + integerText(arity) + "." + integerText(listLength(entries)) + "|"
+            listPush(arguments, "(" + selector + " |sal.result|)")
+          else
+            listPush(arguments, name)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    for index in 0..listLength(entries)
+      listPush(arguments, listGet(entries, index))
+    end
+    if arity > 1
+      listPush(arguments, "(|tuple." + integerText(arity) + ".0| |sal.result|)")
+    else
+      listPush(arguments, "|sal.result|")
+    end
+    return arguments
+  end
+
+  -- Publish the goals of one declaration, or report why it has none.
+  function finishGoals(edit document: SmtDocument, take goals: SmtGoals) effects [alloc]
+  do
+    document.state = goals.state
+    if not isAccepted(edit document.state.errors, edit document.skipped, goals.owner)
+      return
+    end
+    for index in 0..listLength(goals.obligations)
+      listPush(document.obligations, listGet(goals.obligations, index))
+    end
+  end
+
+  function functionGoals(edit document: SmtDocument, concrete: FirFunction) effects [alloc]
+  do
+    if not hasCheck(concrete.body) and sequenceLength(concrete.ensuresClauses) == 0
+      return
+    end
+    let owner = "fn." + concrete.name
+    var goals = newGoals(document.state, concrete.name, concrete.sites)
+    let arguments = goalParameters(edit goals, parameterBindings(concrete))
+    assumeRequires(edit goals, concrete, arguments)
+    let entry = goals.context
+    let bindings = goals.state.bindings
+    bodyGoals(edit goals, concrete.body)
+    goals.context = entry
+    goals.state.bindings = bindings
+    if sequenceLength(concrete.ensuresClauses) > 0
+      if listHas(goals.state.faulting, owner)
+        goalAssume(edit goals, smtApply(owner + ".valid", arguments))
+      end
+      let sort = smtSort(edit goals.state, formalResultType(concrete))
+      goalLine(edit goals, "(declare-const |sal.result| " + sort + ")")
+      goalAssume(edit goals, "(= |sal.result| " + smtApply(owner, arguments) + ")")
+      proveClauses(edit goals, concrete.ensuresClauses, ensuresArguments(concrete, returnArity(concrete)))
+    end
+    finishGoals(edit document, take goals)
+  end
+
+  function lawGoals(edit document: SmtDocument, law: FirLaw) effects [alloc]
+  do
+    var goals = newGoals(document.state, law.name, law.sites)
+    let arguments = goalParameters(edit goals, law.parameters)
+    var cursor = law.requiresClauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let fact = flatClause(edit goals, unbox(head), arguments)
+          goalAssume(edit goals, fact)
+          cursor = unbox(tail)
+      end
+    end
+    proveClauses(edit goals, law.ensuresClauses, arguments)
+    finishGoals(edit document, take goals)
+  end
+
+  -- `moduleValue` as one SMT-LIB 2 script: definitions, then one `check-sat` per obligation,
+  -- each announced by an `echo` of its name. `unsat` proves the obligation. Solvers do better
+  -- on each `goalDocument` alone than on the incremental whole. The text depends
+  -- only on the module.
+  function emitSmtModule(moduleValue: FirModule) returns FormalOutput effects [alloc]
+  do
+    let normal = normalizeModule(moduleValue)
+    let order = orderFunctions(normal.module)
+    let state = SmtState(normal.module, FirNil, listNew(), listNew(), listNew(), 2, listNew())
+    var document = SmtDocument(state, "", listNew(), listNew())
+    appendSkipped(edit document.skipped, normal.skipped)
+    appendSkipped(edit document.skipped, order.skipped)
+    let types = smtTypeDeclarations(edit document.state)
+    document.state.errors = listNew()
+    var functions = order.functions
+    while true
+      match functions
+        case FirNil
+          break
+        case FirCons(head, tail)
+          defineFunction(edit document, unbox(head))
+          functions = unbox(tail)
+      end
+    end
+    functions = order.functions
+    while true
+      match functions
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if listHas(document.state.defined, unbox(head).name)
+            functionGoals(edit document, unbox(head))
+          end
+          functions = unbox(tail)
+      end
+    end
+    var laws = normal.module.laws
+    while true
+      match laws
+        case FirNil
+          break
+        case FirCons(head, tail)
+          lawGoals(edit document, unbox(head))
+          laws = unbox(tail)
+      end
+    end
+    let prelude = smtTupleDeclarations(document.state.tupleLimit) + smtDecimalPrelude()
+    let preamble = "(set-logic ALL)\n" + prelude + types + document.definitions
+    var text = preamble
+    for index in 0..listLength(document.obligations)
+      let goal = listGet(document.obligations, index)
+      text = text + "(echo \"" + goal.name + "\")\n(push 1)\n" + goal.text + "(pop 1)\n"
+    end
+    return FormalOutput(text, preamble, document.obligations, document.skipped)
+  end
+end

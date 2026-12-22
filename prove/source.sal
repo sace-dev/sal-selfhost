@@ -1,0 +1,380 @@
+namespace prove.source
+  use types::diag
+
+  use types::span
+
+  use types::ty
+
+  use types::ast_expr
+
+  use types::ast_stmt
+
+  use types::fir
+
+  use kernels::effect
+
+  use frontend::check::table
+
+  use frontend::check::driver
+
+  use backends::caps
+
+  use ir::lower_ast
+
+  use ir::lower_state
+
+  use ir::fir_lower
+
+  use ir::fir_types
+
+  use util::text
+
+  use prove::source_verify
+
+  -- `lowerFir` skips laws. Each law becomes a pure `name$law` function whose
+  -- contracts are the law's clauses, goes through the normal checker and
+  -- lowering, and is turned back into a `FirLaw`. `$` can't occur in source.
+  record ProofSource
+    module: FirModule
+    errors: List<String>
+    skipped: List<String>
+  end
+
+  record LawMode
+    name: String
+    mode: FirProofMode
+  end
+
+  private function lawSuffix() returns String
+  do
+    return "$law"
+  end
+
+  private function proofModeOf(hint: ProofHint) returns FirProofMode
+  do
+    return match hint
+      case ProofAuto
+        FirProofAuto
+      case ProofTested
+        FirProofTested
+      case ProofLean(theorem)
+        FirProofLean(theorem)
+    end
+  end
+
+  -- Clauses see only the `let`s written before them.
+  private function underLets(condition: Expression, lets: StatementBlock) returns Expression effects [alloc]
+  do
+    var cursor = lets
+    var statements: StatementBlock = BlockNil
+    while true
+      match cursor
+        case BlockNil
+          break
+        case BlockCons(head, tail)
+          statements = BlockCons(head, own(statements))
+          cursor = unbox(tail)
+      end
+    end
+    if statements == BlockNil
+      return condition
+    end
+    return ExpressionBlock(statements, Some(own(condition)), expressionSpan(condition))
+  end
+
+  private function lawContracts(clauses: LawClauseSeq) returns ContractSeq effects [alloc]
+  do
+    var cursor = clauses
+    var lets: StatementBlock = BlockNil
+    var reverse: ContractSeq = ContractNil
+    while true
+      match cursor
+        case LawClauseNil
+          break
+        case LawClauseCons(clause, tail)
+          match clause
+            case LawRequires(condition, span)
+              reverse = ContractCons(ContractClause(ClauseRequires, underLets(condition, lets), span), own(reverse))
+            case LawEnsures(condition, span)
+              reverse = ContractCons(ContractClause(ClauseEnsures, underLets(condition, lets), span), own(reverse))
+            case LawLet(name, declaredType, value, span)
+              lets = BlockCons(own(StatementLet(PatternBind(name), declaredType, value, span)), own(lets))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var ordered: ContractSeq = ContractNil
+    while true
+      match reverse
+        case ContractNil
+          break
+        case ContractCons(head, tail)
+          ordered = ContractCons(head, own(ordered))
+          reverse = unbox(tail)
+      end
+    end
+    return ordered
+  end
+
+  private function lawFunction(statement: LawDeclaration) returns FunctionDeclaration effects [alloc]
+  do
+    let answer = StatementReturn(Some(ExpressionBool(true, statement.span)), statement.span)
+    return FunctionDeclaration(
+      name: statement.name + lawSuffix(),
+      visibility: VisibilityPrivate,
+      typeParameters: NameNil,
+      parameters: statement.parameters,
+      returnType: TypeBool,
+      effectMask: effectWith(effectNone(), EffectAllocate),
+      contracts: lawContracts(statement.clauses),
+      body: BlockCons(own(answer), own(BlockNil)),
+      overrides: OverrideNil,
+      isExtern: false,
+      span: statement.span,
+    )
+  end
+
+  -- An `ensures` binds `result`, which would capture a law parameter.
+  private function bindsResult(parameters: ParameterSeq) returns Bool effects [alloc]
+  do
+    var cursor = parameters
+    while true
+      match cursor
+        case ParameterNil
+          break
+        case ParameterCons(head, tail)
+          if head.name == "result"
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function rewriteLaws(items: ItemSeq, edit modes: List<LawMode>, edit skipped: List<String>) returns ItemSeq
+    effects [alloc]
+  do
+    var cursor = items
+    var reverse: ItemSeq = ItemNil
+    while true
+      match cursor
+        case ItemNil
+          break
+        case ItemCons(path, head, tail)
+          match head
+            case ItemLaw(statement)
+              let name = qualifyName(nameSeqJoin(path, "::"), statement.name)
+              if bindsResult(statement.parameters)
+                listPush(skipped, "law " + name + " has a parameter named result")
+              else
+                listPush(modes, LawMode(name, proofModeOf(statement.proofHint)))
+                reverse = ItemCons(path, ItemFunction(lawFunction(statement)), own(reverse))
+              end
+            case ItemTest(_)
+              let _ = 0
+            else
+              reverse = ItemCons(path, head, own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var ordered: ItemSeq = ItemNil
+    while true
+      match reverse
+        case ItemNil
+          break
+        case ItemCons(path, head, tail)
+          ordered = ItemCons(path, head, own(ordered))
+          reverse = unbox(tail)
+      end
+    end
+    return ordered
+  end
+
+  private function rewriteModules(modules: ModuleSeq, edit modes: List<LawMode>, edit skipped: List<String>) returns ModuleSeq
+    effects [alloc]
+  do
+    return match modules
+      case ModuleSeqNil
+        ModuleSeqNil
+      case ModuleSeqCons(head, tail)
+        let changed = Module(head.fileId, rewriteLaws(head.items, edit modes, edit skipped))
+        ModuleSeqCons(changed, own(rewriteModules(unbox(tail), edit modes, edit skipped)))
+    end
+  end
+
+  -- `result` is always true here, and no law clause can name it. Branches still
+  -- carry it in their state, so it becomes a `let` instead of a parameter.
+  private function withoutResult(clauses: FirSeq<FirClause>) returns FirSeq<FirClause> effects [alloc]
+  do
+    var cursor = clauses
+    var reverse: FirSeq<FirClause> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var clause = unbox(head)
+          var bindings = clause.parameters
+          var kept: FirSeq<FirBinding> = FirNil
+          while true
+            match bindings
+              case FirNil
+                break
+              case FirCons(binding, rest)
+                if unbox(binding).hint == "result"
+                  let single: FirSeq<FirBinding> = FirCons(binding, own(FirNil))
+                  let answer = FirExpressionLiteral(FirLiteralBool(true))
+                  clause.body = FirExpressionLet(single, own(answer), own(clause.body))
+                else
+                  kept = FirCons(binding, own(kept))
+                end
+                bindings = unbox(rest)
+            end
+          end
+          clause.parameters = orderedFir(kept)
+          reverse = FirCons(own(clause), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function parameterBindings(parameters: FirSeq<FirParameter>) returns FirSeq<FirBinding> effects [alloc]
+  do
+    var cursor = parameters
+    var reverse: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          reverse = FirCons(own(unbox(head).binding), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  private function restoreLaws(source: FirModule, modes: List<LawMode>) returns FirModule effects [alloc]
+  do
+    var cursor = source.functions
+    var functions: FirSeq<FirFunction> = FirNil
+    var laws: FirSeq<FirLaw> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          if endsWith(concrete.name, lawSuffix())
+            let name = stringSlice(concrete.name, 0, stringLength(concrete.name) - stringLength(lawSuffix()))
+            var mode = FirProofAuto
+            for index in 0..listLength(modes)
+              let entry = listGet(modes, index)
+              if entry.name == name
+                mode = entry.mode
+              end
+            end
+            let statement = FirLaw(
+              name: name,
+              parameters: parameterBindings(concrete.parameters),
+              requiresClauses: concrete.requiresClauses,
+              letBindings: FirNil,
+              ensuresClauses: withoutResult(concrete.ensuresClauses),
+              sites: concrete.sites,
+              proofMode: mode,
+            )
+            laws = FirCons(own(statement), own(laws))
+          else
+            functions = FirCons(head, own(functions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return FirModule(source.records, source.choices, orderedFir(functions), orderedFir(laws))
+  end
+
+  private function emptyModule() returns FirModule
+  do
+    return FirModule(FirNil, FirNil, FirNil, FirNil)
+  end
+
+  private function diagnosticTexts(diagnostics: List<Diagnostic>) returns List<String> effects [alloc]
+  do
+    let texts: List<String> = listNew()
+    for index in 0..listLength(diagnostics)
+      listPush(texts, listGet(diagnostics, index).message)
+    end
+    return texts
+  end
+
+  private function prefixed(prefix: String, names: List<String>) returns List<String> effects [alloc]
+  do
+    let texts: List<String> = listNew()
+    for index in 0..listLength(names)
+      listPush(texts, prefix + listGet(names, index))
+    end
+    return texts
+  end
+
+  -- The checker only allows single-value branches in contracts, and a `let`
+  -- turned into a block trips that style rule. The original law was accepted
+  -- with the same `let`, so only this one message is dropped.
+  private function rewriteErrors(diagnostics: List<Diagnostic>) returns List<String> effects [alloc]
+  do
+    let texts: List<String> = listNew()
+    for index in 0..listLength(diagnostics)
+      let message = listGet(diagnostics, index).message
+      if not containsText(message, "inside contracts must be a single value expression")
+        listPush(texts, message)
+      end
+    end
+    return texts
+  end
+
+  -- `errors` means nothing was loaded. `skipped` names what has no FIR: the
+  -- rest of the module is still usable and calls into it stay unknown.
+  -- @sace-calls prefixed
+  function loadProofModules(modules: ModuleSeq) returns ProofSource effects [alloc]
+  do
+    let original = checkProgramFull(modules, true)
+    if listLength(original.diagnostics) > 0
+      return ProofSource(emptyModule(), diagnosticTexts(original.diagnostics), listNew())
+    end
+    var modes: List<LawMode> = listNew()
+    var skipped: List<String> = listNew()
+    let rewritten = rewriteModules(modules, edit modes, edit skipped)
+    var program = checkProgramFull(rewritten, true)
+    let problems = rewriteErrors(program.diagnostics)
+    if listLength(problems) > 0
+      return ProofSource(emptyModule(), problems, skipped)
+    end
+    program.diagnostics = listNew()
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetVm), ProofMir)
+    let lowered = lowerProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return ProofSource(emptyModule(), lowered.errors, skipped)
+    end
+    let rejected = rejectedFunctions(lowered)
+    if listLength(rejected) > 0
+      return ProofSource(emptyModule(), prefixed("MIR verification failed: ", rejected), skipped)
+    end
+    let result = lowerFir(lowered)
+    for index in 0..listLength(result.errors)
+      listPush(skipped, listGet(result.errors, index))
+    end
+    return ProofSource(restoreLaws(result.module, modes), listNew(), skipped)
+  end
+
+  function loadProofModule(source: String) returns ProofSource effects [alloc]
+  do
+    var diagnostics: List<Diagnostic> = listNew()
+    let parsed = parseSourceFile(source, 0 as UInt32, edit diagnostics)
+    if listLength(diagnostics) > 0
+      return ProofSource(emptyModule(), diagnosticTexts(diagnostics), listNew())
+    end
+    return loadProofModules(ModuleSeqCons(parsed, own(ModuleSeqNil)))
+  end
+end

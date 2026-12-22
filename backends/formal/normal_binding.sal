@@ -1,0 +1,236 @@
+namespace backends.formal.normal
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_blocks
+
+  use backends::formal::terms
+
+  -- Lowering threads every visible local through each branch as a tuple. A component that
+  -- has the same outer variable, field, literal or default in every leaf needs no new binding.
+  choice ComponentSource
+    ComponentAbsent
+    ComponentOuter(value: FirExpression)
+    ComponentChanged
+  end
+
+  record ComponentQuery
+    index: Int
+    count: Int
+    boundary: UInt32
+  end
+
+  function mergeComponent(left: ComponentSource, right: ComponentSource) returns ComponentSource effects [alloc]
+  do
+    if left == ComponentAbsent or left == right
+      return right
+    end
+    if right == ComponentAbsent
+      return left
+    end
+    return ComponentChanged
+  end
+
+  function leafComponent(leaf: FirExpression, query: ComponentQuery) returns ComponentSource effects [alloc]
+  do
+    var component = leaf
+    if query.count > 1
+      match leaf
+        case FirExpressionTuple(values)
+          match sequenceItem(values, query.index)
+            case Some(value)
+              component = value
+            case None
+              return ComponentChanged
+          end
+        else
+          return ComponentChanged
+      end
+    end
+    if isOuterAtom(component, query.boundary)
+      return ComponentOuter(component)
+    end
+    return ComponentChanged
+  end
+
+  function isOuterAtom(expression: FirExpression, boundary: UInt32) returns Bool effects [alloc]
+  do
+    return match expression
+      case FirExpressionDefault(_)
+        true
+      case FirExpressionLiteral(_)
+        true
+      case FirExpressionVariable(variableId)
+        variableId < boundary
+      case FirExpressionField(base, _)
+        isOuterAtom(unbox(base), boundary)
+      else
+        false
+    end
+  end
+
+  function componentSource(value: FirExpression, query: ComponentQuery) returns ComponentSource effects [alloc]
+  do
+    var cursor = value
+    while true
+      match cursor
+        case FirExpressionLet(_, _, body)
+          cursor = unbox(body)
+        case FirExpressionCheck(_, _, _, continuation)
+          cursor = unbox(continuation)
+        case FirExpressionIfThenElse(_, positive, negative)
+          let left = componentSource(unbox(positive), query)
+          return mergeComponent(left, componentSource(unbox(negative), query))
+        case FirExpressionMatch(_, arms)
+          var members = arms
+          var merged = ComponentAbsent
+          while true
+            match members
+              case FirNil
+                break
+              case FirCons(head, tail)
+                merged = mergeComponent(merged, componentSource(unbox(head).body, query))
+                members = unbox(tail)
+            end
+          end
+          return merged
+        else
+          return leafComponent(cursor, query)
+      end
+    end
+    return ComponentChanged
+  end
+
+  function formalKeptValues(values: FirSeq<FirExpression>, kept: List<Bool>) returns FirExpression effects [alloc]
+  do
+    var cursor = values
+    var index = 0
+    var remaining: FirSeq<FirExpression> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if listGet(kept, index)
+            remaining = FirCons(head, own(remaining))
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return packValues(orderedFir(remaining))
+  end
+
+  -- Rebuild every leaf with only the kept components.
+  function projectLeaves(value: FirExpression, kept: List<Bool>) returns FirExpression effects [alloc]
+  do
+    return match value
+      case FirExpressionLet(bindings, bound, body)
+        FirExpressionLet(bindings, bound, own(projectLeaves(unbox(body), kept)))
+      case FirExpressionCheck(site, condition, fault, continuation)
+        FirExpressionCheck(site, condition, fault, own(projectLeaves(unbox(continuation), kept)))
+      case FirExpressionIfThenElse(condition, positive, negative)
+        let left = projectLeaves(unbox(positive), kept)
+        FirExpressionIfThenElse(condition, own(left), own(projectLeaves(unbox(negative), kept)))
+      case FirExpressionMatch(scrutinee, arms)
+        var cursor = arms
+        var members: FirSeq<FirArm> = FirNil
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let body = projectLeaves(unbox(head).body, kept)
+              members = prepend(FirArm(unbox(head).pattern, body), members)
+              cursor = unbox(tail)
+          end
+        end
+        FirExpressionMatch(scrutinee, orderedFir(members))
+      case FirExpressionTuple(values)
+        formalKeptValues(values, kept)
+      else
+        unitValue()
+    end
+  end
+
+  function hasKept(kept: List<Bool>) returns Bool
+  do
+    for index in 0..listLength(kept)
+      if listGet(kept, index)
+        return true
+      end
+    end
+    return false
+  end
+
+  function bindTuple(edit state: NormalState, names: FirSeq<FirBinding>, values: FirSeq<FirExpression>) effects [alloc]
+  do
+    var cursor = names
+    var remaining = values
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(name, tail)
+          match remaining
+            case FirNil
+              listPush(state.errors, "tuple with missing components")
+              return
+            case FirCons(value, rest)
+              bindSingle(edit state, unbox(name), unbox(value))
+              remaining = unbox(rest)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function bindSingle(edit state: NormalState, name: FirBinding, value: FirExpression) effects [alloc]
+  do
+    if isAtomic(value)
+      aliasVariable(edit state, name.variableId, value)
+      return
+    end
+    let binding = renameBinding(edit state, name)
+    pushStep(edit state, BindStep(prepend(binding, FirNil), value))
+  end
+
+  -- `boundary` separates outer binders from the ones created while normalizing `value`.
+  function bindComputation(edit state: NormalState, target: Continuation, boundary: UInt32) effects [alloc]
+  do
+    let count = sequenceLength(target.bindings)
+    let kept: List<Bool> = listNew()
+    var cursor = target.bindings
+    var changed: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let query = ComponentQuery(listLength(kept), count, boundary)
+          match componentSource(target.body, query)
+            case ComponentOuter(value)
+              listPush(kept, false)
+              aliasVariable(edit state, unbox(head).variableId, value)
+            else
+              listPush(kept, true)
+              changed = prepend(renameBinding(edit state, unbox(head)), changed)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if sequenceLength(changed) == count and count > 0
+      pushStep(edit state, BindStep(orderedFir(changed), target.body))
+      return
+    end
+    if not hasKept(kept) and isTotal(target.body)
+      return
+    end
+    pushStep(edit state, BindStep(orderedFir(changed), projectLeaves(target.body, kept)))
+  end
+end

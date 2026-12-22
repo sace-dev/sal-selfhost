@@ -1,0 +1,343 @@
+namespace prove.property
+  use types::fir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::vm::value
+
+  use prove::types
+
+  use prove::callees
+
+  use prove::layouts
+
+  use prove::random
+
+  use prove::prop
+
+  use prove::shrink
+
+  use prove::machine
+
+  use prove::trial
+
+  record PropertyOptions
+    seed: Option<UInt64>
+    cases: Int
+    shrinkLimit: Int
+  end
+
+  record PropertyFailure
+    site: Int
+    counterexample: String
+    replay: PropertyReplay
+  end
+
+  -- `passed` counts cases that met every `requires` and broke nothing.
+  record PropertyReport
+    failures: List<PropertyFailure>
+    passed: Int
+    discarded: Int
+    problem: String
+  end
+
+  function hasFailure(report: PropertyReport, site: Int) returns Bool
+  do
+    for index in 0..listLength(report.failures)
+      if listGet(report.failures, index).site == site
+        return true
+      end
+    end
+    return false
+  end
+
+  -- @sace-calls hasHint
+  private function addLiterals(edit hints: List<Int128>, root: FirExpression) effects [alloc]
+  do
+    var stack: FirSeq<FirExpression> = FirCons(own(root), own(FirNil))
+    while true
+      match stack
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let expression = unbox(head)
+          stack = unbox(tail)
+          match expression
+            case FirExpressionLiteral(literal)
+              match literal
+                case FirLiteralInteger(value, _)
+                  if value > -1000000000000000000000 and value < 1000000000000000000000 and listLength(hints) < 32 and not hasHint(hints, value)
+                    listPush(hints, value)
+                  end
+                else
+                  let _ = 0
+              end
+            else
+              let _ = 0
+          end
+          pushChildren(edit stack, expression)
+      end
+    end
+  end
+
+  private function hasHint(hints: List<Int128>, value: Int128) returns Bool
+  do
+    for index in 0..listLength(hints)
+      if listGet(hints, index) == value
+        return true
+      end
+    end
+    return false
+  end
+
+  private function addClauseLiterals(edit hints: List<Int128>, clauses: FirSeq<FirClause>) effects [alloc]
+  do
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          addLiterals(edit hints, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Contract literals first: they decide which inputs are admitted. A clause
+  -- often just calls a validator, so the bodies it calls count too.
+  private function subjectHints(machine: Machine, subject: TrialSubject) returns List<Int128> effects [alloc]
+  do
+    var hints: List<Int128> = listNew()
+    addClauseLiterals(edit hints, subject.requiresClauses)
+    addClauseLiterals(edit hints, subject.ensuresClauses)
+    var names: List<String> = listNew()
+    collectClauses(edit names, subject.requiresClauses)
+    collectClauses(edit names, subject.ensuresClauses)
+    for index in 0..listLength(names)
+      match indexedName(machine.functions, listGet(names, index))
+        case Some(callee)
+          addLiterals(edit hints, callee.body)
+        case None
+          let _ = 0
+      end
+    end
+    match subject.body
+      case FirCons(head, _)
+        addLiterals(edit hints, unbox(head).body)
+      case FirNil
+        let _ = 0
+    end
+    return hints
+  end
+
+  function drawArguments(edit generator: Generator, parameters: FirSeq<FirBinding>) returns Option<List<VmValue>>
+    effects [alloc]
+  do
+    let values: List<VmValue> = listNew()
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match drawValue(edit generator, unbox(head).valueType, 0)
+            case Some(value)
+              listPush(values, value)
+            case None
+              return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return Some(values)
+  end
+
+  private function progressOf(outcome: TrialOutcome) returns Option<Int>
+  do
+    return match outcome
+      case TrialDiscarded(progress)
+        Some(progress)
+      else
+        None
+    end
+  end
+
+  private function redrawn(edit generator: Generator, parameters: FirSeq<FirBinding>, values: List<VmValue>) returns List<VmValue>
+    effects [alloc]
+  do
+    let updated = listClone(values)
+    if listLength(values) == 0
+      return updated
+    end
+    let slot = nextBelow(edit generator.stream, listLength(values))
+    var cursor = parameters
+    for _ in 0..slot
+      cursor = firTail(cursor)
+    end
+    match cursor
+      case FirCons(head, _)
+        match redrawValue(edit generator, unbox(head).valueType, listGet(values, slot))
+          case Some(value)
+            listSet(updated, slot, value)
+          case None
+            let _ = 0
+        end
+      case FirNil
+        let _ = 0
+    end
+    return updated
+  end
+
+  record PropertyCase
+    values: List<VmValue>
+    outcome: TrialOutcome
+  end
+
+  -- Independent draws rarely meet several `requires` at once. A rejected input
+  -- is repaired one leaf at a time, keeping what gets at least as far. Every
+  -- draw comes from the case's own stream, so a replay repeats it exactly.
+  private function admittedCase(edit machine: Machine, subject: TrialSubject, edit search: CaseSearch) returns PropertyCase
+    effects [alloc]
+  do
+    var values = search.values
+    var outcome = runTrial(edit machine, subject, values)
+    if search.generator.style == DrawSimple
+      return PropertyCase(values, outcome)
+    end
+    for _ in 0..60
+      match progressOf(outcome)
+        case Some(reached)
+          let candidate = redrawn(edit search.generator, subject.parameters, values)
+          let next = runTrial(edit machine, subject, candidate)
+          if unwrapOr(progressOf(next), reached) >= reached
+            values = candidate
+            outcome = next
+          end
+        case None
+          break
+      end
+    end
+    return PropertyCase(values, outcome)
+  end
+
+  record CaseSearch
+    generator: Generator
+    values: List<VmValue>
+  end
+
+  record ShrinkGoal
+    site: Int
+    limit: Int
+  end
+
+  -- Keeps only inputs that break the same site, so one bug never turns into
+  -- another.
+  function shrunk(edit machine: Machine, subject: TrialSubject, start: ShrinkStart) returns List<VmValue> effects [alloc]
+  do
+    var values = start.values
+    var probes = 0
+    var isSmaller = true
+    while isSmaller and probes < start.goal.limit
+      isSmaller = false
+      let rows = simplerRows(values)
+      for index in 0..listLength(rows)
+        if probes >= start.goal.limit
+          break
+        end
+        probes = probes + 1
+        let candidate = listGet(rows, index)
+        if failsAt(runTrial(edit machine, subject, candidate), start.goal.site)
+          values = candidate
+          isSmaller = true
+          break
+        end
+      end
+    end
+    return values
+  end
+
+  record ShrinkStart
+    values: List<VmValue>
+    goal: ShrinkGoal
+  end
+
+  -- The lowering renames shadowing locals to `name$1`.
+  private function sourceName(hint: String) returns String effects [alloc]
+  do
+    return listGet(splitText(hint, "$"), 0)
+  end
+
+  function argumentsDisplay(machine: Machine, subject: TrialSubject, values: List<VmValue>) returns String effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    var cursor = subject.parameters
+    var index = 0
+    while index < listLength(values)
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          listPush(parts, sourceName(unbox(head).hint) + " = " + valueDisplay(machine.layouts, listGet(values, index)))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) == 0
+      return "no inputs"
+    end
+    return joinText(parts, ", ")
+  end
+
+  -- Runs until enough cases pass, too many are discarded or too many runs end
+  -- early.
+  function checkProperties(edit machine: Machine, subject: TrialSubject, options: PropertyOptions) returns PropertyReport
+    effects [alloc]
+  do
+    let seed = unwrapOr(options.seed, defaultSeed(subject.owner.name))
+    let hints = subjectHints(machine, subject)
+    var report = PropertyReport(listNew(), 0, 0, "")
+    var target = options.cases
+    if firCount(subject.parameters) == 0
+      target = min(target, 1)
+    end
+    var stopped = 0
+    for index in 0..target * 3
+      if report.passed >= target or stopped > target / 4 or index >= 20 and report.passed == 0
+        break
+      end
+      let replay = PropertyReplay(seed, index)
+      var generator = caseGenerator(machine.layouts, hints, replay)
+      match drawArguments(edit generator, subject.parameters)
+        case Some(values)
+          var search = CaseSearch(generator, values)
+          let tried = admittedCase(edit machine, subject, edit search)
+          match tried.outcome
+            case TrialPassed
+              report.passed = report.passed + 1
+            case TrialDiscarded(_)
+              report.discarded = report.discarded + 1
+            case TrialStopped(reason)
+              report.problem = reason
+              report.discarded = report.discarded + 1
+              stopped = stopped + 1
+            case TrialFailed(sites)
+              for slot in 0..listLength(sites)
+                let site = listGet(sites, slot)
+                if not hasFailure(report, site)
+                  let goal = ShrinkGoal(site, options.shrinkLimit)
+                  let smallest = shrunk(edit machine, subject, ShrinkStart(tried.values, goal))
+                  listPush(report.failures, PropertyFailure(site, argumentsDisplay(machine, subject, smallest), replay))
+                end
+              end
+          end
+        case None
+          report.problem = "no generator for a parameter type"
+          return report
+      end
+    end
+    return report
+  end
+end

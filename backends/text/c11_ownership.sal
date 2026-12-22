@@ -1,0 +1,229 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- Generated retain/drop walkers match the runtime's `SalValueHook`, so locals,
+  -- list elements and boxes share them. Offsets keep them valid for the unaligned
+  -- payloads of the runtime. An empty name means the value owns nothing.
+  function valueHook(edit builder: SourceBuilder, valueType: MirType, action: String) returns String effects [alloc]
+  do
+    if not managedType(edit builder, valueType)
+      return ""
+    end
+    let key = typeKey(valueType)
+    if key == "handle"
+      return "sal_rt_" + action + "_value"
+    end
+    let name = "sal_" + action + "_" + key
+    if not claimName(edit builder.defined, name)
+      return name
+    end
+    let body = beginHelper(edit builder)
+    match valueType
+      case MirTypeSecret(inner)
+        secretHook(edit builder, unbox(inner), action)
+      case MirTypeRecord(recordName)
+        match indexedName(builder.records, recordName)
+          case Some(declaration)
+            let site = HookSite(cType(edit builder, valueType), "", action)
+            fieldHooks(edit builder, declaration.fields, site)
+          case None
+            let _ = rejectSource(edit builder, "unknown record " + recordName)
+        end
+      case MirTypeChoice(choiceName)
+        let site = HookSite(cType(edit builder, valueType), "", action)
+        choiceHooks(edit builder, choiceName, site)
+      case MirTypeArray(element, length)
+        let inner = valueHook(edit builder, unbox(element), action)
+        let spelling = cType(edit builder, unbox(element))
+        openBrace(edit builder.output, "for (size_t index = 0; index < " + integerText(length as Int) + "; ++index)")
+        line(edit builder, inner + "((char *)address + index * sizeof(" + spelling + "));")
+        closeBrace(edit builder.output, "")
+      else
+        let _ = rejectSource(edit builder, "no ownership for " + key)
+    end
+    finishHelper(edit builder, body, "static void " + name + "(void *address)")
+    return name
+  end
+
+  -- A helper body may request further helpers. Collect it first so that every
+  -- dependency is already written when the signature goes out.
+  function beginHelper(edit builder: SourceBuilder) returns TextWriter effects [alloc]
+  do
+    let outer = builder.output
+    builder.output = newWriter(1)
+    return outer
+  end
+
+  function finishHelper(edit builder: SourceBuilder, outer: TextWriter, signature: String) effects [alloc]
+  do
+    let body = endCapture(edit builder, outer)
+    openBrace(edit builder.helpers, signature)
+    writeText(edit builder.helpers, body)
+    closeBrace(edit builder.helpers, "\n")
+  end
+
+  record HookSite
+    layout: String
+    prefix: String
+    action: String
+  end
+
+  function fieldHooks(edit builder: SourceBuilder, fields: MirSeq<MirField>, site: HookSite) effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let hook = valueHook(edit builder, field.valueType, site.action)
+          if hook != ""
+            line(edit builder, hook + "((char *)address + offsetof(" + site.layout + ", " + site.prefix + fieldName(field.name) + "));")
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function choiceHooks(edit builder: SourceBuilder, name: String, site: HookSite) effects [alloc]
+  do
+    line(edit builder, "int64_t tag;")
+    line(edit builder, "memcpy(&tag, address, sizeof tag);")
+    match indexedName(builder.choices, name)
+      case None
+        let _ = rejectSource(edit builder, "unknown choice " + name)
+      case Some(declaration)
+        var cursor = declaration.variants
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let variant = unbox(head)
+              if managedFields(edit builder, variant.fields)
+                openBrace(edit builder.output, "if (tag == " + integerText(variant.tag) + ")")
+                fieldHooks(edit builder, variant.fields, HookSite(site.layout, "as." + variantMember(variant.tag) + ".", site.action))
+                closeBrace(edit builder.output, "")
+              end
+              cursor = unbox(tail)
+          end
+        end
+    end
+  end
+
+  -- A secret may start as an alias of an ordinary value. Copying it detaches the
+  -- bytes, so erasing the secret can never disturb the original.
+  function secretHook(edit builder: SourceBuilder, inner: MirType, action: String) effects [alloc]
+  do
+    line(edit builder, "int64_t handle;")
+    line(edit builder, "memcpy(&handle, address, sizeof handle);")
+    openBrace(edit builder.output, "if (handle > 0)")
+    if action == "drop"
+      let scrub = if inner == MirTypeString
+        "sal_rt_secret_scrub_str"
+      else if inner == MirTypeBytes
+        "sal_rt_secret_scrub_bytes"
+      else
+        "sal_rt_own_scrub"
+      end
+      line(edit builder, scrub + "(handle);")
+      line(edit builder, "sal_rt_drop_value(address);")
+      line(edit builder, "handle = 0;")
+      line(edit builder, "memcpy(address, &handle, sizeof handle);")
+    else if inner == MirTypeString or inner == MirTypeBytes
+      let copied = if inner == MirTypeString
+        "sal_rt_str_from_utf8_owned(sal_rt_str_data(handle), sal_rt_str_len(handle))"
+      else
+        "sal_rt_bytes_slice(handle, 0, sal_rt_bytes_len(handle))"
+      end
+      line(edit builder, "handle = " + copied + ";")
+      line(edit builder, "memcpy(address, &handle, sizeof handle);")
+    else
+      line(edit builder, "sal_rt_retain_value(address);")
+    end
+    closeBrace(edit builder.output, "")
+  end
+
+  -- An expression producing an independently owned copy of `place`.
+  function copiedText(edit builder: SourceBuilder, valueType: MirType, place: String) returns String effects [alloc]
+  do
+    let hook = valueHook(edit builder, valueType, "retain")
+    if hook == ""
+      return place
+    end
+    let name = "sal_copy_" + typeKey(valueType)
+    if claimName(edit builder.defined, name)
+      let spelling = cType(edit builder, valueType)
+      let body = beginHelper(edit builder)
+      line(edit builder, hook + "(&value);")
+      line(edit builder, "return value;")
+      finishHelper(edit builder, body, "static " + spelling + " " + name + "(" + spelling + " value)")
+    end
+    return name + "(" + place + ")"
+  end
+
+  function releaseText(edit builder: SourceBuilder, valueType: MirType, place: String) returns String effects [alloc]
+  do
+    return valueHook(edit builder, valueType, "drop") + "(&" + place + ");"
+  end
+
+  -- Register a declared variable when it holds anything to release.
+  function ownPlace(edit builder: SourceBuilder, valueType: MirType, place: String) effects [alloc]
+  do
+    if managedType(edit builder, valueType)
+      let release = releaseText(edit builder, valueType, place)
+      pushOwner(edit builder, OwnedValue(place, release))
+    end
+  end
+
+  -- Boxes carry a byte copy of the value plus the hooks that keep it alive.
+  function boxedText(edit builder: SourceBuilder, valueType: MirType, value: String) returns String effects [alloc]
+  do
+    let name = "sal_box_" + typeKey(valueType)
+    if claimName(edit builder.defined, name)
+      let retain = valueHook(edit builder, valueType, "retain")
+      let release = valueHook(edit builder, valueType, "drop")
+      let handle = cType(edit builder, MirTypeOwn(own(valueType)))
+      let spelling = cType(edit builder, valueType)
+      let check = checkedText(edit builder, "sal_rt_own_new_bytes((intptr_t)&value, (int64_t)sizeof value)")
+      let body = beginHelper(edit builder)
+      line(edit builder, handle + " box = " + check + ";")
+      if retain != ""
+        line(edit builder, "sal_rt_set_hooks(box, " + retain + ", " + release + ");")
+      end
+      line(edit builder, "return box;")
+      finishHelper(edit builder, body, "static " + handle + " " + name + "(" + spelling + " value)")
+    end
+    return name + "(" + value + ")"
+  end
+
+  -- Reading a box copies its contents; the box keeps its own references.
+  function unboxedText(edit builder: SourceBuilder, valueType: MirType, box: String) returns String effects [alloc]
+  do
+    let name = "sal_unbox_" + typeKey(valueType)
+    if claimName(edit builder.defined, name)
+      let retain = valueHook(edit builder, valueType, "retain")
+      let handle = cType(edit builder, MirTypeOwn(own(valueType)))
+      let spelling = cType(edit builder, valueType)
+      let check = checkedText(edit builder, "sal_rt_own_data(box)")
+      let body = beginHelper(edit builder)
+      line(edit builder, spelling + " value;")
+      line(edit builder, "memcpy(&value, (const void *)(intptr_t)" + check + ", sizeof value);")
+      if retain != ""
+        line(edit builder, retain + "(&value);")
+      end
+      line(edit builder, "return value;")
+      finishHelper(edit builder, body, "static " + spelling + " " + name + "(" + handle + " box)")
+    end
+    return name + "(" + box + ")"
+  end
+end

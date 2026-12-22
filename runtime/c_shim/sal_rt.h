@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "sal_rt_hooks.h"
+#include "sal_rt_own.h"
 
 // 64-bit native bootstrap ABI. Address words are intptr_t round trips;
 // callers pass live handles and valid spans of the stated lengths. Data views
@@ -36,7 +37,6 @@ int64_t sal_rt_io_print_str(int64_t handle);
 void sal_rt_zeroize_mem(int64_t pointer, int64_t length);
 void sal_rt_secret_scrub_str(int64_t handle);
 void sal_rt_secret_scrub_bytes(int64_t handle);
-void sal_rt_own_scrub(int64_t handle);
 
 int64_t sal_rt_list_new_words(int64_t count);
 int64_t sal_rt_list_new(void);
@@ -52,6 +52,9 @@ int64_t sal_rt_list_get_words(int64_t handle, int64_t index, int64_t *output);
 int64_t sal_rt_list_push(int64_t handle, int64_t value);
 int64_t sal_rt_list_push_unique(int64_t handle, int64_t value);
 int64_t sal_rt_list_get(int64_t handle, int64_t index);
+int64_t sal_rt_list_slot(int64_t handle, int64_t index, int64_t width);
+int64_t sal_rt_list_edit_slot(int64_t handle, int64_t index, int64_t width);
+int64_t sal_rt_list_append_slot(int64_t handle, int64_t width);
 int64_t sal_rt_list_set(int64_t handle, int64_t index, int64_t value);
 int64_t sal_rt_map_new(void);
 int64_t sal_rt_map_clone(int64_t handle);
@@ -79,12 +82,6 @@ int64_t sal_rt_bytes_push(int64_t handle, int64_t byte);
 int64_t sal_rt_bytes_slice(int64_t handle, int64_t start, int64_t end);
 int64_t sal_rt_bytes_append(int64_t destination, int64_t source);
 int64_t sal_rt_bytes_eq(int64_t left, int64_t right);
-int64_t sal_rt_own_new(int64_t word);
-int64_t sal_rt_own_clone(int64_t handle);
-int64_t sal_rt_own_drop(int64_t handle);
-int64_t sal_rt_own_new_bytes(int64_t pointer, int64_t size);
-int64_t sal_rt_own_data(int64_t handle);
-int64_t sal_rt_own_make_unique(int64_t handle);
 int64_t sal_rt_dec_from_int(int64_t value);
 int64_t sal_rt_dec_from_scaled(int64_t mantissa, int64_t scale);
 int64_t sal_rt_dec_from_str(const char *text, int64_t length);

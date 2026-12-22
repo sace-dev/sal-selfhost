@@ -1,0 +1,292 @@
+namespace prove.execute_calls
+  use types::fir
+
+  use types::bc
+
+  use ir::mir_util
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use prove::callees
+
+  use prove::concrete
+
+  use prove::machine
+
+  use prove::execute
+
+  use prove::walk_calls
+
+  -- Native frames are finite, so calls nest no deeper than this.
+  private function callDepthLimit() returns Int
+  do
+    return 48
+  end
+
+  private function enterFrame(edit machine: Machine) returns List<VmValue> effects [alloc]
+  do
+    let saved = machine.slots
+    machine.slots = listNew()
+    machine.depth = machine.depth + 1
+    return saved
+  end
+
+  private function leaveFrame(edit machine: Machine, saved: List<VmValue>)
+  do
+    machine.slots = saved
+    machine.depth = machine.depth - 1
+  end
+
+  -- An exit from a whole body or clause, as a value.
+  private function returned(outcome: Evaluated) returns Evaluated
+  do
+    return match outcome
+      case EvaluatedReturn(value)
+        EvaluatedValue(value)
+      case EvaluatedNext(_)
+        EvaluatedStopped("loop exit outside a loop")
+      case EvaluatedBreak(_)
+        EvaluatedStopped("loop exit outside a loop")
+      else
+        outcome
+    end
+  end
+
+  -- A fault in code the owner calls is the callee's own obligation.
+  private function shielded(outcome: Evaluated) returns Evaluated
+  do
+    return match outcome
+      case EvaluatedFault(_)
+        EvaluatedStopped("a callee traps")
+      else
+        outcome
+    end
+  end
+
+  -- Sites keep their numbers: the caller decides whose they are.
+  function runClause(edit machine: Machine, clause: FirClause, values: List<VmValue>) returns Evaluated effects [alloc]
+  do
+    let saved = enterFrame(edit machine)
+    bindSlots(edit machine, clause.parameters, values)
+    let outcome = runExpression(edit machine, clause.body)
+    leaveFrame(edit machine, saved)
+    return returned(outcome)
+  end
+
+  function runBody(edit machine: Machine, concrete: FirFunction, values: List<VmValue>) returns Evaluated effects [alloc]
+  do
+    let saved = enterFrame(edit machine)
+    var cursor = concrete.parameters
+    var index = 0
+    while index < listLength(values)
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          bindSlot(edit machine, unbox(head).binding, listGet(values, index))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    let outcome = runExpression(edit machine, concrete.body)
+    leaveFrame(edit machine, saved)
+    return returned(outcome)
+  end
+
+  function runCall(edit machine: Machine, callee: String, values: List<VmValue>) returns Evaluated effects [alloc]
+  do
+    match indexedName(machine.functions, callee)
+      case Some(concrete)
+        let hasContract = firCount(concrete.ensuresClauses) > 0
+        if concrete.hasTargetOverrides or hasContract and hasEditParameter(concrete)
+          return EvaluatedStopped("unsupported callee " + callee)
+        end
+        if machine.depth >= callDepthLimit()
+          return EvaluatedStopped("call depth")
+        end
+        let outcome = shielded(runBody(edit machine, concrete, values))
+        match outcome
+          case EvaluatedValue(value)
+            let extended = listClone(values)
+            listPush(extended, value)
+            var cursor = concrete.ensuresClauses
+            while true
+              match cursor
+                case FirNil
+                  break
+                case FirCons(head, tail)
+                  let kept = runClause(edit machine, unbox(head), extended)
+                  if not isTruth(kept)
+                    return EvaluatedStopped("a callee breaks its contract")
+                  end
+                  cursor = unbox(tail)
+              end
+            end
+          else
+            return outcome
+        end
+        return outcome
+      case None
+        return EvaluatedStopped("unknown callee " + callee)
+    end
+  end
+
+  function isTruth(outcome: Evaluated) returns Bool
+  do
+    return match outcome
+      case EvaluatedValue(value)
+        vmTruth(value)
+      else
+        false
+    end
+  end
+
+  function runRequires(edit machine: Machine, reference: CalleeReference, values: List<VmValue>) returns Evaluated
+    effects [alloc]
+  do
+    match indexedName(machine.functions, reference.functionName)
+      case Some(concrete)
+        var cursor = concrete.requiresClauses
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let clause = unbox(head)
+              if clause.index == reference.clauseIndex
+                return shielded(runClause(edit machine, clause, values))
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case None
+        let _ = 0
+    end
+    return EvaluatedStopped("unknown callee " + reference.functionName)
+  end
+
+  private function counterWidth(binding: FirBinding) returns BytecodeIntegerWidth
+  do
+    return match binding.valueType
+      case FirTypeInteger(width)
+        machineWidth(width)
+      else
+        BytecodeInt64
+    end
+  end
+
+  record LoopRange
+    counter: FirBinding
+    first: Int
+    limit: Int
+  end
+
+  -- `None` when the body asks for the next iteration.
+  private function loopExit(outcome: Evaluated) returns Option<Evaluated>
+  do
+    return match outcome
+      case EvaluatedNext(_)
+        None
+      case EvaluatedBreak(value)
+        Some(EvaluatedValue(value))
+      case EvaluatedValue(_)
+        Some(EvaluatedStopped("loop body without an exit"))
+      else
+        Some(outcome)
+    end
+  end
+
+  private function nextState(outcome: Evaluated) returns VmValue
+  do
+    return match outcome
+      case EvaluatedNext(value)
+        value
+      else
+        VmUnit
+    end
+  end
+
+  -- `row` holds the evaluated bounds, then the initial state.
+  -- @sace-calls runQuantifier
+  function runLoop(edit machine: Machine, expression: FirExpression, row: List<VmValue>) returns Evaluated effects [alloc]
+  do
+    match expression
+      case FirExpressionForRange(counter, _, _, _, _, state, _, body)
+        let initial: List<VmValue> = listNew()
+        for index in 2..listLength(row)
+          listPush(initial, listGet(row, index))
+        end
+        var packed = packedValues(initial)
+        let code = unbox(body)
+        for step in vmSignedWord(listGet(row, 0))..vmSignedWord(listGet(row, 1))
+          bindPacked(edit machine, state, packed)
+          bindSlot(edit machine, counter, vmNumber(step as Int128, counterWidth(counter)))
+          let outcome = runExpression(edit machine, code)
+          match loopExit(outcome)
+            case Some(exit)
+              return exit
+            case None
+              packed = nextState(outcome)
+          end
+        end
+        return EvaluatedValue(packed)
+      case FirExpressionWhile(condition, _, _, _, body, state, _)
+        var packed = packedValues(row)
+        let test = unbox(condition)
+        let code = unbox(body)
+        while true
+          bindPacked(edit machine, state, packed)
+          let more = runExpression(edit machine, test)
+          match more
+            case EvaluatedValue(flag)
+              if not vmTruth(flag)
+                return EvaluatedValue(packed)
+              end
+            else
+              return more
+          end
+          let outcome = runExpression(edit machine, code)
+          match loopExit(outcome)
+            case Some(exit)
+              return exit
+            case None
+              packed = nextState(outcome)
+          end
+        end
+        return EvaluatedValue(packed)
+      case FirExpressionForall(counter, _, _, body)
+        let range = LoopRange(counter, vmSignedWord(listGet(row, 0)), vmSignedWord(listGet(row, 1)))
+        return runQuantifier(edit machine, range, Quantifier(unbox(body), true))
+      case FirExpressionExists(counter, _, _, body)
+        let range = LoopRange(counter, vmSignedWord(listGet(row, 0)), vmSignedWord(listGet(row, 1)))
+        return runQuantifier(edit machine, range, Quantifier(unbox(body), false))
+      else
+        return EvaluatedStopped("unsupported expression")
+    end
+  end
+
+  record Quantifier
+    body: FirExpression
+    isUniversal: Bool
+  end
+
+  private function runQuantifier(edit machine: Machine, range: LoopRange, quantifier: Quantifier) returns Evaluated
+    effects [alloc]
+  do
+    for step in range.first..range.limit
+      bindSlot(edit machine, range.counter, vmNumber(step as Int128, counterWidth(range.counter)))
+      let outcome = runExpression(edit machine, quantifier.body)
+      match outcome
+        case EvaluatedValue(flag)
+          if vmTruth(flag) != quantifier.isUniversal
+            return outcome
+          end
+        else
+          return outcome
+      end
+    end
+    return EvaluatedValue(VmBool(quantifier.isUniversal))
+  end
+end

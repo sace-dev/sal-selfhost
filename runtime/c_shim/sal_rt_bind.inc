@@ -13,7 +13,7 @@ int64_t new_block(Kind kind, size_t width) {
     return bind_new(allocate_block(kind, width, 0));
 }
 
-static int64_t SAL_NOINLINE bind_clone_slow(Block *block) {
+static int64_t SAL_NOINLINE bind_clone(Block *block) {
     // Explicit mutable clones still need a private redirectable cell.
     bool frozen = block->references == UINT32_MAX;
     if (SAL_UNLIKELY(block->references == UINT32_MAX - 1)) return sal_rt_set_trap(1);
@@ -27,17 +27,6 @@ static int64_t SAL_NOINLINE bind_clone_slow(Block *block) {
     int64_t clone = bind_block(block);
     if (clone && !frozen) ++block->references;
     return clone;
-}
-
-static int64_t SAL_NOINLINE bind_clone(Block *block) {
-#ifndef SAL_RT_CHECKED_SLOTS
-    // Most temporary Own clones immediately reuse a redirect cell.
-    if (SAL_LIKELY(handles.spare && block->kind == OWN && block->references < UINT32_MAX - 1)) {
-        ++block->references;
-        return bind_block(block);
-    }
-#endif
-    return bind_clone_slow(block);
 }
 
 int64_t clone_block(int64_t handle, Kind kind) {

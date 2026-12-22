@@ -1,0 +1,271 @@
+namespace backends.hosts.names
+  use types::mir
+
+  use ir::mir_util
+
+  use util::intern
+
+  use util::text
+
+  use backends::hosts::format
+
+  -- Spellings are claimed in canonical module order, so they never depend on
+  -- anything but the module. A clash takes the next free numeric suffix.
+  record HostNames
+    originals: StringInterner
+    spellings: List<String>
+    claimed: StringInterner
+  end
+
+  record HostState
+    language: HostLanguage
+    writer: HostWriter
+    reserved: StringInterner
+    globals: HostNames
+    locals: HostNames
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    functions: MirNameIndex<MirFunction>
+    externs: MirNameIndex<MirExtern>
+    mutated: StringInterner
+    borrowed: StringInterner
+    keyed: List<String>
+    returnType: MirType
+    breakLabel: String
+    insideMatch: Bool
+    holdsSecrets: Bool
+    failure: String
+  end
+
+  function emptyHostNames() returns HostNames effects [alloc]
+  do
+    return HostNames(emptyInterner(), listNew(), emptyInterner())
+  end
+
+  function hostState(language: HostLanguage) returns HostState effects [alloc]
+  do
+    return HostState(
+      language: language,
+      writer: hostWriter(language),
+      reserved: hostReserved(language),
+      globals: emptyHostNames(),
+      locals: emptyHostNames(),
+      records: MirNameEmpty,
+      choices: MirNameEmpty,
+      functions: MirNameEmpty,
+      externs: MirNameEmpty,
+      mutated: emptyInterner(),
+      borrowed: emptyInterner(),
+      keyed: listNew(),
+      returnType: MirTypeUnit,
+      breakLabel: "",
+      insideMatch: false,
+      holdsSecrets: false,
+      failure: "",
+    )
+  end
+
+  -- Report the first problem only, and keep emitting: later text is discarded.
+  function rejectHost(edit state: HostState, reason: String) returns String effects [alloc]
+  do
+    if state.failure == ""
+      state.failure = reason
+    end
+    return ""
+  end
+
+  function spelledName(names: HostNames, original: String) returns Option<String> effects [alloc]
+  do
+    return match tryInternId(names.originals, original)
+      case Some(slot)
+        Some(listGet(names.spellings, slot.value as Int))
+      case None
+        None
+    end
+  end
+
+  function claimName(edit names: HostNames, original: String, wanted: String) effects [alloc]
+  do
+    var candidate = wanted
+    var suffix = 1
+    while isSome(tryInternId(names.claimed, candidate))
+      suffix = suffix + 1
+      candidate = wanted + "_" + integerText(suffix)
+    end
+    let _ = internName(edit names.claimed, candidate)
+    let _ = internName(edit names.originals, original)
+    listPush(names.spellings, candidate)
+  end
+
+  -- Lowering prefixes synthesized declarations; hosts see a readable stem.
+  function globalStem(name: String) returns String effects [alloc]
+  do
+    let prefixes = words("__sal_opt_ __sal_res_ __sal_m_ __sal_")
+    let stems = words("Option_ Result_ - -")
+    for index in 0..listLength(prefixes)
+      let prefix = listGet(prefixes, index)
+      if startsWith(name, prefix) and stringLength(name) > stringLength(prefix)
+        let rest = stringSlice(name, stringLength(prefix), stringLength(name))
+        let stem = listGet(stems, index)
+        if stem == "-"
+          return rest
+        end
+        return stem + rest
+      end
+    end
+    return name
+  end
+
+  function declareGlobal(edit state: HostState, name: String) effects [alloc]
+  do
+    let wanted = escapedName(state.reserved, identifierText(globalStem(name)))
+    claimName(edit state.globals, name, wanted)
+  end
+
+  function globalName(edit state: HostState, name: String) returns String effects [alloc]
+  do
+    match spelledName(state.globals, name)
+      case Some(spelling)
+        return spelling
+      case None
+        return rejectHost(edit state, "undeclared name `" + name + "`")
+    end
+  end
+
+  -- Fresh slots are spelled `stem$N`, `$stem.N` or `stem$field`.
+  function localStem(name: String) returns String effects [alloc]
+  do
+    var start = 0
+    while byteAt(name, start) == 36
+      start = start + 1
+    end
+    var finish = start
+    while finish < stringLength(name)
+      let byte = stringByteAt(name, finish)
+      if byte == 36 or byte == 46
+        break
+      end
+      finish = finish + 1
+    end
+    let stem = identifierText(stringSlice(name, start, finish))
+    if stem == "" or stem == "_"
+      return "ignored"
+    end
+    return stem
+  end
+
+  -- A local never shadows a global: JavaScript would otherwise read it inside
+  -- its own initializer, and Swift would call it.
+  function declareLocal(edit state: HostState, name: String) returns String effects [alloc]
+  do
+    match spelledName(state.locals, name)
+      case Some(spelling)
+        return spelling
+      case None
+        let _ = name
+    end
+    var wanted = escapedName(state.reserved, localStem(name))
+    while isSome(tryInternId(state.globals.claimed, wanted))
+      wanted = wanted + "_"
+    end
+    claimName(edit state.locals, name, wanted)
+    return unwrapOr(spelledName(state.locals, name), wanted)
+  end
+
+  function temporaryName(edit state: HostState, stem: String) returns String effects [alloc]
+  do
+    let serial = listLength(state.locals.spellings)
+    return declareLocal(edit state, "$" + stem + "." + integerText(serial))
+  end
+
+  function localName(edit state: HostState, name: String) returns String effects [alloc]
+  do
+    match spelledName(state.locals, name)
+      case Some(spelling)
+        return spelling
+      case None
+        return rejectHost(edit state, "undeclared local `" + name + "`")
+    end
+  end
+
+  -- JavaScript and Kotlin pass `edit` parameters as references to the place.
+  function localRead(edit state: HostState, name: String) returns String effects [alloc]
+  do
+    let spelling = localName(edit state, name)
+    if isSome(tryInternId(state.borrowed, name))
+      return spelling + ".value"
+    end
+    return spelling
+  end
+
+  function memberName(state: HostState, name: String) returns String effects [alloc]
+  do
+    return escapedName(state.reserved, identifierText(name))
+  end
+
+  -- Monomorphized variants repeat their choice as `choice__variant`. Nested
+  -- Kotlin classes must not hide a global type used by a sibling payload.
+  function variantName(state: HostState, choiceName: String, variant: String) returns String effects [alloc]
+  do
+    var stem = variant
+    let prefix = choiceName + "__"
+    if startsWith(variant, prefix)
+      stem = stringSlice(variant, stringLength(prefix), stringLength(variant))
+    end
+    if state.language == HostSwift
+      stem = asciiLower(stringSlice(stem, 0, 1)) + stringSlice(stem, 1, stringLength(stem))
+    end
+    var spelling = memberName(state, stem)
+    while state.language == HostKotlin and isSome(tryInternId(state.globals.claimed, spelling))
+      spelling = spelling + "_"
+    end
+    return spelling
+  end
+
+  function claimDeclaration(edit state: HostState, name: String) effects [alloc]
+  do
+    if isSome(spelledName(state.globals, name))
+      let _ = rejectHost(edit state, "duplicate declaration `" + name + "`")
+      return
+    end
+    declareGlobal(edit state, name)
+  end
+
+  function claimDeclarations(edit state: HostState, module: MirModule) effects [alloc]
+  do
+    var records = module.records
+    while true
+      match records
+        case MirNil
+          break
+        case MirCons(head, tail)
+          claimDeclaration(edit state, unbox(head).name)
+          records = unbox(tail)
+      end
+    end
+    var choices = module.choices
+    while true
+      match choices
+        case MirNil
+          break
+        case MirCons(head, tail)
+          claimDeclaration(edit state, unbox(head).name)
+          choices = unbox(tail)
+      end
+    end
+    var functions = module.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          claimDeclaration(edit state, unbox(head).name)
+          functions = unbox(tail)
+      end
+    end
+    state.records = indexRecords(module.records)
+    state.choices = indexChoices(module.choices)
+    state.functions = indexFunctions(module.functions)
+    state.externs = indexExterns(module.externs)
+  end
+end

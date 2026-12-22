@@ -54,6 +54,7 @@ static void strings(void) {
 #include "sal_rt_test_handles.inc"
 #include "sal_rt_test_arena.inc"
 #include "sal_rt_test_collections.inc"
+#include "sal_rt_test_elements.inc"
 #include "sal_rt_test_values.inc"
 #include "sal_rt_test_bridge.inc"
 #include "sal_rt_test_os.inc"
@@ -84,7 +85,8 @@ int main(int argc, char **argv) {
     for (int index = 0; index < 100; index += 2) release(handles[index]);
     int64_t empty = sal_rt_own_new_bytes(0, 0);
     int64_t copy = sal_rt_own_clone(empty);
-    assert(sal_rt_own_make_unique(copy) && sal_rt_own_data(copy));
+    copy = sal_rt_own_make_unique(copy);
+    assert(copy && copy != empty && sal_rt_own_data(copy) && sal_rt_own_data(empty));
     assert(handles[98] == handles[99] && sal_rt_live_strings() == 1);
     for (int index = 1; index < 100; index += 2) {
         assert(sal_rt_str_len(handles[index]) == 11);
@@ -94,6 +96,7 @@ int main(int argc, char **argv) {
     release(copy);
     strings();
     lists();
+    inline_elements();
     maps();
     indexed_maps();
     buffers();

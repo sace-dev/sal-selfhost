@@ -103,6 +103,7 @@ int64_t drop_block(int64_t handle, Kind kind) {
     if (!slot) return strict ? sal_rt_set_trap(1) : 0;
     Block *block = slot->block;
     if (block && block->kind != kind) return sal_rt_set_trap(1);
+    if (kind == OWN) return sal_rt_handle_release(handle, 0);
     if (slot->aliases == UINT32_MAX) return 1;
     slot->block = NULL;
     if (slot->aliases) --slot->aliases;

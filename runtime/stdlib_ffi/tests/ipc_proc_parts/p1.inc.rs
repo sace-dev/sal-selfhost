@@ -59,10 +59,11 @@ fn read_to_end(stream: i64) -> Vec<u8> {
         all.extend_from_slice(&chunk);
     }
 }
-/// Direct children of this process (pid, state) from `/proc`; empty where `/proc` is missing.
+/// Direct children of this process (pid, state), zombies included: from `/proc`, or from `ps` on
+/// hosts without one, such as macOS.
 fn child_processes() -> Vec<(u32, char)> {
     let me = std::process::id().to_string();
-    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir("/proc") else { return children_from_ps(&me) };
     entries
         .filter_map(|e| {
             let name = e.ok()?.file_name().into_string().ok()?;
@@ -74,6 +75,21 @@ fn child_processes() -> Vec<(u32, char)> {
             (fields.next()? == me).then_some((pid, state))
         })
         .collect()
+}
+/// The `ps` probe is itself a child of this process, so it is left out of its own listing.
+fn children_from_ps(parent: &str) -> Vec<(u32, char)> {
+    let probe = Command::new("ps").args(["-axo", "pid=,ppid=,stat="]).stdout(Stdio::piped()).spawn().expect("spawn ps");
+    let own_pid = probe.id();
+    let listing = probe.wait_with_output().expect("read ps");
+    assert!(listing.status.success(), "ps failed: {:?}", listing.status);
+    let table = String::from_utf8(listing.stdout).expect("ps prints text");
+    let row = |line: &str| {
+        let mut fields = line.split_whitespace();
+        let pid = fields.next()?.parse::<u32>().ok()?;
+        let is_child = fields.next()? == parent && pid != own_pid;
+        is_child.then_some((pid, fields.next()?.chars().next()?))
+    };
+    table.lines().filter_map(row).collect()
 }
 fn assert_no_children() {
     assert_eq!(child_processes(), Vec::new(), "no child may survive or stay a zombie");

@@ -1,0 +1,341 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- Every helper is `static`, written on first use and named after its operand type.
+  record HelperShape
+    result: String
+    name: String
+    formals: String
+  end
+
+  function helperSignature(shape: HelperShape) returns String effects [alloc]
+  do
+    return "static " + shape.result + " " + shape.name + "(" + shape.formals + ")"
+  end
+
+  -- The entry module writes `sal_trap` once, ahead of every other helper.
+  function trapText(code: Int) returns String effects [alloc]
+  do
+    return "sal_trap(" + integerText(code) + ");"
+  end
+
+  function trapWhen(edit builder: SourceBuilder, condition: String, code: Int) effects [alloc]
+  do
+    openBrace(edit builder.output, "if (" + condition + ")")
+    line(edit builder, trapText(code))
+    closeBrace(edit builder.output, "")
+  end
+
+  -- Runtime calls report faults through a sticky flag. Read it at the call, so a
+  -- fault is never overtaken by a later effect.
+  function checkedText(edit builder: SourceBuilder, call: String) returns String effects [alloc]
+  do
+    if claimName(edit builder.defined, "sal_checked")
+      let body = beginHelper(edit builder)
+      line(edit builder, "int64_t code = sal_rt_take_arith_error();")
+      openBrace(edit builder.output, "if (code != 0)")
+      line(edit builder, "sal_trap(code);")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return value;")
+      finishHelper(edit builder, body, "static int64_t sal_checked(int64_t value)")
+    end
+    return "sal_checked(" + call + ")"
+  end
+
+  function wideWidth(width: MirIntegerWidth) returns Bool
+  do
+    return mirIntegerBits(width) == 128
+  end
+
+  function maximumText(width: MirIntegerWidth) returns String effects [alloc]
+  do
+    if width == MirUInt128
+      return "(~(unsigned __int128)0)"
+    end
+    if width == MirInt128
+      return "((__int128)(~(unsigned __int128)0 >> 1))"
+    end
+    let bits = integerText(mirIntegerBits(width) as Int)
+    if mirIntegerSigned(width)
+      return "INT" + bits + "_MAX"
+    end
+    return "UINT" + bits + "_MAX"
+  end
+
+  function minimumText(width: MirIntegerWidth) returns String effects [alloc]
+  do
+    if not mirIntegerSigned(width)
+      return "0"
+    end
+    if width == MirInt128
+      return "(-(__int128)(~(unsigned __int128)0 >> 1) - 1)"
+    end
+    return "INT" + integerText(mirIntegerBits(width) as Int) + "_MIN"
+  end
+
+  -- C has no 128-bit literals and types a decimal literal by its magnitude.
+  function integerLiteral(value: Int128, width: MirIntegerWidth) returns TextOperand effects [alloc]
+  do
+    if value == -9223372036854775808
+      return atomOperand("INT64_MIN")
+    end
+    if value < -9223372036854775807 or value > 18446744073709551615
+      let magnitude = if value < 0
+        (-(value + 1)) as UInt128
+      else
+        value as UInt128
+      end
+      let upper = unsignedText(magnitude >> 64)
+      let lower = unsignedText(magnitude & 18446744073709551615)
+      let combined = "((unsigned __int128)" + upper + "u << 64 | " + lower + "u)"
+      if value < 0
+        return TextOperand("-(__int128)" + combined + " - 1", BindsSum)
+      end
+      return TextOperand("(" + cIntegerType(width) + ")" + combined, BindsPrefix)
+    end
+    let digits = llvmInteger(value)
+    if value < 0
+      return TextOperand(digits, BindsPrefix)
+    end
+    if value > 9223372036854775807
+      return atomOperand(digits + "u")
+    end
+    if value > 2147483647 and not mirIntegerSigned(width)
+      return atomOperand(digits + "u")
+    end
+    return atomOperand(digits)
+  end
+
+  function floatLiteral(value: Float64, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    var digits = decimalFloat(value)
+    if digits == ""
+      digits = hexadecimalFloat(value)
+    end
+    if valueType == MirTypeFloat32
+      return TextOperand("(float)" + digits, BindsPrefix)
+    end
+    if startsWith(digits, "-")
+      return TextOperand(digits, BindsPrefix)
+    end
+    return atomOperand(digits)
+  end
+
+  -- `0x1.8p+1` names the exact binary64 value. Infinity and NaN need macros.
+  function hexadecimalFloat(value: Float64) returns String effects [alloc]
+  do
+    if value != value
+      return "(double)NAN"
+    end
+    let bits = floatBits(value)
+    var sign = ""
+    if value < 0.0 or startsWith(bits, "8")
+      sign = "-"
+    end
+    var header = 0
+    for position in 0..3
+      let byte = stringByteAt(bits, position)
+      let digit = if byte >= 97
+        byte - 87
+      else
+        byte - 48
+      end
+      header = header * 16 + digit
+    end
+    let exponent = header % 2048
+    let fraction = stringSlice(bits, 3, 16)
+    if exponent == 2047
+      return sign + "(double)INFINITY"
+    end
+    if exponent == 0
+      return sign + "0x0." + fraction + "p-1022"
+    end
+    return sign + "0x1." + fraction + "p" + integerText(exponent - 1023)
+  end
+
+  -- Operand type wide enough that C's promotions cannot reintroduce signed overflow.
+  function unsignedCarrier(width: MirIntegerWidth) returns String
+  do
+    if wideWidth(width)
+      return "unsigned __int128"
+    end
+    if mirIntegerBits(width) == 64
+      return "uint64_t"
+    end
+    return "uint32_t"
+  end
+
+  -- `sal_add_i64`, `sal_div_u8`, `sal_shl_i32`, ...: trap instead of overflowing. A
+  -- rotation by zero needs its own path, since it would shift by the full width.
+  function checkedOperation(edit builder: SourceBuilder, operation: String, width: MirIntegerWidth) returns String
+    effects [alloc]
+  do
+    let name = "sal_" + operation + "_" + scalarKey(MirTypeInteger(width))
+    if not claimName(edit builder.defined, name)
+      return name
+    end
+    let spelling = cIntegerType(width)
+    let formals = spelling + " left, " + spelling + " right"
+    let body = beginHelper(edit builder)
+    if operation == "div" or operation == "rem"
+      trapWhen(edit builder, "right == 0", 2)
+      if mirIntegerSigned(width)
+        trapWhen(edit builder, "left == " + minimumText(width) + " && right == -1", 1)
+      end
+      let symbol = if operation == "div"
+        "/"
+      else
+        "%"
+      end
+      line(edit builder, "return (" + spelling + ")(left " + symbol + " right);")
+      finishHelper(edit builder, body, helperSignature(HelperShape(spelling, name, formals)))
+      return name
+    end
+    if operation == "add" or operation == "sub" or operation == "mul"
+      line(edit builder, spelling + " result;")
+      trapWhen(edit builder, "__builtin_" + operation + "_overflow(left, right, &result)", 1)
+      line(edit builder, "return result;")
+      finishHelper(edit builder, body, helperSignature(HelperShape(spelling, name, formals)))
+      return name
+    end
+    let bits = integerText(mirIntegerBits(width) as Int)
+    let carrier = unsignedCarrier(width)
+    let pattern = "(" + carrier + ")(" + cIntegerType(unsignedWidth(width)) + ")value"
+    let turned = pattern + " << count | " + pattern + " >> (" + bits + " - count)"
+    trapWhen(edit builder, "count >= " + bits, 1)
+    if operation == "shl"
+      line(edit builder, "return (" + spelling + ")((" + carrier + ")value << count);")
+    else if operation == "shr"
+      line(edit builder, "return (" + spelling + ")(value >> count);")
+    else
+      openBrace(edit builder.output, "if (count == 0)")
+      line(edit builder, "return value;")
+      closeBrace(edit builder.output, "")
+      if operation == "rotr"
+        line(edit builder, "count = " + bits + " - count;")
+      end
+      line(edit builder, "return (" + spelling + ")(" + turned + ");")
+    end
+    finishHelper(edit builder, body, helperSignature(HelperShape(spelling, name, spelling + " value, uint64_t count")))
+    return name
+  end
+
+  function unsignedWidth(width: MirIntegerWidth) returns MirIntegerWidth
+  do
+    return match width
+      case MirInt8
+        MirUInt8
+      case MirInt16
+        MirUInt16
+      case MirInt32
+        MirUInt32
+      case MirInt64
+        MirUInt64
+      case MirInt128
+        MirUInt128
+      else
+        width
+    end
+  end
+
+  function countHelper(edit builder: SourceBuilder, kind: MirBitCountKind, width: MirIntegerWidth) returns String
+    effects [alloc]
+  do
+    let operation = match kind
+      case MirBitsOnes
+        "popcount"
+      case MirBitsLeading
+        "clz"
+      case MirBitsTrailing
+        "ctz"
+    end
+    let name = "sal_" + operation + "_" + scalarKey(MirTypeInteger(width))
+    if claimName(edit builder.defined, name)
+      let bits = integerText(mirIntegerBits(width) as Int)
+      let body = beginHelper(edit builder)
+      line(edit builder, cIntegerType(unsignedWidth(width)) + " rest = (" + cIntegerType(unsignedWidth(width)) + ")value;")
+      line(edit builder, "int count = 0;")
+      if kind == MirBitsOnes
+        openBrace(edit builder.output, "while (rest != 0)")
+        line(edit builder, "rest &= (" + cIntegerType(unsignedWidth(width)) + ")(rest - 1);")
+      else
+        let probe = if kind == MirBitsLeading
+          "(rest >> (" + bits + " - 1 - count) & 1) == 0"
+        else
+          "(rest >> count & 1) == 0"
+        end
+        openBrace(edit builder.output, "while (count < " + bits + " && " + probe + ")")
+      end
+      line(edit builder, "++count;")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return count;")
+      finishHelper(edit builder, body, "static int " + name + "(" + cIntegerType(width) + " value)")
+    end
+    return name
+  end
+
+  -- Only the bounds the source type can actually exceed are tested: a comparison
+  -- that is always false would itself be a warning.
+  function castHelper(edit builder: SourceBuilder, origin: MirIntegerWidth, target: MirIntegerWidth) returns String
+    effects [alloc]
+  do
+    let below = mirIntegerSigned(origin) and (not mirIntegerSigned(target) or mirIntegerBits(target) < mirIntegerBits(origin))
+    let above = magnitudeBits(origin) > magnitudeBits(target)
+    let spelling = cIntegerType(target)
+    if not below and not above
+      return "(" + spelling + ")"
+    end
+    let name = "sal_cast_" + scalarKey(MirTypeInteger(origin)) + "_" + scalarKey(MirTypeInteger(target))
+    if claimName(edit builder.defined, name)
+      let conditions: List<String> = listNew()
+      if below
+        listPush(conditions, "value < " + minimumText(target))
+      end
+      if above
+        listPush(conditions, "value > " + maximumText(target))
+      end
+      let body = beginHelper(edit builder)
+      trapWhen(edit builder, joinText(conditions, " || "), 3)
+      line(edit builder, "return (" + spelling + ")value;")
+      finishHelper(edit builder, body, helperSignature(HelperShape(spelling, name, cIntegerType(origin) + " value")))
+    end
+    return name
+  end
+
+  function magnitudeBits(width: MirIntegerWidth) returns Int
+  do
+    let bits = mirIntegerBits(width) as Int
+    if mirIntegerSigned(width)
+      return bits - 1
+    end
+    return bits
+  end
+
+  function floatCastHelper(edit builder: SourceBuilder, target: MirIntegerWidth) returns String effects [alloc]
+  do
+    let name = "sal_cast_f64_" + scalarKey(MirTypeInteger(target))
+    if claimName(edit builder.defined, name)
+      let limit = "0x1p" + integerText(magnitudeBits(target))
+      let lower = if mirIntegerSigned(target)
+        "-" + limit
+      else
+        "0.0"
+      end
+      let spelling = cIntegerType(target)
+      let body = beginHelper(edit builder)
+      line(edit builder, "value = trunc(value);")
+      trapWhen(edit builder, "!(value >= " + lower + " && value < " + limit + ")", 3)
+      line(edit builder, "return (" + spelling + ")value;")
+      finishHelper(edit builder, body, helperSignature(HelperShape(spelling, name, "double value")))
+    end
+    return name
+  end
+end

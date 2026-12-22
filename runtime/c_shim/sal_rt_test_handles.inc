@@ -66,13 +66,7 @@ static void retained_values(void) {
     assert(sal_rt_bytes_drop(bytes) && !sal_rt_bytes_len(copy) && !sal_rt_has_arith_error());
     release(copy);
 
-    int64_t box = sal_rt_own_new(13), snapshot = box;
-    sal_rt_retain_value(&snapshot);
-    assert(snapshot != box && sal_rt_live_allocations() == 2);
-    assert(sal_rt_own_make_unique(snapshot) == snapshot);
-    assert(sal_rt_own_data(snapshot) != sal_rt_own_data(box));
-    release(snapshot);
-    release(box);
+    aliased_boxes();
 
     int64_t decimal = sal_rt_dec_from_int(42), alias = decimal;
     sal_rt_retain_value(&alias);

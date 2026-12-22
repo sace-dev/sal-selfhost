@@ -1,0 +1,422 @@
+namespace backends.devices.st_expr
+  use types::mir
+
+  use ir::check_lower_guards
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  use backends::devices::expression
+
+  use backends::devices::literals
+
+  use backends::devices::names
+
+  use backends::devices::st_support
+
+  use util::text
+
+  -- PLC scanners read the digits before the sign, so the minimum has no direct spelling.
+  function plcInteger(edit writer: DeviceWriter, number: Int128) returns String effects [alloc]
+  do
+    if number == -9223372036854775808
+      return "(-9223372036854775807 - 1)"
+    end
+    if number < -9223372036854775808 or number > 18446744073709551615
+      return deviceFailure(edit writer, "integer literal " + signedNumber(number) + " outside 64 bits")
+    end
+    return signedNumber(number)
+  end
+
+  private function plcFloat(edit writer: DeviceWriter, number: Float64, single: Bool) returns String effects [alloc]
+  do
+    if number - number != 0.0
+      return deviceFailure(edit writer, "non-finite float literal")
+    end
+    return decimalReal(number, single)
+  end
+
+  -- A choice only reaches a PLC without payloads, so its first enumerator is the zero value.
+  -- An aggregate zero is a hidden local that starts zeroed on every call and is never written.
+  function plcZero(edit writer: DeviceWriter, valueType: MirType) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeInteger(_)
+        return "0"
+      case MirTypeFloat32
+        return "0.0"
+      case MirTypeFloat64
+        return "0.0"
+      case MirTypeBool
+        return "FALSE"
+      case MirTypeChoice(name)
+        return enumeratorName(edit writer, name, 0)
+      else
+        let name = freshHold(edit writer)
+        let typeText = plcType(edit writer, valueType)
+        declareVariable(edit writer, name, typeText)
+        return name
+    end
+  end
+
+  private function plcOperator(operator: MirBinaryOperator) returns String
+  do
+    return match operator
+      case MirOperatorAdd
+        "+"
+      case MirOperatorSubtract
+        "-"
+      case MirOperatorMultiply
+        "*"
+      case MirOperatorDivide
+        "/"
+      case MirOperatorEqual
+        "="
+      case MirOperatorNotEqual
+        "<>"
+      case MirOperatorLess
+        "<"
+      case MirOperatorLessEqual
+        "<="
+      case MirOperatorGreater
+        ">"
+      case MirOperatorGreaterEqual
+        ">="
+      case MirOperatorAnd
+        "AND"
+      case MirOperatorOr
+        "OR"
+      case MirOperatorBitAnd
+        "AND"
+      case MirOperatorBitOr
+        "OR"
+      case MirOperatorBitXor
+        "XOR"
+      else
+        ""
+    end
+  end
+
+  private function plcBinary(edit writer: DeviceWriter, operator: MirBinaryOperator, pair: DevicePair) returns String
+    effects [alloc]
+  do
+    let valueType = pair.left.valueType
+    let left = deviceExpression(edit writer, pair.left)
+    let right = deviceExpression(edit writer, pair.right)
+    let symbol = plcOperator(operator)
+    if symbol == "" or valueType != pair.right.valueType
+      return deviceFailure(edit writer, "operator on types " + typeDescription(valueType) + " and " + typeDescription(pair.right.valueType))
+    end
+    match valueType
+      case MirTypeInteger(width)
+        if operator == MirOperatorBitAnd or operator == MirOperatorBitOr or operator == MirOperatorBitXor
+          return fromBits(width, toBits(width, left) + " " + symbol + " " + toBits(width, right))
+        end
+      case MirTypeRecord(_)
+        return deviceFailure(edit writer, "comparison of type " + typeDescription(valueType))
+      case MirTypeArray(_, _)
+        return deviceFailure(edit writer, "comparison of type " + typeDescription(valueType))
+      else
+        let _ = 0
+    end
+    return "(" + left + " " + symbol + " " + right + ")"
+  end
+
+  private function plcUnary(edit writer: DeviceWriter, operator: MirUnaryOperator, operand: MirExpression) returns String
+    effects [alloc]
+  do
+    let inner = deviceExpression(edit writer, operand)
+    match operator
+      case MirOperatorNot
+        return "(NOT " + inner + ")"
+      case MirOperatorNegate
+        return "(-" + inner + ")"
+      case MirOperatorBitNot
+        match operand.valueType
+          case MirTypeInteger(width)
+            return fromBits(width, "NOT " + toBits(width, inner))
+          else
+            return deviceFailure(edit writer, "bitwise not on type " + typeDescription(operand.valueType))
+        end
+    end
+  end
+
+  -- A conditional value evaluated by a statement: a PLC need not short-circuit, and shifting by the wrong
+  -- count is not merely a wrong value there.
+  record PlcChoice
+    condition: String
+    positive: String
+    negative: String
+  end
+
+  private function chosenText(edit writer: DeviceWriter, valueType: MirType, branches: PlcChoice) returns String effects [alloc]
+  do
+    let name = freshHold(edit writer)
+    let typeText = plcType(edit writer, valueType)
+    declareVariable(edit writer, name, typeText)
+    openBlock(edit writer, "IF " + branches.condition + " THEN")
+    deviceLine(edit writer, name + " := " + branches.positive + ";")
+    closeBlock(edit writer, "ELSE")
+    writer.depth = writer.depth + 1
+    deviceLine(edit writer, name + " := " + branches.negative + ";")
+    closeBlock(edit writer, "END_IF;")
+    return name
+  end
+
+  private function plcShift(edit writer: DeviceWriter, intrinsic: RawIntrinsic, pair: DevicePair) returns String effects [alloc]
+  do
+    let valueType = pair.left.valueType
+    let left = deviceExpression(edit writer, pair.left)
+    let count = deviceExpression(edit writer, pair.right)
+    match valueType
+      case MirTypeInteger(width)
+        let bits = toBits(width, left)
+        if intrinsic == RawShiftLeft
+          return fromBits(width, "SHL(" + bits + ", " + count + ")")
+        end
+        let logical = fromBits(width, "SHR(" + bits + ", " + count + ")")
+        if intrinsic == RawShiftRight
+          if not mirIntegerSigned(width)
+            return logical
+          end
+          let filled = fromBits(width, "NOT SHR(NOT " + bits + ", " + count + ")")
+          return chosenText(edit writer, valueType, PlcChoice("(" + left + " < 0)", filled, logical))
+        end
+        let name = if intrinsic == RawRotateLeft
+          "ROL("
+        else
+          "ROR("
+        end
+        let turned = fromBits(width, name + bits + ", " + count + ")")
+        return chosenText(edit writer, valueType, PlcChoice("(" + count + " = 0)", left, turned))
+      else
+        return deviceFailure(edit writer, "shift of type " + typeDescription(valueType))
+    end
+  end
+
+  -- `TRUNC` is typed by its destination and defaults to `DINT`: float casts go through 64 bits.
+  private function plcCast(edit writer: DeviceWriter, operand: MirExpression, target: MirType) returns String effects [alloc]
+  do
+    let source = operand.valueType
+    let text = deviceExpression(edit writer, operand)
+    if source == target
+      return text
+    end
+    let conversion = plcType(edit writer, source) + "_TO_" + plcType(edit writer, target) + "(" + text + ")"
+    match source
+      case MirTypeInteger(_)
+        if target == MirTypeBool
+          return "(" + text + " <> 0)"
+        end
+        return conversion
+      case MirTypeBool
+        return conversion
+      else
+        match target
+          case MirTypeInteger(width)
+            var wide = MirTypeInteger(MirUInt64)
+            if mirIntegerSigned(width)
+              wide = MirTypeInteger(MirInt64)
+            end
+            let whole = hoistText(edit writer, DeviceValue(wide, "TRUNC(" + text + ")"))
+            if wide == target
+              return whole
+            end
+            return plcType(edit writer, wide) + "_TO_" + plcType(edit writer, target) + "(" + whole + ")"
+          else
+            return conversion
+        end
+    end
+  end
+
+  -- Truncation keeps every value above `minimum - 1`; where a float cannot hold that bound the
+  -- minimum itself is the first value out of reach.
+  private function plcOutOfRange(edit writer: DeviceWriter, pair: DevicePair) returns String effects [alloc]
+  do
+    let text = deviceExpression(edit writer, pair.left)
+    var exact = 16 as UInt32
+    match pair.left.valueType
+      case MirTypeFloat32
+        exact = 16
+      case MirTypeFloat64
+        exact = 32
+      else
+        return "FALSE"
+    end
+    match pair.right.valueType
+      case MirTypeInteger(width)
+        let lowest = minimumValue(width)
+        let limit = signedNumber(1 as Int128 << magnitudeBits(width)) + ".0"
+        var lower = " > " + signedNumber(lowest - 1) + ".0"
+        if mirIntegerSigned(width) and mirIntegerBits(width) > exact
+          lower = " >= " + signedNumber(lowest) + ".0"
+        end
+        return "(NOT ((" + text + lower + ") AND (" + text + " < " + limit + ")))"
+      else
+        return "FALSE"
+    end
+  end
+
+  function plcElement(edit writer: DeviceWriter, array: String, index: MirExpression) returns String effects [alloc]
+  do
+    let text = deviceExpression(edit writer, index)
+    match index.kind
+      case MirExpressionInteger(_)
+        return array + "[" + text + "]"
+      else
+        if index.valueType == MirTypeInteger(MirInt32)
+          return array + "[" + text + "]"
+        end
+        return array + "[" + plcType(edit writer, index.valueType) + "_TO_DINT(" + text + ")]"
+    end
+  end
+
+  private function plcPairOperation(edit writer: DeviceWriter, intrinsic: RawIntrinsic, pair: DevicePair) returns String
+    effects [alloc]
+  do
+    if intrinsic == RawCastOutOfRange
+      return plcOutOfRange(edit writer, pair)
+    end
+    if intrinsic == RawDivide or intrinsic == RawRemainder
+      let left = deviceExpression(edit writer, pair.left)
+      let right = deviceExpression(edit writer, pair.right)
+      if intrinsic == RawDivide
+        return "(" + left + " / " + right + ")"
+      end
+      return "(" + left + " MOD " + right + ")"
+    end
+    if intrinsic == RawArrayGet
+      let array = deviceExpression(edit writer, pair.left)
+      return plcElement(edit writer, array, pair.right)
+    end
+    return plcShift(edit writer, intrinsic, pair)
+  end
+
+  private function plcRuntime(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        match classifyRaw(symbol)
+          case Some(intrinsic)
+            match fixedOperands(arguments)
+              case OneOperand(operand)
+                return plcCast(edit writer, operand, value.valueType)
+              case TwoOperands(first, second)
+                return plcPairOperation(edit writer, intrinsic, DevicePair(first, second))
+              else
+                return deviceFailure(edit writer, "intrinsic " + symbol)
+            end
+          case None
+            return deviceFailure(edit writer, "runtime builtin " + symbol)
+        end
+      else
+        return deviceFailure(edit writer, "expression form")
+    end
+  end
+
+  -- `destination := value;`. Structured Text has no aggregate literals: records and arrays are
+  -- stored member by member.
+  function plcStore(edit writer: DeviceWriter, destination: String, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRecord(_, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let field = unbox(head)
+              plcStore(edit writer, destination + "." + deviceIdentifier(LanguageStructuredText, field.name), field.value)
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionArrayLiteral(elements)
+        var cursor = elements
+        var index = 0
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              plcStore(edit writer, destination + "[" + integerText(index) + "]", unbox(head))
+              index = index + 1
+              cursor = unbox(tail)
+          end
+        end
+      else
+        let text = deviceExpression(edit writer, value)
+        deviceLine(edit writer, destination + " := " + text + ";")
+    end
+  end
+
+  private function plcAggregate(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    let name = freshHold(edit writer)
+    let typeText = plcType(edit writer, value.valueType)
+    declareVariable(edit writer, name, typeText)
+    plcStore(edit writer, name, value)
+    return name
+  end
+
+  private function plcWrapping(edit writer: DeviceWriter, operator: MirWrappingOperator, pair: DevicePair) returns String
+    effects [alloc]
+  do
+    let left = deviceExpression(edit writer, pair.left)
+    let right = deviceExpression(edit writer, pair.right)
+    match pair.left.valueType
+      case MirTypeInteger(width)
+        return wrappedText(width, operator, DeviceTexts(left, right))
+      else
+        return deviceFailure(edit writer, "wrapping arithmetic on type " + typeDescription(pair.left.valueType))
+    end
+  end
+
+  function plcExpression(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionInteger(number)
+        return plcInteger(edit writer, number)
+      case MirExpressionFloat(number)
+        return plcFloat(edit writer, number, value.valueType == MirTypeFloat32)
+      case MirExpressionBool(truth)
+        if truth
+          return "TRUE"
+        end
+        return "FALSE"
+      case MirExpressionArrayLiteral(_)
+        return plcAggregate(edit writer, value)
+      case MirExpressionRecord(_, _)
+        return plcAggregate(edit writer, value)
+      case MirExpressionVariant(name, tag, _)
+        return enumeratorName(edit writer, name, tag)
+      case MirExpressionUnary(operator, operand)
+        return plcUnary(edit writer, operator, unbox(operand))
+      case MirExpressionBinary(operator, left, right)
+        return plcBinary(edit writer, operator, DevicePair(unbox(left), unbox(right)))
+      case MirExpressionWrapping(operator, left, right)
+        return plcWrapping(edit writer, operator, DevicePair(unbox(left), unbox(right)))
+      case MirExpressionBitCount(operation, operand)
+        let inner = deviceExpression(edit writer, unbox(operand))
+        match unbox(operand).valueType
+          case MirTypeInteger(width)
+            let bits = integerText(mirIntegerBits(width) as Int)
+            let count = plcBitCount(edit writer, operation, DeviceTexts(residueText(width, inner), bits))
+            if value.valueType == MirTypeInteger(MirInt64)
+              return count
+            end
+            return "LINT_TO_" + plcType(edit writer, value.valueType) + "(" + count + ")"
+          else
+            return deviceFailure(edit writer, "bit count of a non-integer")
+        end
+      case MirExpressionFloatMath(operator, arguments)
+        let texts = expressionList(edit writer, arguments)
+        return plcMath(edit writer, operator, DeviceValue(value.valueType, joinText(texts, ", ")))
+      case MirExpressionRuntime(_, _, _)
+        return plcRuntime(edit writer, value)
+      else
+        return deviceFailure(edit writer, "expression of type " + typeDescription(value.valueType))
+    end
+  end
+end

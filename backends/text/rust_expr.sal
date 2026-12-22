@@ -1,0 +1,335 @@
+namespace backends.text.rust
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- Rust evaluates operands left to right, so every expression stays inline.
+  --
+  -- Storage that can be named without producing a value. `*name` stands for a
+  -- reference parameter; `.` and `[` look through references by themselves.
+  function rustPlace(edit builder: SourceBuilder, expression: MirExpression) returns Option<TextOperand> effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        let spelling = localSpelling(edit builder, name)
+        if flagSet(builder.references, name)
+          return Some(TextOperand("*" + spelling, BindsPrefix))
+        end
+        return Some(atomOperand(spelling))
+      case MirExpressionField(base, field)
+        let owner = receiverText(edit builder, unbox(base))
+        return Some(atomOperand(owner + "." + rustName(field)))
+      case MirExpressionArrayGet(array, index)
+        return elementPlace(edit builder, unbox(array), unbox(index))
+      case MirExpressionView(operator, operands)
+        if operator == MirViewSliceGet
+          match fixedOperands(operands)
+            case TwoOperands(sequence, index)
+              return elementPlace(edit builder, sequence, index)
+            else
+              return None
+          end
+        end
+        return None
+      else
+        return None
+    end
+  end
+
+  function elementPlace(
+    edit builder: SourceBuilder,
+    sequence: MirExpression,
+    index: MirExpression
+  ) returns Option<TextOperand>
+    effects [alloc]
+  do
+    match plainType(naturalType(builder, sequence))
+      case MirTypeArray(_, length)
+        let owner = receiverText(edit builder, sequence)
+        let position = subscriptText(edit builder, index, length as Int)
+        return Some(atomOperand(owner + "[" + position + "]"))
+      else
+        return None
+    end
+  end
+
+  -- Literal indices inside a fixed array need no test.
+  function subscriptText(edit builder: SourceBuilder, index: MirExpression, length: Int) returns String effects [alloc]
+  do
+    match index.kind
+      case MirExpressionInteger(value)
+        if value >= 0 and value < length as Int128
+          return llvmInteger(value)
+        end
+      else
+        let _ = 0
+    end
+    requireSupport(edit builder, "index")
+    let position = scalarText(edit builder, index)
+    return "sal_index(" + position.text + ", " + integerText(length) + ")"
+  end
+
+  -- Text that `.member`, `.method()` and `[index]` may follow.
+  function receiverText(edit builder: SourceBuilder, expression: MirExpression) returns String effects [alloc]
+  do
+    let secret = secretStorage(naturalType(builder, expression))
+    match rustPlace(edit builder, expression)
+      case Some(place)
+        let owner = unstarred(place)
+        if secret
+          return owner + ".reveal()"
+        end
+        return owner
+      case None
+        match expression.kind
+          case MirExpressionInteger(value)
+            return groupedText(suffixedInteger(value, expression.valueType), BindsPostfix)
+          else
+            let owner = groupedText(computedText(edit builder, expression), BindsPostfix)
+            if secret
+              return owner + ".reveal()"
+            end
+            return owner
+        end
+    end
+  end
+
+  function unstarred(place: TextOperand) returns String effects [alloc]
+  do
+    if startsWith(place.text, "*") and place.strength == BindsPrefix
+      return stringSlice(place.text, 1, stringLength(place.text))
+    end
+    return groupedText(place, BindsPostfix)
+  end
+
+  -- A value the consumer owns, wrapped or revealed to match `target`.
+  function ownedText(edit builder: SourceBuilder, expression: MirExpression, target: MirType) returns TextOperand
+    effects [alloc]
+  do
+    let natural = naturalType(builder, expression)
+    let secret = secretStorage(natural)
+    let wanted = secretStorage(target)
+    var value = atomOperand("")
+    match rustPlace(edit builder, expression)
+      case Some(place)
+        if copyType(edit builder, natural)
+          value = place
+        else if secret and not wanted
+          return atomOperand(unstarred(place) + ".reveal()")
+        else if wanted and not secret
+          return wrappedSecret(edit builder, place, target)
+        else
+          return atomOperand(unstarred(place) + ".clone()")
+        end
+      case None
+        value = computedText(edit builder, expression)
+        if secret and not wanted
+          return atomOperand(groupedText(value, BindsPostfix) + ".reveal()")
+        end
+    end
+    if wanted and not secret
+      requireErasure(edit builder, plainType(target))
+      return atomOperand("SalSecret::new(" + value.text + ")")
+    end
+    return value
+  end
+
+  -- Wrapping copies, so an ordinary value stays usable next to its secret twin.
+  function wrappedSecret(edit builder: SourceBuilder, place: TextOperand, target: MirType) returns TextOperand
+    effects [alloc]
+  do
+    requireErasure(edit builder, plainType(target))
+    return atomOperand("SalSecret::new(" + unstarred(place) + ".clone())")
+  end
+
+  -- The plain value of a scalar, or of anything else as a fresh copy.
+  function scalarText(edit builder: SourceBuilder, expression: MirExpression) returns TextOperand effects [alloc]
+  do
+    return ownedText(edit builder, expression, plainType(expression.valueType))
+  end
+
+  -- Something operators may look at without taking it.
+  function viewedText(edit builder: SourceBuilder, expression: MirExpression) returns TextOperand effects [alloc]
+  do
+    if not secretStorage(naturalType(builder, expression))
+      match rustPlace(edit builder, expression)
+        case Some(place)
+          return place
+        case None
+          let _ = 0
+      end
+    end
+    return scalarText(edit builder, expression)
+  end
+
+  -- An argument for a `&T` parameter.
+  function referenceText(edit builder: SourceBuilder, expression: MirExpression, target: MirType) returns String
+    effects [alloc]
+  do
+    if secretStorage(naturalType(builder, expression)) == secretStorage(target)
+      match rustPlace(edit builder, expression)
+        case Some(place)
+          if startsWith(place.text, "*") and place.strength == BindsPrefix
+            return unstarred(place)
+          end
+          return "&" + place.text
+        case None
+          let _ = 0
+      end
+    end
+    return "&" + groupedText(ownedText(edit builder, expression, target), BindsPrefix)
+  end
+
+  function suffixedInteger(value: Int128, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    let digits = llvmInteger(value) + "_" + scalarKey(plainType(valueType))
+    if value < 0
+      return TextOperand(digits, BindsPrefix)
+    end
+    return atomOperand(digits)
+  end
+
+  -- Where context leaves a literal open, Rust reads it as `i32`. MIR stores the upper
+  -- half of the unsigned range as its two's complement.
+  function integerLiteral(value: Int128, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    if plainType(valueType) == MirTypeInteger(MirUInt128) and value < 0
+      let distance = (-(value + 1)) as UInt128
+      return atomOperand(unsignedText(~0 as UInt128 - distance) + "_u128")
+    end
+    if value > 2147483647 or value < -2147483648
+      return suffixedInteger(value, valueType)
+    end
+    if value < 0
+      return TextOperand(llvmInteger(value), BindsPrefix)
+    end
+    return atomOperand(llvmInteger(value))
+  end
+
+  function floatText(value: Float64, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    var digits = decimalFloat(value)
+    if digits == ""
+      digits = "f64::from_bits(0x" + floatBits(value) + ")"
+    end
+    if valueType == MirTypeFloat32
+      return TextOperand(digits + " as f32", BindsProduct)
+    end
+    if startsWith(digits, "-")
+      return TextOperand(digits, BindsPrefix)
+    end
+    return atomOperand(digits)
+  end
+
+  function computedText(edit builder: SourceBuilder, expression: MirExpression) returns TextOperand effects [alloc]
+  do
+    let valueType = plainType(expression.valueType)
+    match expression.kind
+      case MirExpressionInteger(value)
+        return integerLiteral(value, valueType)
+      case MirExpressionFloat(value)
+        return floatText(value, valueType)
+      case MirExpressionBool(value)
+        if value
+          return atomOperand("true")
+        end
+        return atomOperand("false")
+      case MirExpressionString(value)
+        requireSupport(edit builder, "text")
+        return atomOperand("SalStr::new(b" + quotedText(LanguageRust, value) + ")")
+      case MirExpressionDecimalLiteral(text)
+        requireSupport(edit builder, "decimal")
+        return atomOperand("SalDecimal::parse(" + quotedText(LanguageRust, text) + ")")
+      case MirExpressionZero
+        return rustZero(edit builder, valueType)
+      case MirExpressionArrayLiteral(elements)
+        let item = elementOf(valueType, valueType)
+        return atomOperand("[" + joinText(ownedTexts(edit builder, elements, item), ", ") + "]")
+      case MirExpressionUnary(operator, operand)
+        return rustUnary(edit builder, operator, unbox(operand))
+      case MirExpressionBinary(operator, left, right)
+        return rustBinary(edit builder, operator, OperandPair(left, right))
+      case MirExpressionCast(operand)
+        return rustCast(edit builder, unbox(operand), valueType)
+      case MirExpressionRotate(rotateLeft, value, count)
+        let operation = if rotateLeft
+          "rotl"
+        else
+          "rotr"
+        end
+        return checkedCall(edit builder, operation, OperandPair(value, count))
+      case MirExpressionBitCount(kind, operand)
+        let bits = rustBitCount(edit builder, kind, unbox(operand))
+        return TextOperand(bits + " as " + scalarKey(valueType), BindsProduct)
+      case MirExpressionWrapping(operator, left, right)
+        return rustWrapping(edit builder, operator, OperandPair(left, right))
+      case MirExpressionFloatMath(operator, operands)
+        return rustFloatMath(edit builder, operator, operands)
+      case MirExpressionRecord(name, fields)
+        return rustRecord(edit builder, name, fields)
+      case MirExpressionVariant(_, _, _)
+        return rustVariant(edit builder, expression)
+      case MirExpressionView(operator, operands)
+        let view = rustView(edit builder, operator, operands)
+        return convertedResult(edit builder, view, valueType)
+      case MirExpressionCall(callee, arguments)
+        return rustCall(edit builder, callee, arguments)
+      case MirExpressionRuntime(symbol, operands, _)
+        let result = rustRuntime(edit builder, symbol, operands)
+        return convertedResult(edit builder, result, valueType)
+      case MirExpressionOwnNew(value)
+        let _ = rustType(edit builder, valueType)
+        let content = ownedText(edit builder, unbox(value), elementOf(valueType, unbox(value).valueType))
+        return atomOperand("SalOwn::new(" + content.text + ")")
+      case MirExpressionUnbox(boxed, _)
+        return atomOperand(receiverText(edit builder, unbox(boxed)) + ".unbox()")
+      case MirExpressionDeepClone(value)
+        return clonedText(edit builder, unbox(value))
+      else
+        return atomOperand(rejectSource(edit builder, "unsupported expression"))
+    end
+  end
+
+  -- A list copy detaches into a snapshot. Maps and everything else share.
+  function clonedText(edit builder: SourceBuilder, value: MirExpression) returns TextOperand effects [alloc]
+  do
+    let natural = naturalType(builder, value)
+    match natural
+      case MirTypeContainer(name, _)
+        if name == "List"
+          return atomOperand(receiverText(edit builder, value) + ".snapshot()")
+        end
+      else
+        let _ = 0
+    end
+    return ownedText(edit builder, value, natural)
+  end
+
+  function ownedTexts(edit builder: SourceBuilder, elements: MirSeq<MirExpression>, target: MirType) returns List<String>
+    effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let part = ownedText(edit builder, unbox(head), target)
+          listPush(parts, part.text)
+          cursor = unbox(tail)
+      end
+    end
+    return parts
+  end
+end

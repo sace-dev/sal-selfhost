@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-roots = "kernels types util diag frontend pkg ir backends runtime shell".split()
+roots = "kernels types util diag frontend pkg ir prove backends runtime shell".split()
 
 
 def source_paths():

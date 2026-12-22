@@ -1,0 +1,414 @@
+namespace backends.wasm.emit_stmt
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::wasm::encode
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::state
+
+  use backends::wasm::operations
+
+  use backends::wasm::values
+
+  use backends::wasm::emit_places
+
+  use backends::wasm::emit_expr
+
+  -- A scope: its handles are released on the way out.
+  function emitBlock(edit emitter: Emitter, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let floor = emitter.slotCount
+    var cursor = body
+    while not emitter.terminated and emitter.problem == ""
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          emitStatement(edit emitter, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+    closeSlots(edit emitter, floor)
+  end
+
+  -- Push a condition and release what it needed.
+  function emitCondition(edit emitter: Emitter, condition: MirExpression) effects [alloc]
+  do
+    let floor = emitter.slotCount
+    emitBorrowed(edit emitter, condition)
+    closeSlots(edit emitter, floor)
+  end
+
+  -- The slot is bound after the temporaries of its value are gone.
+  function emitLet(edit emitter: Emitter, name: String, value: MirExpression) effects [alloc]
+  do
+    let floor = emitter.slotCount
+    emitOwned(edit emitter, value)
+    closeSlots(edit emitter, floor)
+    bindValue(edit emitter, name, valueKind(value.valueType))
+  end
+
+  function emitConditional(edit emitter: Emitter, thenBody: MirSeq<MirStatement>, elseBody: MirSeq<MirStatement>)
+    effects [alloc]
+  do
+    openIf(edit emitter)
+    emitBlock(edit emitter, thenBody)
+    let thenEnds = emitter.terminated
+    emitter.terminated = false
+    match elseBody
+      case MirNil
+        closeBlock(edit emitter)
+      case MirCons(_, _)
+        operation(edit emitter.code, 5)
+        emitBlock(edit emitter, elseBody)
+        closeBlock(edit emitter)
+        emitter.terminated = emitter.terminated and thenEnds
+    end
+  end
+
+  record LoopParts
+    condition: MirExpression
+    body: MirSeq<MirStatement>
+    advance: MirSeq<MirStatement>
+  end
+
+  -- block { loop { leave unless condition; block { body } advance; repeat } }
+  function emitLoop(edit emitter: Emitter, loop: LoopParts) effects [alloc]
+  do
+    let outer = emitter.loop
+    openBlock(edit emitter, 2, 64)
+    let exitDepth = emitter.depth
+    openBlock(edit emitter, 3, 64)
+    if loop.condition.kind != MirExpressionBool(true)
+      emitCondition(edit emitter, loop.condition)
+      instruction(edit emitter, "i32.eqz")
+      indexed(edit emitter.code, 13, 1)
+    end
+    openBlock(edit emitter, 2, 64)
+    emitter.loop = LoopFrame(exitDepth, emitter.depth, emitter.slotCount)
+    emitBlock(edit emitter, loop.body)
+    emitter.terminated = false
+    closeBlock(edit emitter)
+    emitBlock(edit emitter, loop.advance)
+    indexed(edit emitter.code, 12, 0)
+    closeBlock(edit emitter)
+    closeBlock(edit emitter)
+    emitter.loop = outer
+  end
+
+  record RangeParts
+    name: String
+    start: MirExpression
+    finish: MirExpression
+    body: MirSeq<MirStatement>
+  end
+
+  function emitRange(edit emitter: Emitter, range: RangeParts) effects [alloc]
+  do
+    let name = range.name
+    let valueType = range.start.valueType
+    let floor = emitter.slotCount
+    let limitName = "$limit." + integerText(emitter.depth)
+    emitLet(edit emitter, limitName, range.finish)
+    emitLet(edit emitter, name, range.start)
+    let current = mirExpressionOf(MirExpressionLocal(name), valueType)
+    let limit = mirExpressionOf(MirExpressionLocal(limitName), valueType)
+    let one = mirExpressionOf(MirExpressionInteger(1), valueType)
+    let remaining = mirExpressionOf(MirExpressionBinary(MirOperatorLess, own(current), own(limit)), MirTypeBool)
+    let next = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(current), own(one)), valueType)
+    let advance: MirSeq<MirStatement> = MirCons(own(MirAssign(PlaceLocal(name, valueType), next)), own(MirNil))
+    emitLoop(edit emitter, LoopParts(remaining, range.body, advance))
+    closeSlots(edit emitter, floor)
+  end
+
+  record Subject
+    slot: Slot
+    valueType: MirType
+  end
+
+  -- Push whether the subject matches. Wildcards are handled by the caller.
+  function emitPattern(edit emitter: Emitter, subject: Subject, pattern: MirPattern) effects [alloc]
+  do
+    readLocal(edit emitter, subject.slot.number)
+    match pattern
+      case MirPatternVariant(_, tag, _)
+        loadAt(edit emitter, KindWord, 16)
+        pushWord(edit emitter, tag)
+        instruction(edit emitter, "i64.eq")
+      case MirPatternInteger(value)
+        pushInteger(edit emitter, value, subject.valueType)
+        emitComparison(edit emitter, "eq", subject.valueType)
+      case MirPatternBool(value)
+        if not value
+          instruction(edit emitter, "i32.eqz")
+        end
+      case MirPatternWildcard
+        reject(edit emitter, "wildcard has no condition")
+    end
+  end
+
+  function bindFields(edit emitter: Emitter, subject: Subject, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, tag, bindings)
+        let owner = match storedType(subject.valueType)
+          case MirTypeChoice(name)
+            name
+          else
+            ""
+        end
+        let layout = namedLayout(edit emitter, layoutKey(owner, tag))
+        var cursor = bindings
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              let kind = valueKind(binding.valueType)
+              let field = unwrapOr(fieldSlot(layout, binding.field), FieldSlot(0, MirTypeUnit))
+              if kind != KindNone
+                if field.offset == 0
+                  reject(edit emitter, "unknown field " + binding.field)
+                end
+                readLocal(edit emitter, subject.slot.number)
+                loadAt(edit emitter, kind, field.offset)
+                if kind == KindHandle
+                  runtimeCall(edit emitter, "retain")
+                end
+              end
+              bindValue(edit emitter, binding.local, kind)
+              cursor = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  -- block { if arm { bind; body; leave } ... trap }
+  function emitMatch(edit emitter: Emitter, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    let floor = emitter.slotCount
+    emitLet(edit emitter, "", scrutinee)
+    let subject = Subject(listGet(emitter.slots, emitter.slotCount - 1), scrutinee.valueType)
+    openBlock(edit emitter, 2, 64)
+    let exitDepth = emitter.depth
+    var joined = false
+    var exhaustive = false
+    var cursor = arms
+    while not exhaustive
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          exhaustive = arm.pattern == MirPatternWildcard
+          if not exhaustive
+            emitPattern(edit emitter, subject, arm.pattern)
+            openIf(edit emitter)
+          end
+          let inner = emitter.slotCount
+          bindFields(edit emitter, subject, arm.pattern)
+          emitBlock(edit emitter, arm.body)
+          closeSlots(edit emitter, inner)
+          if not emitter.terminated
+            joined = true
+            branchTo(edit emitter, exitDepth)
+          end
+          emitter.terminated = false
+          if not exhaustive
+            closeBlock(edit emitter)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if not exhaustive
+      emitTrap(edit emitter, 4)
+    end
+    closeBlock(edit emitter)
+    emitter.terminated = not joined
+    closeSlots(edit emitter, floor)
+  end
+
+  -- A returned local moves out, everything else gets its own reference.
+  function emitReturn(edit emitter: Emitter, value: Option<MirExpression>) effects [alloc]
+  do
+    match value
+      case Some(expression)
+        var moved = false
+        match expression.kind
+          case MirExpressionLocal(name)
+            let slot = findSlot(edit emitter, name)
+            if slot.kind == KindHandle and slot.owned and slot.cell < 0
+              readLocal(edit emitter, slot.number)
+              pushFlag(edit emitter, 0)
+              writeLocal(edit emitter, slot.number)
+              moved = true
+            end
+          else
+            let _ = moved
+        end
+        if not moved
+          emitOwned(edit emitter, expression)
+        end
+      case None
+        let _ = value
+    end
+    releaseSlots(edit emitter, 0)
+    instruction(edit emitter, "return")
+    emitter.terminated = true
+  end
+
+  function emitJump(edit emitter: Emitter, target: Int) effects [alloc]
+  do
+    if target < 0
+      reject(edit emitter, "jump outside a loop")
+      return
+    end
+    let floor = emitter.loop.slots
+    releaseSlots(edit emitter, floor)
+    branchTo(edit emitter, target)
+    emitter.terminated = true
+  end
+
+  function emitGuard(edit emitter: Emitter, condition: MirExpression, code: TrapCode) effects [alloc]
+  do
+    if condition.kind == MirExpressionBool(true)
+      emitTrap(edit emitter, trapCodeNumber(code) as Int)
+      emitter.terminated = true
+      return
+    end
+    emitCondition(edit emitter, condition)
+    openIf(edit emitter)
+    emitTrap(edit emitter, trapCodeNumber(code) as Int)
+    closeBlock(edit emitter)
+  end
+
+  function emitStatement(edit emitter: Emitter, statement: MirStatement) effects [alloc]
+  do
+    let floor = emitter.slotCount
+    match statement
+      case MirLet(name, _, value)
+        emitLet(edit emitter, name, value)
+        return
+      case MirAssign(place, value)
+        emitAssignment(edit emitter, place, value)
+      case MirArraySet(place, index, value)
+        emitElementStore(edit emitter, place, ElementStore(index, value, false))
+      case MirIf(condition, thenBody, elseBody)
+        emitCondition(edit emitter, condition)
+        emitConditional(edit emitter, thenBody, elseBody)
+      case MirWhile(condition, body)
+        emitLoop(edit emitter, LoopParts(condition, body, MirNil))
+      case MirForRange(name, _, start, finish, body)
+        emitRange(edit emitter, RangeParts(name, start, finish, body))
+      case MirBreak
+        let target = emitter.loop.exitDepth
+        emitJump(edit emitter, target)
+      case MirContinue
+        let target = emitter.loop.advanceDepth
+        emitJump(edit emitter, target)
+      case MirMatch(scrutinee, arms)
+        emitMatch(edit emitter, scrutinee, arms)
+      case MirReturn(value)
+        emitReturn(edit emitter, value)
+      case MirExpressionStatement(expression)
+        emitBorrowed(edit emitter, expression)
+        if valueKind(expression.valueType) != KindNone
+          instruction(edit emitter, "drop")
+        end
+      case MirTrapIf(condition, code)
+        emitGuard(edit emitter, condition, code)
+      case MirDrop(place)
+        emitDrop(edit emitter, place)
+    end
+    closeSlots(edit emitter, floor)
+  end
+
+  record RoutineBody
+    locals: List<WasmType>
+    code: CodeFragment
+  end
+
+  -- Parameters come first. An `edit` parameter is unpacked from its box, and a
+  -- `take` parameter belongs to the callee.
+  function bindParameters(edit emitter: Emitter, parameters: MirSeq<MirParameter>) returns Int effects [alloc]
+  do
+    var count = 0
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let kind = valueKind(parameter.valueType)
+          if parameter.mode == MirModeEdit or kind != KindNone
+            if parameter.mode == MirModeEdit
+              listPush(emitter.locals, WasmInt32)
+            else
+              listPush(emitter.locals, wasmType(kind))
+            end
+            count = count + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    cursor = parameters
+    var number = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let kind = valueKind(parameter.valueType)
+          if parameter.mode == MirModeEdit
+            var value = 0
+            if kind != KindNone
+              value = takeLocal(edit emitter, kind)
+              readLocal(edit emitter, number)
+              loadAt(edit emitter, kind, 16)
+              writeLocal(edit emitter, value)
+            end
+            pushSlot(edit emitter, Slot(parameter.name, kind, value, true, number))
+            number = number + 1
+          else if kind == KindNone
+            pushSlot(edit emitter, Slot(parameter.name, kind, 0, false, -1))
+          else
+            let owned = parameter.mode == MirModeTake and kind == KindHandle
+            pushSlot(edit emitter, Slot(parameter.name, kind, number, owned, -1))
+            number = number + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  function emitRoutine(edit emitter: Emitter, routine: MirFunction) returns RoutineBody effects [alloc]
+  do
+    beginRoutine(edit emitter)
+    let count = bindParameters(edit emitter, routine.parameters)
+    emitBlock(edit emitter, routine.body)
+    if not emitter.terminated
+      releaseSlots(edit emitter, 0)
+    end
+    if valueKind(routine.returnType) != KindNone
+      operation(edit emitter.code, 0)
+    end
+    let declared: List<WasmType> = listNew()
+    for index in count..listLength(emitter.locals)
+      listPush(declared, listGet(emitter.locals, index))
+    end
+    return RoutineBody(declared, emitter.code)
+  end
+end

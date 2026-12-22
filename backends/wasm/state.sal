@@ -1,0 +1,366 @@
+namespace backends.wasm.state
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::wasm::encode
+
+  use backends::wasm::opcodes
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::runtime_symbols
+
+  -- A named local, or an unnamed temporary that keeps a fresh handle alive to
+  -- the end of its statement. `cell` holds the caller's box of an `edit`
+  -- parameter, otherwise it is negative.
+  record Slot
+    name: String
+    kind: ValueKind
+    number: Int
+    owned: Bool
+    cell: Int
+  end
+
+  -- Block depths that `break` and `continue` leave to, and the first slot that
+  -- belongs to the loop body.
+  record LoopFrame
+    exitDepth: Int
+    advanceDepth: Int
+    slots: Int
+  end
+
+  record Emitter
+    opcodes: OpcodeTable
+    layouts: MirNameIndex<AggregateLayout>
+    functions: MirNameIndex<MirFunction>
+    externs: MirNameIndex<MirExtern>
+    symbols: MirNameIndex<RuntimeShape>
+    data: StaticData
+    code: CodeFragment
+    locals: List<WasmType>
+    idle: List<Int>
+    idleCount: Int
+    slots: List<Slot>
+    slotCount: Int
+    depth: Int
+    loop: LoopFrame
+    terminated: Bool
+    problem: String
+  end
+
+  function newEmitter() returns Emitter effects [alloc]
+  do
+    return Emitter(
+      opcodes: OpcodeTable(MirNameEmpty),
+      layouts: MirNameEmpty,
+      functions: MirNameEmpty,
+      externs: MirNameEmpty,
+      symbols: MirNameEmpty,
+      data: emptyData(),
+      code: emptyFragment(),
+      locals: listNew(),
+      idle: listNew(),
+      idleCount: 0,
+      slots: listNew(),
+      slotCount: 0,
+      depth: 0,
+      loop: LoopFrame(-1, -1, 0),
+      terminated: false,
+      problem: "",
+    )
+  end
+
+  function beginRoutine(edit emitter: Emitter) effects [alloc]
+  do
+    emitter.code = emptyFragment()
+    emitter.locals = listNew()
+    emitter.idle = listNew()
+    emitter.idleCount = 0
+    emitter.slots = listNew()
+    emitter.slotCount = 0
+    emitter.depth = 0
+    emitter.loop = LoopFrame(-1, -1, 0)
+    emitter.terminated = false
+  end
+
+  function reject(edit emitter: Emitter, reason: String)
+  do
+    if emitter.problem == ""
+      emitter.problem = reason
+    end
+  end
+
+  function instruction(edit emitter: Emitter, name: String) effects [alloc]
+  do
+    let code = opcodeNumber(emitter.opcodes, name)
+    if code < 0
+      reject(edit emitter, "unknown instruction " + name)
+      return
+    end
+    operation(edit emitter.code, code)
+  end
+
+  -- `name` is a load or store without its value type, such as `load`.
+  function access(edit emitter: Emitter, kind: ValueKind, field: MemoryField) effects [alloc]
+  do
+    let name = kindPrefix(kind) + field.name
+    instruction(edit emitter, name)
+    operation(edit emitter.code, accessAlignment(name))
+    appendCount(edit emitter.code.octets, field.offset)
+  end
+
+  record MemoryField
+    name: String
+    offset: Int
+  end
+
+  function loadAt(edit emitter: Emitter, kind: ValueKind, offset: Int) effects [alloc]
+  do
+    access(edit emitter, kind, MemoryField("load", offset))
+  end
+
+  function storeAt(edit emitter: Emitter, kind: ValueKind, offset: Int) effects [alloc]
+  do
+    access(edit emitter, kind, MemoryField("store", offset))
+  end
+
+  function kindPrefix(kind: ValueKind) returns String
+  do
+    return match kind
+      case KindWord
+        "i64."
+      case KindSingle
+        "f32."
+      case KindDouble
+        "f64."
+      else
+        "i32."
+    end
+  end
+
+  function runtimeCall(edit emitter: Emitter, name: String) effects [alloc]
+  do
+    callTarget(edit emitter.code, name)
+  end
+
+  function readLocal(edit emitter: Emitter, number: Int) effects [alloc]
+  do
+    indexed(edit emitter.code, 32, number)
+  end
+
+  function writeLocal(edit emitter: Emitter, number: Int) effects [alloc]
+  do
+    indexed(edit emitter.code, 33, number)
+  end
+
+  function keepLocal(edit emitter: Emitter, number: Int) effects [alloc]
+  do
+    indexed(edit emitter.code, 34, number)
+  end
+
+  function pushFlag(edit emitter: Emitter, value: Int) effects [alloc]
+  do
+    constantWord32(edit emitter.code, value)
+  end
+
+  function pushWord(edit emitter: Emitter, value: Int64) effects [alloc]
+  do
+    constantWord64(edit emitter.code, value)
+  end
+
+  -- Reuse an idle local of the same type before declaring another one.
+  function takeLocal(edit emitter: Emitter, kind: ValueKind) returns Int effects [alloc]
+  do
+    let wanted = wasmType(kind)
+    var index = emitter.idleCount
+    while index > 0
+      index = index - 1
+      let number = listGet(emitter.idle, index)
+      if listGet(emitter.locals, number) == wanted
+        emitter.idleCount = emitter.idleCount - 1
+        listSet(emitter.idle, index, listGet(emitter.idle, emitter.idleCount))
+        return number
+      end
+    end
+    listPush(emitter.locals, wanted)
+    return listLength(emitter.locals) - 1
+  end
+
+  function returnLocal(edit emitter: Emitter, number: Int) effects [alloc]
+  do
+    if emitter.idleCount < listLength(emitter.idle)
+      listSet(emitter.idle, emitter.idleCount, number)
+    else
+      listPush(emitter.idle, number)
+    end
+    emitter.idleCount = emitter.idleCount + 1
+  end
+
+  function pushSlot(edit emitter: Emitter, slot: Slot) effects [alloc]
+  do
+    if emitter.slotCount < listLength(emitter.slots)
+      listSet(emitter.slots, emitter.slotCount, slot)
+    else
+      listPush(emitter.slots, slot)
+    end
+    emitter.slotCount = emitter.slotCount + 1
+  end
+
+  function findSlot(edit emitter: Emitter, name: String) returns Slot effects [alloc]
+  do
+    var index = emitter.slotCount
+    while index > 0
+      index = index - 1
+      let slot = listGet(emitter.slots, index)
+      if slot.name == name
+        return slot
+      end
+    end
+    reject(edit emitter, "unknown local " + name)
+    return Slot(name, KindNone, 0, false, -1)
+  end
+
+  -- Give the value on the stack a name. Slots own the handles they hold.
+  function bindValue(edit emitter: Emitter, name: String, kind: ValueKind) effects [alloc]
+  do
+    if kind == KindNone
+      pushSlot(edit emitter, Slot(name, kind, 0, false, -1))
+      return
+    end
+    let number = takeLocal(edit emitter, kind)
+    writeLocal(edit emitter, number)
+    pushSlot(edit emitter, Slot(name, kind, number, kind == KindHandle, -1))
+  end
+
+  -- Leave a fresh handle on the stack and release it after the statement.
+  function keepTemporary(edit emitter: Emitter) effects [alloc]
+  do
+    let number = takeLocal(edit emitter, KindHandle)
+    keepLocal(edit emitter, number)
+    pushSlot(edit emitter, Slot("", KindHandle, number, true, -1))
+  end
+
+  -- Release every handle bound since `floor` and hand edited values back.
+  function releaseSlots(edit emitter: Emitter, floor: Int) effects [alloc]
+  do
+    var index = emitter.slotCount
+    while index > floor
+      index = index - 1
+      let slot = listGet(emitter.slots, index)
+      if slot.cell >= 0
+        if slot.kind != KindNone
+          readLocal(edit emitter, slot.cell)
+          readLocal(edit emitter, slot.number)
+          storeAt(edit emitter, slot.kind, 16)
+        end
+      else if slot.owned
+        readLocal(edit emitter, slot.number)
+        runtimeCall(edit emitter, "release")
+      end
+    end
+  end
+
+  function closeSlots(edit emitter: Emitter, floor: Int) effects [alloc]
+  do
+    if not emitter.terminated
+      releaseSlots(edit emitter, floor)
+    end
+    while emitter.slotCount > floor
+      emitter.slotCount = emitter.slotCount - 1
+      let slot = listGet(emitter.slots, emitter.slotCount)
+      if slot.kind != KindNone
+        returnLocal(edit emitter, slot.number)
+      end
+    end
+  end
+
+  -- `shape` is 64 for a block without a result or the result's type code.
+  function openBlock(edit emitter: Emitter, opcode: Int, shape: Int) effects [alloc]
+  do
+    operation(edit emitter.code, opcode)
+    operation(edit emitter.code, shape)
+    emitter.depth = emitter.depth + 1
+  end
+
+  function openIf(edit emitter: Emitter) effects [alloc]
+  do
+    openBlock(edit emitter, 4, 64)
+  end
+
+  function closeBlock(edit emitter: Emitter) effects [alloc]
+  do
+    operation(edit emitter.code, 11)
+    emitter.depth = emitter.depth - 1
+  end
+
+  -- Leave every block above the one that raised the depth to `target`.
+  function branchTo(edit emitter: Emitter, target: Int) effects [alloc]
+  do
+    indexed(edit emitter.code, 12, emitter.depth - target)
+  end
+
+  function emitTrap(edit emitter: Emitter, code: Int) effects [alloc]
+  do
+    pushFlag(edit emitter, code)
+    runtimeCall(edit emitter, "trap")
+    operation(edit emitter.code, 0)
+  end
+
+  -- List and map entries are plain i64 words, whatever their type.
+  function packWord(edit emitter: Emitter, kind: ValueKind) effects [alloc]
+  do
+    match kind
+      case KindNone
+        pushWord(edit emitter, 0)
+      case KindWord
+        return
+      case KindDouble
+        instruction(edit emitter, "i64.reinterpret_f64")
+      case KindSingle
+        instruction(edit emitter, "i32.reinterpret_f32")
+        instruction(edit emitter, "i64.extend_i32_u")
+      else
+        instruction(edit emitter, "i64.extend_i32_u")
+    end
+  end
+
+  function unpackWord(edit emitter: Emitter, kind: ValueKind) effects [alloc]
+  do
+    match kind
+      case KindNone
+        instruction(edit emitter, "drop")
+      case KindWord
+        return
+      case KindDouble
+        instruction(edit emitter, "f64.reinterpret_i64")
+      case KindSingle
+        instruction(edit emitter, "i32.wrap_i64")
+        instruction(edit emitter, "f32.reinterpret_i32")
+      else
+        instruction(edit emitter, "i32.wrap_i64")
+    end
+  end
+
+  test "idle locals are reused per type and handles released in reverse" effects [alloc]
+  do
+    var emitter = newEmitter()
+    emitter.opcodes = opcodeTable()
+    pushWord(edit emitter, 5)
+    bindValue(edit emitter, "word", KindWord)
+    pushFlag(edit emitter, 0)
+    bindValue(edit emitter, "text", KindHandle)
+    assertEq(findSlot(edit emitter, "text").number, 1)
+    closeSlots(edit emitter, 0)
+    assertEq(takeLocal(edit emitter, KindFlag), 1)
+    assertEq(takeLocal(edit emitter, KindWord), 0)
+    assertEq(takeLocal(edit emitter, KindDouble), 2)
+    assertEq(listLength(emitter.code.targets), 1)
+    assertEq(listGet(emitter.code.targets, 0), "release")
+    assertEq(emitter.problem, "")
+    let _ = findSlot(edit emitter, "text")
+    assertEq(emitter.problem, "unknown local text")
+  end
+end

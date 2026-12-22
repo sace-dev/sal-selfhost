@@ -1,0 +1,412 @@
+namespace backends.text.rust
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  record OperandPair
+    left: Own<MirExpression>
+    right: Own<MirExpression>
+  end
+
+  -- A call through a small helper keeps every trap in one readable place.
+  function helperFunction(edit builder: SourceBuilder, signature: String, lines: List<String>) effects [alloc]
+  do
+    requireSupport(edit builder, "trap")
+    openBrace(edit builder.helpers, "fn " + signature)
+    for index in 0..listLength(lines)
+      writeLine(edit builder.helpers, listGet(lines, index))
+    end
+    closeBrace(edit builder.helpers, "\n")
+  end
+
+  -- `sal_add_i64`, `sal_div_u8`, `sal_shl_i32`, ...: trap instead of overflowing.
+  function checkedHelper(edit builder: SourceBuilder, operation: String, spelling: String) returns String effects [alloc]
+  do
+    let name = "sal_" + operation + "_" + spelling
+    if not claimName(edit builder.defined, name)
+      return name
+    end
+    let lines: List<String> = listNew()
+    if operation == "neg"
+      listPush(lines, "value.checked_neg().unwrap_or_else(|| sal_trap(1))")
+      helperFunction(edit builder, name + "(value: " + spelling + ") -> " + spelling, lines)
+      return name
+    end
+    let turned = " shl shr rotl rotr "
+    if containsText(turned, " " + operation + " ")
+      let action = if operation == "shl"
+        "value << places"
+      else if operation == "shr"
+        "value >> places"
+      else if operation == "rotl"
+        "value.rotate_left(places)"
+      else
+        "value.rotate_right(places)"
+      end
+      listPush(lines, "match count.try_into() {")
+      listPush(lines, "    Ok(places) if places < " + spelling + "::BITS => " + action + ",")
+      listPush(lines, "    _ => sal_trap(1),")
+      listPush(lines, "}")
+      helperFunction(edit builder, name + "(value: " + spelling + ", count: impl TryInto<u32>) -> " + spelling, lines)
+      return name
+    end
+    if operation == "div" or operation == "rem"
+      listPush(lines, "if right == 0 {")
+      listPush(lines, "    sal_trap(2);")
+      listPush(lines, "}")
+    end
+    listPush(lines, "left.checked_" + operation + "(right).unwrap_or_else(|| sal_trap(1))")
+    helperFunction(edit builder, name + "(left: " + spelling + ", right: " + spelling + ") -> " + spelling, lines)
+    return name
+  end
+
+  -- The first operand decides the type; a shift count may have any integer type.
+  function checkedCall(edit builder: SourceBuilder, operation: String, pair: OperandPair) returns TextOperand
+    effects [alloc]
+  do
+    let first = unbox(pair.left)
+    let left = scalarText(edit builder, first)
+    let right = scalarText(edit builder, unbox(pair.right))
+    let name = checkedHelper(edit builder, operation, scalarKey(plainType(first.valueType)))
+    return atomOperand(name + "(" + left.text + ", " + right.text + ")")
+  end
+
+  function rustBinary(edit builder: SourceBuilder, operator: MirBinaryOperator, pair: OperandPair) returns TextOperand
+    effects [alloc]
+  do
+    let first = unbox(pair.left)
+    let operandType = plainType(first.valueType)
+    let operation = arithmeticName(operator)
+    if integerType(operandType) and operation != ""
+      return checkedCall(edit builder, operation, pair)
+    end
+    if operator == MirOperatorImplies
+      let assumption = scalarText(edit builder, first)
+      let conclusion = scalarText(edit builder, unbox(pair.right))
+      return infixText(TextOperand("!" + groupedText(assumption, BindsPrefix), BindsPrefix), "||", conclusion)
+    end
+    if operation != "" and not floating(operandType)
+      return joinedValues(edit builder, operation, pair)
+    end
+    if comparisonOperator(operator) and not equalityOperator(operator)
+      match operandType
+        case MirTypeBytes
+          return bytesOrder(edit builder, operator, pair)
+        case MirTypeChoice(name)
+          return atomOperand(rejectSource(edit builder, "choice values have no order: " + name))
+        else
+          let _ = 0
+      end
+    end
+    let left = viewedText(edit builder, first)
+    let right = viewedText(edit builder, unbox(pair.right))
+    if operation == "rem"
+      return infixText(left, "%", right)
+    end
+    return infixText(left, operatorText(operator), right)
+  end
+
+  -- `+` on text and the decimal operators are methods of the support types.
+  function joinedValues(edit builder: SourceBuilder, operation: String, pair: OperandPair) returns TextOperand
+    effects [alloc]
+  do
+    let first = unbox(pair.left)
+    let second = unbox(pair.right)
+    let left = receiverText(edit builder, first)
+    match plainType(first.valueType)
+      case MirTypeString
+        let tail = referenceText(edit builder, second, MirTypeString)
+        return atomOperand(left + ".concat(" + tail + ")")
+      case MirTypeDecimal
+        let right = scalarText(edit builder, second)
+        if operation == "add"
+          return atomOperand(left + ".add(" + right.text + ")")
+        end
+        if operation == "sub"
+          return atomOperand(left + ".subtract(" + right.text + ")")
+        end
+        if operation == "mul"
+          return atomOperand(left + ".multiply(" + right.text + ")")
+        end
+      else
+        let _ = 0
+    end
+    return atomOperand(rejectSource(edit builder, "unsupported operands for " + operation))
+  end
+
+  -- The buffer type offers "less"; the other orders follow by swapping.
+  function bytesOrder(edit builder: SourceBuilder, operator: MirBinaryOperator, pair: OperandPair) returns TextOperand
+    effects [alloc]
+  do
+    let swapped = operator == MirOperatorGreater or operator == MirOperatorLessEqual
+    let left = if swapped
+      unbox(pair.right)
+    else
+      unbox(pair.left)
+    end
+    let right = if swapped
+      unbox(pair.left)
+    else
+      unbox(pair.right)
+    end
+    let owner = receiverText(edit builder, left)
+    let less = owner + ".less(" + referenceText(edit builder, right, MirTypeBytes) + ")"
+    if operator == MirOperatorLessEqual or operator == MirOperatorGreaterEqual
+      return TextOperand("!" + less, BindsPrefix)
+    end
+    return atomOperand(less)
+  end
+
+  function rustUnary(edit builder: SourceBuilder, operator: MirUnaryOperator, operand: MirExpression) returns TextOperand
+    effects [alloc]
+  do
+    let operandType = plainType(operand.valueType)
+    if operator == MirOperatorNegate
+      if integerType(operandType)
+        let value = scalarText(edit builder, operand)
+        let name = checkedHelper(edit builder, "neg", scalarKey(operandType))
+        return atomOperand(name + "(" + value.text + ")")
+      end
+      if operandType == MirTypeDecimal
+        return atomOperand(receiverText(edit builder, operand) + ".negate()")
+      end
+      let value = scalarText(edit builder, operand)
+      return TextOperand("-" + groupedText(value, BindsPostfix), BindsPrefix)
+    end
+    let value = scalarText(edit builder, operand)
+    if operator == MirOperatorBitNot
+      match operand.kind
+        case MirExpressionInteger(number)
+          return TextOperand("!" + groupedText(suffixedInteger(number, operandType), BindsPrefix), BindsPrefix)
+        else
+          let _ = 0
+      end
+    end
+    return TextOperand("!" + groupedText(value, BindsPrefix), BindsPrefix)
+  end
+
+  function rustWrapping(edit builder: SourceBuilder, operator: MirWrappingOperator, pair: OperandPair) returns TextOperand
+    effects [alloc]
+  do
+    let method = match operator
+      case MirWrappingAdd
+        ".wrapping_add("
+      case MirWrappingSubtract
+        ".wrapping_sub("
+      case MirWrappingMultiply
+        ".wrapping_mul("
+    end
+    let left = receiverText(edit builder, unbox(pair.left))
+    let right = scalarText(edit builder, unbox(pair.right))
+    return atomOperand(left + method + right.text + ")")
+  end
+
+  function rustBitCount(edit builder: SourceBuilder, kind: MirBitCountKind, operand: MirExpression) returns String
+    effects [alloc]
+  do
+    let method = match kind
+      case MirBitsOnes
+        ".count_ones()"
+      case MirBitsLeading
+        ".leading_zeros()"
+      case MirBitsTrailing
+        ".trailing_zeros()"
+    end
+    return receiverText(edit builder, operand) + method
+  end
+
+  function floatMethod(operator: MirFloatOperation) returns String
+  do
+    return match operator
+      case MirFloatSquareRoot
+        "sqrt"
+      case MirFloatAbsolute
+        "abs"
+      case MirFloatFloor
+        "floor"
+      case MirFloatCeiling
+        "ceil"
+      case MirFloatTruncate
+        "trunc"
+      case MirFloatMinimum
+        "min"
+      case MirFloatMaximum
+        "max"
+      case MirFloatSine
+        "sin"
+      case MirFloatCosine
+        "cos"
+      case MirFloatTangent
+        "tan"
+      case MirFloatExponential
+        "exp"
+      case MirFloatNaturalLog
+        "ln"
+      case MirFloatPower
+        "powf"
+      case MirFloatArcTangent2
+        "atan2"
+      else
+        ""
+    end
+  end
+
+  -- Called through the type, so that a literal operand needs no suffix.
+  function rustFloatMath(
+    edit builder: SourceBuilder,
+    operator: MirFloatOperation,
+    operands: MirSeq<MirExpression>
+  ) returns TextOperand
+    effects [alloc]
+  do
+    let method = floatMethod(operator)
+    match operands
+      case MirCons(first, _)
+        if method != ""
+          let valueType = plainType(unbox(first).valueType)
+          let parts = ownedTexts(edit builder, operands, valueType)
+          return atomOperand(scalarKey(valueType) + "::" + method + "(" + joinText(parts, ", ") + ")")
+        end
+      case MirNil
+        let _ = 0
+    end
+    return atomOperand(rejectSource(edit builder, "texture sampling requires a device target"))
+  end
+
+  function rustCast(edit builder: SourceBuilder, operand: MirExpression, target: MirType) returns TextOperand
+    effects [alloc]
+  do
+    let origin = plainType(operand.valueType)
+    if origin == target
+      return ownedText(edit builder, operand, target)
+    end
+    if origin == MirTypeDecimal
+      let owner = receiverText(edit builder, operand)
+      if floating(target)
+        return narrowedFloat(atomOperand(owner + ".to_float()"), target)
+      end
+      return integerCast(edit builder, atomOperand(owner + ".whole()"), CastRoute(MirTypeInteger(MirInt128), target))
+    end
+    let value = scalarText(edit builder, operand)
+    if target == MirTypeDecimal
+      requireSupport(edit builder, "decimal")
+      if floating(origin)
+        return atomOperand("SalDecimal::from_float(" + widenedFloat(value, origin) + ")")
+      end
+      if integerType(origin) and origin != MirTypeInteger(MirUInt128)
+        return atomOperand("SalDecimal::from_int(" + value.text + ")")
+      end
+    else if floating(target) and (floating(origin) or integerType(origin))
+      return TextOperand(groupedText(value, BindsPrefix) + " as " + scalarKey(target), BindsProduct)
+    else if integerType(target) and floating(origin)
+      let name = floatCastHelper(edit builder, target)
+      return atomOperand(name + "(" + widenedFloat(value, origin) + ")")
+    else if integerType(target) and origin == MirTypeBool
+      return atomOperand(scalarKey(target) + "::from(" + value.text + ")")
+    else if integerType(target) and integerType(origin)
+      return integerCast(edit builder, value, CastRoute(origin, target))
+    end
+    return atomOperand(rejectSource(edit builder, "unsupported cast to " + scalarKey(target)))
+  end
+
+  function widenedFloat(value: TextOperand, origin: MirType) returns String effects [alloc]
+  do
+    if origin == MirTypeFloat32
+      return "f64::from(" + value.text + ")"
+    end
+    return value.text
+  end
+
+  function narrowedFloat(value: TextOperand, target: MirType) returns TextOperand effects [alloc]
+  do
+    if target == MirTypeFloat32
+      return TextOperand(value.text + " as f32", BindsProduct)
+    end
+    return value
+  end
+
+  record CastRoute
+    origin: MirType
+    target: MirType
+  end
+
+  -- Lossless casts use `as`; the others test the value and trap.
+  function integerCast(edit builder: SourceBuilder, value: TextOperand, route: CastRoute) returns TextOperand
+    effects [alloc]
+  do
+    let from = scalarKey(route.origin)
+    let goal = scalarKey(route.target)
+    if losslessCast(route)
+      return TextOperand(groupedText(value, BindsPrefix) + " as " + goal, BindsProduct)
+    end
+    let name = "sal_cast_" + from + "_" + goal
+    if claimName(edit builder.defined, name)
+      let lines: List<String> = listNew()
+      listPush(lines, goal + "::try_from(value).unwrap_or_else(|_| sal_trap(3))")
+      helperFunction(edit builder, name + "(value: " + from + ") -> " + goal, lines)
+    end
+    return atomOperand(name + "(" + value.text + ")")
+  end
+
+  function losslessCast(route: CastRoute) returns Bool
+  do
+    match route.origin
+      case MirTypeInteger(origin)
+        match route.target
+          case MirTypeInteger(target)
+            let originBits = mirIntegerBits(origin)
+            let targetBits = mirIntegerBits(target)
+            if mirIntegerSigned(origin) == mirIntegerSigned(target)
+              return targetBits >= originBits
+            end
+            return mirIntegerSigned(target) and targetBits > originBits
+          else
+            return false
+        end
+      else
+        return false
+    end
+  end
+
+  -- `limit` is a power of two, hence exact; NaN fails both comparisons.
+  function floatCastHelper(edit builder: SourceBuilder, target: MirType) returns String effects [alloc]
+  do
+    let goal = scalarKey(target)
+    let name = "sal_cast_f64_" + goal
+    match target
+      case MirTypeInteger(width)
+        if claimName(edit builder.defined, name)
+          let signed = mirIntegerSigned(width)
+          let bits = mirIntegerBits(width) as Int
+          let lines: List<String> = listNew()
+          let power = if signed
+            bits - 1
+          else
+            bits
+          end
+          let lower = if signed
+            "-limit"
+          else
+            "0.0"
+          end
+          listPush(lines, "let limit = 2.0_f64.powi(" + integerText(power) + ");")
+          listPush(lines, "let whole = value.trunc();")
+          listPush(lines, "if whole >= " + lower + " && whole < limit {")
+          listPush(lines, "    whole as " + goal)
+          listPush(lines, "} else {")
+          listPush(lines, "    sal_trap(3)")
+          listPush(lines, "}")
+          helperFunction(edit builder, name + "(value: f64) -> " + goal, lines)
+        end
+      else
+        let _ = rejectSource(edit builder, "unsupported float cast")
+    end
+    return name
+  end
+end

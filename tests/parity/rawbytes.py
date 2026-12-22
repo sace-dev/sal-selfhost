@@ -1,5 +1,5 @@
 """Positive family: Bytes mutation, self-append, independent slices and bounds."""
-from program import BOUNDS, quote
+from program import BOUNDS, CAST, quote
 
 
 def mutate(program, name, model):
@@ -42,3 +42,7 @@ def buffers(program):
     if rng.random() < 0.1:
         program.number(f"bytesGet({name}, {len(model)}) as Int", 0)
         program.fault(BOUNDS)
+    elif rng.random() < 0.1:
+        program.add(f"bytesPush({name}, {rng.randrange(128, 256)})")   # never the end of valid UTF-8
+        program.number(f"stringLength(bytesToString({name}))", 0)
+        program.fault(CAST)

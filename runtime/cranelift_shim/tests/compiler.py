@@ -38,7 +38,7 @@ def fingerprints(stream, jobs, builder):
 
 
 def build(options, work):
-    roots = "types kernels util diag frontend pkg ir backends runtime shell".split()
+    roots = "types kernels util diag frontend pkg ir prove backends runtime shell".split()
     sources = sorted(path for root in roots for path in Path(root).rglob("*.sal"))
     stream = work / "compiler.clif"
     started = monotonic()

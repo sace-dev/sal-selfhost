@@ -1,0 +1,346 @@
+namespace prove.execute
+  use types::fir
+
+  use types::bc
+
+  use util::text
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::decimal_math
+
+  use prove::layouts
+
+  use prove::concrete
+
+  use prove::machine
+
+  use prove::execute_calls
+
+  record RowResult
+    values: List<VmValue>
+    exit: Option<Evaluated>
+  end
+
+  private function primitiveResult(result: VmResult) returns Evaluated
+  do
+    return match result
+      case VmSuccess(value)
+        EvaluatedValue(value)
+      case VmTrapped(_)
+        EvaluatedStopped("unsupported operation")
+    end
+  end
+
+  function evaluateRow(edit machine: Machine, items: FirSeq<FirExpression>) returns RowResult effects [alloc]
+  do
+    let values: List<VmValue> = listNew()
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let outcome = runExpression(edit machine, unbox(head))
+          match outcome
+            case EvaluatedValue(value)
+              listPush(values, value)
+            else
+              return RowResult(values, Some(outcome))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return RowResult(values, None)
+  end
+
+  -- Straight-line code and tail branches loop here, so the native stack grows
+  -- with nesting and calls only.
+  -- @sace-calls selectedArm
+  -- @sace-calls runNode
+  function runExpression(edit machine: Machine, expression: FirExpression) returns Evaluated effects [alloc]
+  do
+    var cursor = expression
+    while true
+      if machine.fuel <= 0
+        return EvaluatedStopped("step budget")
+      end
+      machine.fuel = machine.fuel - 1
+      match cursor
+        case FirExpressionLet(bindings, value, body)
+          let next = unbox(body)
+          let outcome = runExpression(edit machine, unbox(value))
+          match outcome
+            case EvaluatedValue(packed)
+              bindPacked(edit machine, bindings, packed)
+            else
+              return outcome
+          end
+          cursor = next
+        case FirExpressionCheck(site, condition, _, continuation)
+          let next = unbox(continuation)
+          let outcome = runExpression(edit machine, unbox(condition))
+          match outcome
+            case EvaluatedValue(flag)
+              if not vmTruth(flag)
+                return EvaluatedFault(site as Int)
+              end
+            else
+              return outcome
+          end
+          cursor = next
+        case FirExpressionIfThenElse(condition, positive, negative)
+          let first = unbox(positive)
+          let second = unbox(negative)
+          let outcome = runExpression(edit machine, unbox(condition))
+          match outcome
+            case EvaluatedValue(flag)
+              cursor = if vmTruth(flag)
+                first
+              else
+                second
+              end
+            else
+              return outcome
+          end
+        case FirExpressionMatch(scrutinee, arms)
+          let outcome = runExpression(edit machine, unbox(scrutinee))
+          match outcome
+            case EvaluatedValue(subject)
+              match selectedArm(edit machine, arms, subject)
+                case Some(body)
+                  cursor = body
+                case None
+                  return EvaluatedStopped("no arm matches")
+              end
+            else
+              return outcome
+          end
+        else
+          return runNode(edit machine, cursor)
+      end
+    end
+    return EvaluatedStopped("unreachable")
+  end
+
+  private function constructed(edit machine: Machine, shape: VmValue, fields: FirSeq<FirFieldInitializer>) returns Evaluated
+    effects [alloc]
+  do
+    match valueLayout(machine.layouts, shape)
+      case Some(layout)
+        let ordered: List<VmValue> = listNew()
+        let names = layoutNames(layout)
+        for _ in 0..listLength(names)
+          listPush(ordered, VmUnit)
+        end
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let field = unbox(head)
+              let position = listIndexOf(names, field.name)
+              let outcome = runExpression(edit machine, field.value)
+              match outcome
+                case EvaluatedValue(value)
+                  if position < 0
+                    return EvaluatedStopped("unknown field " + field.name)
+                  end
+                  listSet(ordered, position, value)
+                else
+                  return outcome
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return EvaluatedValue(match shape
+          case VmChoice(name, tag, _)
+            VmChoice(name, tag, ordered)
+          case VmRecord(name, _)
+            VmRecord(name, ordered)
+          else
+            shape
+        end)
+      case None
+        return EvaluatedStopped("unknown type")
+    end
+  end
+
+  -- `value` replaces the field when it is given.
+  private function projected(machine: Machine, field: String, row: List<VmValue>) returns Evaluated effects [alloc]
+  do
+    let base = listGet(row, 0)
+    let fields = vmFields(base)
+    let position = fieldPosition(machine.layouts, base, field)
+    if position < 0 or position >= listLength(fields)
+      return EvaluatedStopped("unknown field " + field)
+    end
+    if listLength(row) == 1
+      return EvaluatedValue(listGet(fields, position))
+    end
+    let updated = listClone(fields)
+    listSet(updated, position, listGet(row, 1))
+    return match base
+      case VmRecord(name, _)
+        EvaluatedValue(VmRecord(name, updated))
+      else
+        EvaluatedStopped("update of a choice")
+    end
+  end
+
+  private function runPrimitive(primitive: FirPrimitive, values: List<VmValue>) returns Evaluated effects [alloc]
+  do
+    return match primitive
+      case FirPrimitiveLoopNext
+        EvaluatedNext(packedValues(values))
+      case FirPrimitiveLoopBreak
+        EvaluatedBreak(packedValues(values))
+      case FirPrimitiveLoopReturn
+        EvaluatedReturn(packedValues(values))
+      else
+        primitiveResult(concretePrimitive(primitive, values))
+    end
+  end
+
+  private function literalResult(literal: FirLiteral) returns Evaluated effects [alloc]
+  do
+    return match literal
+      case FirLiteralUnit
+        EvaluatedValue(VmUnit)
+      case FirLiteralBool(flag)
+        EvaluatedValue(VmBool(flag))
+      case FirLiteralInteger(value, width)
+        EvaluatedValue(vmNumber(value, machineWidth(width)))
+      case FirLiteralDecimal(mantissa, scale)
+        primitiveResult(vmDecimalScaled(vmNumber(mantissa, BytecodeInt128), scale as Int))
+    end
+  end
+
+  private function simpleDefault(valueType: FirType) returns Evaluated effects [alloc]
+  do
+    return match valueType
+      case FirTypeUnit
+        EvaluatedValue(VmUnit)
+      case FirTypeBool
+        EvaluatedValue(VmBool(false))
+      case FirTypeInteger(width)
+        EvaluatedValue(vmNumber(0, machineWidth(width)))
+      case FirTypeList(_)
+        EvaluatedValue(VmList(listNew()))
+      case FirTypeBytes
+        EvaluatedValue(VmBytes(listNew()))
+      case FirTypeString
+        EvaluatedValue(VmString(""))
+      else
+        EvaluatedStopped("unsupported default")
+    end
+  end
+
+  -- @sace-calls constructed
+  -- @sace-calls projected
+  -- @sace-calls runPrimitive
+  -- @sace-calls literalResult
+  -- @sace-calls simpleDefault
+  -- @sace-calls runOperands
+  private function runNode(edit machine: Machine, expression: FirExpression) returns Evaluated effects [alloc]
+  do
+    match expression
+      case FirExpressionLiteral(literal)
+        return literalResult(literal)
+      case FirExpressionVariable(identifier)
+        let slot = identifier as Int
+        if slot < listLength(machine.slots)
+          return EvaluatedValue(listGet(machine.slots, slot))
+        end
+        return EvaluatedStopped("unbound variable")
+      case FirExpressionDefault(valueType)
+        return simpleDefault(valueType)
+      case FirExpressionConstructor(valueType, variant, fields)
+        let empty: List<VmValue> = listNew()
+        let shape = match valueType
+          case FirTypeRecord(name)
+            VmRecord(name, empty)
+          case FirTypeChoice(name)
+            match variant
+              case Some(reference)
+                VmChoice(name, reference.tag as Int, empty)
+              case None
+                VmUnit
+            end
+          else
+            VmUnit
+        end
+        return constructed(edit machine, shape, fields)
+      else
+        return runOperands(edit machine, expression)
+    end
+  end
+
+  private function operandsOf(expression: FirExpression) returns FirSeq<FirExpression> effects [alloc]
+  do
+    return match expression
+      case FirExpressionCall(_, items)
+        items
+      case FirExpressionRequires(_, _, items)
+        items
+      case FirExpressionTuple(items)
+        items
+      case FirExpressionArray(items)
+        items
+      case FirExpressionPrimitive(_, items)
+        items
+      case FirExpressionField(base, _)
+        FirCons(base, own(FirNil))
+      case FirExpressionWith(base, _, value)
+        FirCons(base, own(FirCons(value, own(FirNil))))
+      case FirExpressionReturn(value)
+        FirCons(value, own(FirNil))
+      case FirExpressionForRange(_, start, finish, _, _, _, initial, _)
+        FirCons(start, own(FirCons(finish, own(initial))))
+      case FirExpressionForall(_, lower, upper, _)
+        FirCons(lower, own(FirCons(upper, own(FirNil))))
+      case FirExpressionExists(_, lower, upper, _)
+        FirCons(lower, own(FirCons(upper, own(FirNil))))
+      case FirExpressionWhile(_, _, _, _, _, _, initial)
+        initial
+      else
+        FirNil
+    end
+  end
+
+  -- Nodes whose operands all run first.
+  private function runOperands(edit machine: Machine, expression: FirExpression) returns Evaluated effects [alloc]
+  do
+    let row = evaluateRow(edit machine, operandsOf(expression))
+    match row.exit
+      case Some(exit)
+        return exit
+      case None
+        let _ = 0
+    end
+    let values = row.values
+    match expression
+      case FirExpressionCall(callee, _)
+        return runCall(edit machine, callee, values)
+      case FirExpressionRequires(callee, clause, _)
+        return runRequires(edit machine, CalleeReference(callee, clause), values)
+      case FirExpressionTuple(_)
+        return EvaluatedValue(VmArray(values))
+      case FirExpressionArray(_)
+        return EvaluatedValue(VmArray(values))
+      case FirExpressionPrimitive(primitive, _)
+        return runPrimitive(primitive, values)
+      case FirExpressionField(_, field)
+        return projected(machine, field, values)
+      case FirExpressionWith(_, field, _)
+        return projected(machine, field, values)
+      case FirExpressionReturn(_)
+        return EvaluatedReturn(packedValues(values))
+      else
+        return runLoop(edit machine, expression, values)
+    end
+  end
+end

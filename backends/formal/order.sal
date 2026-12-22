@@ -1,0 +1,244 @@
+namespace backends.formal.order
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  -- Definition order for provers that need every name defined before its first use.
+  record FunctionOrder
+    functions: FirSeq<FirFunction>
+    skipped: List<SkippedDeclaration>
+  end
+
+  record TypeOrder
+    names: List<String>
+    recursive: List<String>
+  end
+
+  -- `active` is the current depth-first path; meeting one of its names again is a cycle.
+  record Visit
+    module: FirModule
+    active: List<String>
+    finished: List<String>
+    reverse: FirSeq<FirFunction>
+    recursive: List<String>
+  end
+
+  function newVisit(moduleValue: FirModule) returns Visit effects [alloc]
+  do
+    return Visit(moduleValue, listNew(), listNew(), FirNil, listNew())
+  end
+
+  function pushChild(edit pending: FirSeq<FirExpression>, child: Own<FirExpression>) effects [alloc]
+  do
+    pending = FirCons(child, own(pending))
+  end
+
+  function pushChildren(edit pending: FirSeq<FirExpression>, children: FirSeq<FirExpression>) effects [alloc]
+  do
+    var cursor = children
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          pending = FirCons(head, own(pending))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Push the direct subexpressions of a normal-form `expression` onto a worklist.
+  function pushOperands(edit pending: FirSeq<FirExpression>, expression: FirExpression) effects [alloc]
+  do
+    match expression
+      case FirExpressionLet(_, value, body)
+        pushChild(edit pending, value)
+        pushChild(edit pending, body)
+      case FirExpressionIfThenElse(condition, positive, negative)
+        pushChild(edit pending, condition)
+        pushChild(edit pending, positive)
+        pushChild(edit pending, negative)
+      case FirExpressionMatch(scrutinee, arms)
+        pushChild(edit pending, scrutinee)
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              pending = prepend(unbox(head).body, pending)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionCall(_, arguments)
+        pushChildren(edit pending, arguments)
+      case FirExpressionRequires(_, _, arguments)
+        pushChildren(edit pending, arguments)
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              pending = prepend(unbox(head).value, pending)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionField(base, _)
+        pushChild(edit pending, base)
+      case FirExpressionWith(base, _, value)
+        pushChild(edit pending, base)
+        pushChild(edit pending, value)
+      case FirExpressionTuple(values)
+        pushChildren(edit pending, values)
+      case FirExpressionArray(values)
+        pushChildren(edit pending, values)
+      case FirExpressionPrimitive(_, values)
+        pushChildren(edit pending, values)
+      case FirExpressionCheck(_, condition, _, continuation)
+        pushChild(edit pending, condition)
+        pushChild(edit pending, continuation)
+      case FirExpressionReturn(value)
+        pushChild(edit pending, value)
+      else
+        let _ = 0
+    end
+  end
+
+  function hasCheck(expression: FirExpression) returns Bool effects [alloc]
+  do
+    var pending = prepend(expression, FirNil)
+    while true
+      match pending
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let current = unbox(head)
+          pending = unbox(tail)
+          match current
+            case FirExpressionCheck(_, _, _, _)
+              return true
+            else
+              pushOperands(edit pending, current)
+          end
+      end
+    end
+    return false
+  end
+
+  -- Callees of `expression`, sorted, each once.
+  function calleeNames(expression: FirExpression) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var pending = prepend(expression, FirNil)
+    while true
+      match pending
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let current = unbox(head)
+          pending = unbox(tail)
+          match current
+            case FirExpressionCall(callee, _)
+              insertSortedUnique(edit names, callee)
+            case FirExpressionRequires(callee, _, _)
+              insertSortedUnique(edit names, callee)
+            else
+              let _ = 0
+          end
+          pushOperands(edit pending, current)
+      end
+    end
+    return names
+  end
+
+  -- A function's definition covers its body and its `requires` clauses.
+  function definitionCallees(concrete: FirFunction) returns List<String> effects [alloc]
+  do
+    var names = calleeNames(concrete.body)
+    var cursor = concrete.requiresClauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let extra = calleeNames(unbox(head).body)
+          for index in 0..listLength(extra)
+            insertSortedUnique(edit names, listGet(extra, index))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  function visitFunction(edit visit: Visit, name: String) effects [alloc]
+  do
+    if listHas(visit.finished, name)
+      return
+    end
+    match findFunction(visit.module, name)
+      case None
+        let _ = 0
+      case Some(concrete)
+        let outer = listClone(visit.active)
+        listPush(visit.active, name)
+        let callees = definitionCallees(concrete)
+        for index in 0..listLength(callees)
+          let callee = listGet(callees, index)
+          if listHas(visit.active, callee)
+            listPush(visit.recursive, name)
+          else
+            visitFunction(edit visit, callee)
+          end
+        end
+        visit.active = outer
+        visit.reverse = prepend(concrete, visit.reverse)
+    end
+    listPush(visit.finished, name)
+  end
+
+  -- Callees first. The function that closes a cycle is skipped: a prover would need a
+  -- termination argument that FIR does not carry. Emitters skip its callers when they meet
+  -- the call, which covers the rest of the cycle.
+  function orderFunctions(moduleValue: FirModule) returns FunctionOrder effects [alloc]
+  do
+    var visit = newVisit(moduleValue)
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          visitFunction(edit visit, unbox(head).name)
+          cursor = unbox(tail)
+      end
+    end
+    let skipped: List<SkippedDeclaration> = listNew()
+    var ordered: FirSeq<FirFunction> = FirNil
+    var reverse = visit.reverse
+    while true
+      match reverse
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if listHas(visit.recursive, unbox(head).name)
+            listPush(skipped, SkippedDeclaration(unbox(head).name, "recursive"))
+          else
+            ordered = FirCons(head, own(ordered))
+          end
+          reverse = unbox(tail)
+      end
+    end
+    return FunctionOrder(ordered, skipped)
+  end
+end

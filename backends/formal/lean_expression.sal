@@ -1,0 +1,271 @@
+namespace backends.formal.lean
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_names
+
+  use backends::formal::terms
+
+  -- The names a binding introduces: a lambda or `let` binder, then the lets that split it.
+  record LeanBinder
+    name: String
+    typeText: String
+    split: String
+  end
+
+  function leanBinder(edit state: LeanState, names: FirSeq<FirBinding>) returns LeanBinder effects [alloc]
+  do
+    state.bindings = scopeWith(state.bindings, names)
+    let arity = sequenceLength(names)
+    match names
+      case FirNil
+        return LeanBinder("_", "Unit", "")
+      case FirCons(head, _)
+        let typeText = leanType(edit state, packedType(names))
+        if arity == 1
+          return LeanBinder(leanVariable(unbox(head)), typeText, "")
+        end
+        let packed = leanQuoted("packed." + integerText(unbox(head).variableId as Int))
+        var split = ""
+        var cursor = names
+        var index = 0
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(name, tail)
+              let component = packed + leanProjection(index, arity)
+              split = split + "let " + leanVariable(unbox(name)) + " := " + component + ";\n  "
+              index = index + 1
+              cursor = unbox(tail)
+          end
+        end
+        return LeanBinder(packed, typeText, split)
+    end
+  end
+
+  -- Component `index` of a tuple, which Lean nests to the right.
+  function leanProjection(index: Int, arity: Int) returns String effects [alloc]
+  do
+    if index + 1 == arity
+      return repeatText(".2", index)
+    end
+    return repeatText(".2", index) + ".1"
+  end
+
+  function leanFault(fault: TrapCode) returns String
+  do
+    return match fault
+      case Overflow
+        ".error .overflow"
+      case DivZero
+        ".error .divZero"
+      case Cast
+        ".error .cast"
+      case Contract
+        ".error .contract"
+      case Bounds
+        ".error .bounds"
+      case Assert
+        ".error .assert"
+    end
+  end
+
+  function leanCall(edit state: LeanState, callee: String, arguments: FirSeq<FirExpression>) returns List<String>
+    effects [alloc]
+  do
+    if not listHas(state.defined, callee)
+      listPush(state.errors, "calls `" + callee + "`, which has no definition here")
+    end
+    return leanTerms(edit state, arguments)
+  end
+
+  function leanClause(owner: String, clause: UInt32) returns String effects [alloc]
+  do
+    return leanFunction(owner + ".requires." + integerText(clause as Int))
+  end
+
+  -- `expression` as a computation of type `Except SalRt.Fault`.
+  function leanRun(edit state: LeanState, expression: FirExpression) returns String effects [alloc]
+  do
+    match expression
+      case FirExpressionLet(names, value, body)
+        let outer = state.bindings
+        let isPure = isTotal(unbox(value))
+        let first = if isPure
+          leanTerm(edit state, unbox(value))
+        else
+          leanRun(edit state, unbox(value))
+        end
+        let binder = leanBinder(edit state, names)
+        let rest = binder.split + leanRun(edit state, unbox(body))
+        state.bindings = outer
+        if isPure
+          return "let " + binder.name + " : " + binder.typeText + " := " + first + ";\n  " + rest
+        end
+        return "SalRt.bind (" + first + ") fun (" + binder.name + " : " + binder.typeText + ") =>\n  " + rest
+      case FirExpressionCheck(_, condition, fault, continuation)
+        if isTotal(unbox(condition))
+          let test = leanTerm(edit state, unbox(condition))
+          let rest = leanRun(edit state, unbox(continuation))
+          return "if " + test + " then\n  " + rest + "\n  else " + leanFault(fault)
+        end
+        let test = leanRun(edit state, unbox(condition))
+        let rest = leanRun(edit state, unbox(continuation))
+        let guard = "SalRt.bind (" + test + ") fun (checked : Bool) =>\n  if checked then\n  "
+        return guard + rest + "\n  else " + leanFault(fault)
+      case FirExpressionIfThenElse(condition, positive, negative)
+        let test = leanTerm(edit state, unbox(condition))
+        let left = leanRun(edit state, unbox(positive))
+        return "if " + test + " then\n  (" + left + ")\n  else\n  (" + leanRun(edit state, unbox(negative)) + ")"
+      case FirExpressionMatch(scrutinee, arms)
+        return leanMatch(edit state, LeanMatch(unbox(scrutinee), true), arms)
+      case FirExpressionCall(callee, arguments)
+        return leanApply(leanFunction(callee), leanCall(edit state, callee, arguments))
+      case FirExpressionRequires(callee, clause, arguments)
+        return leanApply(leanClause(callee, clause), leanCall(edit state, callee, arguments))
+      else
+        return ".ok " + leanTerm(edit state, expression)
+    end
+  end
+
+  record LeanMatch
+    subject: FirExpression
+    isComputation: Bool
+  end
+
+  function leanArmBody(edit state: LeanState, source: LeanMatch, body: FirExpression) returns String effects [alloc]
+  do
+    if source.isComputation
+      return "(" + leanRun(edit state, body) + ")"
+    end
+    return leanTerm(edit state, body)
+  end
+
+  function leanMatch(edit state: LeanState, source: LeanMatch, arms: FirSeq<FirArm>) returns String effects [alloc]
+  do
+    let subjectType = unwrapOr(termType(TermScope(state.module, state.bindings), source.subject), FirTypeUnit)
+    match findChoice(state.module, choiceNameOf(subjectType))
+      case Some(declaration)
+        return leanVariantMatch(edit state, LeanVariantMatch(source, declaration), arms)
+      case None
+        return leanTestMatch(edit state, source, arms)
+    end
+  end
+
+  -- Integer and `Bool` patterns as tests. The last arm needs none: SAL matches are exhaustive.
+  function leanTestMatch(edit state: LeanState, source: LeanMatch, arms: FirSeq<FirArm>) returns String effects [alloc]
+  do
+    match arms
+      case FirNil
+        return leanRejected(edit state, "match without an arm")
+      case FirCons(head, tail)
+        let body = leanArmBody(edit state, source, unbox(head).body)
+        if sequenceLength(unbox(tail)) == 0
+          return body
+        end
+        let subject = leanTerm(edit state, source.subject)
+        let test = match unbox(head).pattern
+          case FirPatternInteger(number)
+            "val " + subject + " = " + signedText(number)
+          case FirPatternBool(flag)
+            if flag
+              subject + " = true"
+            else
+              subject + " = false"
+            end
+          case FirPatternWildcard
+            "True"
+          case FirPatternVariant(_, _, _)
+            leanRejected(edit state, "variant pattern on a value of another type")
+        end
+        return "(if " + test + " then\n  " + body + "\n  else\n  " + leanTestMatch(edit state, source, unbox(tail)) + ")"
+    end
+  end
+
+  record LeanVariantMatch
+    source: LeanMatch
+    declaration: FirChoiceDeclaration
+  end
+
+  -- Lean rejects an unreachable arm, so repeated variants and a wildcard after all are dropped.
+  function leanVariantMatch(edit state: LeanState, target: LeanVariantMatch, arms: FirSeq<FirArm>) returns String
+    effects [alloc]
+  do
+    let seen: List<String> = listNew()
+    let total = sequenceLength(target.declaration.variants)
+    var text = "(match " + leanTerm(edit state, target.source.subject) + " with"
+    var cursor = arms
+    while true
+      if listLength(seen) == total
+        break
+      end
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let outer = state.bindings
+          var opening = "\n  | _ =>\n  "
+          var isRepeated = false
+          match unbox(head).pattern
+            case FirPatternVariant(variant, tag, bindings)
+              isRepeated = listHas(seen, variant)
+              opening = leanVariantPattern(edit state, findVariant(target.declaration, tag), bindings)
+              opening = "\n  | Ty." + leanQuoted(target.declaration.name) + opening + " =>\n  "
+              state.bindings = scopeWith(state.bindings, patternVariables(unbox(head).pattern))
+              if not isRepeated
+                listPush(seen, variant)
+              end
+            else
+              let _ = 0
+          end
+          if not isRepeated
+            text = text + opening + leanArmBody(edit state, target.source, unbox(head).body)
+          end
+          state.bindings = outer
+          cursor = unbox(tail)
+          if startsWith(opening, "\n  | _ ")
+            break
+          end
+      end
+    end
+    return text + ")"
+  end
+
+  -- Fields are positional in Lean, so an unbound one is a wildcard.
+  function leanVariantPattern(
+    edit state: LeanState,
+    member: Option<FirVariantDeclaration>,
+    bindings: FirSeq<FirPatternBinding>
+  ) returns String
+    effects [alloc]
+  do
+    match member
+      case None
+        return leanRejected(edit state, "pattern of an unknown variant")
+      case Some(variant)
+        var text = ".c_" + variant.name
+        var cursor = variant.fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              match patternBinding(bindings, unbox(head).name)
+                case Some(binding)
+                  text = text + " " + leanVariable(binding)
+                case None
+                  text = text + " _"
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return text
+    end
+  end
+end

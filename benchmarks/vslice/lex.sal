@@ -1,0 +1,391 @@
+namespace benchmarks.vslice.lex
+  use benchmarks::vslice::pairs
+
+  use benchmarks::vslice::tokens
+
+  -- A window of one file's tokens. The array lives inside the caller's frame, so
+  -- every access is a bounds check plus one load or store, never a handle call.
+  -- Files longer than the window are lexed in several refills.
+  record TokenBuffer
+    words: Array<Int, 2048>
+    count: Int
+    newlineRuns: Int
+    cursor: Int
+    finished: Bool
+  end
+
+  record Lexer
+    classes: Array<Int, 256>
+    names: PairTable
+    tokens: TokenBuffer
+    fresh: Int
+    stop: Int
+  end
+
+  function tokenKind(token: Int) returns Int
+  do
+    return token & 255
+  end
+
+  function tokenPayload(token: Int) returns Int
+  do
+    return token >> 10 & 67108863
+  end
+
+  function tokenOffset(token: Int) returns Int
+  do
+    return token >> 36
+  end
+
+  function startsLine(token: Int) returns Bool
+  do
+    return token & 256 != 0
+  end
+
+  function isUppercase(token: Int) returns Bool
+  do
+    return token & 512 != 0
+  end
+
+  function classLetter() returns Int
+  do
+    return 1
+  end
+
+  function classUpper() returns Int
+  do
+    return 2
+  end
+
+  function classDigit() returns Int
+  do
+    return 3
+  end
+
+  function classSpace() returns Int
+  do
+    return 4
+  end
+
+  function classNewline() returns Int
+  do
+    return 5
+  end
+
+  -- Classes from 48 up are the token kind of a one-byte punctuator.
+  function setClasses(edit classes: Array<Int, 256>, members: String, class: Int)
+  do
+    for index in 0..stringLength(members)
+      arraySet(edit classes, stringByteAt(members, index), class)
+    end
+  end
+
+  function setPunctuation(edit classes: Array<Int, 256>)
+  do
+    setClasses(edit classes, "(", kindOpenParenthesis())
+    setClasses(edit classes, ")", kindCloseParenthesis())
+    setClasses(edit classes, "[", kindOpenBracket())
+    setClasses(edit classes, "]", kindCloseBracket())
+    setClasses(edit classes, ",", kindComma())
+    setClasses(edit classes, ":", kindColon())
+    setClasses(edit classes, ".", kindDot())
+    setClasses(edit classes, "=", kindAssign())
+    setClasses(edit classes, "!", kindNotEqual())
+    setClasses(edit classes, "<", kindLess())
+    setClasses(edit classes, ">", kindGreater())
+    setClasses(edit classes, "+", kindPlus())
+    setClasses(edit classes, "-", kindMinus())
+    setClasses(edit classes, "*", kindStar())
+    setClasses(edit classes, "/", kindSlash())
+    setClasses(edit classes, "%", kindPercent())
+    setClasses(edit classes, "&", kindAmpersand())
+    setClasses(edit classes, "|", kindBar())
+    setClasses(edit classes, "^", kindCaret())
+    setClasses(edit classes, "~", kindTilde())
+    setClasses(edit classes, ";", kindSemicolon())
+    setClasses(edit classes, "\"", kindString())
+  end
+
+  function byteClasses() returns Array<Int, 256>
+  do
+    var classes: Array<Int, 256> = [0; 256]
+    setClasses(edit classes, "abcdefghijklmnopqrstuvwxyz_", classLetter())
+    setClasses(edit classes, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", classUpper())
+    setClasses(edit classes, "0123456789", classDigit())
+    setClasses(edit classes, " \t", classSpace())
+    setClasses(edit classes, "\n\r", classNewline())
+    setPunctuation(edit classes)
+    return classes
+  end
+
+  function pushToken(edit lexer: Lexer, kind: Int, details: Int)
+  do
+    arraySet(edit lexer.tokens.words, lexer.tokens.count, kind | lexer.fresh | details)
+    lexer.tokens.count = lexer.tokens.count + 1
+    lexer.fresh = 0
+  end
+
+  function placed(start: Int, payload: Int) returns Int
+  do
+    return start << 36 | payload << 10
+  end
+
+  -- Packs up to eight name bytes into one word and leaves the end in `stop`.
+  function packName(edit lexer: Lexer, text: StrSlice, start: Int) returns Int
+  do
+    let finish = min(strSliceLength(text), wrappingAdd(start, 8))
+    var word = 0
+    var shift = 0
+    var cursor = start
+    while cursor < finish
+      let byte = strSliceByteAt(text, cursor)
+      if arrayGet(lexer.classes, byte) > classDigit()
+        break
+      end
+      word = word | byte << (shift & 63)
+      shift = wrappingAdd(shift, 8)
+      cursor = wrappingAdd(cursor, 1)
+    end
+    lexer.stop = cursor
+    return word
+  end
+
+  -- Names up to 16 bytes take one table probe. Longer ones chain through a
+  -- negative prefix id, which no ASCII word can equal, so interning stays
+  -- exact without a side pool of text.
+  function lexName(edit lexer: Lexer, text: StrSlice, start: Int) returns Int effects [alloc]
+  do
+    var first = packName(edit lexer, text, start)
+    var second = 0
+    if lexer.stop == start + 8
+      second = packName(edit lexer, text, start + 8)
+      var filled = start + 16
+      while lexer.stop == filled
+        let third = packName(edit lexer, text, filled)
+        if third == 0
+          break
+        end
+        first = -internPair(edit lexer.names, first, second)
+        second = third
+        filled = filled + 8
+      end
+    end
+    let symbol = internPair(edit lexer.names, first, second)
+    let kind = if symbol <= kindContinue()
+      symbol
+    else
+      kindIdentifier()
+    end
+    let details = if arrayGet(lexer.classes, strSliceByteAt(text, start)) == classUpper()
+      placed(start, symbol) | 512
+    else
+      placed(start, symbol)
+    end
+    pushToken(edit lexer, kind, details)
+    return lexer.stop
+  end
+
+  -- Values below 2^25 are stored directly. Larger ones keep their bit width
+  -- and whether they are a power of two, which is all a range check needs.
+  function literalPayload(value: UInt128) returns Int
+  do
+    if value < 33554432
+      return value as Int
+    end
+    let width = 128 - leadingZeros(value)
+    if value & value - 1 == 0
+      return 33554432 | 256 | width
+    end
+    return 33554432 | width
+  end
+
+  function digitValue(byte: Int) returns Int
+  do
+    if byte <= 57
+      return byte - 48
+    end
+    return (byte | 32) - 87
+  end
+
+  function isDigitAt(text: StrSlice, position: Int) returns Bool
+  do
+    if position >= strSliceLength(text)
+      return false
+    end
+    let byte = strSliceByteAt(text, position)
+    return byte >= 48 and byte <= 57
+  end
+
+  function lexFraction(edit lexer: Lexer, text: StrSlice, start: Int) returns Int
+  do
+    var cursor = start
+    while cursor < strSliceLength(text)
+      let byte = strSliceByteAt(text, cursor)
+      let signed = (byte == 43 or byte == 45) and strSliceByteAt(text, cursor - 1) | 32 == 101
+      if not (signed or byte == 46 and isDigitAt(text, cursor + 1)) and (arrayGet(lexer.classes, byte) > classDigit() or byte == 46)
+        break
+      end
+      cursor = cursor + 1
+    end
+    pushToken(edit lexer, kindFloat(), placed(start, 0))
+    return cursor
+  end
+
+  function lexNumber(edit lexer: Lexer, text: StrSlice, start: Int) returns Int
+  do
+    let size = strSliceLength(text)
+    var base: UInt128 = 10
+    var cursor = start
+    if strSliceByteAt(text, start) == 48 and start + 1 < size
+      let marker = strSliceByteAt(text, start + 1) | 32
+      if marker == 120
+        base = 16
+        cursor = start + 2
+      else if marker == 98
+        base = 2
+        cursor = start + 2
+      end
+    end
+    var value: UInt128 = 0
+    while cursor < size
+      let byte = strSliceByteAt(text, cursor)
+      if arrayGet(lexer.classes, byte) > classDigit()
+        break
+      end
+      if base == 10 and byte | 32 == 101
+        return lexFraction(edit lexer, text, start)
+      end
+      if byte != 95
+        value = value * base + digitValue(byte) as UInt128
+      end
+      cursor = cursor + 1
+    end
+    if cursor < size and base == 10 and strSliceByteAt(text, cursor) == 46 and isDigitAt(text, cursor + 1)
+      return lexFraction(edit lexer, text, start)
+    end
+    pushToken(edit lexer, kindInteger(), placed(start, literalPayload(value)))
+    return cursor
+  end
+
+  function lexString(edit lexer: Lexer, text: StrSlice, start: Int) returns Int
+  do
+    let size = strSliceLength(text)
+    var cursor = start + 1
+    while cursor < size
+      let byte = strSliceByteAt(text, cursor)
+      if byte == 34
+        pushToken(edit lexer, kindString(), placed(start, 0))
+        return cursor + 1
+      end
+      if byte == 10
+        break
+      end
+      cursor = if byte == 92
+        cursor + 2
+      else
+        cursor + 1
+      end
+    end
+    pushToken(edit lexer, kindInvalid(), placed(start, 0))
+    return cursor
+  end
+
+  function lexPunctuator(edit lexer: Lexer, text: StrSlice, start: Int) returns Int
+  do
+    let kind = arrayGet(lexer.classes, strSliceByteAt(text, start))
+    if kind == 0
+      pushToken(edit lexer, kindInvalid(), placed(start, 0))
+      return start + 1
+    end
+    if kind >= kindColon() and kind <= kindGreater() and start + 1 < strSliceLength(text)
+      let paired = pairedKind(kind, strSliceByteAt(text, start + 1))
+      if paired != 0
+        pushToken(edit lexer, paired, placed(start, 0))
+        return start + 2
+      end
+    end
+    pushToken(edit lexer, kind, placed(start, 0))
+    return start + 1
+  end
+
+  function isComment(text: StrSlice, start: Int) returns Bool
+  do
+    return start + 1 < strSliceLength(text) and strSliceByteAt(text, start) == 45 and strSliceByteAt(text, start + 1) == 45
+  end
+
+  function skipComment(text: StrSlice, start: Int) returns Int
+  do
+    var cursor = start
+    while cursor < strSliceLength(text) and strSliceByteAt(text, cursor) != 10
+      cursor = cursor + 1
+    end
+    return cursor
+  end
+
+  function skipSpaces(text: StrSlice, start: Int) returns Int
+  do
+    var cursor = start + 1
+    while cursor < strSliceLength(text) and strSliceByteAt(text, cursor) == 32
+      cursor = wrappingAdd(cursor, 1)
+    end
+    return cursor
+  end
+
+  function lexNext(edit lexer: Lexer, text: StrSlice, start: Int) returns Int effects [alloc]
+  do
+    let class = arrayGet(lexer.classes, strSliceByteAt(text, start))
+    if class == classSpace()
+      return skipSpaces(text, start)
+    else if class == classLetter() or class == classUpper()
+      return lexName(edit lexer, text, start)
+    else if class == classNewline()
+      if lexer.fresh == 0
+        lexer.fresh = 256
+        lexer.tokens.newlineRuns = lexer.tokens.newlineRuns + 1
+      end
+      return start + 1
+    else if class == kindString()
+      return lexString(edit lexer, text, start)
+    else if class == classDigit()
+      return lexNumber(edit lexer, text, start)
+    else if class == kindMinus() and isComment(text, start)
+      return skipComment(text, start)
+    end
+    return lexPunctuator(edit lexer, text, start)
+  end
+
+  -- Lexes until the window is full or the text ends, then closes the window
+  -- with an end-of-file token. `finished` tells the two cases apart.
+  function lexWindow(edit lexer: Lexer, text: StrSlice) effects [alloc]
+  do
+    let size = strSliceLength(text)
+    var cursor = lexer.tokens.cursor
+    while cursor < size and lexer.tokens.count < 2047
+      cursor = lexNext(edit lexer, text, cursor)
+    end
+    lexer.tokens.cursor = cursor
+    lexer.tokens.finished = cursor >= size
+    let fresh = lexer.fresh
+    pushToken(edit lexer, kindEndOfFile(), placed(size, 0) | 256)
+    lexer.fresh = fresh
+  end
+
+  function lexFile(edit lexer: Lexer, text: StrSlice) effects [alloc]
+  do
+    lexer.tokens.count = 0
+    lexer.tokens.cursor = 0
+    lexer.fresh = 256
+    lexWindow(edit lexer, text)
+  end
+
+  -- Keeps the unparsed tail of the window and lexes on behind it.
+  function lexMore(edit lexer: Lexer, text: StrSlice, keep: Int) effects [alloc]
+  do
+    let kept = lexer.tokens.count - 1 - keep
+    for index in 0..kept
+      arraySet(edit lexer.tokens.words, index, arrayGet(lexer.tokens.words, keep + index))
+    end
+    lexer.tokens.count = kept
+    lexWindow(edit lexer, text)
+  end
+end

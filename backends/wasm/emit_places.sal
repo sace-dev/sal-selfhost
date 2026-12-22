@@ -1,0 +1,252 @@
+namespace backends.wasm.emit_places
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::lower_operators
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::state
+
+  use backends::wasm::emit_expr
+
+  use backends::wasm::emit_raw
+
+  use backends::wasm::emit_checked
+
+  -- Records, choices and arrays are values that share storage until a write.
+  -- Every write first makes the blocks on its path private.
+  function namedLayout(edit emitter: Emitter, key: String) returns AggregateLayout effects [alloc]
+  do
+    match indexedName(emitter.layouts, key)
+      case Some(layout)
+        return layout
+      case None
+        reject(edit emitter, "unknown layout " + key)
+        return AggregateLayout(MirNil, 0, 0, 0)
+    end
+  end
+
+  function sequenceLayout(edit emitter: Emitter, valueType: MirType) returns AggregateLayout effects [alloc]
+  do
+    match storedType(valueType)
+      case MirTypeArray(element, length)
+        if managed(unbox(element))
+          return AggregateLayout(MirNil, 0, length as Int * 8, 1)
+        end
+        return AggregateLayout(MirNil, 0, length as Int * 8, 0)
+      case MirTypeRecord(name)
+        return namedLayout(edit emitter, layoutKey(name, 0))
+      else
+        reject(edit emitter, "write into an unsupported aggregate")
+        return AggregateLayout(MirNil, 0, 0, 0)
+    end
+  end
+
+  function selectField(edit emitter: Emitter, owner: MirType, field: String) returns Int effects [alloc]
+  do
+    let layout = sequenceLayout(edit emitter, owner)
+    match fieldSlot(layout, field)
+      case Some(slot)
+        return slot.offset
+      case None
+        reject(edit emitter, "unknown field " + field)
+        return 0
+    end
+  end
+
+  function placeType(place: MirPlace) returns MirType effects [alloc]
+  do
+    return match place
+      case PlaceLocal(_, valueType)
+        valueType
+      case PlaceField(_, _, valueType)
+        valueType
+    end
+  end
+
+  -- Push the aggregate stored at `place` after making it private.
+  function emitPrivate(edit emitter: Emitter, place: MirPlace) effects [alloc]
+  do
+    let layout = sequenceLayout(edit emitter, placeType(place))
+    match place
+      case PlaceLocal(name, _)
+        let slot = findSlot(edit emitter, name)
+        if not slot.owned
+          reject(edit emitter, "write into the borrowed value " + name)
+        end
+        readLocal(edit emitter, slot.number)
+        pushFlag(edit emitter, layout.size)
+        pushFlag(edit emitter, layout.managedWords)
+        runtimeCall(edit emitter, "unique")
+        keepLocal(edit emitter, slot.number)
+      case PlaceField(base, field, _)
+        let offset = selectField(edit emitter, placeType(unbox(base)), field)
+        let owner = takeLocal(edit emitter, KindHandle)
+        let inner = takeLocal(edit emitter, KindHandle)
+        emitPrivate(edit emitter, unbox(base))
+        keepLocal(edit emitter, owner)
+        readLocal(edit emitter, owner)
+        loadAt(edit emitter, KindHandle, offset)
+        pushFlag(edit emitter, layout.size)
+        pushFlag(edit emitter, layout.managedWords)
+        runtimeCall(edit emitter, "unique")
+        keepLocal(edit emitter, inner)
+        storeAt(edit emitter, KindHandle, offset)
+        readLocal(edit emitter, inner)
+        returnLocal(edit emitter, inner)
+        returnLocal(edit emitter, owner)
+    end
+  end
+
+  -- Store the local `value` over the word at `offset` of the block on the stack.
+  function replaceWord(edit emitter: Emitter, kind: ValueKind, target: WordTarget) effects [alloc]
+  do
+    if kind == KindHandle
+      let block = takeLocal(edit emitter, KindHandle)
+      keepLocal(edit emitter, block)
+      loadAt(edit emitter, kind, target.offset)
+      runtimeCall(edit emitter, "release")
+      readLocal(edit emitter, block)
+      returnLocal(edit emitter, block)
+    end
+    readLocal(edit emitter, target.value)
+    storeAt(edit emitter, kind, target.offset)
+  end
+
+  record WordTarget
+    offset: Int
+    value: Int
+  end
+
+  -- The new value is evaluated first: it may read the old one.
+  function emitAssignment(edit emitter: Emitter, place: MirPlace, value: MirExpression) effects [alloc]
+  do
+    let kind = valueKind(placeType(place))
+    emitOwned(edit emitter, value)
+    if kind == KindNone
+      return
+    end
+    match place
+      case PlaceLocal(name, _)
+        let slot = findSlot(edit emitter, name)
+        if slot.kind == KindHandle
+          if not slot.owned
+            reject(edit emitter, "assignment to the borrowed value " + name)
+          end
+          readLocal(edit emitter, slot.number)
+          runtimeCall(edit emitter, "release")
+        end
+        writeLocal(edit emitter, slot.number)
+      case PlaceField(base, field, _)
+        let offset = selectField(edit emitter, placeType(unbox(base)), field)
+        let saved = takeLocal(edit emitter, kind)
+        writeLocal(edit emitter, saved)
+        emitPrivate(edit emitter, unbox(base))
+        replaceWord(edit emitter, kind, WordTarget(offset, saved))
+        returnLocal(edit emitter, saved)
+    end
+  end
+
+  -- A dropped place holds zero, so leaving its scope cannot release it twice
+  -- and nothing of a secret stays behind.
+  function emitDrop(edit emitter: Emitter, place: MirPlace) effects [alloc]
+  do
+    let valueType = placeType(place)
+    match place
+      case PlaceLocal(name, _)
+        let slot = findSlot(edit emitter, name)
+        if slot.kind == KindHandle and not slot.owned
+          return
+        end
+      case PlaceField(_, _, _)
+        let _ = valueType
+    end
+    emitAssignment(edit emitter, place, mirExpressionOf(MirExpressionZero, valueType))
+  end
+
+  -- `guarded` stores follow an index check of the pipeline.
+  record ElementStore
+    index: MirExpression
+    value: MirExpression
+    guarded: Bool
+  end
+
+  -- A slice writes straight into the storage it was made from.
+  function emitElementStore(edit emitter: Emitter, place: MirPlace, store: ElementStore) effects [alloc]
+  do
+    let kind = valueKind(store.value.valueType)
+    let sequence = placeType(place)
+    emitOwned(edit emitter, store.value)
+    let saved = takeLocal(edit emitter, kind)
+    writeLocal(edit emitter, saved)
+    match storedType(sequence)
+      case MirTypeSlice(_)
+        emitBorrowed(edit emitter, placeExpression(place))
+        emitCount(edit emitter, store.index)
+        runtimeCall(edit emitter, "slice_slot")
+      else
+        emitPrivate(edit emitter, place)
+        if store.guarded
+          emitScaled(edit emitter, store.index)
+        else
+          emitCheckedIndex(edit emitter, store.index, arrayLimit(sequence))
+        end
+        instruction(edit emitter, "i32.add")
+    end
+    replaceWord(edit emitter, kind, WordTarget(16, saved))
+    returnLocal(edit emitter, saved)
+  end
+
+  function placeExpression(place: MirPlace) returns MirExpression effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, valueType)
+        mirExpressionOf(MirExpressionLocal(name), valueType)
+      case PlaceField(base, field, valueType)
+        mirExpressionOf(MirExpressionField(own(placeExpression(unbox(base))), field), valueType)
+    end
+  end
+
+  -- Whether writes may go through `expression` to storage this function owns.
+  function writable(edit emitter: Emitter, expression: MirExpression) returns Bool effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        let slot = findSlot(edit emitter, name)
+        return slot.owned
+      case MirExpressionField(base, _)
+        return writable(edit emitter, unbox(base))
+      else
+        return false
+    end
+  end
+
+  -- Detach the array first: an edit slice must not reach other copies of it.
+  function emitSlice(edit emitter: Emitter, source: MirExpression) effects [alloc]
+  do
+    match storedType(source.valueType)
+      case MirTypeArray(_, length)
+        if writable(edit emitter, source)
+          emitPrivate(edit emitter, concretePlace(source))
+          runtimeCall(edit emitter, "retain")
+        else
+          emitOwned(edit emitter, source)
+        end
+        pushWord(edit emitter, 0)
+        pushWord(edit emitter, length as Int64)
+        runtimeCall(edit emitter, "slice_new")
+      case MirTypeContainer(name, _)
+        if name != "List"
+          reject(edit emitter, "slice of an unsupported container")
+        end
+        emitOwned(edit emitter, source)
+        runtimeCall(edit emitter, "slice_list")
+      else
+        reject(edit emitter, "slice of an unsupported sequence")
+    end
+  end
+end

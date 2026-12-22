@@ -1,0 +1,414 @@
+namespace prove.walk_loops
+  use types::fir
+
+  use prove::terms
+
+  use prove::atoms
+
+  use prove::formula
+
+  use prove::entail
+
+  use prove::symbolic
+
+  use prove::primitives
+
+  use prove::callees
+
+  use prove::walk
+
+  use prove::walk_state
+
+  -- `condition` is set for `while`, `counter` for a range loop.
+  record LoopPlan
+    condition: Option<Own<FirExpression>>
+    counter: Option<FirBinding>
+    state: FirSeq<FirBinding>
+    body: Own<FirExpression>
+    scope: Int
+  end
+
+  -- State and range at the top of one iteration.
+  record LoopEntry
+    values: List<SymbolicValue>
+    start: Linear
+    finish: Linear
+    facts: PathFacts
+  end
+
+  private function packedState(values: List<SymbolicValue>) returns SymbolicValue
+  do
+    let count = listLength(values)
+    if count == 0
+      return SymbolicUnit
+    end
+    if count == 1
+      return listGet(values, 0)
+    end
+    return SymbolicTuple(values)
+  end
+
+  private function runBody(edit walker: Walker, plan: LoopPlan, frame: Frame) returns List<Outcome> effects [alloc]
+  do
+    return evaluate(edit walker, unbox(plan.body), frame)
+  end
+
+  -- One arbitrary iteration. A false `while` condition leaves with the state.
+  private function iteration(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
+  do
+    let packed = packedState(entry.values)
+    let scope = bindAll(edit walker, plan.state, ScopedValue(plan.scope, packed))
+    match plan.counter
+      case Some(binding)
+        var facts = entry.facts
+        var position = shiftedLinear(entry.finish, 0 - 1)
+        if not sameLinear(entry.start, position)
+          position = atomLinear(freshAtom(edit walker.table))
+          facts = assume(walker.table, facts, atMost(entry.start, position))
+          facts = assume(walker.table, facts, lessThan(position, entry.finish))
+        end
+        let inner = bindVariable(edit walker, scope, BoundValue(binding, SymbolicInteger(position)))
+        return runBody(edit walker, plan, Frame(inner, facts))
+      case None
+        let _ = 0
+    end
+    var results: List<Outcome> = listNew()
+    match plan.condition
+      case Some(condition)
+        let conditions = evaluate(edit walker, unbox(condition), Frame(scope, entry.facts))
+        for index in 0..listLength(conditions)
+          let outcome = listGet(conditions, index)
+          let formula = asFormula(edit walker.table, outcome.value)
+          let decision = decide(walker.table, outcome.facts, formula)
+          if decision != DecisionFails
+            let facts = assume(walker.table, outcome.facts, formula)
+            appendOutcomes(edit results, runBody(edit walker, plan, Frame(scope, facts)))
+          end
+          if decision != DecisionHolds
+            listPush(results, valueOutcome(packed, assume(walker.table, outcome.facts, negated(formula))))
+          end
+        end
+      case None
+        let _ = 0
+    end
+    return results
+  end
+
+  private function unknownState(edit walker: Walker, bindings: FirSeq<FirBinding>) returns List<SymbolicValue> effects [alloc]
+  do
+    let values: List<SymbolicValue> = listNew()
+    var cursor = bindings
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let value = freshValue(edit walker.table)
+          listPush(values, typedValue(edit walker.table, value, unbox(head).valueType))
+          cursor = unbox(tail)
+      end
+    end
+    return values
+  end
+
+  -- States handed to the next iteration, one row per path.
+  private function nextRows(edit walker: Walker, outcomes: List<Outcome>, count: Int) returns List<Operands> effects [alloc]
+  do
+    let rows: List<Operands> = listNew()
+    for index in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, index)
+      if outcome.signal == FlowNext
+        listPush(rows, Operands(tupleParts(edit walker.table, outcome.value, count), outcome.facts))
+      end
+    end
+    return rows
+  end
+
+  private function isUnchanged(rows: List<Operands>, slot: Int, value: SymbolicValue) returns Bool effects [alloc]
+  do
+    let text = valueText(value)
+    for index in 0..listLength(rows)
+      let after = listGet(listGet(rows, index).values, slot)
+      if not hasExactText(after) or valueText(after) != text
+        return false
+      end
+    end
+    return true
+  end
+
+  record SlotChange
+    slot: Int
+    before: Linear
+    sign: Int128
+  end
+
+  -- Every step moves `sign * slot` up or leaves it.
+  private function neverFalls(edit table: TermTable, rows: List<Operands>, change: SlotChange) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      let after = asInteger(edit table, listGet(row.values, change.slot), FirInt128)
+      let drop = scaledLinear(linearDifference(change.before, after), change.sign)
+      if not entailsAtMost(table, row.facts, drop)
+        return false
+      end
+    end
+    return true
+  end
+
+  record StateChange
+    before: List<SymbolicValue>
+    after: List<SymbolicValue>
+  end
+
+  private function substituted(edit table: TermTable, terms: Linear, change: StateChange) returns Linear effects [alloc]
+  do
+    var total = constantLinear(terms.offset)
+    for index in 0..listLength(terms.monomials)
+      let item = listGet(terms.monomials, index)
+      var replacement = atomLinear(item.atom)
+      for slot in 0..listLength(change.before)
+        match listGet(change.before, slot)
+          case SymbolicInteger(known)
+            if sameLinear(known, atomLinear(item.atom))
+              replacement = asInteger(edit table, listGet(change.after, slot), FirInt128)
+            end
+          else
+            let _ = 0
+        end
+      end
+      total = linearSum(total, scaledLinear(replacement, item.coefficient))
+    end
+    return total
+  end
+
+  record Candidate
+    terms: Linear
+    entry: LoopEntry
+    unknown: List<SymbolicValue>
+  end
+
+  private function isInvariant(edit table: TermTable, candidate: Candidate, rows: List<Operands>) returns Bool effects [alloc]
+  do
+    let first = substituted(edit table, candidate.terms, StateChange(candidate.unknown, candidate.entry.values))
+    if not entailsAtMost(table, candidate.entry.facts, first)
+      return false
+    end
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      let next = substituted(edit table, candidate.terms, StateChange(candidate.unknown, row.values))
+      if not entailsAtMost(table, row.facts, next)
+        return false
+      end
+    end
+    return true
+  end
+
+  -- `index < limit` at the top of the body suggests `index <= limit` for the
+  -- loop. Each guess is checked at entry and after every path of the body.
+  private function guardInvariants(edit walker: Walker, plan: LoopPlan, candidate: GuardSearch) returns PathFacts effects [alloc]
+  do
+    var facts = candidate.facts
+    match plan.condition
+      case Some(condition)
+        let scope = bindAll(edit walker, plan.state, ScopedValue(plan.scope, packedState(candidate.unknown)))
+        let conditions = evaluate(edit walker, unbox(condition), Frame(scope, candidate.entry.facts))
+        let paths = assumedPaths(edit walker, conditions)
+        for index in 0..listLength(paths)
+          let constraints = listGet(paths, index).constraints
+          for slot in listLength(candidate.entry.facts.constraints)..listLength(constraints)
+            let terms = shiftedLinear(listGet(constraints, slot), 0 - 1)
+            if isInvariant(edit walker.table, Candidate(terms, candidate.entry, candidate.unknown), candidate.rows)
+              facts = assume(walker.table, facts, atMostZero(terms))
+            end
+          end
+        end
+      case None
+        let _ = 0
+    end
+    return facts
+  end
+
+  record GuardSearch
+    entry: LoopEntry
+    unknown: List<SymbolicValue>
+    rows: List<Operands>
+    facts: PathFacts
+  end
+
+  -- Any reachable loop state: a trial run from an unknown state shows what the
+  -- body keeps, and the facts it needs hold for every iteration.
+  private function generalEntry(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns LoopEntry effects [alloc]
+  do
+    let unknown = unknownState(edit walker, plan.state)
+    let wasRecording = walker.isRecording
+    walker.isRecording = false
+    let trial = iteration(edit walker, plan, LoopEntry(unknown, entry.start, entry.finish, entry.facts))
+    let rows = nextRows(edit walker, trial, listLength(unknown))
+    var facts = entry.facts
+    let values: List<SymbolicValue> = listNew()
+    for slot in 0..listLength(unknown)
+      let before = listGet(unknown, slot)
+      let initial = listGet(entry.values, slot)
+      if isUnchanged(rows, slot, before)
+        listPush(values, initial)
+      else
+        listPush(values, before)
+        match before
+          case SymbolicInteger(terms)
+            let first = asInteger(edit walker.table, initial, FirInt128)
+            if neverFalls(edit walker.table, rows, SlotChange(slot, terms, 1))
+              facts = assume(walker.table, facts, atMost(first, terms))
+            end
+            if neverFalls(edit walker.table, rows, SlotChange(slot, terms, 0 - 1))
+              facts = assume(walker.table, facts, atMost(terms, first))
+            end
+          else
+            let _ = 0
+        end
+      end
+    end
+    facts = guardInvariants(edit walker, plan, GuardSearch(entry, unknown, rows, facts))
+    walker.isRecording = wasRecording
+    return LoopEntry(values, entry.start, entry.finish, facts)
+  end
+
+  private function summarized(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
+  do
+    let general = generalEntry(edit walker, plan, entry)
+    let outcomes = iteration(edit walker, plan, general)
+    let results: List<Outcome> = listNew()
+    if isSome(plan.counter)
+      listPush(results, valueOutcome(packedState(general.values), general.facts))
+    end
+    for index in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, index)
+      if outcome.signal == FlowBreak
+        listPush(results, valueOutcome(outcome.value, outcome.facts))
+      else if outcome.signal != FlowNext
+        listPush(results, outcome)
+      end
+    end
+    return limitedOutcomes(edit walker, results, entry.facts)
+  end
+
+  -- Short constant ranges run step by step, which keeps every value exact.
+  private function unrolled(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    var live: List<Outcome> = listNew()
+    listPush(live, valueOutcome(packedState(entry.values), entry.facts))
+    let count = listLength(entry.values)
+    var step = entry.start.offset
+    while step < entry.finish.offset
+      let continuing: List<Outcome> = listNew()
+      for index in 0..listLength(live)
+        let outcome = listGet(live, index)
+        let values = tupleParts(edit walker.table, outcome.value, count)
+        let single = LoopEntry(values, constantLinear(step), constantLinear(step + 1), outcome.facts)
+        let after = iteration(edit walker, plan, single)
+        for slot in 0..listLength(after)
+          let next = listGet(after, slot)
+          if next.signal == FlowNext
+            listPush(continuing, valueOutcome(next.value, next.facts))
+          else if next.signal == FlowBreak
+            listPush(results, valueOutcome(next.value, next.facts))
+          else
+            listPush(results, next)
+          end
+        end
+      end
+      live = limitedOutcomes(edit walker, continuing, entry.facts)
+      step = step + 1
+    end
+    appendOutcomes(edit results, live)
+    return limitedOutcomes(edit walker, results, entry.facts)
+  end
+
+  private function enteredLoop(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
+  do
+    if isSome(plan.counter) and isConstant(entry.start) and isConstant(entry.finish) and entry.finish.offset - entry.start.offset <= 16
+      return unrolled(edit walker, plan, entry)
+    end
+    return summarized(edit walker, plan, entry)
+  end
+
+  -- @sace-calls quantifiedOutcomes
+  function loopOutcomes(edit walker: Walker, expression: FirExpression, frame: Frame) returns List<Outcome>
+    effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    match expression
+      case FirExpressionForRange(binding, start, finish, _, _, state, initial, body)
+        let plan = LoopPlan(None, Some(binding), state, body, frame.scope)
+        let rows = evaluateMany(edit walker, FirCons(start, own(FirCons(finish, own(initial)))), frame)
+        for index in 0..listLength(rows)
+          let row = listGet(rows, index)
+          let first = asInteger(edit walker.table, listGet(row.values, 0), FirInt64)
+          let last = asInteger(edit walker.table, listGet(row.values, 1), FirInt64)
+          let values: List<SymbolicValue> = listNew()
+          for slot in 2..listLength(row.values)
+            listPush(values, listGet(row.values, slot))
+          end
+          appendOutcomes(edit results, enteredLoop(edit walker, plan, LoopEntry(values, first, last, row.facts)))
+        end
+      case FirExpressionWhile(condition, _, _, _, body, state, initial)
+        let plan = LoopPlan(Some(condition), None, state, body, frame.scope)
+        let rows = evaluateMany(edit walker, initial, frame)
+        for index in 0..listLength(rows)
+          let row = listGet(rows, index)
+          let entry = LoopEntry(row.values, constantLinear(0), constantLinear(0), row.facts)
+          appendOutcomes(edit results, enteredLoop(edit walker, plan, entry))
+        end
+      case FirExpressionForall(binding, lower, upper, body)
+        return quantifiedOutcomes(edit walker, Quantified(binding, lower, upper, body, true), frame)
+      case FirExpressionExists(binding, lower, upper, body)
+        return quantifiedOutcomes(edit walker, Quantified(binding, lower, upper, body, false), frame)
+      else
+        giveUp(edit walker, "unsupported expression")
+    end
+    return results
+  end
+
+  record Quantified
+    binding: FirBinding
+    lower: Own<FirExpression>
+    upper: Own<FirExpression>
+    body: Own<FirExpression>
+    isUniversal: Bool
+  end
+
+  -- `forall` holds when its body holds for an arbitrary value in range.
+  -- Otherwise the result is unknown, and so is every `exists`.
+  private function quantifiedOutcomes(edit walker: Walker, quantified: Quantified, frame: Frame) returns List<Outcome>
+    effects [alloc]
+  do
+    let results: List<Outcome> = listNew()
+    let rows = evaluateMany(edit walker, FirCons(quantified.lower, own(FirCons(quantified.upper, own(FirNil)))), frame)
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      let position = atomLinear(freshAtom(edit walker.table))
+      let lower = asInteger(edit walker.table, listGet(row.values, 0), FirInt64)
+      let upper = asInteger(edit walker.table, listGet(row.values, 1), FirInt64)
+      var facts = assume(walker.table, row.facts, atMost(lower, position))
+      facts = assume(walker.table, facts, lessThan(position, upper))
+      let scope = bindVariable(edit walker, frame.scope, BoundValue(quantified.binding, SymbolicInteger(position)))
+      let outcomes = evaluate(edit walker, unbox(quantified.body), Frame(scope, facts))
+      var holds = quantified.isUniversal and not isStopped(walker)
+      for slot in 0..listLength(outcomes)
+        let outcome = listGet(outcomes, slot)
+        let formula = asFormula(edit walker.table, outcome.value)
+        if decide(walker.table, outcome.facts, formula) != DecisionHolds
+          holds = false
+        end
+      end
+      let value = if holds
+        truthValue(true)
+      else
+        freshValue(edit walker.table)
+      end
+      listPush(results, valueOutcome(value, row.facts))
+    end
+    return results
+  end
+end

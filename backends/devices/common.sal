@@ -1,0 +1,380 @@
+namespace backends.devices.common
+  use types::mir
+
+  use backends::caps
+
+  use backends::devices::names
+
+  use util::text
+
+  -- What a printer walks front to back: callee-first, legal for the device.
+  record DeviceCode
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<MirChoiceDeclaration>
+    functions: MirSeq<MirFunction>
+  end
+
+  -- Mutable emission state shared by the three device printers. `failure` is sticky: the first
+  -- unsupported construct wins and the entry point returns it instead of the text.
+  record DeviceWriter
+    language: DeviceLanguage
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<MirChoiceDeclaration>
+    functions: MirSeq<MirFunction>
+    buffer: Bytes
+    depth: Int
+    failure: String
+    serial: Int
+    globalKeys: List<String>
+    localKeys: List<String>
+    localNames: List<String>
+    declarations: List<String>
+    pointers: List<String>
+    faulting: List<String>
+    mayFault: Bool
+    features: List<String>
+    arrayTypes: List<String>
+    typeText: Bytes
+    returnType: MirType
+    functionName: String
+  end
+
+  function deviceWriter(language: DeviceLanguage) returns DeviceWriter effects [alloc]
+  do
+    return DeviceWriter(
+      language: language,
+      records: MirNil,
+      choices: MirNil,
+      functions: MirNil,
+      buffer: bytesNew(),
+      depth: 0,
+      failure: "",
+      serial: 0,
+      globalKeys: listNew(),
+      localKeys: listNew(),
+      localNames: listNew(),
+      declarations: listNew(),
+      pointers: listNew(),
+      faulting: listNew(),
+      mayFault: false,
+      features: listNew(),
+      arrayTypes: listNew(),
+      typeText: bytesNew(),
+      returnType: MirTypeUnit,
+      functionName: "",
+    )
+  end
+
+  function targetOfLanguage(language: DeviceLanguage) returns TargetId
+  do
+    return match language
+      case LanguageStructuredText
+        TargetStructuredText
+      case LanguageWgsl
+        TargetWgsl
+      case LanguageGlsl
+        TargetGlsl
+    end
+  end
+
+  -- Same wording as the Stage 0 `EmitError::Unsupported` display.
+  function unsupportedText(language: DeviceLanguage, construct: String) returns String effects [alloc]
+  do
+    let name = match language
+      case LanguageStructuredText
+        "st"
+      case LanguageWgsl
+        "wgsl"
+      case LanguageGlsl
+        "glsl"
+    end
+    return "target `" + name + "` does not support `" + construct + "`"
+  end
+
+  function deviceFailure(edit writer: DeviceWriter, construct: String) returns String effects [alloc]
+  do
+    if writer.failure == ""
+      writer.failure = unsupportedText(writer.language, construct)
+    end
+    return "0"
+  end
+
+  function appendFragment(edit buffer: Bytes, fragment: String) effects [alloc]
+  do
+    let _ = bytesAppend(buffer, bytesFromString(fragment))
+  end
+
+  function deviceLine(edit writer: DeviceWriter, line: String) effects [alloc]
+  do
+    appendFragment(edit writer.buffer, repeatText("    ", writer.depth) + line + "\n")
+  end
+
+  -- Prints `opening`, indents, and leaves the caller to close with `closeBlock`.
+  function openBlock(edit writer: DeviceWriter, opening: String) effects [alloc]
+  do
+    deviceLine(edit writer, opening)
+    writer.depth = writer.depth + 1
+  end
+
+  function closeBlock(edit writer: DeviceWriter, closing: String) effects [alloc]
+  do
+    writer.depth = writer.depth - 1
+    deviceLine(edit writer, closing)
+  end
+
+  function requireFeature(edit writer: DeviceWriter, feature: String) effects [alloc]
+  do
+    insertSortedUnique(edit writer.features, feature)
+  end
+
+  -- A value already spelled for the device.
+  record DeviceValue
+    valueType: MirType
+    text: String
+  end
+
+  -- The scalars both shading languages have, as an index into `Int32 UInt32 Float32 Bool`.
+  function shaderScalar(valueType: MirType) returns Int
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        if width == MirInt32
+          0
+        else if width == MirUInt32
+          1
+        else
+          -1
+        end
+      case MirTypeFloat32
+        2
+      case MirTypeBool
+        3
+      else
+        -1
+    end
+  end
+
+  record DeviceTexts
+    left: String
+    right: String
+  end
+
+  record DevicePair
+    left: MirExpression
+    right: MirExpression
+  end
+
+  function initializerOf(fields: MirSeq<MirFieldInitializer>, name: String) returns Option<MirExpression> effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.name == name
+            return Some(field.value)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function freshHold(edit writer: DeviceWriter) returns String effects [alloc]
+  do
+    writer.serial = writer.serial + 1
+    return "sal_hold" + integerText(writer.serial)
+  end
+
+  -- Module-scope names share one namespace on every device; Structured Text also ignores case.
+  function declareGlobal(edit writer: DeviceWriter, raw: String) returns String effects [alloc]
+  do
+    let name = deviceIdentifier(writer.language, raw)
+    let key = nameKey(writer.language, name)
+    if listHas(writer.globalKeys, key)
+      let _ = deviceFailure(edit writer, "two module-scope declarations named " + name)
+    end
+    listPush(writer.globalKeys, key)
+    return name
+  end
+
+  -- Claims every function name before the first body is printed, so that locals avoid them all.
+  function declareFunctions(edit writer: DeviceWriter, functions: MirSeq<MirFunction>) effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let _ = declareGlobal(edit writer, unbox(head).name)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function localText(writer: DeviceWriter, raw: String) returns String effects [alloc]
+  do
+    let name = deviceLocalName(writer.language, raw)
+    if listHas(writer.globalKeys, nameKey(writer.language, name))
+      return "sal_local_" + encodeName(raw)
+    end
+    return name
+  end
+
+  -- A local may be bound again under the same MIR name (`result` at each exit), never under a
+  -- different one that a case-insensitive device would merge with it.
+  function declareLocal(edit writer: DeviceWriter, raw: String) returns Bool effects [alloc]
+  do
+    let key = nameKey(writer.language, localText(writer, raw))
+    let known = listIndexOf(writer.localKeys, key)
+    if known < 0
+      listPush(writer.localKeys, key)
+      listPush(writer.localNames, raw)
+      return true
+    end
+    let earlier = listGet(writer.localNames, known)
+    if earlier != raw
+      let _ = deviceFailure(edit writer, "locals " + earlier + " and " + raw + " with one device name")
+    end
+    return false
+  end
+
+  -- Structured Text keeps every variable of a function in one block ahead of its statements.
+  function declareVariable(edit writer: DeviceWriter, name: String, typeText: String) effects [alloc]
+  do
+    listPush(writer.declarations, name + " : " + typeText + ";")
+  end
+
+  function placeText(writer: DeviceWriter, place: MirPlace) returns String effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, _)
+        if listHas(writer.pointers, name)
+          return "(*" + localText(writer, name) + ")"
+        end
+        return localText(writer, name)
+      case PlaceField(base, field, _)
+        return placeText(writer, unbox(base)) + "." + deviceIdentifier(writer.language, field)
+    end
+  end
+
+  function placeType(place: MirPlace) returns MirType effects [alloc]
+  do
+    return match place
+      case PlaceLocal(_, valueType)
+        valueType
+      case PlaceField(_, _, valueType)
+        valueType
+    end
+  end
+
+  function typeDescription(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        let prefix = if mirIntegerSigned(width)
+          "Int"
+        else
+          "UInt"
+        end
+        prefix + integerText(mirIntegerBits(width) as Int)
+      case MirTypeFloat32
+        "Float32"
+      case MirTypeFloat64
+        "Float64"
+      case MirTypeDecimal
+        "Decimal"
+      case MirTypeBool
+        "Bool"
+      case MirTypeString
+        "String"
+      case MirTypeBytes
+        "Bytes"
+      case MirTypeHandle
+        "Handle"
+      case MirTypeUnit
+        "Unit"
+      case MirTypeRecord(name)
+        name
+      case MirTypeChoice(name)
+        "choice " + name
+      case MirTypeArray(element, length)
+        "Array<" + typeDescription(unbox(element)) + ", " + integerText(length as Int) + ">"
+      case MirTypeOwn(inner)
+        "Own<" + typeDescription(unbox(inner)) + ">"
+      case MirTypeContainer(name, _)
+        name
+      case MirTypeSlice(element)
+        "Slice<" + typeDescription(unbox(element)) + ">"
+      case MirTypeStringSlice
+        "StrSlice"
+      case MirTypeSecret(inner)
+        "Secret<" + typeDescription(unbox(inner)) + ">"
+    end
+  end
+
+  -- Why `valueType` can never exist on `target`, or "" when the capability row allows it. Widths
+  -- the shading languages lack are left to the printers: literals may still narrow into range.
+  function capabilityProblem(target: TargetCapabilities, valueType: MirType) returns String effects [alloc]
+  do
+    let shown = "type " + typeDescription(valueType)
+    match valueType
+      case MirTypeInteger(width)
+        if mirIntegerBits(width) == 128 and not target.hasInt128
+          return shown + " (no 128-bit integers)"
+        end
+      case MirTypeFloat64
+        if not target.hasFloat64
+          return shown + " (no 64-bit floats)"
+        end
+      case MirTypeRecord(_)
+        return ""
+      case MirTypeChoice(_)
+        return ""
+      case MirTypeArray(element, length)
+        if length == 0
+          return "zero-length Array"
+        end
+        return capabilityProblem(target, unbox(element))
+      case MirTypeSecret(_)
+        return shown + " (secrets cannot be scrubbed on the device)"
+      case MirTypeFloat32
+        return ""
+      case MirTypeBool
+        return ""
+      case MirTypeUnit
+        return ""
+      else
+        if not target.hasHeap
+          return shown + " (needs the heap runtime)"
+        end
+    end
+    return ""
+  end
+
+  -- Capability check over a field list, naming nothing but the offending type.
+  function fieldsProblem(target: TargetCapabilities, fields: MirSeq<MirField>) returns String effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.valueType == MirTypeUnit
+            return "Unit value type"
+          end
+          let problem = capabilityProblem(target, field.valueType)
+          if problem != ""
+            return problem
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+end

@@ -1,0 +1,273 @@
+namespace prove.driver_tests
+  use types::fir
+
+  use types::mir
+
+  use types::bc
+
+  use util::text
+
+  use shell::proc
+
+  use frontend::check::driver
+
+  use backends::caps
+
+  use backends::vm::value
+
+  use ir::lower_state
+
+  use ir::lower_ast
+
+  use ir::elide_apply
+
+  use ir::pipeline
+
+  use prove::types
+
+  use prove::cache
+
+  use prove::property
+
+  use prove::source
+
+  use prove::solver
+
+  use prove::smt
+
+  use prove::lean
+
+  use prove::stages
+
+  use prove::driver
+
+  use prove::report
+
+  use prove::elision
+
+  private function loaded(source: String) returns ProofSource effects [alloc]
+  do
+    let result = loadProofModule(source)
+    assertEq(joinText(result.errors, "; "), "")
+    return result
+  end
+
+  private function withoutTrials(secret: String) returns ProveOptions effects [alloc]
+  do
+    var options = defaultProveOptions(secret)
+    options.property = PropertyOptions(None, 0, 0)
+    return options
+  end
+
+  private function stepSource() returns String effects [alloc]
+  do
+    return "namespace t\n  function next(value: Int) returns Int\n    requires value < 10\n    ensures result > value\n  do\n    return value + 1\n  end\n\n  law grows(value: Int)\n    requires value < 10\n    ensures next(value) > value\n  end\n\n  law small(value: Int)\n    ensures value < 100\n  end\nend\n"
+  end
+
+  test "a report lists every obligation as text and as JSON" effects [alloc]
+  do
+    let report = proveLoaded(loaded(stepSource()), defaultProveOptions(""))
+    assertEq(renderReport(report), "PROVED   t::next#s0  Ensures in Ensures(0) (tier0)\nPROVED   t::next#s1  AddOverflow in Body (tier0)\nPROVED   t::grows#s0  Ensures in Ensures(0) (tier0)\nPROVED   t::grows#s1  Requires in Ensures(0) of t::next#0 (tier0)\nREFUTED  t::small#s0  Ensures in Ensures(0)\n    counterexample: value = 100\nprove: 5 obligations: 4 proved (4 tier0, 0 smt, 0 kernel), 1 refuted, 0 unknown; 0 cached, 0 skipped, 0 solver runs pending\n")
+    assert(not isAccepted(report))
+    assertEq(listLength(report.facts), 4)
+    let json = splitText(renderReportJson(report), "\n")
+    assertEq(listLength(json), 7)
+    assertEq(listGet(json, 3), "{\"obligation\":\"t::grows#s1\",\"owner\":\"t::grows\",\"ownerKind\":\"law\",\"site\":1,\"check\":\"Requires\",\"part\":\"Ensures(0)\",\"status\":\"proved\",\"trust\":\"tier0\",\"cached\":false}")
+    assert(containsText(listGet(json, 4), "\"status\":\"refuted\",\"counterexample\":\"value = 100\""))
+    assertEq(listGet(json, 5), "{\"summary\":true,\"obligations\":5,\"proved\":{\"tier0\":4,\"smt\":0,\"kernel\":0},\"refuted\":1,\"unknown\":0,\"cached\":0,\"skipped\":[],\"conflicts\":[],\"errors\":[],\"pending\":[],\"ok\":false}")
+  end
+
+  test "a source that does not load is never accepted" effects [alloc]
+  do
+    let broken = proveLoaded(loadProofModule("namespace t\n  law odd()\n    ensures 1\n  end\nend\n"), defaultProveOptions(""))
+    assertEq(listLength(broken.results), 0)
+    assert(not isAccepted(broken))
+    assert(startsWith(renderReport(broken), "ERROR    "))
+    assert(containsText(renderReportJson(broken), "\"ok\":false"))
+  end
+
+  private function cachedCount(source: ProofSource, text: String) returns Int effects [alloc]
+  do
+    var options = withoutTrials("secret")
+    options.cache = deserializeCache(text, "secret")
+    let report = proveLoaded(source, options)
+    let counts = reportCounts(report)
+    assertEq(counts.tier0, 4)
+    return counts.cached
+  end
+
+  test "a cached run answers alike, and edits or tampering only cost speed" effects [alloc]
+  do
+    let source = loaded(stepSource())
+    let first = proveLoaded(source, withoutTrials("secret"))
+    assertEq(reportCounts(first).cached, 0)
+    let text = serializeCache(first.cache)
+    assertEq(cachedCount(source, text), 4)
+    assertEq(cachedCount(loaded(edited(stepSource(), TextEdit("  do\n", "  -- moved\n\n  do\n"))), text), 4)
+    assertEq(cachedCount(loaded(edited(stepSource(), TextEdit("value + 1", "value + 2"))), text), 0)
+    assertEq(cachedCount(source, edited(text, TextEdit("site 0 proved tier0", "site 0 proved smt"))), 0)
+    assertEq(cachedCount(source, edited(text, TextEdit("mac ", "mac 0"))), 0)
+  end
+
+  record TextEdit
+    before: String
+    after: String
+  end
+
+  private function edited(text: String, change: TextEdit) returns String effects [alloc]
+  do
+    let changed = joinText(splitText(text, change.before), change.after)
+    assert(changed != text)
+    return changed
+  end
+
+  private function hardSource(mode: String) returns String effects [alloc]
+  do
+    return "namespace t\n  law even(value: Int16)\n    ensures (value as Int * value as Int + value as Int) % 2 == 0\n" + mode + "  end\nend\n"
+  end
+
+  private function goalQuery(tool: ExternalTool, script: String) returns SolverQuery effects [alloc]
+  do
+    let names: List<String> = listNew()
+    if tool == ToolLean
+      listPush(names, "Sal.even")
+    else
+      listPush(names, "value")
+    end
+    return SolverQuery(ProofOwner(OwnerLaw, "t::even"), 0, tool, script, names)
+  end
+
+  private function cleanRun(output: String) returns ProcessOutcome effects [alloc]
+  do
+    return classifyProcess(Some(0), false, ProcessStreams(output, ""))
+  end
+
+  private function firstStatus(report: ProveReport) returns String effects [alloc]
+  do
+    let result = listGet(report.results, 0)
+    assertEq(result.site.id as Int, 0)
+    return match result.verdict
+      case VerdictProved(trust)
+        trustText(trust)
+      case VerdictRefuted(counterexample)
+        "refuted: " + counterexample
+      case VerdictUnknown(reason)
+        reason
+    end
+  end
+
+  test "Z3 then Lean: plans wait, transcripts settle, models need a real run" effects [alloc]
+  do
+    let source = loaded(hardSource(""))
+    let options = withoutTrials("secret")
+    let smt = goalQuery(ToolZ3, "(declare-const value (_ BitVec 16))\n(assert false)\n(check-sat)\n")
+    let lean = goalQuery(ToolLean, "theorem Sal.even : 1 = 1 := rfl\n")
+    listPush(options.queries, smt)
+    listPush(options.queries, lean)
+    let waiting = proveLoaded(source, options)
+    assertEq(firstStatus(waiting), "waiting for q0-t-even-s0.smt2")
+    assertEq(listLength(waiting.pending), 1)
+    listPush(options.transcripts, SolverTranscript(smt.script, cleanRun("unknown\n")))
+    let handed = proveLoaded(source, options)
+    assertEq(firstStatus(handed), "waiting for q0-t-even-s0.lean")
+    let script = listGet(handed.pending, 0).script
+    listPush(options.transcripts, SolverTranscript(script, cleanRun("'Sal.even' depends on axioms: [sorryAx]\n")))
+    assertEq(firstStatus(proveLoaded(source, options)), "the proof uses sorry")
+    listSet(options.transcripts, 1, SolverTranscript(script, cleanRun("'Sal.even' depends on axioms: [propext]\n")))
+    assertEq(firstStatus(proveLoaded(source, options)), "kernel")
+    listSet(options.transcripts, 0, SolverTranscript(smt.script, cleanRun("sat\n(\n  (define-fun value () (_ BitVec 16)\n    #x0007)\n)\n")))
+    listSet(options.transcripts, 1, SolverTranscript("other", cleanRun("")))
+    assert(containsText(firstStatus(proveLoaded(source, options)), "waiting for q0-t-even-s0.lean"))
+    listSet(options.transcripts, 0, SolverTranscript(smt.script, cleanRun("unsat\n")))
+    let settled = proveLoaded(source, options)
+    assertEq(firstStatus(settled), "smt")
+    var again = withoutTrials("secret")
+    again.cache = deserializeCache(serializeCache(settled.cache), "secret")
+    let recalled = proveLoaded(source, again)
+    assertEq(firstStatus(recalled), "smt")
+    assertEq(reportCounts(recalled).cached, listLength(recalled.results))
+  end
+
+  test "a model refutes only by a real run, and a real run outranks a solver" effects [alloc]
+  do
+    let source = loaded(edited(hardSource(""), TextEdit("== 0", "== 1")))
+    let options = withoutTrials("")
+    let smt = goalQuery(ToolZ3, "(check-sat)")
+    listPush(options.queries, smt)
+    listPush(options.transcripts, SolverTranscript(smt.script, cleanRun("sat\n((define-fun value () (_ BitVec 16) #x0007))\n")))
+    assertEq(firstStatus(proveLoaded(source, options)), "refuted: value = 0")
+    var trials = defaultProveOptions("")
+    listPush(trials.queries, smt)
+    listPush(trials.transcripts, SolverTranscript(smt.script, cleanRun("unsat\n")))
+    assertEq(firstStatus(proveLoaded(source, trials)), "refuted: value = 0")
+  end
+
+  test "a wrong but signed proof is reported and drags down its owner" effects [alloc]
+  do
+    let extra = "\n    ensures (value as Int * value as Int + value as Int) % 2 == 0\n"
+    let source = loaded(edited(hardSource(""), TextEdit("== 0\n", "== 1" + extra)))
+    var options = defaultProveOptions("secret")
+    let honest = proveLoaded(source, options)
+    assertEq(listLength(honest.conflicts), 0)
+    let verdicts: List<CachedVerdict> = listNew()
+    listPush(verdicts, CachedVerdict(0, VerdictProved(TrustTier0)))
+    storeEntry(edit options.cache, CacheEntry(listGet(honest.cache.entries, 0).key, verdicts))
+    let report = proveLoaded(source, options)
+    assertEq(firstStatus(report), "refuted: value = 0")
+    assertEq(joinText(report.conflicts, ";"), "t::even#s0: value = 0")
+    assertEq(listLength(report.facts), 0)
+    assert(not isAccepted(report))
+  end
+
+  test "proof modes choose the tiers" effects [alloc]
+  do
+    let options = withoutTrials("")
+    let smt = goalQuery(ToolZ3, "(check-sat)")
+    listPush(options.queries, smt)
+    listPush(options.transcripts, SolverTranscript(smt.script, cleanRun("unsat\n")))
+    let tested = proveLoaded(loaded(hardSource("    proof tested\n")), options)
+    assert(firstStatus(tested) != "smt")
+    assertEq(listLength(tested.pending), 0)
+    listPush(options.queries, goalQuery(ToolLean, "theorem Sal.even : 1 = 1 := rfl\n"))
+    let named = proveLoaded(loaded(hardSource("    proof lean Sal.even\n")), options)
+    assertEq(firstStatus(named), "waiting for q0-t-even-s0.lean")
+  end
+
+  test "one script for two sites is planned once and settles both" effects [alloc]
+  do
+    let source = loaded(edited(hardSource(""), TextEdit("== 0\n", "== 0\n    ensures (value as Int * value as Int - value as Int) % 2 == 0\n")))
+    let options = withoutTrials("")
+    let owner = ProofOwner(OwnerLaw, "t::even")
+    let open = proveLoaded(source, options)
+    for index in 0..listLength(open.results)
+      let result = listGet(open.results, index)
+      if isUnknown(result.verdict)
+        listPush(options.queries, SolverQuery(owner, result.site.id, ToolZ3, "(check-sat)", listNew()))
+      end
+    end
+    assertEq(listLength(options.queries), 2)
+    assertEq(listLength(proveLoaded(source, options).pending), 1)
+    listPush(options.transcripts, SolverTranscript("(check-sat)", cleanRun("unsat\n")))
+    assertEq(reportCounts(proveLoaded(source, options)).smt, 2)
+  end
+
+  private function contractTraps(source: String, secret: String) returns String effects [alloc]
+  do
+    let proof = loaded(source)
+    let report = proveLoaded(proof, withoutTrials(""))
+    var program = checkSourceFull(source, true)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetVm), ExecutableMir)
+    let lowered = lowerProgram(edit program, take request)
+    let facts = elisionFacts(ElisionInputs(proof.module, report, lowered.module), secret)
+    let before = contractTrapCount(lowered.module)
+    return integerText(before) + " -> " + integerText(contractTrapCount(applyElision(lowered.module, facts)))
+  end
+
+  test "proved ensures leave the program, requires and unproved ensures stay" effects [alloc]
+  do
+    let source = "namespace t\n  function pick(flag: Bool, value: Int) returns Int\n    requires value < 10\n    ensures result > value\n    ensures result <= 12\n  do\n    if flag\n      return value + 1\n    end\n    return value + 2\n  end\n\n  function open(value: Int16) returns Int\n    ensures (result * result + result) % 2 == 0\n  do\n    return value as Int\n  end\nend\n"
+    assertEq(contractTraps(source, "secret"), "6 -> 2")
+    assertEq(contractTraps(source, ""), "6 -> 6")
+    assertEq(contractTraps(edited(source, TextEdit("<= 12", "< 11")), "secret"), "6 -> 6")
+  end
+end

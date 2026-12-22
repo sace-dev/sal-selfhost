@@ -1,0 +1,230 @@
+namespace prove.atoms
+  use types::fir
+
+  use ir::fir_names
+
+  use util::intern
+
+  use util::text
+
+  use prove::terms
+
+  -- `factors` lists the atoms of a product. `inner` is the unreduced value of a
+  -- wrapped result. Both are empty for a plain atom.
+  record AtomFacts
+    label: String
+    lower: Bound
+    upper: Bound
+    factors: List<Int>
+    inner: Linear
+    wrapWidth: Option<FirIntegerWidth>
+  end
+
+  record TermTable
+    names: StringInterner
+    atoms: List<AtomFacts>
+    freshCount: Int
+  end
+
+  function newTermTable() returns TermTable effects [alloc]
+  do
+    return TermTable(emptyInterner(), listNew(), 0)
+  end
+
+  function internAtom(edit table: TermTable, label: String) returns Int effects [alloc]
+  do
+    let atom = internName(edit table.names, label).value as Int
+    if atom == listLength(table.atoms)
+      listPush(table.atoms, AtomFacts(label, noBound(), noBound(), listNew(), constantLinear(0), None))
+    end
+    return atom
+  end
+
+  -- `#` occurs in no other label, so a fresh atom never meets an old fact.
+  function freshAtom(edit table: TermTable) returns Int effects [alloc]
+  do
+    table.freshCount = table.freshCount + 1
+    let label = "#" + integerText(table.freshCount)
+    return internAtom(edit table, label)
+  end
+
+  record WidthRange
+    lower: Bound
+    upper: Bound
+    bits: Int
+    isSigned: Bool
+  end
+
+  private function signedRange(bits: Int) returns WidthRange
+  do
+    let edge = 1 as Int128 << (bits - 1) as UInt32
+    return WidthRange(knownBound(0 - edge), knownBound(edge - 1), bits, true)
+  end
+
+  private function unsignedRange(bits: Int) returns WidthRange
+  do
+    return WidthRange(knownBound(0), knownBound((1 as Int128 << bits as UInt32) - 1), bits, false)
+  end
+
+  -- The outer limits of the 128-bit types are past `magnitudeLimit`. They are
+  -- left unknown, and `isWithinLimit` values fit those types anyway.
+  function widthRange(width: FirIntegerWidth) returns WidthRange
+  do
+    return match width
+      case FirInt8
+        signedRange(8)
+      case FirInt16
+        signedRange(16)
+      case FirInt32
+        signedRange(32)
+      case FirInt64
+        signedRange(64)
+      case FirUInt8
+        unsignedRange(8)
+      case FirUInt16
+        unsignedRange(16)
+      case FirUInt32
+        unsignedRange(32)
+      case FirUInt64
+        unsignedRange(64)
+      case FirInt128
+        WidthRange(noBound(), noBound(), 128, true)
+      case FirUInt128
+        WidthRange(knownBound(0), noBound(), 128, false)
+    end
+  end
+
+  -- An atom keeps the width it was first read at. A product is an unbounded
+  -- mathematical value: it may fit a width on one path and not on the next.
+  function integerAtom(edit table: TermTable, atom: Int, width: FirIntegerWidth) returns Linear effects [alloc]
+  do
+    let current = listGet(table.atoms, atom)
+    if not current.lower.isKnown and not current.upper.isKnown and listLength(current.factors) == 0
+      let range = widthRange(width)
+      var updated = current
+      updated.lower = range.lower
+      updated.upper = range.upper
+      listSet(table.atoms, atom, updated)
+    end
+    return atomLinear(atom)
+  end
+
+  function labelledInteger(edit table: TermTable, label: String, width: FirIntegerWidth) returns Linear effects [alloc]
+  do
+    let atom = internAtom(edit table, label)
+    return integerAtom(edit table, atom, width)
+  end
+
+  -- Inner wraps of one width vanish: both sides agree modulo 2^width.
+  private function withoutInnerWraps(table: TermTable, value: Linear, width: FirIntegerWidth) returns Linear effects [alloc]
+  do
+    var total = constantLinear(value.offset)
+    for index in 0..listLength(value.monomials)
+      let item = listGet(value.monomials, index)
+      let facts = listGet(table.atoms, item.atom)
+      var replacement = atomLinear(item.atom)
+      if facts.wrapWidth == Some(width)
+        replacement = facts.inner
+      end
+      total = linearSum(total, scaledLinear(replacement, item.coefficient))
+    end
+    return total
+  end
+
+  -- `value` reduced into `width`. Callers use this only when it may not fit.
+  function wrappedInteger(edit table: TermTable, value: Linear, width: FirIntegerWidth) returns Linear effects [alloc]
+  do
+    if not value.isExact
+      let atom = freshAtom(edit table)
+      return integerAtom(edit table, atom, width)
+    end
+    let flattened = withoutInnerWraps(table, value, width)
+    let inner = if flattened.isExact
+      flattened
+    else
+      value
+    end
+    let atom = internAtom(edit table, "wrap." + widthText(width) + "(" + linearText(inner) + ")")
+    var facts = listGet(table.atoms, atom)
+    facts.inner = inner
+    facts.wrapWidth = Some(width)
+    listSet(table.atoms, atom, facts)
+    return integerAtom(edit table, atom, width)
+  end
+
+  private function atomFactors(table: TermTable, atom: Int) returns List<Int> effects [alloc]
+  do
+    let factors = listGet(table.atoms, atom).factors
+    if listLength(factors) > 0
+      return listClone(factors)
+    end
+    let single: List<Int> = listNew()
+    listPush(single, atom)
+    return single
+  end
+
+  private function insertSorted(edit items: List<Int>, value: Int) effects [alloc]
+  do
+    listPush(items, value)
+    var slot = listLength(items) - 1
+    while slot > 0
+      let before = listGet(items, slot - 1)
+      if before <= value
+        break
+      end
+      listSet(items, slot, before)
+      slot = slot - 1
+    end
+    listSet(items, slot, value)
+  end
+
+  -- One atom per multiset of factors, so `(a*b)*c` and `a*(b*c)` coincide.
+  private function productAtom(edit table: TermTable, left: Int, right: Int) returns Int effects [alloc]
+  do
+    var factors = atomFactors(table, left)
+    let others = atomFactors(table, right)
+    for index in 0..listLength(others)
+      insertSorted(edit factors, listGet(others, index))
+    end
+    var label = "mul"
+    for index in 0..listLength(factors)
+      label = label + " " + integerText(listGet(factors, index))
+    end
+    let atom = internAtom(edit table, label)
+    var facts = listGet(table.atoms, atom)
+    facts.factors = factors
+    listSet(table.atoms, atom, facts)
+    return atom
+  end
+
+  -- Expanded, so distribution and commutation hold by construction. Large
+  -- products are given up on.
+  function linearProduct(edit table: TermTable, left: Linear, right: Linear) returns Linear effects [alloc]
+  do
+    if isConstant(left)
+      return scaledLinear(right, left.offset)
+    end
+    if isConstant(right)
+      return scaledLinear(left, right.offset)
+    end
+    if not left.isExact or not right.isExact or listLength(left.monomials) * listLength(right.monomials) > 16
+      return inexactLinear()
+    end
+    var total = scaledLinear(right, left.offset)
+    for first in 0..listLength(left.monomials)
+      let outer = listGet(left.monomials, first)
+      let shift = scaledLinear(scaledLinear(atomLinear(outer.atom), outer.coefficient), right.offset)
+      total = linearSum(total, shift)
+      for second in 0..listLength(right.monomials)
+        let nested = listGet(right.monomials, second)
+        let scale = boundProduct(knownBound(outer.coefficient), knownBound(nested.coefficient))
+        if not scale.isKnown
+          return inexactLinear()
+        end
+        let atom = productAtom(edit table, outer.atom, nested.atom)
+        total = linearSum(total, scaledLinear(atomLinear(atom), scale.value))
+      end
+    end
+    return total
+  end
+end

@@ -1,0 +1,330 @@
+namespace backends.text.rust
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  use backends::text::usage
+
+  function rustTrap(edit builder: SourceBuilder, code: Int) returns String effects [alloc]
+  do
+    requireSupport(edit builder, "trap")
+    return "sal_trap(" + integerText(code) + ")"
+  end
+
+  function emitRustBlock(edit builder: SourceBuilder, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let outerFloor = builder.blockFloor
+    builder.blockFloor = floor
+    var cursor = statements
+    var open = true
+    while open
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          builder.following = unbox(tail)
+          emitRustStatement(edit builder, statement)
+          open = statementCompletes(statement)
+          cursor = unbox(tail)
+      end
+    end
+    builder.ownerCount = floor
+    builder.blockFloor = outerFloor
+  end
+
+  -- The spelling of a new binding. Unread ones say so with a leading underscore.
+  function rustBinding(edit builder: SourceBuilder, slot: MirParameter, usage: NameUsage) returns String effects [alloc]
+  do
+    indexName(edit builder.references, slot.name, own(false))
+    let name = bindLocal(edit builder, slot.name, slot.valueType)
+    if flagSet(usage.reads, slot.name) or startsWith(name, "_")
+      return name
+    end
+    let unread = "_" + name
+    indexName(edit builder.names, slot.name, own(unread))
+    return unread
+  end
+
+  function mutableText(name: String, usage: NameUsage, local: String) returns String effects [alloc]
+  do
+    if flagSet(usage.writes, local)
+      return "mut " + name
+    end
+    return name
+  end
+
+  function emitRustLet(edit builder: SourceBuilder, slot: MirParameter, value: MirExpression) effects [alloc]
+  do
+    if plainType(slot.valueType) == MirTypeUnit
+      emitRustDiscard(edit builder, value)
+      return
+    end
+    let initial = ownedText(edit builder, value, slot.valueType)
+    let usage = localUsage(builder, slot.name)
+    let name = rustBinding(edit builder, slot, usage)
+    let spelling = rustType(edit builder, slot.valueType)
+    line(edit builder, "let " + mutableText(name, usage, slot.name) + ": " + spelling + " = " + initial.text + ";")
+    if not copyType(edit builder, slot.valueType)
+      pushOwner(edit builder, OwnedValue(name, ""))
+    end
+  end
+
+  -- Reading storage has no effect; anything else may still trap or change state.
+  function emitRustDiscard(edit builder: SourceBuilder, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(_)
+        return
+      case MirExpressionField(_, _)
+        return
+      case MirExpressionInteger(_)
+        return
+      case MirExpressionBool(_)
+        return
+      case MirExpressionZero
+        return
+      case MirExpressionRuntime(symbol, operands, _)
+        let result = rustRuntime(edit builder, symbol, operands)
+        if result.operand.text != "1" and result.operand.strength == BindsPostfix
+          line(edit builder, result.operand.text + ";")
+        else if result.operand.text != "1"
+          line(edit builder, "let _ = " + result.operand.text + ";")
+        end
+      else
+        let natural = naturalType(builder, expression)
+        let value = ownedText(edit builder, expression, natural)
+        if plainType(expression.valueType) == MirTypeUnit
+          line(edit builder, value.text + ";")
+        else
+          let spelling = rustType(edit builder, natural)
+          line(edit builder, "let _: " + spelling + " = " + value.text + ";")
+        end
+    end
+  end
+
+  function emitRustAssign(edit builder: SourceBuilder, place: MirPlace, value: MirExpression) effects [alloc]
+  do
+    let target = placeExpression(place)
+    let natural = naturalType(builder, target)
+    if plainType(natural) == MirTypeUnit
+      emitRustDiscard(edit builder, value)
+      return
+    end
+    let stored = ownedText(edit builder, value, natural)
+    let slot = placeText(edit builder, target)
+    line(edit builder, slot + " = " + stored.text + ";")
+  end
+
+  function placeText(edit builder: SourceBuilder, target: MirExpression) returns String effects [alloc]
+  do
+    match rustPlace(edit builder, target)
+      case Some(place)
+        return place.text
+      case None
+        return rejectSource(edit builder, "assignment without storage")
+    end
+  end
+
+  -- Index, value, bounds test, store: an index that can trap must be named, since
+  -- Rust evaluates the right-hand side of an assignment first.
+  function emitElementStore(edit builder: SourceBuilder, target: MirExpression, store: OperandPair) effects [alloc]
+  do
+    let index = unbox(store.left)
+    let value = unbox(store.right)
+    let element = elementOf(naturalType(builder, target), value.valueType)
+    match plainType(naturalType(builder, target))
+      case MirTypeArray(_, length)
+        let position = scalarText(edit builder, index)
+        var subscript = ""
+        if position.strength == BindsPostfix and not containsText(position.text, "(")
+          subscript = subscriptText(edit builder, index, length as Int)
+        else
+          let name = temporaryName(edit builder)
+          line(edit builder, "let " + name + " = " + position.text + ";")
+          requireSupport(edit builder, "index")
+          subscript = "sal_index(" + name + ", " + integerText(length as Int) + ")"
+        end
+        let stored = ownedText(edit builder, value, element)
+        let owner = receiverText(edit builder, target)
+        line(edit builder, owner + "[" + subscript + "] = " + stored.text + ";")
+      else
+        let position = scalarText(edit builder, index)
+        let stored = ownedText(edit builder, value, element)
+        let owner = receiverText(edit builder, target)
+        line(edit builder, owner + ".set(" + position.text + ", " + stored.text + ");")
+    end
+  end
+
+  function conditionText(edit builder: SourceBuilder, condition: MirExpression) returns String effects [alloc]
+  do
+    return groupedText(scalarText(edit builder, condition), BindsOr)
+  end
+
+  function emitRustConditional(edit builder: SourceBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirIf(condition, thenBody, elseBody)
+        let flag = scalarText(edit builder, condition)
+        if not ir::lower_state::hasItems(thenBody) and ir::lower_state::hasItems(elseBody)
+          openBrace(edit builder.output, "if !" + groupedText(flag, BindsPrefix))
+          emitRustBlock(edit builder, elseBody)
+        else
+          openBrace(edit builder.output, "if " + groupedText(flag, BindsOr))
+          emitRustBlock(edit builder, thenBody)
+          if ir::lower_state::hasItems(elseBody)
+            continueBrace(edit builder.output, "else")
+            emitRustBlock(edit builder, elseBody)
+          end
+        end
+        closeBrace(edit builder.output, "")
+      else
+        return
+    end
+  end
+
+  function emitRustLoop(edit builder: SourceBuilder, condition: MirExpression, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    if condition.kind == MirExpressionBool(true)
+      openBrace(edit builder.output, "loop")
+    else
+      let flag = conditionText(edit builder, condition)
+      openBrace(edit builder.output, "while " + flag)
+    end
+    emitRustBlock(edit builder, body)
+    closeBrace(edit builder.output, "")
+  end
+
+  function emitRustRange(edit builder: SourceBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        var first = scalarText(edit builder, rangeStart)
+        match rangeStart.kind
+          case MirExpressionInteger(value)
+            first = suffixedInteger(value, valueType)
+          else
+            let _ = 0
+        end
+        let last = scalarText(edit builder, rangeEnd)
+        builder.following = body
+        let usage = localUsage(builder, loopVariable)
+        let name = rustBinding(edit builder, MirParameter(loopVariable, valueType, MirModeRead), usage)
+        let header = mutableText(name, usage, loopVariable) + " in " + groupedText(first, BindsOr) + ".." + groupedText(last, BindsOr)
+        openBrace(edit builder.output, "for " + header)
+        emitRustBlock(edit builder, body)
+        closeBrace(edit builder.output, "")
+      else
+        return
+    end
+  end
+
+  -- Returning an owned local moves it.
+  function emitRustReturn(edit builder: SourceBuilder, value: MirExpression, target: MirType) effects [alloc]
+  do
+    if plainType(target) == MirTypeUnit
+      emitRustDiscard(edit builder, value)
+      line(edit builder, "return;")
+      return
+    end
+    match value.kind
+      case MirExpressionLocal(name)
+        let spelling = localSpelling(edit builder, name)
+        if ownsPlace(builder, spelling) and secretStorage(naturalType(builder, value)) == secretStorage(target)
+          line(edit builder, "return " + spelling + ";")
+          return
+        end
+      else
+        let _ = 0
+    end
+    let returned = ownedText(edit builder, value, target)
+    line(edit builder, "return " + returned.text + ";")
+  end
+
+  -- Scopes and assignments drop by themselves. Only a release that frees shared
+  -- storage earlier than that is worth a statement.
+  function emitRustDrop(edit builder: SourceBuilder, place: MirPlace) effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, _)
+        let spelling = unwrapOr(indexedName(builder.names, name), "")
+        let position = ownerPosition(builder, spelling)
+        if position < 0 or finalRelease(builder.following, position >= builder.blockFloor)
+          return
+        end
+        match builder.following
+          case MirCons(next, _)
+            match unbox(next)
+              case MirAssign(target, _)
+                if target == place
+                  return
+                end
+              else
+                let _ = 0
+            end
+          case MirNil
+            let _ = 0
+        end
+        line(edit builder, "drop(" + spelling + ");")
+      else
+        return
+    end
+  end
+
+  function emitRustStatement(edit builder: SourceBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        emitRustLet(edit builder, MirParameter(name, valueType, MirModeRead), value)
+      case MirAssign(place, value)
+        emitRustAssign(edit builder, place, value)
+      case MirArraySet(place, index, value)
+        emitElementStore(edit builder, placeExpression(place), OperandPair(own(index), own(value)))
+      case MirIf(_, _, _)
+        emitRustConditional(edit builder, statement)
+      case MirWhile(condition, body)
+        emitRustLoop(edit builder, condition, body)
+      case MirForRange(_, _, _, _, _)
+        emitRustRange(edit builder, statement)
+      case MirBreak
+        line(edit builder, "break;")
+      case MirContinue
+        line(edit builder, "continue;")
+      case MirMatch(scrutinee, arms)
+        emitRustMatch(edit builder, scrutinee, arms)
+      case MirReturn(returned)
+        match returned
+          case Some(expression)
+            let target = builder.returnType
+            emitRustReturn(edit builder, expression, target)
+          case None
+            line(edit builder, "return;")
+        end
+      case MirExpressionStatement(expression)
+        emitRustDiscard(edit builder, expression)
+      case MirTrapIf(condition, code)
+        let fault = rustTrap(edit builder, trapCodeNumber(code) as Int)
+        if condition.kind == MirExpressionBool(true)
+          line(edit builder, fault + ";")
+        else
+          let flag = conditionText(edit builder, condition)
+          openBrace(edit builder.output, "if " + flag)
+          line(edit builder, fault + ";")
+          closeBrace(edit builder.output, "")
+        end
+      case MirDrop(place)
+        emitRustDrop(edit builder, place)
+    end
+  end
+end

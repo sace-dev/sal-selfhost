@@ -1,0 +1,326 @@
+namespace backends.text.c11
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  use backends::text::usage
+
+  -- Release everything a statement created on the way to its result.
+  function closeStatement(edit builder: SourceBuilder, floor: Int) effects [alloc]
+  do
+    releaseOwners(edit builder, floor, "")
+    builder.ownerCount = floor
+  end
+
+  -- A condition outlives its temporaries only by name.
+  function settledCondition(edit builder: SourceBuilder, condition: MirExpression) returns TextOperand effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let value = borrowedValue(edit builder, condition)
+    if builder.ownerCount == floor
+      return value.operand
+    end
+    let named = spillValue(edit builder, value, "bool")
+    closeStatement(edit builder, floor)
+    return named.operand
+  end
+
+  -- One nested block. Its owned locals end with it unless control left earlier.
+  function emitBlock(edit builder: SourceBuilder, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let outerFloor = builder.blockFloor
+    let released = builder.releasedCount
+    builder.blockFloor = floor
+    var cursor = statements
+    var open = true
+    while open
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          builder.following = unbox(tail)
+          emitStatement(edit builder, statement)
+          open = statementCompletes(statement)
+          cursor = unbox(tail)
+      end
+    end
+    if open
+      releaseOwners(edit builder, floor, "")
+    end
+    builder.ownerCount = floor
+    builder.blockFloor = outerFloor
+    builder.releasedCount = released
+  end
+
+  function declareLocal(edit builder: SourceBuilder, slot: MirParameter, value: PendingValue) returns String
+    effects [alloc]
+  do
+    let name = bindLocal(edit builder, slot.name, slot.valueType)
+    let spelling = cType(edit builder, slot.valueType)
+    line(edit builder, spelling + " " + name + " = " + value.operand.text + ";")
+    if not flagSet(localUsage(builder, slot.name).reads, slot.name)
+      line(edit builder, "(void)" + name + ";")
+    end
+    return name
+  end
+
+  function emitDeclaration(edit builder: SourceBuilder, slot: MirParameter, value: MirExpression) effects [alloc]
+  do
+    if plainType(slot.valueType) == MirTypeUnit
+      emitDiscarded(edit builder, value)
+      return
+    end
+    let floor = builder.ownerCount
+    let initial = ownedValue(edit builder, value)
+    let name = declareLocal(edit builder, slot, initial)
+    closeStatement(edit builder, floor)
+    ownPlace(edit builder, slot.valueType, name)
+  end
+
+  -- Keep the effect of an expression whose value nobody wants.
+  function emitDiscarded(edit builder: SourceBuilder, expression: MirExpression) effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let value = borrowedValue(edit builder, expression)
+    if effectRank(value.effect) >= 2
+      if plainType(expression.valueType) == MirTypeUnit
+        line(edit builder, value.operand.text + ";")
+      else
+        line(edit builder, "(void)" + groupedText(value.operand, BindsPrefix) + ";")
+      end
+    else if startsWith(value.operand.text, "sal_v")
+      line(edit builder, "(void)" + value.operand.text + ";")
+    end
+    closeStatement(edit builder, floor)
+  end
+
+  function emitAssignment(edit builder: SourceBuilder, place: MirPlace, expression: MirExpression) effects [alloc]
+  do
+    let valueType = storageType(place)
+    if plainType(valueType) == MirTypeUnit
+      emitDiscarded(edit builder, expression)
+      return
+    end
+    let floor = builder.ownerCount
+    var value = ownedValue(edit builder, expression)
+    let target = placeOperand(edit builder, place)
+    let hook = valueHook(edit builder, valueType, "drop")
+    if hook != ""
+      value = spillTyped(edit builder, value, valueType)
+      line(edit builder, hook + "(" + addressText(target) + ");")
+    end
+    line(edit builder, target.text + " = " + value.operand.text + ";")
+    closeStatement(edit builder, floor)
+  end
+
+  function emitConditional(edit builder: SourceBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirIf(condition, thenBody, elseBody)
+        let flag = settledCondition(edit builder, condition)
+        if not ir::lower_state::hasItems(thenBody) and ir::lower_state::hasItems(elseBody)
+          openBrace(edit builder.output, "if (!" + groupedText(flag, BindsPrefix) + ")")
+          emitBlock(edit builder, elseBody)
+        else
+          openBrace(edit builder.output, "if (" + flag.text + ")")
+          emitBlock(edit builder, thenBody)
+          if ir::lower_state::hasItems(elseBody)
+            continueBrace(edit builder.output, "else")
+            emitBlock(edit builder, elseBody)
+          end
+        end
+        closeBrace(edit builder.output, "")
+      else
+        return
+    end
+  end
+
+  -- A condition needing statements moves into the body, where `continue` still
+  -- re-evaluates it.
+  function emitLoop(edit builder: SourceBuilder, condition: MirExpression, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let outer = beginCapture(edit builder, 1)
+    let value = borrowedValue(edit builder, condition)
+    let inline = builder.ownerCount == floor
+    var flag = value.operand
+    if not inline
+      flag = spillValue(edit builder, value, "bool").operand
+      closeStatement(edit builder, floor)
+    end
+    let setup = endCapture(edit builder, outer)
+    let previous = builder.loopFloor
+    builder.loopFloor = floor
+    if setup == ""
+      openBrace(edit builder.output, "while (" + flag.text + ")")
+    else
+      openBrace(edit builder.output, "while (true)")
+      writeText(edit builder.output, setup)
+      openBrace(edit builder.output, "if (!" + groupedText(flag, BindsPrefix) + ")")
+      line(edit builder, "break;")
+      closeBrace(edit builder.output, "")
+    end
+    emitBlock(edit builder, body)
+    closeBrace(edit builder.output, "")
+    builder.loopFloor = previous
+  end
+
+  function emitRange(edit builder: SourceBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        let floor = builder.ownerCount
+        let bounds = borrowedPair(edit builder, rangeStart, rangeEnd)
+        var limit = listGet(bounds, 1)
+        let spelling = cType(edit builder, valueType)
+        if limit.effect != EffectNone
+          limit = spillValue(edit builder, limit, spelling)
+        end
+        closeStatement(edit builder, floor)
+        let name = bindLocal(edit builder, loopVariable, valueType)
+        let previous = builder.loopFloor
+        builder.loopFloor = floor
+        let header = spelling + " " + name + " = " + listGet(bounds, 0).operand.text + "; " + name + " < " + groupedText(limit.operand, BindsPrefix) + "; ++" + name
+        openBrace(edit builder.output, "for (" + header + ")")
+        emitBlock(edit builder, body)
+        closeBrace(edit builder.output, "")
+        builder.loopFloor = previous
+      else
+        return
+    end
+  end
+
+  -- Name the result before releasing what it was computed from. Returning an owned
+  -- local moves it instead of copying.
+  function emitReturn(edit builder: SourceBuilder, expression: MirExpression) effects [alloc]
+  do
+    if plainType(expression.valueType) == MirTypeUnit
+      emitDiscarded(edit builder, expression)
+      releaseOwners(edit builder, 0, "")
+      line(edit builder, "return;")
+      return
+    end
+    match expression.kind
+      case MirExpressionLocal(name)
+        let place = localSpelling(edit builder, name)
+        if ownsPlace(builder, place) and typeKey(expression.valueType) == typeKey(localType(builder, name))
+          releaseOwners(edit builder, 0, place)
+          line(edit builder, "return " + place + ";")
+          return
+        end
+      else
+        let _ = 0
+    end
+    var value = ownedValue(edit builder, expression)
+    if pendingRelease(builder) and value.effect != EffectNone
+      value = spillTyped(edit builder, value, expression.valueType)
+    end
+    releaseOwners(edit builder, 0, "")
+    line(edit builder, "return " + value.operand.text + ";")
+  end
+
+  function localType(builder: SourceBuilder, name: String) returns MirType effects [alloc]
+  do
+    return unwrapOr(indexedName(builder.storage, name), MirTypeUnit)
+  end
+
+  function emitDrop(edit builder: SourceBuilder, place: MirPlace) effects [alloc]
+  do
+    let valueType = storageType(place)
+    let hook = valueHook(edit builder, valueType, "drop")
+    let target = placeOperand(edit builder, place)
+    if hook != ""
+      line(edit builder, hook + "(" + addressText(target) + ");")
+      let position = ownerPosition(builder, target.text)
+      if position >= 0 and finalRelease(builder.following, position >= builder.blockFloor)
+        markReleased(edit builder, target.text)
+        if not secretStorage(valueType)
+          return
+        end
+      end
+    end
+    if secretStorage(valueType)
+      let scrub = scrubHelper(edit builder)
+      line(edit builder, scrub + "(" + addressText(target) + ", sizeof " + groupedText(target, BindsPrefix) + ");")
+    else if hook != ""
+      let zero = zeroText(edit builder, valueType)
+      line(edit builder, target.text + " = " + zero.text + ";")
+    end
+  end
+
+  -- Volatile stores survive even though nothing reads the memory again.
+  function scrubHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    if claimName(edit builder.defined, "sal_scrub")
+      let body = beginHelper(edit builder)
+      line(edit builder, "volatile uint8_t *bytes = address;")
+      openBrace(edit builder.output, "for (size_t index = 0; index < size; ++index)")
+      line(edit builder, "bytes[index] = 0;")
+      closeBrace(edit builder.output, "")
+      finishHelper(edit builder, body, "static void sal_scrub(void *address, size_t size)")
+    end
+    return "sal_scrub"
+  end
+
+  function emitStatement(edit builder: SourceBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        emitDeclaration(edit builder, MirParameter(name, valueType, MirModeRead), value)
+      case MirAssign(place, value)
+        emitAssignment(edit builder, place, value)
+      case MirArraySet(place, index, value)
+        let floor = builder.ownerCount
+        let _ = storeElement(edit builder, ElementStore(placeExpression(place), index, value))
+        closeStatement(edit builder, floor)
+      case MirIf(_, _, _)
+        emitConditional(edit builder, statement)
+      case MirWhile(condition, body)
+        emitLoop(edit builder, condition, body)
+      case MirForRange(_, _, _, _, _)
+        emitRange(edit builder, statement)
+      case MirBreak
+        let floor = builder.loopFloor
+        releaseOwners(edit builder, floor, "")
+        line(edit builder, "break;")
+      case MirContinue
+        let floor = builder.loopFloor
+        releaseOwners(edit builder, floor, "")
+        line(edit builder, "continue;")
+      case MirMatch(scrutinee, arms)
+        emitMatch(edit builder, scrutinee, arms)
+      case MirReturn(returned)
+        match returned
+          case Some(expression)
+            emitReturn(edit builder, expression)
+          case None
+            releaseOwners(edit builder, 0, "")
+            line(edit builder, "return;")
+        end
+      case MirExpressionStatement(expression)
+        emitDiscarded(edit builder, expression)
+      case MirTrapIf(condition, code)
+        let number = trapCodeNumber(code) as Int
+        if condition.kind == MirExpressionBool(true)
+          line(edit builder, trapText(number))
+        else
+          let flag = settledCondition(edit builder, condition)
+          trapWhen(edit builder, flag.text, number)
+        end
+      case MirDrop(place)
+        emitDrop(edit builder, place)
+    end
+  end
+end

@@ -1,0 +1,362 @@
+namespace backends.wasm.emit_expr
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::verify_expression
+
+  use util::text
+
+  use backends::wasm::encode
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::state
+
+  use backends::wasm::operations
+
+  use backends::wasm::values
+
+  use backends::wasm::conversions
+
+  use backends::wasm::emit_places
+
+  use backends::wasm::emit_calls
+
+  use backends::wasm::emit_raw
+
+  use backends::wasm::emit_checked
+
+  -- Literals live in the data segment, outside reference counting.
+  function literal(kind: MirExpressionKind) returns Bool
+  do
+    return match kind
+      case MirExpressionInteger(_)
+        true
+      case MirExpressionString(_)
+        true
+      case MirExpressionDecimalLiteral(_)
+        true
+      else
+        false
+    end
+  end
+
+  -- Push a value that something else keeps alive for the current statement.
+  function emitBorrowed(edit emitter: Emitter, expression: MirExpression) effects [alloc]
+  do
+    if emitExpression(edit emitter, expression)
+      keepTemporary(edit emitter)
+    end
+  end
+
+  -- Push a value together with one reference to it.
+  function emitOwned(edit emitter: Emitter, expression: MirExpression) effects [alloc]
+  do
+    let fresh = emitExpression(edit emitter, expression)
+    if not fresh and managed(expression.valueType) and not literal(expression.kind)
+      runtimeCall(edit emitter, "retain")
+    end
+  end
+
+  function emitWord(edit emitter: Emitter, expression: MirExpression) effects [alloc]
+  do
+    emitBorrowed(edit emitter, expression)
+    if managed(expression.valueType)
+      loadAt(edit emitter, KindWord, 16)
+    end
+  end
+
+  function allocateBlock(edit emitter: Emitter, size: Int, managedWords: Int) returns Int effects [alloc]
+  do
+    let block = takeLocal(edit emitter, KindHandle)
+    pushFlag(edit emitter, size)
+    pushFlag(edit emitter, managedWords)
+    pushFlag(edit emitter, 0)
+    runtimeCall(edit emitter, "allocate")
+    writeLocal(edit emitter, block)
+    return block
+  end
+
+  function emitFields(edit emitter: Emitter, layout: AggregateLayout, fields: MirSeq<MirFieldInitializer>) returns Int
+    effects [alloc]
+  do
+    let block = allocateBlock(edit emitter, layout.size, layout.managedWords)
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let kind = valueKind(field.value.valueType)
+          match fieldSlot(layout, field.name)
+            case Some(slot)
+              if kind == KindNone
+                emitOwned(edit emitter, field.value)
+              else
+                readLocal(edit emitter, block)
+                emitOwned(edit emitter, field.value)
+                storeAt(edit emitter, kind, slot.offset)
+              end
+            case None
+              reject(edit emitter, "unknown field " + field.name)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return block
+  end
+
+  function emitVariant(edit emitter: Emitter, layout: AggregateLayout, value: MirExpressionKind) effects [alloc]
+  do
+    match value
+      case MirExpressionVariant(_, tag, fields)
+        if not ir::lower_state::hasItems(fields)
+          let payload = bytesNew()
+          var words = payload
+          appendLittleEndian(edit words, tag as UInt64, 8)
+          let address = placeBlock(edit emitter.data, "tag " + integerText(tag), StaticBlock(0, 0, words))
+          pushFlag(edit emitter, address)
+          return
+        end
+        let block = emitFields(edit emitter, layout, fields)
+        if tag != 0
+          readLocal(edit emitter, block)
+          pushWord(edit emitter, tag)
+          storeAt(edit emitter, KindWord, 16)
+        end
+        readLocal(edit emitter, block)
+        returnLocal(edit emitter, block)
+      else
+        reject(edit emitter, "expected a variant")
+    end
+  end
+
+  function emitArray(edit emitter: Emitter, elements: MirSeq<MirExpression>, valueType: MirType) effects [alloc]
+  do
+    let layout = sequenceLayout(edit emitter, valueType)
+    let block = allocateBlock(edit emitter, layout.size, layout.managedWords)
+    var offset = 16
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          readLocal(edit emitter, block)
+          emitOwned(edit emitter, unbox(head))
+          storeAt(edit emitter, valueKind(unbox(head).valueType), offset)
+          offset = offset + 8
+          cursor = unbox(tail)
+      end
+    end
+    readLocal(edit emitter, block)
+    returnLocal(edit emitter, block)
+  end
+
+  function emitLogical(edit emitter: Emitter, operator: MirBinaryOperator, right: MirExpression) effects [alloc]
+  do
+    openBlock(edit emitter, 4, typeCode(WasmInt32))
+    if operator == MirOperatorOr
+      pushFlag(edit emitter, 1)
+      operation(edit emitter.code, 5)
+    end
+    let floor = emitter.slotCount
+    emitBorrowed(edit emitter, right)
+    closeSlots(edit emitter, floor)
+    if operator != MirOperatorOr
+      operation(edit emitter.code, 5)
+      if operator == MirOperatorAnd
+        pushFlag(edit emitter, 0)
+      else
+        pushFlag(edit emitter, 1)
+      end
+    end
+    closeBlock(edit emitter)
+  end
+
+  function emitMath(edit emitter: Emitter, operator: MirFloatOperation, arguments: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = arguments
+    var kind = KindDouble
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          kind = valueKind(unbox(head).valueType)
+          emitBorrowed(edit emitter, unbox(head))
+          if kind == KindSingle and floatInstruction(operator) == ""
+            instruction(edit emitter, "f64.promote_f32")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    emitFloatMath(edit emitter, operator, kind)
+  end
+
+  function viewOperands(kind: MirExpressionKind) returns MirSeq<MirExpression> effects [alloc]
+  do
+    match kind
+      case MirExpressionView(_, arguments)
+        return arguments
+      else
+        return MirNil
+    end
+  end
+
+  function emitView(edit emitter: Emitter, operator: MirViewOperation, view: MirExpression) returns Bool effects [alloc]
+  do
+    if operator == MirViewSliceGet or operator == MirViewStringByteAt or operator == MirViewSubslice or operator == MirViewStringSubslice
+      return emitViewPart(edit emitter, viewOperands(view.kind), view.valueType)
+    end
+    match fixedOperands(viewOperands(view.kind))
+      case OneOperand(source)
+        if operator == MirViewAsSlice
+          emitSlice(edit emitter, source)
+          return true
+        end
+        emitBorrowed(edit emitter, source)
+        if operator == MirViewSliceLength
+          loadAt(edit emitter, KindWord, 32)
+        else if operator == MirViewStringLength
+          runtimeCall(edit emitter, "length")
+        else if operator != MirViewAsStringSlice
+          reject(edit emitter, "malformed view operation")
+        end
+      case TwoOperands(left, right)
+        emitBorrowed(edit emitter, left)
+        if operator != MirViewStringEquals
+          reject(edit emitter, "malformed view operation")
+        end
+        emitBorrowed(edit emitter, right)
+        runtimeCall(edit emitter, "equal_octets")
+      else
+        reject(edit emitter, "malformed view operation")
+    end
+    return false
+  end
+
+  function emitOperator(edit emitter: Emitter, expression: MirExpression) returns Bool effects [alloc]
+  do
+    if needsExpansion(expression) and storedType(expression.valueType) != MirTypeDecimal and storedType(expression.valueType) != MirTypeString
+      return emitChecked(edit emitter, expression)
+    end
+    match expression.kind
+      case MirExpressionUnary(operator, operand)
+        emitBorrowed(edit emitter, unbox(operand))
+        emitUnary(edit emitter, operator, expression.valueType)
+      case MirExpressionBinary(operator, left, right)
+        emitBorrowed(edit emitter, unbox(left))
+        if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+          emitLogical(edit emitter, operator, unbox(right))
+        else
+          emitBorrowed(edit emitter, unbox(right))
+          emitBinary(edit emitter, operator, unbox(left).valueType)
+        end
+      case MirExpressionWrapping(operator, left, right)
+        emitBorrowed(edit emitter, unbox(left))
+        emitBorrowed(edit emitter, unbox(right))
+        emitWrapping(edit emitter, operator, expression.valueType)
+      case MirExpressionBitCount(kind, operand)
+        let source = unbox(operand).valueType
+        emitBorrowed(edit emitter, unbox(operand))
+        emitBitCount(edit emitter, kind, source)
+        return convertInteger(edit emitter, IntegerShape(64, true), integerShape(expression.valueType))
+      case MirExpressionFloatMath(operator, arguments)
+        emitMath(edit emitter, operator, arguments)
+      else
+        return emitChecked(edit emitter, expression)
+    end
+    return managed(expression.valueType)
+  end
+
+  function emitAggregate(edit emitter: Emitter, expression: MirExpression) returns Bool effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRecord(name, fields)
+        let layout = namedLayout(edit emitter, layoutKey(name, 0))
+        if layout.size == 0
+          pushFlag(edit emitter, 0)
+          return true
+        end
+        let block = emitFields(edit emitter, layout, fields)
+        readLocal(edit emitter, block)
+        returnLocal(edit emitter, block)
+      case MirExpressionVariant(name, tag, _)
+        let layout = namedLayout(edit emitter, layoutKey(name, tag))
+        emitVariant(edit emitter, layout, expression.kind)
+      case MirExpressionArrayLiteral(elements)
+        emitArray(edit emitter, elements, expression.valueType)
+      else
+        return emitOperator(edit emitter, expression)
+    end
+    return true
+  end
+
+  -- Push the value of `expression`. The result tells whether it is a handle
+  -- that nobody else owns yet.
+  function emitExpression(edit emitter: Emitter, expression: MirExpression) returns Bool effects [alloc]
+  do
+    let kind = valueKind(expression.valueType)
+    if kind == KindUnsupported
+      reject(edit emitter, "unsupported container type")
+    end
+    match expression.kind
+      case MirExpressionInteger(value)
+        pushInteger(edit emitter, value, expression.valueType)
+      case MirExpressionBool(value)
+        if value
+          pushFlag(edit emitter, 1)
+        else
+          pushFlag(edit emitter, 0)
+        end
+      case MirExpressionFloat(value)
+        pushFloat(edit emitter, value, kind)
+      case MirExpressionString(text)
+        let address = placeText(edit emitter.data, text)
+        pushFlag(edit emitter, address)
+      case MirExpressionDecimalLiteral(text)
+        pushDecimal(edit emitter, text)
+      case MirExpressionZero
+        pushZero(edit emitter, expression.valueType)
+        return kind == KindHandle
+      case MirExpressionLocal(name)
+        let slot = findSlot(edit emitter, name)
+        if slot.kind != KindNone
+          readLocal(edit emitter, slot.number)
+        end
+      case MirExpressionField(base, field)
+        let slot = selectField(edit emitter, unbox(base).valueType, field)
+        emitBorrowed(edit emitter, unbox(base))
+        if kind == KindNone
+          instruction(edit emitter, "drop")
+        else
+          loadAt(edit emitter, kind, slot)
+        end
+      case MirExpressionView(operator, _)
+        return emitView(edit emitter, operator, expression)
+      case MirExpressionOwnNew(value)
+        return emitExpression(edit emitter, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        return emitExpression(edit emitter, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        return emitExpression(edit emitter, unbox(value))
+      case MirExpressionCall(callee, arguments)
+        return emitCall(edit emitter, CallSite(callee, arguments, expression.valueType))
+      case MirExpressionRuntime(symbol, arguments, _)
+        match classifyRaw(symbol)
+          case Some(intrinsic)
+            return emitRaw(edit emitter, intrinsic, expression)
+          case None
+            return emitRuntime(edit emitter, RuntimeSite(symbol, arguments, expression.valueType))
+        end
+      else
+        return emitAggregate(edit emitter, expression)
+    end
+    return false
+  end
+end

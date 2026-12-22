@@ -1,0 +1,228 @@
+namespace backends.text.rust
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  use backends::text::usage
+
+  -- The local whose storage a scrutinee borrows, or "".
+  function borrowedRoot(expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        name
+      case MirExpressionField(base, _)
+        borrowedRoot(unbox(base))
+      case MirExpressionArrayGet(array, _)
+        borrowedRoot(unbox(array))
+      else
+        ""
+    end
+  end
+
+  record MatchSite
+    choiceName: String
+    root: String
+  end
+
+  record ArmPattern
+    pattern: String
+    copies: List<String>
+  end
+
+  function matchedChoice(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeChoice(name)
+        name
+      else
+        ""
+    end
+  end
+
+  function variantTotal(builder: SourceBuilder, valueType: MirType) returns Int effects [alloc]
+  do
+    if valueType == MirTypeBool
+      return 2
+    end
+    match indexedName(builder.choices, matchedChoice(valueType))
+      case Some(declaration)
+        var total = 0
+        var cursor = declaration.variants
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(_, tail)
+              total = total + 1
+              cursor = unbox(tail)
+          end
+        end
+        return total
+      case None
+        return 0
+    end
+  end
+
+  -- `Copy` payloads bind by value. Others bind by reference and are cloned only if
+  -- the arm rebinds the name or changes the storage it points into.
+  function boundField(edit builder: SourceBuilder, binding: MirBinding, site: MatchSite) returns ArmPattern
+    effects [alloc]
+  do
+    let copies: List<String> = listNew()
+    let usage = localUsage(builder, binding.local)
+    if plainType(binding.valueType) == MirTypeUnit or not flagSet(usage.reads, binding.local)
+      return ArmPattern("", copies)
+    end
+    let slot = MirParameter(binding.local, binding.valueType, MirModeRead)
+    let name = rustBinding(edit builder, slot, usage)
+    let field = rustName(binding.field)
+    var bound = mutableText(name, usage, binding.local)
+    if not copyType(edit builder, binding.valueType)
+      bound = "ref " + name
+      let arm = scopeUsage(builder.following)
+      let disturbed = flagSet(arm.writes, site.root) or flagSet(arm.drops, site.root)
+      if disturbed or flagSet(usage.writes, binding.local)
+        listPush(copies, "let " + mutableText(name, usage, binding.local) + " = " + name + ".clone();")
+        pushOwner(edit builder, OwnedValue(name, ""))
+      else
+        indexName(edit builder.references, binding.local, own(true))
+      end
+    end
+    if name == field
+      return ArmPattern(bound, copies)
+    end
+    return ArmPattern(field + ": " + bound, copies)
+  end
+
+  function variantPattern(edit builder: SourceBuilder, pattern: MirPattern, site: MatchSite) returns ArmPattern
+    effects [alloc]
+  do
+    let copies: List<String> = listNew()
+    match pattern
+      case MirPatternVariant(_, tag, bindings)
+        match indexedName(builder.choices, site.choiceName)
+          case Some(declaration)
+            match declaredVariant(declaration, tag)
+              case Some(variant)
+                let parts: List<String> = listNew()
+                var cursor = bindings
+                while true
+                  match cursor
+                    case MirNil
+                      break
+                    case MirCons(head, tail)
+                      let bound = boundField(edit builder, unbox(head), site)
+                      if bound.pattern != ""
+                        listPush(parts, bound.pattern)
+                      end
+                      for index in 0..listLength(bound.copies)
+                        listPush(copies, listGet(bound.copies, index))
+                      end
+                      cursor = unbox(tail)
+                  end
+                end
+                let path = rustName(site.choiceName) + "::" + rustName(variant.name)
+                let total = fieldTotal(variant.fields)
+                if total == 0
+                  return ArmPattern(path, copies)
+                end
+                if listLength(parts) < total
+                  listPush(parts, "..")
+                end
+                return ArmPattern(path + " { " + joinText(parts, ", ") + " }", copies)
+              case None
+                let _ = 0
+            end
+          case None
+            let _ = 0
+        end
+      else
+        let _ = 0
+    end
+    return ArmPattern(rejectSource(edit builder, "unknown variant of " + site.choiceName), copies)
+  end
+
+  function fieldTotal(fields: MirSeq<MirField>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(_, tail)
+          total = total + 1
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function rustPattern(edit builder: SourceBuilder, pattern: MirPattern, site: MatchSite) returns ArmPattern
+    effects [alloc]
+  do
+    match pattern
+      case MirPatternWildcard
+        return ArmPattern("_", listNew())
+      case MirPatternInteger(number)
+        return ArmPattern(llvmInteger(number), listNew())
+      case MirPatternBool(flag)
+        if flag
+          return ArmPattern("true", listNew())
+        end
+        return ArmPattern("false", listNew())
+      case MirPatternVariant(_, _, _)
+        return variantPattern(edit builder, pattern, site)
+    end
+  end
+
+  function emitRustMatch(edit builder: SourceBuilder, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    let valueType = plainType(scrutinee.valueType)
+    let _ = rustType(edit builder, valueType)
+    let value = viewedText(edit builder, scrutinee)
+    let site = MatchSite(matchedChoice(valueType), borrowedRoot(scrutinee))
+    let plan = planArms(arms, variantTotal(builder, valueType))
+    openBrace(edit builder.output, "match " + groupedText(value, BindsOr))
+    var cursor = arms
+    var position = 0
+    var printed = 0
+    while printed < listLength(plan.arms)
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if listGet(plan.arms, printed) == position
+            printed = printed + 1
+            let arm = unbox(head)
+            let floor = builder.ownerCount
+            builder.following = arm.body
+            let bound = rustPattern(edit builder, arm.pattern, site)
+            openBrace(edit builder.output, bound.pattern + " =>")
+            for index in 0..listLength(bound.copies)
+              line(edit builder, listGet(bound.copies, index))
+            end
+            emitRustBlock(edit builder, arm.body)
+            closeBrace(edit builder.output, "")
+            builder.ownerCount = floor
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    if not plan.complete
+      let fault = rustTrap(edit builder, 4)
+      line(edit builder, "_ => " + fault + ",")
+    end
+    closeBrace(edit builder.output, "")
+  end
+end

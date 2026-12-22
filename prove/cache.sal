@@ -1,0 +1,283 @@
+namespace prove.cache
+  use types::fir
+
+  use util::intern
+
+  use util::text
+
+  use frontend::lexer::literals
+
+  use prove::types
+
+  use prove::hmac
+
+  use prove::keys
+
+  record CachedVerdict
+    site: UInt32
+    verdict: ProofVerdict
+  end
+
+  record CacheEntry
+    key: ProofKey
+    verdicts: List<CachedVerdict>
+  end
+
+  -- Entries in memory are already authenticated. Text from disk only gets here
+  -- through `deserializeCache`, which drops anything it can't verify.
+  record ProofCache
+    secret: String
+    keys: StringInterner
+    entries: List<CacheEntry>
+    rejected: Int
+  end
+
+  function newProofCache(secret: String) returns ProofCache effects [alloc]
+  do
+    return ProofCache(secret, emptyInterner(), listNew(), 0)
+  end
+
+  private function cacheHeader() returns String
+  do
+    return "sal-proof-cache/1"
+  end
+
+  private function entryHeader() returns String
+  do
+    return "sal-proof-entry/1"
+  end
+
+  -- A domain tag keeps cache MACs apart from fact-set MACs made with one secret.
+  function cacheMac(secret: String, body: String) returns String effects [alloc]
+  do
+    return hmacText(secret, "SAL-PROOF-MAC\n" + body)
+  end
+
+  -- One line of text: percent-encode control bytes and `%`. UTF-8 stays as is.
+  function escapeLine(text: String) returns String effects [alloc]
+  do
+    let output = bytesNew()
+    for index in 0..stringLength(text)
+      let byte = stringByteAt(text, index)
+      if byte < 32 or byte == 37 or byte == 127
+        let _ = bytesAppend(output, bytesFromString("%" + hexDigitChar(byte >> 4) + hexDigitChar(byte)))
+      else
+        let _ = bytesPush(output, byte as UInt8)
+      end
+    end
+    return bytesToString(output)
+  end
+
+  private function hexDigitValue(byte: Int) returns Int
+  do
+    if byte >= 48 and byte <= 57
+      return byte - 48
+    end
+    if byte >= 97 and byte <= 102
+      return byte - 87
+    end
+    return -1
+  end
+
+  function unescapeLine(text: String) returns Option<String> effects [alloc]
+  do
+    let output = bytesNew()
+    let length = stringLength(text)
+    var index = 0
+    while index < length
+      let byte = stringByteAt(text, index)
+      if byte == 37
+        let upper = hexDigitValue(byteAt(text, index + 1))
+        let lower = hexDigitValue(byteAt(text, index + 2))
+        if upper < 0 or upper > 7 or lower < 0
+          return None
+        end
+        let _ = bytesPush(output, (upper * 16 + lower) as UInt8)
+        index = index + 3
+      else
+        let _ = bytesPush(output, byte as UInt8)
+        index = index + 1
+      end
+    end
+    return Some(bytesToString(output))
+  end
+
+  -- Unknown verdicts never reach the file: a later run may do better.
+  private function verdictLine(cached: CachedVerdict) returns String effects [alloc]
+  do
+    let place = "site " + integerText(cached.site as Int)
+    return match cached.verdict
+      case VerdictProved(trust)
+        place + " proved " + trustText(trust) + "\n"
+      case VerdictRefuted(counterexample)
+        place + " refuted " + escapeLine(counterexample) + "\n"
+      case VerdictUnknown(_)
+        ""
+    end
+  end
+
+  function serializeEntry(entry: CacheEntry, secret: String) returns String effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    listPush(parts, entryHeader() + "\nkey " + entry.key.digest + "\n")
+    for index in 0..listLength(entry.verdicts)
+      listPush(parts, verdictLine(listGet(entry.verdicts, index)))
+    end
+    let body = joinText(parts, "")
+    return body + "mac " + cacheMac(secret, body) + "\n"
+  end
+
+  private function parseVerdict(line: String) returns Option<CachedVerdict> effects [alloc]
+  do
+    let fields = splitText(line, " ")
+    if listLength(fields) < 4 or listGet(fields, 0) != "site"
+      return None
+    end
+    let number = listGet(fields, 1)
+    match parseIntegerMagnitude(number)
+      case Some(site)
+        if site > 4294967295
+          return None
+        end
+        let identifier = site as UInt32
+        let kind = listGet(fields, 2)
+        if kind == "proved" and listLength(fields) == 4
+          match trustNamed(listGet(fields, 3))
+            case Some(trust)
+              return Some(CachedVerdict(identifier, VerdictProved(trust)))
+            case None
+              return None
+          end
+        end
+        if kind == "refuted"
+          let start = stringLength("site " + number + " refuted ")
+          match unescapeLine(stringSlice(line, start, stringLength(line)))
+            case Some(counterexample)
+              return Some(CachedVerdict(identifier, VerdictRefuted(counterexample)))
+            case None
+              return None
+          end
+        end
+      case None
+        return None
+    end
+    return None
+  end
+
+  -- `block` runs from one entry header to the next. The MAC is checked before
+  -- any field is read, then the entry must print back to the same bytes.
+  function deserializeEntry(block: String, secret: String) returns Option<CacheEntry> effects [alloc]
+  do
+    let length = stringLength(block)
+
+    if length < 70 or stringLength(secret) == 0
+      return None
+    end
+    let body = stringSlice(block, 0, length - 69)
+    let trailer = stringSlice(block, length - 69, length)
+    if not equalConstantTime(trailer, "mac " + cacheMac(secret, body) + "\n")
+      return None
+    end
+    let lines = splitText(body, "\n")
+    let count = listLength(lines)
+    if count < 3 or listGet(lines, 0) != entryHeader() or not startsWith(listGet(lines, 1), "key ")
+      return None
+    end
+    let keyLine = listGet(lines, 1)
+    let verdicts: List<CachedVerdict> = listNew()
+    var previous = -1
+    for index in 2..count - 1
+      match parseVerdict(listGet(lines, index))
+        case Some(cached)
+          if cached.site as Int <= previous
+            return None
+          end
+          previous = cached.site as Int
+          listPush(verdicts, cached)
+        case None
+          return None
+      end
+    end
+    let entry = CacheEntry(ProofKey(stringSlice(keyLine, 4, stringLength(keyLine))), verdicts)
+    if serializeEntry(entry, secret) != block
+      return None
+    end
+    return Some(entry)
+  end
+
+  -- Replaces the whole entry. Verdicts must be in site order.
+  function storeEntry(edit cache: ProofCache, entry: CacheEntry) effects [alloc]
+  do
+    let slot = internName(edit cache.keys, entry.key.digest).value as Int
+    if slot < listLength(cache.entries)
+      listSet(cache.entries, slot, entry)
+    else
+      listPush(cache.entries, entry)
+    end
+  end
+
+  function lookupEntry(cache: ProofCache, key: ProofKey) returns Option<CacheEntry> effects [alloc]
+  do
+    return match tryInternId(cache.keys, key.digest)
+      case Some(slot)
+        Some(listGet(cache.entries, slot.value as Int))
+      case None
+        None
+    end
+  end
+
+  -- Key order, so insertion order never shows. No clock, path or host name.
+  function serializeCache(cache: ProofCache) returns String effects [alloc]
+  do
+    if stringLength(cache.secret) == 0
+      return cacheHeader() + "\n"
+    end
+    let digests: List<String> = listNew()
+    for index in 0..listLength(cache.entries)
+      listPush(digests, listGet(cache.entries, index).key.digest)
+    end
+    let order = sortIndicesByText(digests)
+    let parts: List<String> = listNew()
+    listPush(parts, cacheHeader() + "\n")
+    for position in 0..listLength(order)
+      let entry = listGet(cache.entries, listGet(order, position))
+      if listLength(entry.verdicts) > 0
+        listPush(parts, serializeEntry(entry, cache.secret))
+      end
+    end
+    return joinText(parts, "")
+  end
+
+  -- Fails closed entry by entry: a bad entry is a miss, never an error. Two
+  -- authentic entries for one key are a replay, so both are dropped.
+  function deserializeCache(text: String, secret: String) returns ProofCache effects [alloc]
+  do
+    var cache = newProofCache(secret)
+    let header = cacheHeader() + "\n"
+    if not startsWith(text, header)
+      if stringLength(text) > 0
+        cache.rejected = 1
+      end
+      return cache
+    end
+    let marker = entryHeader() + "\n"
+    let blocks = splitText(stringSlice(text, stringLength(header), stringLength(text)), marker)
+    if stringLength(listGet(blocks, 0)) > 0
+      cache.rejected = cache.rejected + 1
+    end
+    for index in 1..listLength(blocks)
+      match deserializeEntry(marker + listGet(blocks, index), secret)
+        case Some(entry)
+          if isSome(lookupEntry(cache, entry.key))
+            storeEntry(edit cache, CacheEntry(entry.key, listNew()))
+            cache.rejected = cache.rejected + 1
+          else
+            storeEntry(edit cache, entry)
+          end
+        case None
+          cache.rejected = cache.rejected + 1
+      end
+    end
+    return cache
+  end
+end

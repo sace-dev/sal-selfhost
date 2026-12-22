@@ -48,7 +48,7 @@ sources_for() {
     local roots=(kernels) folder listing
     if (($1 >= 2)); then roots+=(types util diag frontend/lexer frontend/parser); fi
     if (($1 >= 3)); then roots+=(frontend/check pkg); fi
-    if (($1 >= 4)); then roots+=(ir backends runtime shell); fi
+    if (($1 >= 4)); then roots+=(ir prove backends runtime shell); fi
     for folder in "${roots[@]}"; do
         [[ -d $folder ]] || die "missing $folder/"
         listing=$(find "$folder" -type f -name '*.sal')

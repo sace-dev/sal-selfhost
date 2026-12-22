@@ -1,0 +1,316 @@
+namespace backends.devices.st_support
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  use backends::devices::literals
+
+  use backends::devices::names
+
+  use util::text
+
+  private function plcIntegerType(width: MirIntegerWidth) returns String effects [alloc]
+  do
+    let sizes = words("SINT INT DINT LINT")
+    var slot = 0
+    var bits = mirIntegerBits(width) as Int
+    while bits > 8 and slot < 3
+      slot = slot + 1
+      bits = bits / 2
+    end
+    if mirIntegerSigned(width)
+      return listGet(sizes, slot)
+    end
+    return "U" + listGet(sizes, slot)
+  end
+
+  -- The `ANY_BIT` type as wide as `width`: bitwise operators and shifts only exist on those.
+  private function plcBitType(width: MirIntegerWidth) returns String
+  do
+    let bits = mirIntegerBits(width)
+    if bits == 8
+      return "BYTE"
+    end
+    if bits == 16
+      return "WORD"
+    end
+    if bits == 32
+      return "DWORD"
+    end
+    return "LWORD"
+  end
+
+  function toBits(width: MirIntegerWidth, text: String) returns String effects [alloc]
+  do
+    return plcIntegerType(width) + "_TO_" + plcBitType(width) + "(" + text + ")"
+  end
+
+  function fromBits(width: MirIntegerWidth, text: String) returns String effects [alloc]
+  do
+    return plcBitType(width) + "_TO_" + plcIntegerType(width) + "(" + text + ")"
+  end
+
+  private function unsignedTwin(width: MirIntegerWidth) returns String effects [alloc]
+  do
+    if mirIntegerSigned(width)
+      return "U" + plcIntegerType(width)
+    end
+    return plcIntegerType(width)
+  end
+
+  -- `text` modulo `2^bits` as a `ULINT`: the two's complement pattern of a signed value.
+  function residueText(width: MirIntegerWidth, text: String) returns String effects [alloc]
+  do
+    let twin = unsignedTwin(width)
+    var pattern = text
+    if mirIntegerSigned(width)
+      pattern = plcBitType(width) + "_TO_" + twin + "(" + toBits(width, text) + ")"
+    end
+    if twin == "ULINT"
+      return pattern
+    end
+    return twin + "_TO_ULINT(" + pattern + ")"
+  end
+
+  -- Wrapping arithmetic on `ULINT` residues, reduced explicitly below 64 bits: a controller that
+  -- computes narrow integers in wider registers would otherwise keep the carry.
+  function wrappedText(width: MirIntegerWidth, operator: MirWrappingOperator, operands: DeviceTexts) returns String
+    effects [alloc]
+  do
+    let left = residueText(width, operands.left)
+    let right = residueText(width, operands.right)
+    let bits = mirIntegerBits(width)
+    let modulus = signedNumber(1 as Int128 << bits % 64)
+    var sum = match operator
+      case MirWrappingAdd
+        left + " + " + right
+      case MirWrappingMultiply
+        left + " * " + right
+      case MirWrappingSubtract
+        if bits < 64
+          left + " + " + modulus + " - " + right
+        else
+          left + " - " + right
+        end
+    end
+    let twin = unsignedTwin(width)
+    if bits < 64
+      sum = "ULINT_TO_" + twin + "((" + sum + ") MOD " + modulus + ")"
+    else
+      sum = "(" + sum + ")"
+    end
+    if mirIntegerSigned(width)
+      return fromBits(width, twin + "_TO_" + plcBitType(width) + "(" + sum + ")")
+    end
+    return sum
+  end
+
+  private function variantBase(name: String) returns String effects [alloc]
+  do
+    let parts = splitText(name, "::")
+    return listGet(parts, listLength(parts) - 1)
+  end
+
+  private function variantUses(choices: MirSeq<MirChoiceDeclaration>, key: String) returns Int effects [alloc]
+  do
+    var uses = 0
+    var cursor = choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var variants = unbox(head).variants
+          while true
+            match variants
+              case MirNil
+                break
+              case MirCons(variant, rest)
+                if asciiLower(variantBase(unbox(variant).name)) == key
+                  uses = uses + 1
+                end
+                variants = unbox(rest)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return uses
+  end
+
+  -- Enumerators share one scope on a PLC: a variant name several choices use is qualified by
+  -- its type.
+  function enumeratorName(edit writer: DeviceWriter, choiceName: String, tag: Int64) returns String effects [alloc]
+  do
+    match findChoiceDeclaration(writer.choices, choiceName)
+      case Some(declaration)
+        match findVariantDeclaration(declaration.variants, tag)
+          case Some(variant)
+            let base = variantBase(variant.name)
+            if variantUses(writer.choices, asciiLower(base)) > 1
+              return deviceIdentifier(LanguageStructuredText, choiceName) + "_" + base
+            end
+            return deviceIdentifier(LanguageStructuredText, base)
+          case None
+            return deviceFailure(edit writer, "variant " + integerText(tag) + " of choice " + choiceName)
+        end
+      case None
+        return deviceFailure(edit writer, "choice " + choiceName)
+    end
+  end
+
+  -- Arrays cross a call, nest, or sit in a `STRUCT` only through a named type, declared here the
+  -- first time it is needed: before the type or function being printed.
+  function plcType(edit writer: DeviceWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        plcIntegerType(width)
+      case MirTypeFloat32
+        "REAL"
+      case MirTypeFloat64
+        "LREAL"
+      case MirTypeBool
+        "BOOL"
+      case MirTypeRecord(name)
+        deviceIdentifier(LanguageStructuredText, name)
+      case MirTypeChoice(name)
+        deviceIdentifier(LanguageStructuredText, name)
+      case MirTypeArray(element, length)
+        let inner = plcType(edit writer, unbox(element))
+        let name = "SAL_ARR_" + integerText(length as Int) + "_" + inner
+        if not listHas(writer.arrayTypes, name)
+          listPush(writer.arrayTypes, name)
+          let bounds = " : ARRAY[0.." + integerText(length as Int - 1) + "] OF "
+          appendFragment(edit writer.typeText, "TYPE " + name + bounds + inner + ";\nEND_TYPE\n\n")
+        end
+        name
+      else
+        deviceFailure(edit writer, "type " + typeDescription(valueType))
+    end
+  end
+
+  function plcBitCount(edit writer: DeviceWriter, operation: MirBitCountKind, operands: DeviceTexts) returns String
+    effects [alloc]
+  do
+    let name = match operation
+      case MirBitsOnes
+        "SAL_COUNT_ONES"
+      case MirBitsLeading
+        "SAL_LEADING_ZEROS"
+      case MirBitsTrailing
+        "SAL_TRAILING_ZEROS"
+    end
+    requireFeature(edit writer, name)
+    return name + "(" + operands.left + ", " + operands.right + ")"
+  end
+
+  -- `value.text` holds the joined operands of an operation over `value.valueType`.
+  function plcMath(edit writer: DeviceWriter, operator: MirFloatOperation, value: DeviceValue) returns String
+    effects [alloc]
+  do
+    let real = plcType(edit writer, value.valueType)
+    var name = match operator
+      case MirFloatSquareRoot
+        "SQRT"
+      case MirFloatAbsolute
+        "ABS"
+      case MirFloatMinimum
+        "MIN"
+      case MirFloatMaximum
+        "MAX"
+      case MirFloatSine
+        "SIN"
+      case MirFloatCosine
+        "COS"
+      case MirFloatTangent
+        "TAN"
+      case MirFloatExponential
+        "EXP"
+      case MirFloatNaturalLog
+        "LN"
+      case MirFloatPower
+        "EXPT"
+      case MirFloatFloor
+        "SAL_FLOOR_"
+      case MirFloatCeiling
+        "SAL_CEIL_"
+      case MirFloatTruncate
+        "SAL_TRUNC_"
+      case MirFloatArcTangent2
+        "SAL_ATAN2_"
+      else
+        deviceFailure(edit writer, "gpuSample texture reads (GPU targets only)")
+    end
+    if startsWith(name, "SAL_")
+      name = name + real
+      requireFeature(edit writer, name)
+    end
+    return name + "(" + value.text + ")"
+  end
+
+  private function bitCountSupport(name: String) returns String effects [alloc]
+  do
+    let head = "FUNCTION " + name + " : LINT\nVAR_INPUT\n    pattern : ULINT;\n    width : LINT;\nEND_VAR\nVAR\n    rest : ULINT;\n    total : LINT;\nEND_VAR\n    rest := pattern;\n"
+    let tail = "    END_WHILE;\n    " + name + " := total;\nEND_FUNCTION\n\n"
+    if name == "SAL_COUNT_ONES"
+      return head + "    total := 0;\n    WHILE rest <> 0 DO\n        total := total + ULINT_TO_LINT(rest MOD 2);\n        rest := rest / 2;\n" + tail
+    end
+    if name == "SAL_LEADING_ZEROS"
+      return head + "    total := width;\n    WHILE rest <> 0 DO\n        total := total - 1;\n        rest := rest / 2;\n" + tail
+    end
+    return head + "    total := 0;\n    WHILE (total < width) AND ((rest MOD 2) = 0) DO\n        total := total + 1;\n        rest := rest / 2;\n" + tail
+  end
+
+  -- Rounding goes through `LINT`, exact below 2^23 (`REAL`) or 2^52 (`LREAL`); every larger
+  -- value, infinity and NaN is already its own rounding.
+  private function roundingSupport(name: String, real: String) returns String effects [alloc]
+  do
+    let limit = if real == "REAL"
+      "8388608.0"
+    else
+      "4503599627370496.0"
+    end
+    let down = "    IF " + name + " > a THEN " + name + " := " + name + " - 1.0; END_IF;\n"
+    let raise = "    IF " + name + " < a THEN " + name + " := " + name + " + 1.0; END_IF;\n"
+    var adjust = "    IF a > 0.0 THEN\n    " + down + "    ELSE\n    " + raise + "    END_IF;\n"
+    if startsWith(name, "SAL_FLOOR_")
+      adjust = down
+    else if startsWith(name, "SAL_CEIL_")
+      adjust = raise
+    end
+    let head = "FUNCTION " + name + " : " + real + "\nVAR_INPUT\n    a : " + real + ";\nEND_VAR\n"
+    let whole = "    IF NOT (ABS(a) < " + limit + ") OR (a = 0.0) THEN\n        " + name + " := a;\n        RETURN;\n    END_IF;\n"
+    return head + whole + "    " + name + " := LINT_TO_" + real + "(" + real + "_TO_LINT(a));\n" + adjust + "END_FUNCTION\n\n"
+  end
+
+  private function arcTangentSupport(name: String, real: String) returns String effects [alloc]
+  do
+    let half = "3.141592653589793"
+    let assign = "        " + name + " := "
+    let head = "FUNCTION " + name + " : " + real + "\nVAR_INPUT\n    y : " + real + ";\n    x : " + real + ";\nEND_VAR\n"
+    let right = "    IF x > 0.0 THEN\n" + assign + "ATAN(y / x);\n"
+    let left = "    ELSIF (x < 0.0) AND (y >= 0.0) THEN\n" + assign + "ATAN(y / x) + " + half + ";\n    ELSIF x < 0.0 THEN\n" + assign + "ATAN(y / x) - " + half + ";\n"
+    let axis = "    ELSIF y > 0.0 THEN\n" + assign + half + " / 2.0;\n    ELSIF y < 0.0 THEN\n" + assign + "-" + half + " / 2.0;\n    ELSE\n" + assign + "y;\n    END_IF;\nEND_FUNCTION\n\n"
+    return head + right + left + axis
+  end
+
+  -- Source of each `SAL_*` support function the printer may request.
+  function plcSupport(feature: String) returns String effects [alloc]
+  do
+    let real = if endsWith(feature, "_LREAL")
+      "LREAL"
+    else
+      "REAL"
+    end
+    if startsWith(feature, "SAL_ATAN2_")
+      return arcTangentSupport(feature, real)
+    end
+    if startsWith(feature, "SAL_COUNT") or endsWith(feature, "_ZEROS")
+      return bitCountSupport(feature)
+    end
+    return roundingSupport(feature, real)
+  end
+end

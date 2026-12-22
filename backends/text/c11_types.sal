@@ -1,0 +1,279 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- Structural name of a C type. Handles share one representation; `Secret` stays
+  -- visible only where releasing the value must also erase it.
+  function typeKey(valueType: MirType) returns String effects [alloc]
+  do
+    let scalar = scalarKey(valueType)
+    if scalar != ""
+      return scalar
+    end
+    match valueType
+      case MirTypeRecord(name)
+        return "rec_" + llvmName(name)
+      case MirTypeChoice(name)
+        return "chc_" + llvmName(name)
+      case MirTypeArray(element, length)
+        return "arr" + integerText(length as Int) + "_" + typeKey(unbox(element))
+      case MirTypeSlice(element)
+        return "slice_" + typeKey(unbox(element))
+      case MirTypeStringSlice
+        return "view"
+      case MirTypeSecret(inner)
+        return secretKey(unbox(inner))
+      else
+        return "handle"
+    end
+  end
+
+  function secretKey(inner: MirType) returns String effects [alloc]
+  do
+    return match inner
+      case MirTypeString
+        "secret_text"
+      case MirTypeBytes
+        "secret_bytes"
+      case MirTypeOwn(_)
+        "secret_own"
+      else
+        typeKey(inner)
+    end
+  end
+
+  function cIntegerType(width: MirIntegerWidth) returns String effects [alloc]
+  do
+    if width == MirInt128
+      return "__int128"
+    end
+    if width == MirUInt128
+      return "unsigned __int128"
+    end
+    let bits = integerText(mirIntegerBits(width) as Int)
+    if mirIntegerSigned(width)
+      return "int" + bits + "_t"
+    end
+    return "uint" + bits + "_t"
+  end
+
+  -- Spell a type, defining it (and everything it embeds) on first use.
+  function cType(edit builder: SourceBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    let plain = plainType(valueType)
+    match plain
+      case MirTypeInteger(width)
+        return cIntegerType(width)
+      case MirTypeFloat32
+        return "float"
+      case MirTypeFloat64
+        return "double"
+      case MirTypeBool
+        return "bool"
+      case MirTypeUnit
+        return "uint8_t"
+      case MirTypeRecord(name)
+        defineRecord(edit builder, name)
+      case MirTypeChoice(name)
+        defineChoice(edit builder, name)
+      case MirTypeArray(element, length)
+        if claimName(edit builder.defined, "type " + typeKey(plain))
+          let spelling = cType(edit builder, unbox(element))
+          let count = if length == 0
+            1
+          else
+            length as Int
+          end
+          openBrace(edit builder.types, "typedef struct")
+          writeLine(edit builder.types, spelling + " items[" + integerText(count) + "];")
+          closeBrace(edit builder.types, " sal_" + typeKey(plain) + ";\n")
+        end
+      case MirTypeSlice(element)
+        if claimName(edit builder.defined, "type " + typeKey(plain))
+          let spelling = cType(edit builder, unbox(element))
+          defineView(edit builder, spelling, typeKey(plain))
+        end
+      case MirTypeStringSlice
+        if claimName(edit builder.defined, "type view")
+          defineView(edit builder, "const uint8_t", "view")
+        end
+      else
+        if claimName(edit builder.defined, "type handle")
+          writeLine(edit builder.types, "typedef int64_t sal_handle;\n")
+        end
+    end
+    return "sal_" + typeKey(plain)
+  end
+
+  function defineView(edit builder: SourceBuilder, element: String, key: String) effects [alloc]
+  do
+    openBrace(edit builder.types, "typedef struct")
+    writeLine(edit builder.types, element + " *data;")
+    writeLine(edit builder.types, "int64_t length;")
+    closeBrace(edit builder.types, " sal_" + key + ";\n")
+  end
+
+  function fieldName(name: String) returns String effects [alloc]
+  do
+    return sourceName(LanguageC11, name)
+  end
+
+  -- Resolve every member first: a definition must precede the struct embedding it.
+  function memberLines(edit builder: SourceBuilder, fields: MirSeq<MirField>) returns List<String> effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          listPush(lines, cType(edit builder, field.valueType) + " " + fieldName(field.name) + ";")
+          cursor = unbox(tail)
+      end
+    end
+    return lines
+  end
+
+  function writeMembers(edit builder: SourceBuilder, lines: List<String>) effects [alloc]
+  do
+    for index in 0..listLength(lines)
+      writeLine(edit builder.types, listGet(lines, index))
+    end
+  end
+
+  function defineRecord(edit builder: SourceBuilder, name: String) effects [alloc]
+  do
+    if not claimName(edit builder.defined, "record " + name)
+      return
+    end
+    match indexedName(builder.records, name)
+      case Some(declaration)
+        let lines = memberLines(edit builder, declaration.fields)
+        if listLength(lines) == 0
+          listPush(lines, "uint8_t sal_empty;")
+        end
+        openBrace(edit builder.types, "typedef struct")
+        writeMembers(edit builder, lines)
+        closeBrace(edit builder.types, " sal_rec_" + llvmName(name) + ";\n")
+      case None
+        let _ = rejectSource(edit builder, "unknown record " + name)
+    end
+  end
+
+  function variantMember(tag: Int64) returns String effects [alloc]
+  do
+    return "v" + integerText(tag)
+  end
+
+  function defineChoice(edit builder: SourceBuilder, name: String) effects [alloc]
+  do
+    if not claimName(edit builder.defined, "choice " + name)
+      return
+    end
+    match indexedName(builder.choices, name)
+      case None
+        let _ = rejectSource(edit builder, "unknown choice " + name)
+      case Some(declaration)
+        let members: List<String> = listNew()
+        var cursor = declaration.variants
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let variant = unbox(head)
+              let lines = memberLines(edit builder, variant.fields)
+              if listLength(lines) > 0
+                listPush(members, "struct { " + joinText(lines, " ") + " } " + variantMember(variant.tag) + ";")
+              end
+              cursor = unbox(tail)
+          end
+        end
+        openBrace(edit builder.types, "typedef struct")
+        writeLine(edit builder.types, "int64_t tag;")
+        if listLength(members) > 0
+          openBrace(edit builder.types, "union")
+          writeMembers(edit builder, members)
+          closeBrace(edit builder.types, " as;")
+        end
+        closeBrace(edit builder.types, " sal_chc_" + llvmName(name) + ";\n")
+    end
+  end
+
+  function managedFields(edit builder: SourceBuilder, fields: MirSeq<MirField>) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if managedType(edit builder, unbox(head).valueType)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- Whether copying the value must retain a runtime handle. Only an `Own` box can
+  -- close a type cycle, and a box is managed without looking inside.
+  function managedType(edit builder: SourceBuilder, valueType: MirType) returns Bool effects [alloc]
+  do
+    let plain = plainType(valueType)
+    if handleType(plain)
+      return true
+    end
+    let key = "managed " + typeKey(plain)
+    match indexedName(builder.traits, key)
+      case Some(known)
+        return known
+      case None
+        let _ = 0
+    end
+    var managed = false
+    match plain
+      case MirTypeRecord(name)
+        match indexedName(builder.records, name)
+          case Some(declaration)
+            managed = managedFields(edit builder, declaration.fields)
+          case None
+            let _ = rejectSource(edit builder, "unknown record " + name)
+        end
+      case MirTypeChoice(name)
+        match indexedName(builder.choices, name)
+          case Some(declaration)
+            var cursor = declaration.variants
+            while true
+              match cursor
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  managed = managed or managedFields(edit builder, unbox(head).fields)
+                  cursor = unbox(tail)
+              end
+            end
+          case None
+            let _ = rejectSource(edit builder, "unknown choice " + name)
+        end
+      case MirTypeArray(element, length)
+        managed = length > 0 and managedType(edit builder, unbox(element))
+      else
+        return false
+    end
+    indexName(edit builder.traits, key, own(managed))
+    return managed
+  end
+end

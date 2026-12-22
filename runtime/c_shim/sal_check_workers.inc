@@ -15,6 +15,8 @@ static int start_worker(pthread_t *thread, void *(*entry)(void *), void *argumen
 #define CHECK_ENTRY(name) sal_fn_shell_3a_3anative_5fentry_3a_3a##name
 typedef struct { int64_t modules, nodes; _Bool parse_only; } NativeHeaders;
 typedef struct { int64_t trees, indexes; } NativeStream;
+typedef struct { int64_t modules; NativeStream names; int64_t imports; } NativePlan;
+typedef struct { int64_t trees[3], indexes[3]; } NativeParts;
 extern void CHECK_ENTRY(nativeEmptyHeaders)(NativeHeaders *);
 extern int64_t CHECK_ENTRY(nativeEmptyLayout)(void);
 extern int64_t CHECK_ENTRY(nativeWorkerHeader)(int64_t, uint32_t, int64_t *);
@@ -33,15 +35,32 @@ typedef struct {
     FILE *spool;
 } CheckFile;
 
+typedef struct CheckBatch CheckBatch;
+typedef struct CheckPool CheckPool;
+
+// Tasks of one phase run in any order. A worker's layout survives between
+// its tasks. A phase either hands its handles to the coordinator or drops
+// everything a task allocated before the next one starts.
 typedef struct {
+    void (*run)(CheckBatch *batch, size_t index, int64_t *layout);
+    size_t count;
+    _Bool adopt, frozen;
+} CheckPhase;
+
+struct CheckBatch {
     const SalSnapshot *snapshot;
     NativeStream stream;
+    NativePlan plan;
+    NativeParts parts;
     int64_t order, entry, triple, layout;
     size_t count, workers, queued;
     atomic_size_t next;
+    CheckPhase phase;
+    CheckPool *pool;
+    _Bool settled, success;
     CheckFile **dispatch;
     CheckFile files[];
-} CheckBatch;
+};
 
 extern int64_t CHECK_ENTRY(nativeEmitParse)(int64_t, uint32_t);
 static void store_snapshot(CheckFile *file);
@@ -52,69 +71,7 @@ static void read_header(CheckFile *file, int64_t *layout) {
     if (file->spool && file->source) store_snapshot(file);
 }
 
-static void *check_files(void *argument) {
-    CheckBatch *batch = argument;
-    int64_t layout = 0;
-    if (batch->snapshot) sal_rt_attach_immortal(batch->snapshot);
-    if (batch->snapshot && batch->order) sal_rt_worker_arena_begin();
-    if (!batch->order)
-        layout = batch->layout ? sal_rt_own_clone(batch->layout) : CHECK_ENTRY(nativeEmptyLayout)();
-    while (!sal_rt_has_arith_error()) {
-        size_t index = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);
-        if (index >= batch->count) break;
-        CheckFile *file = batch->dispatch[index];
-        if (!batch->order) {
-            read_header(file, &layout);
-            continue;
-        }
-        NativeStream local = batch->stream;
-        file->errors = CHECK_ENTRY(nativeCheckWorkerFile)(&local, file->source, file->identifier);
-        if (batch->snapshot) sal_rt_worker_arena_reset();
-    }
-    nativeTextDrop(layout);
-    int failed = sal_rt_has_arith_error() != 0;
-    if (batch->workers == 1 && !batch->snapshot) return failed ? argument : NULL;
-#ifndef SAL_RT_CHECKED_SLOTS
-    if (!batch->order && !failed) {
-        SalTransfer *transfer = sal_rt_detach_arenas();
-        if (transfer) return transfer;
-        failed = 1;
-    }
-#endif
-    sal_rt_reset_runtime();
-    return failed ? argument : NULL;
-}
-static int run_workers(CheckBatch *batch) {
-    if (batch->order) atomic_store_explicit(&batch->next, 0, memory_order_relaxed);
-    if (batch->workers == 1 && !batch->snapshot) return !check_files(batch);
-#ifdef SAL_RT_CHECKED_SLOTS
-    // Page/index pairs cannot migrate across arenas. Build the headers
-    // locally, then publish them just like direct handles for pass two.
-    if (!batch->order) {
-        int64_t layout = CHECK_ENTRY(nativeEmptyLayout)();
-        for (size_t index = 0; index < batch->count; ++index)
-            read_header(batch->dispatch[index], &layout);
-        nativeTextDrop(layout);
-        return !sal_rt_has_arith_error();
-    }
-#endif
-    pthread_t *threads = calloc(batch->workers, sizeof(*threads));
-    if (!threads) return 0;
-    size_t started = 0;
-    while (started < batch->workers &&
-           !start_worker(&threads[started], check_files, batch)) ++started;
-    int success = started != 0;
-    for (size_t index = 0; index < started; ++index) {
-        void *result = NULL;
-        if (pthread_join(threads[index], &result)) abort();
-        if (result == batch) success = 0;
-#ifndef SAL_RT_CHECKED_SLOTS
-        else if (result) sal_rt_adopt_arenas(result);
-#endif
-    }
-    free(threads);
-    return success;
-}
-
+#include "sal_check_pool.inc"
 #include "sal_check_layout.inc"
+#include "sal_check_prepare.inc"
 #include "sal_check_batch.inc"

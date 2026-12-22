@@ -1,0 +1,387 @@
+namespace backends.text.rust
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- Field, variant, type and function names share one spelling rule.
+  function rustName(name: String) returns String effects [alloc]
+  do
+    return sourceName(LanguageRust, name)
+  end
+
+  -- Spell a type, defining it (and the support code it needs) on first use.
+  function rustType(edit builder: SourceBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeSecret(_)
+        let content = plainType(valueType)
+        requireErasure(edit builder, content)
+        return "SalSecret<" + rustType(edit builder, content) + ">"
+      case MirTypeUnit
+        return "()"
+      case MirTypeString
+        requireSupport(edit builder, "text")
+        return "SalStr"
+      case MirTypeStringSlice
+        requireSupport(edit builder, "text")
+        return "SalStr"
+      case MirTypeBytes
+        requireSupport(edit builder, "bytes")
+        return "SalBytes"
+      case MirTypeDecimal
+        requireSupport(edit builder, "decimal")
+        return "SalDecimal"
+      case MirTypeOwn(inner)
+        requireSupport(edit builder, "own")
+        return "SalOwn<" + rustType(edit builder, unbox(inner)) + ">"
+      case MirTypeSlice(element)
+        requireSupport(edit builder, "slice")
+        return "SalSlice<" + rustType(edit builder, unbox(element)) + ">"
+      case MirTypeArray(element, length)
+        return "[" + rustType(edit builder, unbox(element)) + "; " + integerText(length as Int) + "]"
+      case MirTypeContainer(name, items)
+        return rustContainer(edit builder, name, items)
+      case MirTypeRecord(name)
+        defineStruct(edit builder, name)
+        return rustName(name)
+      case MirTypeChoice(name)
+        defineEnum(edit builder, name)
+        return rustName(name)
+      case MirTypeHandle
+        return rejectSource(edit builder, "raw runtime handles have no Rust type")
+      else
+        return scalarKey(valueType)
+    end
+  end
+
+  function rustContainer(edit builder: SourceBuilder, name: String, items: MirSeq<MirType>) returns String effects [alloc]
+  do
+    if name == "List"
+      requireSupport(edit builder, "list")
+      return "SalList<" + rustType(edit builder, containerItem(items, 0)) + ">"
+    end
+    if name == "Map"
+      let keyType = containerItem(items, 0)
+      if not typeTrait(edit builder, keyType, TraitKey)
+        return rejectSource(edit builder, "unsupported Map key")
+      end
+      requireSupport(edit builder, "map")
+      let key = rustType(edit builder, keyType)
+      return "SalMap<" + key + ", " + rustType(edit builder, containerItem(items, 1)) + ">"
+    end
+    return rejectSource(edit builder, "unsupported container " + name)
+  end
+
+  function containerItem(items: MirSeq<MirType>, position: Int) returns MirType effects [alloc]
+  do
+    var cursor = items
+    var rest = position
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if rest == 0
+            return unbox(head)
+          end
+          rest = rest - 1
+          cursor = unbox(tail)
+      end
+    end
+    return MirTypeUnit
+  end
+
+  -- `Copy` decides between moving and cloning; map keys also need `Eq` and `Hash`.
+  choice RustTrait
+    TraitCopy
+    TraitKey
+  end
+
+  function typeTrait(edit builder: SourceBuilder, valueType: MirType, question: RustTrait) returns Bool effects [alloc]
+  do
+    match valueType
+      case MirTypeInteger(_)
+        return true
+      case MirTypeBool
+        return true
+      case MirTypeFloat32
+        return question == TraitCopy
+      case MirTypeFloat64
+        return question == TraitCopy
+      case MirTypeUnit
+        return question == TraitCopy
+      case MirTypeDecimal
+        return question == TraitCopy
+      case MirTypeArray(element, _)
+        return typeTrait(edit builder, unbox(element), question)
+      case MirTypeRecord(name)
+        return declaredTrait(edit builder, name, question)
+      case MirTypeChoice(name)
+        return declaredTrait(edit builder, name, question)
+      else
+        return false
+    end
+  end
+
+  -- Memoized: every field of the declaration must have the trait.
+  function declaredTrait(edit builder: SourceBuilder, name: String, question: RustTrait) returns Bool effects [alloc]
+  do
+    let key = if question == TraitCopy
+      "copy " + name
+    else
+      "key " + name
+    end
+    match indexedName(builder.traits, key)
+      case Some(known)
+        return known
+      case None
+        let _ = 0
+    end
+    var holds = true
+    match indexedName(builder.records, name)
+      case Some(declaration)
+        holds = fieldsTrait(edit builder, declaration.fields, question)
+      case None
+        match indexedName(builder.choices, name)
+          case Some(declaration)
+            var cursor = declaration.variants
+            while true
+              match cursor
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  holds = holds and fieldsTrait(edit builder, unbox(head).fields, question)
+                  cursor = unbox(tail)
+              end
+            end
+          case None
+            let _ = rejectSource(edit builder, "unknown type " + name)
+        end
+    end
+    indexName(edit builder.traits, key, own(holds))
+    return holds
+  end
+
+  function fieldsTrait(edit builder: SourceBuilder, fields: MirSeq<MirField>, question: RustTrait) returns Bool
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not typeTrait(edit builder, unbox(head).valueType, question)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function copyType(edit builder: SourceBuilder, valueType: MirType) returns Bool effects [alloc]
+  do
+    return typeTrait(edit builder, valueType, TraitCopy)
+  end
+
+  function deriveLine(edit builder: SourceBuilder, name: String) returns String effects [alloc]
+  do
+    let copies = declaredTrait(edit builder, name, TraitCopy)
+    let keys = declaredTrait(edit builder, name, TraitKey)
+    if keys
+      return "#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]"
+    end
+    if copies
+      return "#[derive(Clone, Copy, Debug, PartialEq)]"
+    end
+    return "#[derive(Clone, Debug, PartialEq)]"
+  end
+
+  -- `prefix` is `pub ` for structs; enum fields are public anyway.
+  function memberTexts(edit builder: SourceBuilder, fields: MirSeq<MirField>, prefix: String) returns List<String>
+    effects [alloc]
+  do
+    let members: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let spelling = rustType(edit builder, field.valueType)
+          listPush(members, prefix + rustName(field.name) + ": " + spelling)
+          cursor = unbox(tail)
+      end
+    end
+    return members
+  end
+
+  -- Fields resolve first, so that nested definitions do not land inside this one.
+  function defineStruct(edit builder: SourceBuilder, name: String) effects [alloc]
+  do
+    if not claimName(edit builder.defined, "type " + name)
+      return
+    end
+    match indexedName(builder.records, name)
+      case Some(declaration)
+        let members = memberTexts(edit builder, declaration.fields, "pub ")
+        let derives = deriveLine(edit builder, name)
+        writeLine(edit builder.types, derives)
+        if listLength(members) == 0
+          writeLine(edit builder.types, "pub struct " + rustName(name) + " {}\n")
+          return
+        end
+        openBrace(edit builder.types, "pub struct " + rustName(name))
+        for index in 0..listLength(members)
+          writeLine(edit builder.types, listGet(members, index) + ",")
+        end
+        closeBrace(edit builder.types, "\n")
+      case None
+        let _ = rejectSource(edit builder, "unknown record " + name)
+    end
+  end
+
+  function defineEnum(edit builder: SourceBuilder, name: String) effects [alloc]
+  do
+    if not claimName(edit builder.defined, "type " + name)
+      return
+    end
+    match indexedName(builder.choices, name)
+      case None
+        let _ = rejectSource(edit builder, "unknown choice " + name)
+      case Some(declaration)
+        let lines: List<String> = listNew()
+        var cursor = declaration.variants
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let variant = unbox(head)
+              let members = memberTexts(edit builder, variant.fields, "")
+              var suffix = ","
+              if listLength(members) > 0
+                suffix = " { " + joinText(members, ", ") + " },"
+              end
+              listPush(lines, rustName(variant.name) + suffix)
+              cursor = unbox(tail)
+          end
+        end
+        let derives = deriveLine(edit builder, name)
+        writeLine(edit builder.types, derives)
+        openBrace(edit builder.types, "pub enum " + rustName(name))
+        for index in 0..listLength(lines)
+          writeLine(edit builder.types, listGet(lines, index))
+        end
+        closeBrace(edit builder.types, "\n")
+    end
+  end
+
+  -- Placeholder for storage that MIR declares before every path assigns it.
+  function rustZero(edit builder: SourceBuilder, valueType: MirType) returns TextOperand effects [alloc]
+  do
+    let spelling = rustType(edit builder, valueType)
+    match valueType
+      case MirTypeSecret(_)
+        let content = rustZero(edit builder, plainType(valueType))
+        return atomOperand("SalSecret::new(" + content.text + ")")
+      case MirTypeInteger(_)
+        return atomOperand("0")
+      case MirTypeFloat32
+        return atomOperand("0.0")
+      case MirTypeFloat64
+        return atomOperand("0.0")
+      case MirTypeBool
+        return atomOperand("false")
+      case MirTypeUnit
+        return atomOperand("()")
+      case MirTypeString
+        return atomOperand("SalStr::new(b\"\")")
+      case MirTypeStringSlice
+        return atomOperand("SalStr::new(b\"\")")
+      case MirTypeBytes
+        return atomOperand("SalBytes::new(b\"\")")
+      case MirTypeDecimal
+        return atomOperand("SalDecimal::from_int(0)")
+      case MirTypeOwn(_)
+        return atomOperand("SalOwn::empty()")
+      case MirTypeSlice(_)
+        return atomOperand("SalSlice::new(&[])")
+      case MirTypeContainer(name, _)
+        return atomOperand("Sal" + name + "::new()")
+      case MirTypeArray(element, length)
+        let item = rustZero(edit builder, unbox(element))
+        if copyType(edit builder, unbox(element))
+          return atomOperand("[" + item.text + "; " + integerText(length as Int) + "]")
+        end
+        return atomOperand("std::array::from_fn(|_| " + item.text + ")")
+      case MirTypeRecord(name)
+        match indexedName(builder.records, name)
+          case Some(declaration)
+            return zeroFields(edit builder, spelling, declaration.fields)
+          case None
+            return atomOperand("0")
+        end
+      case MirTypeChoice(name)
+        match indexedName(builder.choices, name)
+          case Some(declaration)
+            match declaration.variants
+              case MirCons(first, _)
+                let variant = unbox(first)
+                return zeroFields(edit builder, spelling + "::" + rustName(variant.name), variant.fields)
+              case MirNil
+                return atomOperand(rejectSource(edit builder, "choice without variants " + name))
+            end
+          case None
+            return atomOperand("0")
+        end
+      else
+        return atomOperand("0")
+    end
+  end
+
+  function zeroFields(edit builder: SourceBuilder, constructor: String, fields: MirSeq<MirField>) returns TextOperand
+    effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let zero = rustZero(edit builder, field.valueType)
+          listPush(parts, rustName(field.name) + ": " + zero.text)
+          cursor = unbox(tail)
+      end
+    end
+    return constructed(constructor, parts, startsWithType(constructor))
+  end
+
+  function startsWithType(constructor: String) returns Bool effects [alloc]
+  do
+    return not containsText(constructor, "::")
+  end
+
+  -- A braced literal cannot open a condition or a `match`, hence the loosest rank.
+  -- A variant without fields is a plain path; an empty struct keeps its braces.
+  function constructed(constructor: String, parts: List<String>, braced: Bool) returns TextOperand effects [alloc]
+  do
+    if listLength(parts) > 0
+      return TextOperand(constructor + " { " + joinText(parts, ", ") + " }", BindsLoosest)
+    end
+    if braced
+      return TextOperand(constructor + " {}", BindsLoosest)
+    end
+    return atomOperand(constructor)
+  end
+end

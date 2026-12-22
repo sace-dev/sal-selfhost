@@ -45,7 +45,7 @@ working compiler or C shim. Rungs are cumulative:
 1. Kernels.
 2. Add types, util, diag, frontend/lexer and frontend/parser.
 3. Add frontend/check and pkg.
-4. Add ir, backends, runtime and shell (the complete compiler).
+4. Add ir, prove, backends, runtime and shell (the complete compiler).
 
 A live run first builds sal1 from the full compiler with Stage 0 and links
 the CLI bridge and runtime sources (excluding the C tests). Rungs 1–3 use sal1 to produce

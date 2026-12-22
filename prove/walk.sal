@@ -1,0 +1,326 @@
+namespace prove.walk
+  use types::fir
+
+  use types::span
+
+  use ir::fir_names
+
+  use util::text
+
+  use prove::terms
+
+  use prove::atoms
+
+  use prove::formula
+
+  use prove::entail
+
+  use prove::symbolic
+
+  use prove::primitives
+
+  use prove::operations
+
+  use prove::callees
+
+  use ir::fir_types
+
+  use prove::walk_state
+
+  use prove::walk_calls
+
+  use prove::walk_loops
+
+  use prove::walk_match
+
+  -- Every operand on every path. An operand can't leave the function.
+  function evaluateMany(edit walker: Walker, items: FirSeq<FirExpression>, frame: Frame) returns List<Operands>
+    effects [alloc]
+  do
+    var rows: List<Operands> = listNew()
+    listPush(rows, Operands(listNew(), frame.facts))
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let item = unbox(head)
+          let extended: List<Operands> = listNew()
+          for index in 0..listLength(rows)
+            let row = listGet(rows, index)
+            let outcomes = evaluate(edit walker, item, Frame(frame.scope, row.facts))
+            for position in 0..listLength(outcomes)
+              let outcome = listGet(outcomes, position)
+              if outcome.signal != FlowValue
+                giveUp(edit walker, "exit inside an operand")
+              end
+              let values = listClone(row.values)
+              listPush(values, outcome.value)
+              listPush(extended, Operands(values, outcome.facts))
+            end
+          end
+          rows = extended
+          cursor = unbox(tail)
+      end
+    end
+    return rows
+  end
+
+  function bindAll(edit walker: Walker, bindings: FirSeq<FirBinding>, bound: ScopedValue) returns Int effects [alloc]
+  do
+    let parts = tupleParts(edit walker.table, bound.value, firCount(bindings))
+    var scope = bound.scope
+    var cursor = bindings
+    var index = 0
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          scope = bindVariable(edit walker, scope, BoundValue(unbox(head), listGet(parts, index)))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return scope
+  end
+
+  record ScopedValue
+    scope: Int
+    value: SymbolicValue
+  end
+
+  -- Straight-line code loops here instead of recursing, so depth follows
+  -- nesting and not length.
+  -- @sace-calls evaluateNode
+  function evaluate(edit walker: Walker, expression: FirExpression, frame: Frame) returns List<Outcome> effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    var cursor = expression
+    var current = frame
+    while true
+      spend(edit walker)
+      if isStopped(walker)
+        return results
+      end
+      match cursor
+        case FirExpressionLet(bindings, value, body)
+          let next = unbox(body)
+          let bound = evaluate(edit walker, unbox(value), current)
+          let outcomes = limitedOutcomes(edit walker, bound, current.facts)
+          if listLength(outcomes) == 1 and listGet(outcomes, 0).signal == FlowValue
+            let outcome = listGet(outcomes, 0)
+            let scope = bindAll(edit walker, bindings, ScopedValue(current.scope, outcome.value))
+            current = Frame(scope, outcome.facts)
+          else
+            for index in 0..listLength(outcomes)
+              let outcome = listGet(outcomes, index)
+              if outcome.signal == FlowValue
+                let scope = bindAll(edit walker, bindings, ScopedValue(current.scope, outcome.value))
+                appendOutcomes(edit results, evaluate(edit walker, next, Frame(scope, outcome.facts)))
+              else
+                listPush(results, outcome)
+              end
+            end
+            return results
+          end
+          cursor = next
+        case FirExpressionCheck(site, condition, _, continuation)
+          let next = unbox(continuation)
+          let conditions = evaluate(edit walker, unbox(condition), current)
+          let survivors = checkOutcomes(edit walker, site, conditions)
+          if listLength(survivors) != 1
+            for index in 0..listLength(survivors)
+              appendOutcomes(edit results, evaluate(edit walker, next, Frame(current.scope, listGet(survivors, index))))
+            end
+            return results
+          end
+          current = Frame(current.scope, listGet(survivors, 0))
+          cursor = next
+        else
+          return evaluateNode(edit walker, cursor, current)
+      end
+    end
+    return results
+  end
+
+  private function literalValue(edit table: TermTable, literal: FirLiteral) returns SymbolicValue effects [alloc]
+  do
+    return match literal
+      case FirLiteralUnit
+        SymbolicUnit
+      case FirLiteralBool(flag)
+        truthValue(flag)
+      case FirLiteralInteger(value, width)
+        if width == FirUInt128 and value < 0
+          SymbolicInteger(inexactLinear())
+        else
+          SymbolicInteger(constantLinear(value))
+        end
+      case FirLiteralDecimal(_, _)
+        SymbolicOpaque(internAtom(edit table, "decimal " + literalText(literal)))
+    end
+  end
+
+  private function branchOutcomes(edit walker: Walker, branch: Branch, frame: Frame) returns List<Outcome> effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    let conditions = evaluate(edit walker, branch.condition, frame)
+    for index in 0..listLength(conditions)
+      let outcome = listGet(conditions, index)
+      let formula = asFormula(edit walker.table, outcome.value)
+      let decision = decide(walker.table, outcome.facts, formula)
+      if decision != DecisionFails
+        let facts = assume(walker.table, outcome.facts, formula)
+        appendOutcomes(edit results, evaluate(edit walker, branch.positive, Frame(frame.scope, facts)))
+      end
+      if decision != DecisionHolds
+        let facts = assume(walker.table, outcome.facts, negated(formula))
+        appendOutcomes(edit results, evaluate(edit walker, branch.negative, Frame(frame.scope, facts)))
+      end
+    end
+    return limitedOutcomes(edit walker, results, frame.facts)
+  end
+
+  record Branch
+    condition: FirExpression
+    positive: FirExpression
+    negative: FirExpression
+  end
+
+  private function constructedOutcomes(edit walker: Walker, construction: Construction, frame: Frame) returns List<Outcome>
+    effects [alloc]
+  do
+    let names: List<String> = listNew()
+    var cursor = construction.fields
+    var reverse: FirSeq<FirExpression> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let field = unbox(head)
+          listPush(names, field.name)
+          reverse = FirCons(own(field.value), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    let rows = evaluateMany(edit walker, orderedFir(reverse), frame)
+    var results: List<Outcome> = listNew()
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      let fields: List<SymbolicField> = listNew()
+      for slot in 0..listLength(names)
+        listPush(fields, SymbolicField(listGet(names, slot), listGet(row.values, slot)))
+      end
+      let value = match construction.variant
+        case Some(reference)
+          SymbolicVariant(reference.tag as Int, fields)
+        case None
+          SymbolicRecord(0 - 1, fields)
+      end
+      listPush(results, valueOutcome(value, row.facts))
+    end
+    return results
+  end
+
+  record Construction
+    variant: Option<FirVariantReference>
+    fields: FirSeq<FirFieldInitializer>
+  end
+
+  private function mappedRows(rows: List<Operands>, signal: FlowSignal) returns List<Outcome> effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      listPush(results, Outcome(signal, listGet(row.values, 0), row.facts))
+    end
+    return results
+  end
+
+  private function primitiveNode(edit walker: Walker, primitive: FirPrimitive, rows: List<Operands>) returns List<Outcome>
+    effects [alloc]
+  do
+    match primitive
+      case FirPrimitiveLoopNext
+        return mappedRows(rows, FlowNext)
+      case FirPrimitiveLoopBreak
+        return mappedRows(rows, FlowBreak)
+      case FirPrimitiveLoopReturn
+        return mappedRows(rows, FlowReturn)
+      else
+        var results: List<Outcome> = listNew()
+        for index in 0..listLength(rows)
+          appendOutcomes(edit results, primitiveOutcomes(edit walker.table, primitive, listGet(rows, index)))
+        end
+        return results
+    end
+  end
+
+  private function listedOutcomes(rows: List<Operands>) returns List<Outcome> effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    for index in 0..listLength(rows)
+      let row = listGet(rows, index)
+      listPush(results, valueOutcome(SymbolicTuple(row.values), row.facts))
+    end
+    return results
+  end
+
+  private function evaluateNode(edit walker: Walker, expression: FirExpression, frame: Frame) returns List<Outcome>
+    effects [alloc]
+  do
+    match expression
+      case FirExpressionLiteral(literal)
+        return oneOutcome(literalValue(edit walker.table, literal), frame.facts)
+      case FirExpressionVariable(identifier)
+        return oneOutcome(readScope(edit walker, frame.scope, identifier as Int), frame.facts)
+      case FirExpressionDefault(valueType)
+        let value = freshValue(edit walker.table)
+        return oneOutcome(typedValue(edit walker.table, value, valueType), frame.facts)
+      case FirExpressionIfThenElse(condition, positive, negative)
+        return branchOutcomes(edit walker, Branch(unbox(condition), unbox(positive), unbox(negative)), frame)
+      case FirExpressionMatch(scrutinee, arms)
+        return matchOutcomes(edit walker, unbox(scrutinee), ArmChoice(arms, frame))
+      case FirExpressionCall(callee, items)
+        let rows = evaluateMany(edit walker, items, frame)
+        return callOutcomes(edit walker, callee, rows)
+      case FirExpressionRequires(callee, clause, items)
+        let rows = evaluateMany(edit walker, items, frame)
+        return requiresOutcomes(edit walker, CalleeReference(callee, clause), rows)
+      case FirExpressionConstructor(_, variant, fields)
+        return constructedOutcomes(edit walker, Construction(variant, fields), frame)
+      case FirExpressionField(base, field)
+        let bases = evaluate(edit walker, unbox(base), frame)
+        var results: List<Outcome> = listNew()
+        for index in 0..listLength(bases)
+          let outcome = listGet(bases, index)
+          listPush(results, valueOutcome(fieldValue(edit walker.table, outcome.value, field), outcome.facts))
+        end
+        return results
+      case FirExpressionWith(base, field, value)
+        let rows = evaluateMany(edit walker, FirCons(base, own(FirCons(value, own(FirNil)))), frame)
+        var results: List<Outcome> = listNew()
+        for index in 0..listLength(rows)
+          let row = listGet(rows, index)
+          let updated = withField(edit walker.table, listGet(row.values, 0), SymbolicField(field, listGet(row.values, 1)))
+          listPush(results, valueOutcome(updated, row.facts))
+        end
+        return results
+      case FirExpressionTuple(items)
+        return listedOutcomes(evaluateMany(edit walker, items, frame))
+      case FirExpressionArray(items)
+        return listedOutcomes(evaluateMany(edit walker, items, frame))
+      case FirExpressionPrimitive(primitive, items)
+        let rows = evaluateMany(edit walker, items, frame)
+        return primitiveNode(edit walker, primitive, rows)
+      case FirExpressionReturn(value)
+        let rows = evaluateMany(edit walker, FirCons(value, own(FirNil)), frame)
+        return mappedRows(rows, FlowReturn)
+      else
+        return loopOutcomes(edit walker, expression, frame)
+    end
+  end
+end

@@ -28,6 +28,8 @@ use sal_stdlib_ffi::rt_bridge::read_sal_bytes;
 
 use std::path::Path;
 
+use std::process::{Command, Stdio};
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use std::thread;

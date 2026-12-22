@@ -27,15 +27,6 @@ GAPS = (
     Gap("wide-map-key", "native truncates 128-bit Map keys to 64 bits, so distinct keys collide", program(
         "let table: Map<Int128, Int> = mapNew()\nmapSet(table, 0, 1)\n"
         "mapSet(table, 18446744073709551616, 2)\nlet answer = mapLength(table)")),
-    Gap("list-set-bounds", "listSet out of bounds traps on the VM and is ignored natively", program(
-        LIST + "let index = 5\nlistSet(items, index, 9)\nlet answer = 1")),
-    Gap("list-set-result", "listSet yields false on the VM and true natively", program(
-        LIST + "let answer = if listSet(items, 0, 9)\n  1\nelse\n  0\nend")),
-    Gap("list-push-result", "listPush yields the list on the VM and its length natively", program(
-        LIST + "let answer = listPush(items, 2)")),
-    Gap("invalid-utf8-trap", "bytesToString on invalid UTF-8 traps 3 on the VM and 4 natively", program(
-        "let data = bytesNew()\nlet value: UInt8 = 255\nbytesPush(data, value)\n"
-        "let answer = stringLength(bytesToString(data))")),
     Gap("record-map-key", "a record Map key passes check but emits invalid LLVM IR", program(
         "let table: Map<Point, Int> = mapNew()\nmapSet(table, Point(1, 2), 5)\nlet answer = mapLength(table)",
         "record Point\n  row: Int\n  column: Int\nend\n")),

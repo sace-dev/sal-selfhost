@@ -4,9 +4,9 @@
 - Edit and commit directly on SACE `main` via `sgp`. Skip raw disk edits and Git worktrees.
 - Give every agent a distinct `SACE_SGP_SESSION` and use symbol-targeted edits (never full-file overwrites on shared files).
 - Keep every container at or below **450 lines** and every symbol concise (`<= 120` lines).
-- Use `sgp test --wait 180` for verification; all tests run against the prebuilt Stage 0 binary (`/home/admin/.local/bin/sal`) in ~1–2s.
+- Use `sgp test --wait 180` for verification; all tests run against the prebuilt Stage 0 binary (`sal`) in ~1–2s.
 - **SACE CLI pitfalls (zero friction):** Always read whole docs with `sgp read --no-tx <path> --scope file` (NEVER `path::@sN` — `@sN` handles are standalone, not prefixed by a path). To discover sibling commits across split files, use `sgp search <symbol>` or `sgp list --prefix <dir>` (never poll a single filename). `sgp status`, `sgp diff`, `sgp delete-file <path>`, and automatic derived-ref rebinding all work cleanly on `main`.
-- **Source-of-Truth Hierarchy (Stage 0 lookups):** Trust (1) `sal-selfhost/docs/spec/*`, `docs/patterns/*`, and `docs/DEFERRED_TO_SAL2.md`, (2) live `/home/admin/.local/bin/sal` probes via `sgp test`, and (3) Stage 0 Rust source (`sgp --repo sal read crates/...`). You may read `sal/docs/*` for historical design intent (*why*), **never** as proof of current Stage 0 behavior (*what*)—always verify against `sal/crates/` or a live `sal` probe.
+- **Source-of-Truth Hierarchy (Stage 0 lookups):** Trust (1) `sal-selfhost/docs/spec/*`, `docs/patterns/*`, and `docs/DEFERRED_TO_SAL2.md`, (2) live `sal` probes via `sgp test`, and (3) Stage 0 Rust source (`sgp --repo sal read crates/...`). You may read `sal/docs/*` for historical design intent (*why*), **never** as proof of current Stage 0 behavior (*what*)—always verify against `sal/crates/` or a live `sal` probe.
 - **Bootstrap Discipline (`docs/DEFERRED_TO_SAL2.md`):** Never change host-language semantics during bootstrap (`sal0 -> sal1`). When tempted to "improve" Stage 0 semantics or prover ergonomics, match Stage 0 today and log the upgrade in `docs/DEFERRED_TO_SAL2.md` for `sal2`.
 
 ## Hard Code-Craft & Conciseness Rules (Enforced by `tests/oracle/check_style.py` & `tests/oracle/check_naming.py`)
@@ -55,7 +55,7 @@
 - Normalize all source paths to repo-relative strings; never embed timestamps or scratch directories in compiler output.
 
 ## Golden Differential-Oracle Rule
-- Stage 0 (`/home/admin/.local/bin/sal`) is a **disagreement detector, never unquestioned truth**.
+- Stage 0 (`sal`) is a **disagreement detector, never unquestioned truth**.
 - Never hack `sal1` to mimic a Stage 0 bug. On any `sal1` vs `sal0` mismatch, check `docs/spec/` and formal semantics: if Stage 0 is wrong, keep `sal1` spec-compliant and record the repro in `tests/oracle/KNOWN_STAGE0_BUGS.toml`.
 
 ## SAL Mental Model & Fast-Code Idioms
@@ -66,7 +66,7 @@
 
 ## Microkernel Proof Ergonomics & Caching (Wave 1+)
 - **Standalone kernels:** `kernels/*.sal` must have zero `use types.*` imports, zero `String`, and zero `List`/`Map`/`Set`/`Queue` (`effects none`; note `sal fmt` strips `effects none` from pure functions while preserving it on `test`).
-- **Automatic HMAC proof caching:** `SAL_CACHE_DIR=/home/admin/.cache/sal` is active by default across SACE sandboxes (`sal prove --lean` and `check_kernel_prove.py` answer unchanged obligations in ~10 ms warm; pass `--no-cache` only for cold blind audits). Once a microkernel proves 100% at Lean 4 `kernel` (< 90s cold, 0 `sorry`, standard axioms only) and passes all tests, commit—do not burn turns micro-optimizing cold Lean time.
+- **Automatic HMAC proof caching:** `SAL_CACHE_DIR=~/.cache/sal` is active by default across SACE sandboxes (`sal prove --lean` and `check_kernel_prove.py` answer unchanged obligations in ~10 ms warm; pass `--no-cache` only for cold blind audits). Once a microkernel proves 100% at Lean 4 `kernel` (< 90s cold, 0 `sorry`, standard axioms only) and passes all tests, commit—do not burn turns micro-optimizing cold Lean time.
 - **Lean `law` & arithmetic ergonomics:** Both `function` `ensures` and `law`s use modular `$call` lemmas (`sal0` `86a730a1`)—state exact `ensures` on callees and avoid calling helper functions inside `law` `requires` (inline simple field predicates in `requires` instead). For modulo/divisibility/alignment proofs (`%`, `/`), use **`UInt64`** rather than signed `Int` (`Int64.toInt` stays opaque to `omega` under `%`/`/` by literals; logged in `DEFERRED_TO_SAL2.md` D8).
 - **Law `requires` >= 5% hit rate:** `sal test` rejects a `law` whose `requires` filter drops `> 95%` of random inputs. Keep `requires` broad and express tight relational conjunctions as `ensures cond implies prop` (mathematically equivalent to Lean).
 - **Fine-grained `sace.toml` suites (general rule):** Whenever a test/proof suite can be divided cleanly by layer, slice, or stateful kernel, divide it in `sace.toml` so every suite stays slim and `--impacted-only` runs only affected work. Never bundle multiple slow checks (cold Lean + strict Lean + Quint) into a single ad-hoc `sgp test -- bash -c ...` command (60s default ad-hoc cap); use the dedicated named suites (`sal_fmt`, `sal_check`, `sal_style`, `sal_test_types`, `sal_test_util`, `sal_test_kernels`, `sal_kernels_prove`, `sal_lean_strict_1a..1d`, `sal_quint_cow/pool/mvs`, `oracle`).

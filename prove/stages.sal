@@ -1,0 +1,402 @@
+namespace prove.stages
+  use types::fir
+
+  use util::text
+
+  use shell::proc
+
+  use ir::mir_util
+
+  use prove::types
+
+  use prove::keys
+
+  use prove::cache
+
+  use prove::tier0
+
+  use prove::machine
+
+  use prove::trial
+
+  use prove::property
+
+  use prove::solver
+
+  use prove::smt
+
+  use prove::lean
+
+  use prove::counterexample
+
+  -- Everything a run depends on. No clock, path or environment is read, so the
+  -- same options give the same report.
+  record ProveOptions
+    cache: ProofCache
+    toolchain: ToolchainIdentity
+    property: PropertyOptions
+    limits: SolverLimits
+    queries: List<SolverQuery>
+    transcripts: List<SolverTranscript>
+  end
+
+  -- An empty secret turns the cache off.
+  function defaultProveOptions(secret: String) returns ProveOptions effects [alloc]
+  do
+    return ProveOptions(newProofCache(secret), ToolchainIdentity("sal-selfhost", "z3", "lean4"), PropertyOptions(None, 100, 400), SolverLimits(10, 1024), listNew(), listNew())
+  end
+
+  record OwnerCase
+    subject: TrialSubject
+    sites: FirSeq<ObligationSite>
+    statement: FirSeq<FirLaw>
+  end
+
+  -- One verdict per site identifier.
+  record VerdictBoard
+    verdicts: List<ProofVerdict>
+    cached: List<Bool>
+  end
+
+  -- What a run builds up. The options stay read-only beside it.
+  record Prover
+    index: KeyIndex
+    machine: Machine
+    pending: List<SolverPlan>
+    conflicts: List<String>
+    cache: ProofCache
+  end
+
+  private function newBoard(sites: FirSeq<ObligationSite>) returns VerdictBoard effects [alloc]
+  do
+    let verdicts: List<ProofVerdict> = listNew()
+    let cached: List<Bool> = listNew()
+    for _ in 0..siteCount(sites)
+      listPush(verdicts, VerdictUnknown("not analysed"))
+      listPush(cached, false)
+    end
+    return VerdictBoard(verdicts, cached)
+  end
+
+  function isUnknown(verdict: ProofVerdict) returns Bool
+  do
+    return not isProved(verdict) and not isRefuted(verdict)
+  end
+
+  private function hasOpenSites(owner: OwnerCase, board: VerdictBoard) returns Bool effects [alloc]
+  do
+    var cursor = owner.sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if siteIsObligation(owner.subject.owner.kind, site) and isUnknown(listGet(board.verdicts, site.id as Int))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function tierKey(edit prover: Prover, stage: ProofStage) returns Option<ProofKey> effects [alloc]
+  do
+    if prover.cache.secret == ""
+      return None
+    end
+    let request = KeyRequest(stage.owner.subject.owner, stage.tier, stage.options.toolchain)
+    return proofKey(edit prover.index, request)
+  end
+
+  private function trustIs(verdict: ProofVerdict, tier: FactTrust) returns Bool
+  do
+    return match verdict
+      case VerdictProved(trust)
+        trust == tier
+      case VerdictRefuted(_)
+        true
+      case VerdictUnknown(_)
+        false
+    end
+  end
+
+  -- An entry speaks only for its own tier. Settled sites keep their verdict.
+  private function applyCached(prover: Prover, edit board: VerdictBoard, slot: CacheSlot) effects [alloc]
+  do
+    match lookupEntry(prover.cache, slot.key)
+      case Some(entry)
+        for index in 0..listLength(entry.verdicts)
+          let item = listGet(entry.verdicts, index)
+          let site = item.site as Int
+          if site < listLength(board.verdicts) and trustIs(item.verdict, slot.tier) and isUnknown(listGet(board.verdicts, site))
+            listSet(board.verdicts, site, item.verdict)
+            listSet(board.cached, site, true)
+          end
+        end
+      case None
+        let _ = 0
+    end
+  end
+
+  record CacheSlot
+    key: ProofKey
+    tier: FactTrust
+  end
+
+  private function remember(edit prover: Prover, board: VerdictBoard, slot: CacheSlot) effects [alloc]
+  do
+    let verdicts: List<CachedVerdict> = listNew()
+    for site in 0..listLength(board.verdicts)
+      let verdict = listGet(board.verdicts, site)
+      if trustIs(verdict, slot.tier)
+        listPush(verdicts, CachedVerdict(site as UInt32, verdict))
+      end
+    end
+    if listLength(verdicts) > 0
+      storeEntry(edit prover.cache, CacheEntry(slot.key, verdicts))
+    end
+  end
+
+  private function runTier0(edit prover: Prover, owner: OwnerCase, edit board: VerdictBoard) effects [alloc]
+  do
+    var verdicts: List<ProofVerdict> = listNew()
+    match owner.subject.body
+      case FirCons(head, _)
+        verdicts = tier0Function(prover.machine.functions, unbox(head))
+      case FirNil
+        match owner.statement
+          case FirCons(head, _)
+            verdicts = tier0Law(prover.machine.functions, unbox(head))
+          case FirNil
+            let _ = 0
+        end
+    end
+    for site in 0..min(listLength(verdicts), listLength(board.verdicts))
+      if isUnknown(listGet(board.verdicts, site))
+        listSet(board.verdicts, site, listGet(verdicts, site))
+      end
+    end
+  end
+
+  -- One wrong proof casts doubt on every proof of the same owner.
+  private function distrust(edit board: VerdictBoard) effects [alloc]
+  do
+    for site in 0..listLength(board.verdicts)
+      if isProved(listGet(board.verdicts, site))
+        listSet(board.verdicts, site, VerdictUnknown("a proof of this owner disagrees with a real run"))
+        listSet(board.cached, site, false)
+      end
+    end
+  end
+
+  -- A real input outranks any proof.
+  private function runProperties(edit prover: Prover, stage: ProofStage, edit board: VerdictBoard) effects [alloc]
+  do
+    let report = checkProperties(edit prover.machine, stage.owner.subject, stage.options.property)
+    for index in 0..listLength(report.failures)
+      let failure = listGet(report.failures, index)
+      if failure.site < listLength(board.verdicts)
+        if isProved(listGet(board.verdicts, failure.site))
+          distrust(edit board)
+          listPush(prover.conflicts, stage.owner.subject.owner.name + "#s" + integerText(failure.site) + ": " + failure.counterexample)
+        end
+        listSet(board.verdicts, failure.site, VerdictRefuted(failure.counterexample))
+        listSet(board.cached, failure.site, false)
+      end
+    end
+  end
+
+  -- One script can cover several sites. It runs once.
+  private function plannedQuery(edit prover: Prover, stage: ProofStage, query: SolverQuery) returns ProofVerdict effects [alloc]
+  do
+    let position = listLength(prover.pending)
+    let fileName = queryFileName(query, position)
+    let plan = if query.tool == ToolLean
+      planLean(query, fileName, stage.options.limits)
+    else
+      planSmt(query, fileName, stage.options.limits)
+    end
+    for index in 0..position
+      let earlier = listGet(prover.pending, index)
+      if earlier.script == plan.script
+        return VerdictUnknown("waiting for " + earlier.fileName)
+      end
+    end
+    listPush(prover.pending, plan)
+    return VerdictUnknown("waiting for " + fileName)
+  end
+
+  private function smtVerdict(edit prover: Prover, stage: ProofStage, query: SolverQuery) returns ProofVerdict effects [alloc]
+  do
+    let problem = queryProblem(query.script)
+    if problem != ""
+      return VerdictUnknown(problem)
+    end
+    match findTranscript(stage.options.transcripts, query.script)
+      case None
+        return plannedQuery(edit prover, stage, query)
+      case Some(outcome)
+        return match readSmtOutcome(outcome)
+          case SmtUnsat
+            VerdictProved(TrustSmt)
+          case SmtSat(model)
+            match confirmedModel(edit prover.machine, stage.owner.subject, ModelWitness(query.site as Int, query.names, model))
+              case Some(inputs)
+                VerdictRefuted(inputs)
+              case None
+                VerdictUnknown("unconfirmed solver model: " + modelText(model))
+            end
+          case SmtUnknown(reason)
+            VerdictUnknown(reason)
+          case SmtInvalid(reason)
+            VerdictUnknown(reason)
+        end
+    end
+  end
+
+  private function leanVerdict(edit prover: Prover, stage: ProofStage, query: SolverQuery) returns ProofVerdict effects [alloc]
+  do
+    let problem = leanQueryProblem(query)
+    if problem != ""
+      return VerdictUnknown(problem)
+    end
+    match findTranscript(stage.options.transcripts, auditedScript(query))
+      case None
+        return plannedQuery(edit prover, stage, query)
+      case Some(outcome)
+        return match readLeanOutcome(outcome, leanTheorem(query))
+          case LeanProved
+            VerdictProved(TrustKernel)
+          case LeanRejected(reason)
+            VerdictUnknown(reason)
+          case LeanUnknown(reason)
+            VerdictUnknown(reason)
+        end
+    end
+  end
+
+  private function isQueryFor(query: SolverQuery, owner: ProofOwner, tool: ExternalTool) returns Bool
+  do
+    return query.owner == owner and query.tool == tool
+  end
+
+  private function isWaiting(verdict: ProofVerdict) returns Bool
+  do
+    return match verdict
+      case VerdictUnknown(reason)
+        startsWith(reason, "waiting for ")
+      else
+        false
+    end
+  end
+
+  -- Open sites only. One that waits for an earlier solver isn't handed on yet.
+  private function runQueries(edit prover: Prover, stage: ProofStage, edit board: VerdictBoard) effects [alloc]
+  do
+    let queries = stage.options.queries
+    let tool = if stage.tier == TrustKernel
+      ToolLean
+    else
+      ToolZ3
+    end
+    for index in 0..listLength(queries)
+      let query = listGet(queries, index)
+      let site = query.site as Int
+      if isQueryFor(query, stage.owner.subject.owner, tool) and site < listLength(board.verdicts)
+        let current = listGet(board.verdicts, site)
+        if isUnknown(current) and not isWaiting(current)
+          let verdict = if tool == ToolLean
+            leanVerdict(edit prover, stage, query)
+          else
+            smtVerdict(edit prover, stage, query)
+          end
+          listSet(board.verdicts, site, verdict)
+        end
+      end
+    end
+  end
+
+  record ProofStage
+    owner: OwnerCase
+    tier: FactTrust
+    options: ProveOptions
+  end
+
+  -- Cache first, then the tier itself. New answers go back to the cache.
+  private function runStage(edit prover: Prover, stage: ProofStage, edit board: VerdictBoard) effects [alloc]
+  do
+    let owner = stage.owner
+    let key = tierKey(edit prover, stage)
+    match key
+      case Some(digest)
+        applyCached(prover, edit board, CacheSlot(digest, stage.tier))
+      case None
+        let _ = 0
+    end
+    if not hasOpenSites(owner, board)
+      return
+    end
+    if stage.tier == TrustTier0
+      runTier0(edit prover, owner, edit board)
+      if hasOpenSites(owner, board) and stage.options.property.cases > 0
+        runProperties(edit prover, stage, edit board)
+      end
+    else
+      runQueries(edit prover, stage, edit board)
+    end
+    match key
+      case Some(digest)
+        remember(edit prover, board, CacheSlot(digest, stage.tier))
+      case None
+        let _ = 0
+    end
+  end
+
+  -- A `lean` law names its own theorem, and a `tested` law asks for no solver.
+  private function usesTier(owner: OwnerCase, tier: FactTrust) returns Bool effects [alloc]
+  do
+    return match owner.statement
+      case FirCons(head, _)
+        match unbox(head).proofMode
+          case FirProofAuto
+            true
+          case FirProofLean(_)
+            tier != TrustSmt
+          case FirProofTested
+            tier == TrustTier0
+        end
+      case FirNil
+        true
+    end
+  end
+
+  private function hasOverrides(owner: OwnerCase) returns Bool effects [alloc]
+  do
+    return match owner.subject.body
+      case FirCons(head, _)
+        unbox(head).hasTargetOverrides
+      case FirNil
+        false
+    end
+  end
+
+  -- Cache, Tier 0, SMT, Lean. Each tier sees only what the ones before it left
+  -- open. A body that differs per target can't be proved from this one.
+  function proveOwner(edit prover: Prover, owner: OwnerCase, options: ProveOptions) returns VerdictBoard effects [alloc]
+  do
+    var board = newBoard(owner.sites)
+    if hasOverrides(owner)
+      return board
+    end
+    let tiers = [TrustTier0, TrustSmt, TrustKernel]
+    for index in 0..3
+      let tier = arrayGet(tiers, index)
+      if usesTier(owner, tier) and hasOpenSites(owner, board)
+        runStage(edit prover, ProofStage(owner, tier, options), edit board)
+      end
+    end
+    return board
+  end
+end

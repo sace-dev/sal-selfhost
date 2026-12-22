@@ -1,0 +1,372 @@
+namespace prove.prop
+  use types::fir
+
+  use types::bc
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use prove::callees
+
+  use prove::layouts
+
+  use prove::concrete
+
+  use prove::random
+
+  -- Case 0 is the simplest input. Later ones alternate between type limits and
+  -- a mix of small, uniform and hinted numbers.
+  choice DrawStyle
+    DrawSimple
+    DrawBoundary
+    DrawMixed
+  end
+
+  -- `hints` are the integers written in the owner. They sit near its branches
+  -- and `requires` limits, which uniform draws would almost never reach.
+  record Generator
+    layouts: MirNameIndex<Layout>
+    hints: List<Int128>
+    stream: RandomStream
+    style: DrawStyle
+  end
+
+  function caseGenerator(layouts: MirNameIndex<Layout>, hints: List<Int128>, replay: PropertyReplay) returns Generator
+    effects [alloc]
+  do
+    let style = if replay.caseIndex == 0
+      DrawSimple
+    else if replay.caseIndex % 3 == 1
+      DrawBoundary
+    else
+      DrawMixed
+    end
+    return Generator(layouts, listClone(hints), replayStream(replay), style)
+  end
+
+  private function randomBits(edit stream: RandomStream) returns UInt128
+  do
+    let high = nextWord(edit stream) as UInt128
+    return high << 64 | nextWord(edit stream) as UInt128
+  end
+
+  -- Limits of the type and powers of two, each off by at most one.
+  private function boundaryInteger(edit stream: RandomStream, width: BytecodeIntegerWidth) returns VmValue
+  do
+    let mask = vmMask(width)
+    let kind = nextBelow(edit stream, 8)
+    let isNegated = nextBelow(edit stream, 2) == 1
+    let power: UInt128 = 1 << nextBelow(edit stream, bytecodeIntegerBits(width) as Int) as UInt32
+    let largest = vmLimit(width, false)
+    let bits: UInt128 = match kind
+      case 0
+        0
+      case 1
+        1
+      case 2
+        largest
+      case 3
+        wrappingAdd(largest, 1)
+      case 4
+        largest - 1
+      case 5
+        wrappingAdd(largest, 2)
+      case 6
+        power
+      else
+        power - 1
+    end
+    if isNegated and vmSigned(width) and kind != 3
+      return VmInteger(wrappingSub(0, bits) & mask, width)
+    end
+    return VmInteger(bits & mask, width)
+  end
+
+  private function fittedInteger(number: Int128, width: BytecodeIntegerWidth) returns VmValue
+  do
+    return match vmCast(vmNumber(number, BytecodeInt128), width)
+      case VmSuccess(value)
+        value
+      case VmTrapped(_)
+        vmNumber(0, width)
+    end
+  end
+
+  -- At a hint, next to it, or between two of them.
+  private function hintedInteger(edit generator: Generator, width: BytecodeIntegerWidth) returns VmValue
+  do
+    let count = listLength(generator.hints)
+    let first = listGet(generator.hints, nextBelow(edit generator.stream, count))
+    if nextBelow(edit generator.stream, 2) == 0
+      return fittedInteger(first + nextBelow(edit generator.stream, 3) as Int128 - 1, width)
+    end
+    let second = listGet(generator.hints, nextBelow(edit generator.stream, count))
+    let low = min(first, second)
+    let span = max(first, second) - low
+    let offset = (nextWord(edit generator.stream) >> 1) as Int128 % (span + 1)
+    return fittedInteger(low + offset, width)
+  end
+
+  function drawInteger(edit generator: Generator, width: BytecodeIntegerWidth) returns VmValue
+  do
+    if generator.style == DrawSimple
+      return vmNumber(0, width)
+    end
+    let hasHints = listLength(generator.hints) > 0
+    let choice10 = nextBelow(edit generator.stream, 10)
+    if generator.style == DrawBoundary
+      if hasHints and choice10 < 5
+        return hintedInteger(edit generator, width)
+      end
+      return boundaryInteger(edit generator.stream, width)
+    end
+    if choice10 < 2
+      return boundaryInteger(edit generator.stream, width)
+    end
+    if choice10 < 5
+      let small = nextBelow(edit generator.stream, 256)
+      if vmSigned(width) and small % 2 == 1
+        return vmNumber(-(small as Int128 + 1) / 2, width)
+      end
+      return vmNumber(small as Int128 / 2, width)
+    end
+    if hasHints and choice10 < 9
+      return hintedInteger(edit generator, width)
+    end
+    return VmInteger(randomBits(edit generator.stream) & vmMask(width), width)
+  end
+
+  private function drawLength(edit generator: Generator) returns Int
+  do
+    if generator.style == DrawSimple
+      return 0
+    end
+    return nextBelow(edit generator.stream, 5)
+  end
+
+  -- Every width of UTF-8 sequence, and the characters that break escaping.
+  private function drawString(edit generator: Generator) returns String effects [alloc]
+  do
+    let pieces = ["a", "Z", "0", " ", "\"", "\\", "\n", "é", "€", "😀"]
+    var text = ""
+    for _ in 0..drawLength(edit generator)
+      text = text + arrayGet(pieces, nextBelow(edit generator.stream, 10))
+    end
+    return text
+  end
+
+  private function drawBytes(edit generator: Generator) returns VmValue effects [alloc]
+  do
+    let data: List<UInt8> = listNew()
+    for _ in 0..drawLength(edit generator)
+      listPush(data, vmIndex(drawInteger(edit generator, BytecodeUInt8)) as UInt8)
+    end
+    return VmBytes(data)
+  end
+
+  record ItemPlan
+    element: FirType
+    count: Int
+    depth: Int
+  end
+
+  private function drawItems(edit generator: Generator, plan: ItemPlan) returns Option<List<VmValue>> effects [alloc]
+  do
+    let items: List<VmValue> = listNew()
+    for _ in 0..plan.count
+      match drawValue(edit generator, plan.element, plan.depth + 1)
+        case Some(item)
+          listPush(items, item)
+        case None
+          return None
+      end
+    end
+    return Some(items)
+  end
+
+  -- Views are read-only, and byte views may be string views. ASCII suits both.
+  private function drawView(edit generator: Generator, element: FirType, depth: Int) returns Option<VmValue> effects [alloc]
+  do
+    let count = drawLength(edit generator)
+    if element == FirTypeInteger(FirUInt8)
+      let items: List<VmValue> = listNew()
+      for _ in 0..count
+        listPush(items, vmNumber(nextBelow(edit generator.stream, 128) as Int128, BytecodeUInt8))
+      end
+      return Some(VmSlice(items, 0, count))
+    end
+    return match drawItems(edit generator, ItemPlan(element, count, depth))
+      case Some(items)
+        Some(VmSlice(items, 0, count))
+      case None
+        None
+    end
+  end
+
+  private function drawFields(edit generator: Generator, layout: Layout, depth: Int) returns Option<List<VmValue>> effects [alloc]
+  do
+    let fields: List<VmValue> = listNew()
+    var cursor = layout.fields
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match drawValue(edit generator, unbox(head).valueType, depth + 1)
+            case Some(value)
+              listPush(fields, value)
+            case None
+              return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return Some(fields)
+  end
+
+  -- Deep in a recursive choice only the variant with the fewest fields is
+  -- drawn, which ends every inhabited type the compiler accepts.
+  private function drawTag(edit generator: Generator, choiceLayout: Layout, depth: Int) returns Int effects [alloc]
+  do
+    let tags = layoutTags(choiceLayout)
+    let count = listLength(tags)
+    if depth < 4 and generator.style != DrawSimple
+      return listGet(tags, nextBelow(edit generator.stream, count))
+    end
+    var best = listGet(tags, 0)
+    var fewest = 1000
+    for index in 0..count
+      let tag = listGet(tags, index)
+      match indexedName(generator.layouts, variantKey(choiceLayout.title, tag))
+        case Some(layout)
+          let size = firCount(layout.fields)
+          if size < fewest
+            fewest = size
+            best = tag
+          end
+        case None
+          let _ = 0
+      end
+    end
+    return best
+  end
+
+  private function drawNamed(edit generator: Generator, name: String, depth: Int) returns Option<VmValue> effects [alloc]
+  do
+    match indexedName(generator.layouts, name)
+      case Some(layout)
+        if firCount(layout.tags) == 0
+          return match drawFields(edit generator, layout, depth)
+            case Some(fields)
+              Some(VmRecord(name, fields))
+            case None
+              None
+          end
+        end
+        let tag = drawTag(edit generator, layout, depth)
+        match indexedName(generator.layouts, variantKey(name, tag))
+          case Some(variant)
+            return match drawFields(edit generator, variant, depth)
+              case Some(fields)
+                Some(VmChoice(name, tag, fields))
+              case None
+                None
+            end
+          case None
+            return None
+        end
+      case None
+        return None
+    end
+  end
+
+  -- `value` with one leaf drawn again.
+  function redrawValue(edit generator: Generator, valueType: FirType, value: VmValue) returns Option<VmValue>
+    effects [alloc]
+  do
+    match value
+      case VmRecord(name, fields)
+        match indexedName(generator.layouts, name)
+          case Some(layout)
+            let slot = nextBelow(edit generator.stream, listLength(fields))
+            var cursor = layout.fields
+            for _ in 0..slot
+              cursor = firTail(cursor)
+            end
+            match cursor
+              case FirCons(head, _)
+                match redrawValue(edit generator, unbox(head).valueType, listGet(fields, slot))
+                  case Some(field)
+                    let updated = listClone(fields)
+                    listSet(updated, slot, field)
+                    return Some(VmRecord(name, updated))
+                  case None
+                    return None
+                end
+              case FirNil
+                return Some(value)
+            end
+          case None
+            return None
+        end
+      else
+        return drawValue(edit generator, valueType, 0)
+    end
+  end
+
+  -- `None` when the type has no generator or nests too deeply.
+  -- @sace-calls drawNamed
+  -- @sace-calls drawView
+  -- @sace-calls drawItems
+  -- @sace-calls drawString
+  -- @sace-calls drawBytes
+  function drawValue(edit generator: Generator, valueType: FirType, depth: Int) returns Option<VmValue> effects [alloc]
+  do
+    if depth > 12
+      return None
+    end
+    match valueType
+      case FirTypeUnit
+        return Some(VmUnit)
+      case FirTypeBool
+        return Some(VmBool(generator.style != DrawSimple and nextBelow(edit generator.stream, 2) == 1))
+      case FirTypeInteger(width)
+        return Some(drawInteger(edit generator, machineWidth(width)))
+      case FirTypeString
+        return Some(VmString(drawString(edit generator)))
+      case FirTypeBytes
+        return Some(drawBytes(edit generator))
+      case FirTypeRecord(name)
+        return drawNamed(edit generator, name, depth)
+      case FirTypeChoice(name)
+        return drawNamed(edit generator, name, depth)
+      case FirTypeSlice(element)
+        return drawView(edit generator, unbox(element), depth)
+      case FirTypeList(element)
+        let count = drawLength(edit generator)
+        return match drawItems(edit generator, ItemPlan(unbox(element), count, depth))
+          case Some(items)
+            Some(VmList(items))
+          case None
+            None
+        end
+      case FirTypeArray(element, length)
+        if length > 64
+          return None
+        end
+        return match drawItems(edit generator, ItemPlan(unbox(element), length as Int, depth))
+          case Some(items)
+            Some(VmArray(items))
+          case None
+            None
+        end
+      else
+        return None
+    end
+  end
+end
