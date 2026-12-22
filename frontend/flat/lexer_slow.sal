@@ -1,0 +1,235 @@
+namespace frontend.flat.lexer_slow
+  use types::diag
+
+  use types::span
+
+  use types::token
+
+  use util::text
+
+  use frontend::lexer::keywords
+
+  use frontend::lexer::literals
+
+  use frontend::lexer::string_lit
+
+  use frontend::lexer::interp_lit
+
+  use frontend::flat::kinds
+
+  use frontend::flat::lexer
+
+  use frontend::flat::spans
+
+  use frontend::flat::tokens
+
+  -- The rare half of the lexer: numbers that are not plain decimals, interpolated strings, line
+  -- breaks other than `\n`, context-dependent punctuation, and every error. Literal scanning and
+  -- messages come from the pure scanners in `frontend/lexer`, so both lexers report alike.
+  -- Like Stage 0 the lexer stops at its first error: a rule reports it, sets `endOffset`, and returns
+  -- the end of the text.
+  function exactCursor(lexer: Lexer, start: Int) returns LiteralCursor effects [alloc]
+  do
+    let source = lexer.source
+    let position = positionIn(lineStarts(source), source, start)
+    let origin = lexer.origin
+    let column = if position.line == 1
+      origin.column + position.column - 1
+    else
+      position.column
+    end
+    return LiteralCursor(
+      source: source,
+      fileId: lexer.fileId,
+      offset: start,
+      line: (origin.line + position.line - 1) as UInt32,
+      column: column,
+    )
+  end
+
+  -- Scanners report offsets in the text; `base` moves them into the file.
+  function stopLexing(edit lexer: Lexer, diagnostic: Diagnostic, offset: Int) returns Int effects [alloc]
+  do
+    var moved = diagnostic
+    let base = lexer.origin.base as UInt32
+    moved.span.startOffset = moved.span.startOffset + base
+    moved.span.endOffset = moved.span.endOffset + base
+    listPush(lexer.diagnostics, moved)
+    lexer.endOffset = offset
+    return stringLength(lexer.source)
+  end
+
+  function finishLiteral(edit lexer: Lexer, scan: LiteralScanResult, word: Int) returns Int effects [alloc]
+  do
+    match scan.diagnostic
+      case Some(diagnostic)
+        return stopLexing(edit lexer, diagnostic, scan.nextOffset)
+      case None
+        pushToken(edit lexer, word)
+        return scan.nextOffset
+    end
+  end
+
+  -- Values from 2^26 up live in `wides`, and the token holds their index.
+  function integerWord(edit lexer: Lexer, value: UInt128) returns Int effects [alloc]
+  do
+    if value < payloadLimit() as UInt128
+      return placedAt(0, value as Int) | kindInteger()
+    end
+    listPush(lexer.wides, value)
+    return placedAt(0, listLength(lexer.wides) - 1) | kindInteger() | markBit()
+  end
+
+  function slowNumber(edit lexer: Lexer, start: Int) returns Int effects [alloc]
+  do
+    let source = lexer.source
+    let scan = scanNumberLiteral(literalCursor(source, start))
+    if isSome(scan.diagnostic)
+      let at = exactCursor(lexer, start)
+      return finishLiteral(edit lexer, scanNumberLiteral(at), 0)
+    end
+    var word = kindFloat()
+    if scan.token.kind == TokenInteger
+      word = integerWord(edit lexer, unwrapOr(parseIntegerMagnitude(scan.token.text), 0))
+    end
+    return finishLiteral(edit lexer, scan, placedAt(start, 0) | word)
+  end
+
+  -- An interpolated string at its `$`, or a plain string that is already known to be wrong.
+  function slowString(edit lexer: Lexer, start: Int, isInterpolated: Bool) returns Int effects [alloc]
+  do
+    let source = lexer.source
+    if isInterpolated
+      let scan = scanInterpolatedStringLiteral(literalCursor(source, start))
+      if isNone(scan.diagnostic)
+        return finishLiteral(edit lexer, scan, placedAt(start, 0) | kindInterpolatedString())
+      end
+    end
+    let at = exactCursor(lexer, start)
+    if isInterpolated
+      return finishLiteral(edit lexer, scanInterpolatedStringLiteral(at), 0)
+    end
+    return finishLiteral(edit lexer, scanStringLiteral(at), 0)
+  end
+
+  -- A character that no rule accepts, `width` bytes wide.
+  function rejectSymbol(edit lexer: Lexer, start: Int, width: Int) returns Int effects [alloc]
+  do
+    let at = exactCursor(lexer, start)
+    let span = literalSpan(at, start + width)
+    let probe = punctuationProbeAt(at.source, start)
+    let character = stringSlice(at.source, start, start + width)
+    let fallback = unexpectedCharacterDiagnostic(character, probe.secondByte, span)
+    let diagnostic = unwrapOr(forbiddenPunctuationDiagnostic(probe, span), fallback)
+    return stopLexing(edit lexer, diagnostic, start)
+  end
+
+  -- `;` belongs only right inside `[`: walk back over closed brackets to the innermost open one.
+  function insideSquareBracket(lexer: Lexer) returns Bool
+  do
+    var closed = 0
+    var index = lexer.count - 1
+    while index > 0
+      let kind = tokenKind(listGet(lexer.tape, index))
+      if kind == kindEndOfFile()
+        break
+      end
+      if kind == kindRightParen() or kind == kindRightBracket()
+        closed = closed + 1
+      else if kind == kindLeftParen() or kind == kindLeftBracket()
+        if closed == 0
+          return kind == kindLeftBracket()
+        end
+        closed = closed - 1
+      end
+      index = index - 1
+    end
+    return false
+  end
+
+  -- `&` is an operator only behind an operand.
+  function followsOperand(lexer: Lexer) returns Bool
+  do
+    if lexer.count == 0
+      return false
+    end
+    let kind = tokenKind(listGet(lexer.tape, lexer.count - 1))
+    if kind >= kindIdentifier() and kind <= kindInterpolatedString() or kind == kindRightParen() or kind == kindRightBracket()
+      return true
+    end
+    return kind == kindTrue() or kind == kindFalse() or kind == kindEnd()
+  end
+
+  -- `;`, `&`, `|`, `!` and `->`.
+  function slowSymbol(edit lexer: Lexer, start: Int, kind: Int) returns Int effects [alloc]
+  do
+    let next = byteAt(lexer.source, start + 1)
+    let isValid = if kind == kindSemicolon()
+      insideSquareBracket(lexer)
+    else if kind == kindAmpersand()
+      next != 38 and followsOperand(lexer)
+    else
+      kind == kindPipe() and next != 124
+    end
+    if not isValid
+      return rejectSymbol(edit lexer, start, 1)
+    end
+    pushToken(edit lexer, placedAt(start, 0) | kind)
+    return start + 1
+  end
+
+  -- `$`, `\r`, non-ASCII bytes, and bytes that start nothing.
+  function slowByte(edit lexer: Lexer, start: Int) returns Int effects [alloc]
+  do
+    let source = lexer.source
+    let byte = stringByteAt(source, start)
+    let next = byteAt(source, start + 1)
+    if byte == 36 and next == 34
+      return slowString(edit lexer, start, true)
+    end
+    if byte == 13 and next == 10
+      return start + 1
+    end
+    let width = breakWidthAt(source, start)
+    if width > 0
+      lexer.fresh = newlineBit()
+      lexer.newlineCount = lexer.newlineCount + 1
+      return start + width
+    end
+    let characterWidth = utf8Width(source, start)
+    if characterWidth == 0
+      let span = literalSpan(exactCursor(lexer, start), start + 1)
+      return stopLexing(edit lexer, makeError(1000, span, "invalid UTF-8 byte sequence"), start)
+    end
+    return rejectSymbol(edit lexer, start, characterWidth)
+  end
+
+  function rejectLongSource(edit lexer: Lexer) effects [alloc]
+  do
+    let span = literalSpan(LiteralCursor(source: "", fileId: lexer.fileId, offset: 0, line: 1, column: 1), 0)
+    let _ = stopLexing(edit lexer, makeError(1002, span, "source file is longer than 134217727 bytes"), 0)
+    pushToken(edit lexer, kindEndOfFile())
+  end
+
+  -- Lexes one `{expression}` of an interpolated string behind the current tape, with offsets in the
+  -- file, and returns its errors. The caller drops the tokens again by restoring `count`.
+  function lexEmbedded(edit lexer: Lexer, text: String, origin: TextOrigin) returns List<Diagnostic> effects [alloc]
+  do
+    let source = lexer.source
+    let outerOrigin = lexer.origin
+    let outerDiagnostics = lexer.diagnostics
+    let first = lexer.count
+    lexer.source = text
+    lexer.origin = origin
+    lexer.diagnostics = listNew()
+    lexText(edit lexer, text, bomWidth(text))
+    for index in first..lexer.count
+      let _ = listSet(lexer.tape, index, listGet(lexer.tape, index) + (origin.base << 36))
+    end
+    let found = lexer.diagnostics
+    lexer.source = source
+    lexer.origin = outerOrigin
+    lexer.diagnostics = outerDiagnostics
+    return found
+  end
+end

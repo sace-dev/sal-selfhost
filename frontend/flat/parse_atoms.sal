@@ -1,0 +1,345 @@
+namespace frontend.flat.parse_atoms
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::kinds
+
+  use frontend::flat::parse_expressions
+
+  use frontend::flat::parse_failures
+
+  use frontend::flat::parse_flow
+
+  use frontend::flat::parse_messages
+
+  use frontend::flat::parse_patterns
+
+  use frontend::flat::parse_statements
+
+  use frontend::flat::parse_text
+
+  use frontend::flat::parse_types
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  -- Primary expressions, like `frontend/parser/expr_atom.sal`. Names are handled by the caller.
+  function parsePrimary(edit parser: FlatParser, token: Int) returns Int effects [alloc]
+  do
+    let kind = rawKind(token)
+    let offset = tokenOffset(token)
+    if kind == kindInteger()
+      step(edit parser)
+      return addInteger(edit parser, token)
+    end
+    if kind == kindString()
+      step(edit parser)
+      return addNode(edit parser.tree, headAt(tagText(), offset), 0)
+    end
+    if kind == kindLeftParen()
+      step(edit parser)
+      let inner = parseNested(edit parser)
+      requireKind(edit parser, kindRightParen(), "`)`")
+      return inner
+    end
+    if kind == kindTrue() or kind == kindFalse()
+      step(edit parser)
+      return addBool(edit parser, token)
+    end
+    if kind == kindLeftBracket()
+      return parseArrayLiteral(edit parser)
+    end
+    if kind == kindIf() or kind == kindMatch()
+      return parseBranchExpression(edit parser, kind)
+    end
+    if kind == kindFunction()
+      return parseClosure(edit parser)
+    end
+    if kind == kindFloat()
+      step(edit parser)
+      return addNode(edit parser.tree, headAt(tagFloat(), offset), 0)
+    end
+    if kind == kindInterpolatedString()
+      step(edit parser)
+      return parseInterpolated(edit parser, token)
+    end
+    if kind == kindOld()
+      step(edit parser)
+      requireKind(edit parser, kindLeftParen(), "`(`")
+      let inner = parseNested(edit parser)
+      requireKind(edit parser, kindRightParen(), "`)`")
+      return addNode(edit parser.tree, headAt(tagOld(), offset), linked(inner, 0))
+    end
+    failExpected(edit parser, "expression")
+    if token & newlineBit() == 0
+      dropToken(edit parser)
+    end
+    return 0
+  end
+
+  -- Behind a name: the name, a qualified name, a call or a quantifier.
+  function parseName(edit parser: FlatParser, token: Int) returns Int effects [alloc]
+  do
+    let symbol = tokenPayload(token)
+    let head = headAt(tagName(), tokenOffset(token))
+    let next = rawKind(parser.current)
+    if next == kindLeftParen()
+      let callee = addNode(edit parser.tree, head, symbol)
+      return parseCall(edit parser, callee)
+    end
+    if next == kindColonColon()
+      return parseQualifiedName(edit parser, token)
+    end
+    if next == kindIdentifier() and (symbol == wordForall() or symbol == wordExists())
+      return parseQuantifier(edit parser, token)
+    end
+    let name = addNode(edit parser.tree, head, symbol)
+    if next == kindLess() and atCallTypeArguments(edit parser)
+      return parseGenericCall(edit parser, name)
+    end
+    return name
+  end
+
+  function parseQualifiedName(edit parser: FlatParser, token: Int) returns Int effects [alloc]
+  do
+    let first = tokenPayload(token)
+    let path = parseQualifiedRest(edit parser, first)
+    var head = headAt(tagName(), tokenOffset(token))
+    if path > 0
+      head = head | flagQualified()
+    end
+    let name = addNode(edit parser.tree, head, max(path, 0))
+    if (first == wordInt128() or first == wordUInt128()) and isIntegerBound(edit parser, path, first)
+      return name
+    end
+    let next = rawKind(parser.current)
+    if next == kindLess() and atCallTypeArguments(edit parser)
+      return parseGenericCall(edit parser, name)
+    end
+    if next == kindLeftParen()
+      return parseCall(edit parser, name)
+    end
+    return name
+  end
+
+  -- `Int128::MIN` and its like are literals: nothing behind them makes them a call.
+  function isIntegerBound(edit parser: FlatParser, path: Int, first: Int) returns Bool effects [alloc]
+  do
+    let owner = joinPath(edit parser, 0, first)
+    return path > 0 and (path == joinPath(edit parser, owner, wordMinimum()) or path == joinPath(edit parser, owner, wordMaximum()))
+  end
+
+  function parseCall(edit parser: FlatParser, callee: Int) returns Int effects [alloc]
+  do
+    let mark = parser.pendingCount
+    parseArguments(edit parser)
+    return addCall(edit parser, callee, mark)
+  end
+
+  function addCall(edit parser: FlatParser, callee: Int, mark: Int) returns Int effects [alloc]
+  do
+    let arguments = closeList(edit parser, mark)
+    let offset = nodeOffset(nodeAt(parser.tree, callee))
+    return addNode(edit parser.tree, headAt(tagCall(), offset), linked(callee, arguments))
+  end
+
+  -- `f<T, U>(..)`: the type arguments come first in the child list, and `nodeExtra` counts them.
+  function parseGenericCall(edit parser: FlatParser, callee: Int) returns Int effects [alloc]
+  do
+    let mark = parser.pendingCount
+    holdTypeArguments(edit parser)
+    let types = parser.pendingCount - mark
+    parseArguments(edit parser)
+    let arguments = closeList(edit parser, mark)
+    let head = headAt(tagCall(), nodeOffset(nodeAt(parser.tree, callee))) | (types & 65535) << 16
+    return addNode(edit parser.tree, head, linked(callee, arguments))
+  end
+
+  -- Brackets around the current type argument token, while looking for the end of the list.
+  record ArgumentNesting
+    angles: Int
+    parens: Int
+  end
+
+  -- True at `<T, U>(` when the `<` touches the name before it and the closing `>` touches the `(`.
+  -- `a < b` never qualifies.
+  function atCallTypeArguments(edit parser: FlatParser) returns Bool
+  do
+    if not hasMark(parser.current)
+      return false
+    end
+    var nesting = ArgumentNesting(1, 0)
+    var previous = parser.current
+    for distance in 1..257
+      let token = tokenAhead(edit parser, distance)
+      let kind = rawKind(token)
+      if kind == kindLess()
+        nesting.angles = nesting.angles + 1
+      else if kind == kindGreater() or kind == kindShiftRight()
+        nesting.angles = nesting.angles - closerWidth(kind)
+        if nesting.angles < 0
+          return false
+        end
+        if nesting.angles == 0
+          let following = tokenAhead(edit parser, distance + 1)
+          return rawKind(following) == kindLeftParen() and tokenOffset(following) == tokenOffset(token) + closerWidth(kind)
+        end
+      else
+        nesting.parens = argumentParens(previous, token, nesting)
+        if nesting.parens < 0
+          return false
+        end
+      end
+      previous = token
+    end
+    return false
+  end
+
+  function closerWidth(kind: Int) returns Int
+  do
+    if kind == kindShiftRight()
+      return 2
+    end
+    return 1
+  end
+
+  -- Open `Fn(` parens behind one more token of a type argument list; -1 when it cannot be in one.
+  function argumentParens(previous: Int, token: Int, nesting: ArgumentNesting) returns Int
+  do
+    let kind = rawKind(token)
+    let before = rawKind(previous)
+    let parens = nesting.parens
+    if kind == kindLeftParen() and before == kindIdentifier() and (tokenPayload(previous) == wordFunctionType() or tokenPayload(previous) == wordFunctionOnceType())
+      return parens + 1
+    end
+    if kind == kindRightParen() and parens > 0
+      return parens - 1
+    end
+    if parens > 0 and kind >= kindRead() and kind <= kindTake()
+      return parens
+    end
+    let isPlain = kind == kindIdentifier() or kind == kindColonColon() or kind == kindComma() or kind == kindRightBracket()
+    let isClause = kind == kindReturns() or kind == kindEffects() or kind == kindNone()
+    if isPlain or isClause or kind == kindInteger() and before == kindComma() or kind == kindLeftBracket() and before == kindEffects()
+      return parens
+    end
+    return -1
+  end
+
+  -- `forall i in a..b => p`, behind the word and at the binder.
+  function parseQuantifier(edit parser: FlatParser, word: Int) returns Int effects [alloc]
+  do
+    let binder = tokenPayload(parser.current)
+    step(edit parser)
+    if isWord(parser.current, wordIn())
+      step(edit parser)
+    else
+      failExpected(edit parser, "`in`")
+    end
+    let lower = parseExpression(edit parser)
+    requireKind(edit parser, kindDotDot(), "`..`")
+    let upper = parseExpression(edit parser)
+    requireKind(edit parser, kindFatArrow(), "`=>`")
+    skipNewlines(edit parser)
+    let predicate = parseExpression(edit parser)
+    var head = headAt(tagQuantifier(), tokenOffset(word))
+    if tokenPayload(word) == wordExists()
+      head = head | flagSecond()
+    end
+    let parts = parser.tree.childCount
+    pushChild(edit parser.tree, lower)
+    pushChild(edit parser.tree, upper)
+    pushChild(edit parser.tree, predicate)
+    return addNode(edit parser.tree, head, linked(parts, binder))
+  end
+
+  -- `[a, b]` or `[value; count]`.
+  function parseArrayLiteral(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let offset = tokenOffset(parser.current)
+    let mark = parser.pendingCount
+    var head = headAt(tagArray(), offset)
+    var links = 0
+    step(edit parser)
+    parser.parenDepth = wrappingAdd(parser.parenDepth, 1)
+    skipNewlines(edit parser)
+    while rawKind(parser.current) != kindRightBracket() and (rawKind(parser.current) != kindEndOfFile() or parser.pendingCount == mark)
+      let element = parseExpression(edit parser)
+      skipNewlines(edit parser)
+      if parser.pendingCount == mark and eatKind(edit parser, kindSemicolon())
+        skipNewlines(edit parser)
+        links = linked(element, parseRepeatCount(edit parser))
+        head = headAt(tagArrayRepeat(), offset)
+        skipNewlines(edit parser)
+        break
+      end
+      holdChild(edit parser, element)
+      if not eatKind(edit parser, kindComma())
+        break
+      end
+      skipNewlines(edit parser)
+    end
+    parser.parenDepth = wrappingSub(parser.parenDepth, 1)
+    requireKind(edit parser, kindRightBracket(), "`]` to close the array literal")
+    if links == 0
+      links = linked(closeList(edit parser, mark), 0)
+    end
+    return addNode(edit parser.tree, head, links)
+  end
+
+  -- `if` or `match` as a value. Brackets around it do not reach into its lines.
+  function parseBranchExpression(edit parser: FlatParser, kind: Int) returns Int effects [alloc]
+  do
+    let parenDepth = parser.parenDepth
+    parser.parenDepth = 0
+    let node = if kind == kindIf()
+      parseIf(edit parser)
+    else
+      parseMatch(edit parser)
+    end
+    parser.parenDepth = parenDepth
+    return node
+  end
+
+  -- `function(mode name: Type) [returns T] [effects ..] do .. end`
+  function parseClosure(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let offset = tokenOffset(parser.current)
+    step(edit parser)
+    if rawKind(parser.current) != kindLeftParen()
+      failAt(edit parser, 2001, "expected `(` after `function` in a closure expression (named functions are top-level declarations)")
+      return 0
+    end
+    if not enterDepth(edit parser)
+      return 0
+    end
+    let parameters = parseParameters(edit parser)
+    var returnType = 0
+    if tokenKind(parser.current) == kindReturns()
+      skipNewlines(edit parser)
+      step(edit parser)
+      returnType = parseType(edit parser)
+    end
+    skipNewlines(edit parser)
+    let effectSet = parseEffects(edit parser)
+    skipNewlines(edit parser)
+    requireKind(edit parser, kindDo(), "`do` to start the closure body")
+    let parenDepth = parser.parenDepth
+    parser.parenDepth = 0
+    let body = parseBlock(edit parser, 0)
+    parser.parenDepth = parenDepth
+    requireKind(edit parser, kindEnd(), "`end` to close the closure body")
+    leaveDepth(edit parser)
+    let parts = parser.tree.childCount
+    pushChild(edit parser.tree, returnType)
+    pushChild(edit parser.tree, parameters)
+    pushChild(edit parser.tree, body)
+    return addNode(edit parser.tree, headAt(tagLambda(), offset) | effectSet << 16, linked(parts, 0))
+  end
+end

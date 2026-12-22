@@ -1,0 +1,316 @@
+namespace frontend.flat.parse_expressions
+  use frontend::flat::ast
+
+  use frontend::flat::kinds
+
+  use frontend::flat::parse_atoms
+
+  use frontend::flat::parse_failures
+
+  use frontend::flat::parse_patterns
+
+  use frontend::flat::parse_types
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  -- Operators, postfix forms and call arguments, like `frontend/parser/expr.sal`.
+  -- One expression, one nesting level deep; 0 after an error.
+  function parseExpression(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    if not enterDepth(edit parser)
+      return 0
+    end
+    let node = parseAbove(edit parser, 1)
+    leaveDepth(edit parser)
+    return node
+  end
+
+  -- Binding power + 1 of the operator at the cursor, or 0. It may start the next line, except for
+  -- `-` and `implies` outside brackets.
+  function operatorPower(parser: FlatParser) returns Int
+  do
+    let token = parser.current
+    let kind = tokenKind(token)
+    let power = arrayGet(parser.powers, kind & 127) & 15
+    if power == 0
+      return 0
+    end
+    if kind == kindIdentifier() and tokenPayload(token) != wordImplies()
+      return 0
+    end
+    if token & newlineBit() != 0 and parser.parenDepth == 0 and (kind == kindMinus() or kind == kindIdentifier())
+      return 0
+    end
+    return power
+  end
+
+  -- Precedence climbing: operands joined by operators of at least the `least` power.
+  function parseAbove(edit parser: FlatParser, least: Int) returns Int effects [alloc]
+  do
+    var left = parseUnary(edit parser)
+    while true
+      let power = operatorPower(parser)
+      if power == 0 or power < least
+        break
+      end
+      left = parseBinary(edit parser, left, power)
+    end
+    return left
+  end
+
+  -- Behind the operand `left`, whose height is in `parser.height`, at an operator.
+  function parseBinary(edit parser: FlatParser, left: Int, power: Int) returns Int effects [alloc]
+  do
+    let leftHeight = parser.height
+    let operator = parser.current
+    let kind = tokenKind(operator)
+    step(edit parser)
+    if not enterDepth(edit parser)
+      return left
+    end
+    skipNewlines(edit parser)
+    let least = if kind == kindIdentifier()
+      power
+    else
+      wrappingAdd(power, 1)
+    end
+    let right = parseAbove(edit parser, least)
+    leaveDepth(edit parser)
+    let height = wrappingAdd(max(leftHeight, parser.height), 1)
+    parser.height = height
+    if wrappingAdd(parser.depth, height) > maximumDepth()
+      let hasOperator = operatorPower(parser) != 0
+      failOperatorHeight(edit parser, hasOperator)
+    end
+    return addNode(edit parser.tree, headAt(tagBinary(), tokenOffset(operator)) | kind << 8, linked(left, right))
+  end
+
+  function parseUnary(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let token = parser.current
+    let kind = rawKind(token)
+    if kind == kindIdentifier()
+      step(edit parser)
+      let name = parseName(edit parser, token)
+      parser.height = 1
+      return parsePostfix(edit parser, name)
+    end
+    if kind == kindMinus() or kind == kindNot() or kind == kindTilde() or kind == kindTry()
+      return parsePrefix(edit parser, token)
+    end
+    let primary = parsePrimary(edit parser, token)
+    if kind != kindLeftParen()
+      parser.height = 1
+    end
+    return parsePostfix(edit parser, primary)
+  end
+
+  -- `-N` is a literal; every other operand of a prefix operator nests one level deeper.
+  function parsePrefix(edit parser: FlatParser, token: Int) returns Int effects [alloc]
+  do
+    let kind = tokenKind(token)
+    step(edit parser)
+    if kind == kindMinus() and rawKind(parser.current) == kindInteger()
+      let literal = parseNegativeInteger(edit parser, token)
+      parser.height = 1
+      return parsePostfix(edit parser, literal)
+    end
+    if not enterDepth(edit parser)
+      return 0
+    end
+    let operand = parseUnary(edit parser)
+    leaveDepth(edit parser)
+    let height = wrappingAdd(parser.height, 1)
+    let _ = setHeight(edit parser, height)
+    let head = if kind == kindTry()
+      headAt(tagTry(), tokenOffset(token))
+    else
+      headAt(tagUnary(), tokenOffset(token)) | kind << 8
+    end
+    return addNode(edit parser.tree, head, linked(operand, 0))
+  end
+
+  -- Suffixes of an operand. Each is one level above the taller of the operand and its own parts.
+  function parsePostfix(edit parser: FlatParser, base: Int) returns Int effects [alloc]
+  do
+    var node = base
+    while true
+      let token = parser.current
+      if token & newlineBit() != 0 or arrayGet(parser.powers, tokenKind(token) & 127) & postfixBit() == 0
+        break
+      end
+      let height = parser.height
+      parser.height = 0
+      let next = parseSuffix(edit parser, node, token)
+      if next < 0
+        parser.height = height
+        break
+      end
+      node = next
+      let combined = wrappingAdd(max(height, parser.height), 1)
+      if not setHeight(edit parser, combined)
+        break
+      end
+    end
+    return node
+  end
+
+  -- `[i]`, `.name`, `(..)`, `as T` or a unit name; -1 when the token is no suffix here.
+  function parseSuffix(edit parser: FlatParser, base: Int, token: Int) returns Int effects [alloc]
+  do
+    let kind = tokenKind(token)
+    let offset = tokenOffset(token)
+    if kind == kindDot()
+      return parseMember(edit parser, base, offset)
+    end
+    if kind == kindIdentifier()
+      if not atUnitName(edit parser)
+        return -1
+      end
+      step(edit parser)
+      return parseUnitName(edit parser, base, token)
+    end
+    if kind == kindLeftParen()
+      if not isCallable(edit parser, base)
+        return -1
+      end
+      let mark = parser.pendingCount
+      parseArguments(edit parser)
+      let arguments = closeList(edit parser, mark)
+      return addNode(edit parser.tree, headAt(tagCall(), offset), linked(base, arguments))
+    end
+    step(edit parser)
+    if kind == kindAs()
+      let target = parseType(edit parser)
+      return addNode(edit parser.tree, headAt(tagCast(), offset), linked(base, target))
+    end
+    let index = parseExpression(edit parser)
+    requireKind(edit parser, kindRightBracket(), "`]`")
+    return addNode(edit parser.tree, headAt(tagIndex(), offset), linked(base, index))
+  end
+
+  -- Only `(callee)(..)`, `f(..)(..)` and a closure are called by a bare `(`.
+  function isCallable(edit parser: FlatParser, base: Int) returns Bool
+  do
+    let position = parser.position
+    let isBroken = listGet(parser.lexer.tape, position) & newlineBit() != 0
+    if not isBroken and tokenKind(listGet(parser.lexer.tape, position - 1)) == kindRightParen()
+      return true
+    end
+    return nodeTag(nodeAt(parser.tree, base)) == tagLambda()
+  end
+
+  -- `.field` or `.method(..)`; a method call keeps the field access as its callee.
+  function parseMember(edit parser: FlatParser, base: Int, offset: Int) returns Int effects [alloc]
+  do
+    step(edit parser)
+    let symbol = requireName(edit parser, "field or method name")
+    if symbol == 0
+      return base
+    end
+    let access = addNode(edit parser.tree, headAt(tagFieldAccess(), offset), linked(base, symbol))
+    if rawKind(parser.current) != kindLeftParen()
+      return access
+    end
+    let mark = parser.pendingCount
+    parseArguments(edit parser)
+    let arguments = closeList(edit parser, mark)
+    return addNode(edit parser.tree, headAt(tagCall(), offset), linked(access, arguments))
+  end
+
+  -- A unit is a name whose last segment is capitalised: `100 Cents`, `5 money::Cents`.
+  function atUnitName(edit parser: FlatParser) returns Bool
+  do
+    var segment = parser.current
+    var distance = 1
+    while rawKind(tokenAhead(edit parser, distance)) == kindColonColon()
+      segment = tokenAhead(edit parser, distance + 1)
+      if rawKind(segment) != kindIdentifier()
+        return false
+      end
+      distance = distance + 2
+    end
+    return hasMark(segment)
+  end
+
+  function parseUnitName(edit parser: FlatParser, base: Int, token: Int) returns Int effects [alloc]
+  do
+    var head = headAt(tagUnitWrap(), tokenOffset(token))
+    var name = tokenPayload(token)
+    if rawKind(parser.current) == kindColonColon()
+      name = parseQualifiedRest(edit parser, name)
+      head = head | flagQualified()
+    end
+    return addNode(edit parser.tree, head, linked(base, name))
+  end
+
+  -- `(a, edit b, name: c)`, left on the pending stack. Only a malformed call has no `(` here.
+  function parseArguments(edit parser: FlatParser) effects [alloc]
+  do
+    if rawKind(parser.current) == kindLeftParen()
+      step(edit parser)
+    else
+      dropToken(edit parser)
+    end
+    parser.parenDepth = wrappingAdd(parser.parenDepth, 1)
+    skipNewlines(edit parser)
+    while rawKind(parser.current) != kindRightParen() and rawKind(parser.current) != kindEndOfFile()
+      let argument = parseArgument(edit parser)
+      holdChild(edit parser, argument)
+      skipNewlines(edit parser)
+      if not eatKind(edit parser, kindComma())
+        break
+      end
+      skipNewlines(edit parser)
+    end
+    parser.parenDepth = wrappingSub(parser.parenDepth, 1)
+    requireKind(edit parser, kindRightParen(), "`)`")
+  end
+
+  -- The bare value when it starts at the argument's first token and has neither mode nor name, so an
+  -- argument's span is always that of the token at its node's offset.
+  function parseArgument(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let token = parser.current
+    var mode = parseMode(edit parser)
+    let name = parser.current
+    var symbol = 0
+    if rawKind(name) == kindIdentifier() and rawKind(tokenAhead(edit parser, 1)) == kindColon()
+      step(edit parser)
+      step(edit parser)
+      skipNewlines(edit parser)
+      symbol = tokenPayload(name)
+      let kind = rawKind(parser.current)
+      if kind >= kindRead() and kind <= kindTake()
+        if rawKind(token) != kindIdentifier()
+          failAt(edit parser, 2003, "duplicate parameter mode qualifier in named argument")
+        end
+        step(edit parser)
+        mode = modeFlag(kind)
+      end
+    end
+    let value = parseExpression(edit parser)
+    let offset = tokenOffset(token)
+    if mode | symbol == 0 and nodeOffset(nodeAt(parser.tree, value)) == offset
+      return value
+    end
+    return addNode(edit parser.tree, headAt(tagArgument(), offset) | mode, linked(value, symbol))
+  end
+
+  -- An expression inside brackets, where operators may start lines.
+  function parseNested(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    parser.parenDepth = wrappingAdd(parser.parenDepth, 1)
+    skipNewlines(edit parser)
+    let node = parseExpression(edit parser)
+    skipNewlines(edit parser)
+    parser.parenDepth = wrappingSub(parser.parenDepth, 1)
+    return node
+  end
+end

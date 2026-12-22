@@ -1,0 +1,253 @@
+namespace frontend.flat.parser
+  use types::diag
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::kinds
+
+  use frontend::flat::lexer
+
+  use frontend::flat::tokens
+
+  use frontend::flat::parse_failures
+
+  -- The parser's whole state. It outlives a file: names, paths, integers and syntax of all files go
+  -- into the same tables, so ids can be compared across the program.
+  --   `current` is the token at `position`, minus its newline bit once that newline is skipped.
+  --   So `rawKind(current)` equals a kind only when no newline stands before the token.
+  --   `pending` is a stack of children whose list is still open.
+  --   `height` is the tree height of the last expression, which counts toward the nesting limit.
+  --   `inferred` collects lowercase type names while `inferring`, for a signature's implicit generics.
+  --   `brokenPosition` and `brokenCount` say how many newlines before a token were dropped singly.
+  record FlatParser
+    lexer: Lexer
+    tree: SyntaxTree
+    files: List<FileSyntax>
+    paths: PairTable
+    powers: Array<Int, 128>
+    pending: List<Int>
+    pendingCount: Int
+    pendingCapacity: Int
+    position: Int
+    current: Int
+    parenDepth: Int
+    depth: Int
+    height: Int
+    failures: Int
+    inferring: Bool
+    inferred: List<Int>
+    brokenPosition: Int
+    brokenCount: Int
+    lines: List<Int>
+    diagnostics: List<Diagnostic>
+  end
+
+  -- Binding power + 1 in the low bits, so 0 means "no operator"; `postfixBit` marks tokens that can
+  -- extend an operand. A word is both: `implies`, or a unit suffix.
+  function postfixBit() returns Int
+  do
+    return 16
+  end
+
+  function powerTable() returns Array<Int, 128>
+  do
+    var powers: Array<Int, 128> = [0; 128]
+    arraySet(edit powers, kindIdentifier(), postfixBit() | 1)
+    arraySet(edit powers, kindOr(), 2)
+    arraySet(edit powers, kindAnd(), 3)
+    let comparisons = [43, 44, 45, 46, 52, 53]
+    for index in 0..6
+      arraySet(edit powers, arrayGet(comparisons, index), 4)
+    end
+    arraySet(edit powers, kindPipe(), 5)
+    arraySet(edit powers, kindCaret(), 6)
+    arraySet(edit powers, kindAmpersand(), 7)
+    arraySet(edit powers, kindShiftLeft(), 8)
+    arraySet(edit powers, kindShiftRight(), 8)
+    arraySet(edit powers, kindPlus(), 9)
+    arraySet(edit powers, kindMinus(), 9)
+    arraySet(edit powers, kindStar(), 10)
+    arraySet(edit powers, kindSlash(), 10)
+    arraySet(edit powers, kindPercent(), 10)
+    arraySet(edit powers, kindLeftBracket(), postfixBit())
+    arraySet(edit powers, kindLeftParen(), postfixBit())
+    arraySet(edit powers, kindDot(), postfixBit())
+    arraySet(edit powers, kindAs(), postfixBit())
+    return powers
+  end
+
+  function newParser() returns FlatParser effects [alloc]
+  do
+    return FlatParser(
+      lexer: newLexer(),
+      tree: emptyTree(),
+      files: listNew(),
+      paths: emptyPairTable(1024),
+      powers: powerTable(),
+      pending: listNew(),
+      pendingCount: 0,
+      pendingCapacity: 0,
+      position: 0,
+      current: 0,
+      parenDepth: 0,
+      depth: 0,
+      height: 0,
+      failures: 0,
+      inferring: false,
+      inferred: listNew(),
+      brokenPosition: 0,
+      brokenCount: 0,
+      lines: listNew(),
+      diagnostics: listNew(),
+    )
+  end
+
+  -- Moves behind a token that is known and not the end of the file.
+  function step(edit parser: FlatParser)
+  do
+    let next = wrappingAdd(parser.position, 1)
+    parser.position = next
+    parser.current = listGet(parser.lexer.tape, next)
+  end
+
+  function skipNewlines(edit parser: FlatParser)
+  do
+    parser.current = parser.current & -257
+  end
+
+  function eatKind(edit parser: FlatParser, kind: Int) returns Bool
+  do
+    if rawKind(parser.current) != kind
+      return false
+    end
+    step(edit parser)
+    return true
+  end
+
+  function requireKind(edit parser: FlatParser, kind: Int, what: String) effects [alloc]
+  do
+    if rawKind(parser.current) == kind
+      step(edit parser)
+    else
+      failExpected(edit parser, what)
+    end
+  end
+
+  -- The symbol of the name at the cursor; 0 after an error.
+  function requireName(edit parser: FlatParser, what: String) returns Int effects [alloc]
+  do
+    let token = parser.current
+    if rawKind(token) == kindIdentifier()
+      step(edit parser)
+      return tokenPayload(token)
+    end
+    failExpected(edit parser, what)
+    return 0
+  end
+
+  -- `word` is a contextual word: a name outside its place in the grammar.
+  function isWord(token: Int, word: Int) returns Bool
+  do
+    return rawKind(token) == kindIdentifier() and tokenPayload(token) == word
+  end
+
+  -- The token `distance` places behind the cursor, or the end of the file. Only for lookahead.
+  function tokenAhead(edit parser: FlatParser, distance: Int) returns Int
+  do
+    let index = parser.position + distance
+    if index < parser.lexer.count
+      return listGet(parser.lexer.tape, index)
+    end
+    return kindEndOfFile()
+  end
+
+  -- Stage 0 `MAX_PARSE_DEPTH`: nesting depth plus expression height may not exceed it.
+  function maximumDepth() returns Int
+  do
+    return 128
+  end
+
+  -- False once the limit is reached, after the one error about it. That error also ends the file.
+  function enterDepth(edit parser: FlatParser) returns Bool effects [alloc]
+  do
+    if parser.depth >= maximumDepth()
+      failDepth(edit parser)
+      return false
+    end
+    parser.depth = wrappingAdd(parser.depth, 1)
+    return true
+  end
+
+  function leaveDepth(edit parser: FlatParser)
+  do
+    parser.depth = wrappingSub(parser.depth, 1)
+  end
+
+  -- Records the height of the expression just built; false past the limit.
+  function setHeight(edit parser: FlatParser, height: Int) returns Bool effects [alloc]
+  do
+    parser.height = height
+    if wrappingAdd(parser.depth, height) > maximumDepth()
+      failDepth(edit parser)
+      return false
+    end
+    return true
+  end
+
+  function holdChild(edit parser: FlatParser, child: Int) effects [alloc]
+  do
+    let count = parser.pendingCount
+    if count < parser.pendingCapacity
+      let _ = listSet(parser.pending, count, child)
+    else
+      listPush(parser.pending, child)
+      parser.pendingCapacity = count + 1
+    end
+    parser.pendingCount = count + 1
+  end
+
+  -- Writes the children held since `mark` as one list.
+  function closeList(edit parser: FlatParser, mark: Int) returns Int effects [alloc]
+  do
+    let count = parser.pendingCount
+    if count == mark
+      return 0
+    end
+    let list = parser.tree.childCount
+    pushChild(edit parser.tree, count - mark)
+    for index in mark..count
+      let child = listGet(parser.pending, index)
+      pushChild(edit parser.tree, child)
+    end
+    parser.pendingCount = mark
+    return list
+  end
+
+  -- A row of `paths`: the qualifier's row (0 for none), then the last symbol.
+  function joinPath(edit parser: FlatParser, qualifier: Int, symbol: Int) returns Int effects [alloc]
+  do
+    return internPairRow(edit parser.paths, qualifier, symbol)
+  end
+
+  -- Rest of a qualified name after its first symbol, at `::`. The result is a path id, or the
+  -- negated `first` when no second name follows (an error).
+  function parseQualifiedRest(edit parser: FlatParser, first: Int) returns Int effects [alloc]
+  do
+    var path = joinPath(edit parser, 0, first)
+    var isQualified = false
+    while eatKind(edit parser, kindColonColon())
+      let symbol = requireName(edit parser, "name after `::`")
+      if symbol == 0
+        break
+      end
+      path = joinPath(edit parser, path, symbol)
+      isQualified = true
+    end
+    if not isQualified
+      return -first
+    end
+    return path
+  end
+end

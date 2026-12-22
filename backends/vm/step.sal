@@ -1,0 +1,301 @@
+namespace backends.vm.step
+  use backends::vm::value
+
+  use backends::vm::cells
+
+  use backends::vm::containers
+
+  use backends::vm::flat
+
+  use backends::vm::integer
+
+  use backends::vm::lists
+
+  use backends::vm::operations
+
+  use backends::vm::scalar
+
+  use backends::vm::stack
+
+  use types::bc
+
+  use types::span
+
+  private function vmSlot(operation: BytecodeOperation) returns Int
+  do
+    return match operation
+      case BytecodeLoad(index)
+        index as Int
+      case BytecodeStore(index)
+        index as Int
+      case BytecodeDrop(index)
+        index as Int
+      case BytecodeScrub(index)
+        index as Int
+      else
+        -1
+    end
+  end
+
+  private function vmNumeric(value: VmValue) returns Bool
+  do
+    return match value
+      case VmInteger(_, _)
+        true
+      case VmFloat(_, _)
+        true
+      case VmDecimal(_)
+        true
+      else
+        false
+    end
+  end
+
+  private function vmBinaryScalar(operation: BytecodeOperation) returns Bool
+  do
+    return match operation
+      case BytecodeMakeArray(_)
+        false
+      case BytecodeMakeRecord(_, _)
+        false
+      case BytecodeMakeVariant(_, _, _)
+        false
+      case BytecodeCallRuntime(_, _, _)
+        false
+      else
+        true
+    end
+  end
+
+  -- A value below the top of the stack, counted from one.
+  private function vmOperand(machine: VmMachine, distance: Int) returns VmValue effects [alloc]
+  do
+    return vmPoolValue(machine.pool, listGet(machine.operands, machine.top - distance))
+  end
+
+  private function vmCompute(edit machine: VmMachine, operation: BytecodeOperation, names: List<String>) returns VmResult
+    effects [alloc]
+  do
+    match operation
+      case BytecodeConstantInteger(number, width)
+        return VmSuccess(vmNumber(number, width))
+      case BytecodeConstantBool(flag)
+        return VmSuccess(VmBool(flag))
+      case BytecodeConstantString(text)
+        return VmSuccess(VmString(text))
+      case BytecodeConstantUnit
+        return VmSuccess(VmUnit)
+      case BytecodeGetField(index)
+        return vmAt(vmPop(edit machine), index as Int)
+      case BytecodeGetPayload(index)
+        return vmAt(vmPop(edit machine), index as Int)
+      case BytecodeUnbox(_)
+        return vmAt(vmPop(edit machine), 0)
+      case BytecodeGetTag
+        match vmPop(edit machine)
+          case VmChoice(_, tag, _)
+            return VmSuccess(vmNumber(tag as Int128, BytecodeInt64))
+          else
+            return vmFault(Contract)
+        end
+      case BytecodeOwnNew
+        return VmSuccess(VmOwn(vmCell(vmPop(edit machine))))
+      case BytecodeDeepClone
+        return VmSuccess(vmDeepClone(vmPop(edit machine)))
+      case BytecodeNot
+        return VmSuccess(VmBool(not vmTruth(vmPop(edit machine))))
+      case BytecodeCastInteger(_, _)
+        return vmScalar(operation, VmUnit, vmPop(edit machine))
+      case BytecodeCompareBool(_)
+        let right = vmPop(edit machine)
+        return vmScalar(operation, vmPop(edit machine), right)
+      case BytecodeCompareString(_)
+        let right = vmPop(edit machine)
+        let left = vmPop(edit machine)
+        return vmScalar(operation, vmContents(machine.heap, left), vmContents(machine.heap, right))
+      else
+        let _ = operation
+    end
+    let count = vmArity(operation)
+    if count == 2 and vmBinaryScalar(operation) and vmNumeric(vmOperand(machine, 2))
+      let right = vmPop(edit machine)
+      return vmScalar(operation, vmPop(edit machine), right)
+    end
+    let items = vmTake(edit machine, count)
+    match operation
+      case BytecodeCallRuntime(symbol, _, _)
+        if symbol == "vm.outputs" and count > 0
+          if machine.depth == 1
+            return VmSuccess(listGet(items, 0))
+          end
+          return VmSuccess(VmArray(items))
+        end
+        if symbol == "sal_rt_live_allocations" and count == 0
+          return VmSuccess(vmNumber(vmLiveAllocations(machine) as Int128, BytecodeInt64))
+        end
+        if symbol == "sal_rt_live_strings" and count == 0
+          return VmSuccess(vmNumber(0, BytecodeInt64))
+        end
+      else
+        let _ = count
+    end
+    let outcome = match vmHeapOperation(edit machine.heap, operation, items)
+      case Some(resultValue)
+        resultValue
+      case None
+        vmEvaluate(operation, items, names)
+    end
+    match operation
+      case BytecodeCallRuntime(_, _, checkError)
+        match outcome
+          case VmTrapped(fault)
+            if not checkError and fault.code != Contract
+              machine.pending = Some(fault.code)
+              return VmSuccess(VmUnit)
+            end
+          case VmSuccess(_)
+            if checkError
+              match machine.pending
+                case Some(code)
+                  return vmFault(code)
+                case None
+                  return outcome
+              end
+            end
+        end
+      else
+        return outcome
+    end
+    return outcome
+  end
+
+  private function vmLocal(edit machine: VmMachine, operation: BytecodeOperation, slot: Int) effects [alloc]
+  do
+    let index = machine.frame.base + slot
+    match operation
+      case BytecodeLoad(_)
+        let cell = listGet(machine.locals, index)
+        vmShare(edit machine.pool, cell)
+        vmPushCell(edit machine, cell)
+      case BytecodeStore(_)
+        let top = machine.top - 1
+        machine.top = top
+        let cell = listGet(machine.operands, top)
+        vmSetLocal(edit machine, index, cell)
+      else
+        vmClearLocal(edit machine, index)
+    end
+  end
+
+  -- Give a routine its range of the shared code list, still undecoded.
+  function vmLoadRoutine(edit machine: VmMachine, callee: BytecodeFunction, target: Int) effects [alloc]
+  do
+    if listGet(machine.routines, target).start >= 0
+      return
+    end
+    let start = listLength(machine.code)
+    let length = listLength(callee.code)
+    for index in 0..length
+      listPush(machine.code, vmPlain(VmCodeFresh))
+    end
+    listPush(machine.code, vmPlain(VmCodeEnd))
+    listSet(machine.routines, target, VmRoutine(start, length, callee.arity as Int, callee.localCount as Int))
+  end
+
+  private function vmJump(edit machine: VmMachine, target: UInt32) effects [alloc]
+  do
+    let length = listGet(machine.routines, machine.frame.functionIndex).length
+    machine.frame.address = machine.frame.start + min(target as Int, length)
+  end
+
+  private function vmStep(edit machine: VmMachine, module: BytecodeModule, operation: BytecodeOperation) returns Option<VmResult>
+    effects [alloc]
+  do
+    let available = machine.top - machine.frame.floor
+    if available < vmArity(operation)
+      return Some(vmFault(Contract))
+    end
+    machine.frame.address = machine.frame.address + 1
+    let slot = vmSlot(operation)
+    if slot >= 0
+      if slot >= machine.frame.limit - machine.frame.base
+        return Some(vmFault(Contract))
+      end
+      vmLocal(edit machine, operation, slot)
+      return None
+    end
+    match operation
+      case BytecodeJump(target)
+        vmJump(edit machine, target)
+      case BytecodeBranchIfFalse(target)
+        if not vmTruth(vmPop(edit machine))
+          vmJump(edit machine, target)
+        end
+      case BytecodeDuplicate
+        let value = vmOperand(machine, 1)
+        vmPush(edit machine, value)
+      case BytecodePop
+        let floor = machine.top - 1
+        vmDropOperands(edit machine, floor)
+      case BytecodeTrap(code)
+        return Some(vmFault(code))
+      case BytecodeTrapIf(code)
+        if vmTruth(vmPop(edit machine))
+          return Some(vmFault(code))
+        end
+      case BytecodeCall(target, count)
+        if machine.depth >= 4096
+          return Some(VmTrapped(VmTrap(Contract, None, "VM call depth exhausted", true)))
+        end
+        if target as Int >= listLength(module.functions)
+          return Some(vmFault(Contract))
+        end
+        let callee = listGet(module.functions, target as Int)
+        if callee.arity != count or callee.localCount < count or callee.localCount > 1000000
+          return Some(vmFault(Contract))
+        end
+        vmLoadRoutine(edit machine, callee, target as Int)
+        vmEnter(edit machine, target as Int)
+      case BytecodeReturn
+        let top = machine.top - 1
+        machine.top = top
+        let cell = listGet(machine.operands, top)
+        vmLeave(edit machine, cell)
+        if machine.depth == 0
+          let value = vmPop(edit machine)
+          return Some(VmSuccess(vmExportValue(machine.heap, value)))
+        end
+      else
+        match vmCompute(edit machine, operation, module.typeNames)
+          case VmSuccess(value)
+            vmPush(edit machine, value)
+          case VmTrapped(fault)
+            return Some(VmTrapped(fault))
+        end
+    end
+    return None
+  end
+
+  -- Run one original instruction and resolve the site of any fault.
+  function vmSingle(edit machine: VmMachine, module: BytecodeModule) returns Option<VmResult> effects [alloc]
+  do
+    let position = machine.frame.address - machine.frame.start
+    let caller = machine.frame.functionIndex
+    if position >= listLength(listGet(module.functions, caller).code)
+      return Some(vmFault(Contract))
+    end
+    let instruction = listGet(listGet(module.functions, caller).code, position)
+    match vmStep(edit machine, module, instruction.operation)
+      case Some(outcome)
+        match outcome
+          case VmSuccess(_)
+            return Some(outcome)
+          case VmTrapped(fault)
+            let site = bytecodeResolveTrap(listGet(module.functions, caller), instruction, fault.code)
+            return Some(VmTrapped(VmTrap(fault.code, site, fault.message, fault.isResourceLimit)))
+        end
+      case None
+        return None
+    end
+  end
+end

@@ -17,34 +17,25 @@ namespace shell.native_entry
 
   use shell::law_tests
 
+  use shell::native_laws
+
   use shell::proc
 
   use shell::standard_library
 
   extern function nativeJobs() returns Int effects [ffi]
 
-  -- A file of the runtime. `$SAL_RUNTIME` names it, or it lies in the current
-  -- folder or beside the compiler. Empty when `fileName` is in none of them.
-  private function runtimeFile(executablePath: String, fileName: String) returns String effects [alloc, ffi]
-  do
-    let roots: List<String> = listNew()
-    let chosen = environmentText("SAL_RUNTIME")
-    if chosen != ""
-      listPush(roots, chosen)
-    else
-      let folder = parentFolder(executablePath)
-      listPush(roots, "runtime")
-      listPush(roots, joinPath(folder, "../runtime"))
-      listPush(roots, joinPath(folder, "../share/sal/runtime"))
-    end
-    for index in 0..listLength(roots)
-      let path = joinPath(listGet(roots, index), fileName)
-      if nativeFileStamp(asStrSlice(path)) != 0
-        return path
-      end
-    end
-    return ""
-  end
+  -- What Clang targets here, or zero when only Clang can tell.
+  extern function nativeHostTriple() returns Int effects [ffi]
+
+  -- Copies this process. In the copy, where this is zero, `nativeEmit` writes its
+  -- shards to `folder`.
+  extern function nativeEmitFork(folder: StrSlice) returns Int effects [ffi]
+
+  -- Ends the copy.
+  extern function nativeEmitExit(status: Int) effects [ffi]
+
+  extern function nativeEmitWait(child: Int) returns Int effects [ffi]
 
   -- The library behind the hosted standard library, or an empty text.
   private function hostedLibrary(executablePath: String) returns String effects [alloc, ffi]
@@ -59,11 +50,13 @@ namespace shell.native_entry
     return runtimeFile(executablePath, "stdlib_ffi/target/release/libsal_stdlib_ffi.a")
   end
 
-  -- What the build steps share. `failure` says why a step stopped the build.
+  -- What the build steps share. `failure` says why a step stopped the build. It
+  -- stays empty when the compiler itself refused the sources.
   record TestBuild
     folder: String
     executablePath: String
     triple: String
+    usesHost: Bool
     failure: String
   end
 
@@ -95,39 +88,47 @@ namespace shell.native_entry
     return commands
   end
 
-  -- Writes the sources and compiles them to one IR file per shard, using all
-  -- cores: the compiler runs itself. Returns the number of shards, or zero.
-  private function emitTestShards(edit build: TestBuild, plan: NativeTestPlan) returns Int effects [alloc, ffi]
+  -- Compiles the sources to one IR file per shard, using all cores. Only files
+  -- with selected tests differ from what is on disk, so only they are written.
+  -- Returns the number of shards, or zero.
+  private function emitTestShards(edit build: TestBuild, plan: NativeTestPlan, files: List<SourceFile>) returns Int
+    effects [alloc, ffi]
   do
-    let count = listLength(plan.files)
-    let shards = max(2, min(64, count))
-    let itself = "/proc/self/exe"
-    let program = if nativeFileStamp(asStrSlice(itself)) != 0
-      itself
-    else
-      build.executablePath
-    end
-    let command = words(program + " emit llvm --shards " + integerText(shards) + " --out-dir")
-    listPush(command, joinPath(build.folder, "shards"))
-    if nativeJobs() > 0
-      listPush(command, "--jobs")
-      listPush(command, integerText(nativeJobs()))
-    end
-    listPush(command, "--triple")
-    listPush(command, build.triple)
-    for index in 0..count
+    let paths: List<String> = listNew()
+    for index in 0..listLength(plan.files)
       let file = listGet(plan.files, index)
+      if index < listLength(files) and file.text == listGet(files, index).text
+        listPush(paths, file.name)
+        continue
+      end
       let path = joinPath(build.folder, "source_" + integerText(index) + ".sal")
       if nativeWriteFile(asStrSlice(path), asStrSlice(file.text)) == 0
         build.failure = "cannot write " + path
         return 0
       end
-      listPush(command, path)
+      listPush(paths, path)
     end
-    if not runBuildStep(edit build, oneCommand(command))
+    var command = defaultCommand()
+    command.kind = CommandEmit
+    command.targetName = "llvm"
+    command.targetTriple = build.triple
+    command.shardCount = testShardCount(files)
+    command.inputPaths = paths
+    let shardFolder = joinPath(build.folder, "shards")
+    let child = nativeEmitFork(asStrSlice(shardFolder))
+    if child == 0
+      nativeEmitExit(nativeEmit(command))
+    end
+    let status = nativeEmitWait(child)
+    if status == 4
+      build.failure = "the compiler crashed on the tests"
+    else if status != 0 and status != 3
+      build.failure = "cannot write " + shardFolder
+    end
+    if status != 0
       return 0
     end
-    return shards
+    return command.shardCount
   end
 
   private record CompileTask
@@ -147,9 +148,11 @@ namespace shell.native_entry
 
   -- Compiles the shards without optimization, and the runtime with it.
   -- Returns the object files, or none when a step failed.
+  -- @sace-calls planRuntime
+  -- @sace-calls keepRuntime
   private function compileTestObjects(edit build: TestBuild, shards: Int) returns List<String> effects [alloc, ffi]
   do
-    let commands: List<HostCommand> = listNew()
+    var commands: List<HostCommand> = listNew()
     let objects: List<String> = listNew()
     for index in 0..shards
       let digits = integerText(10000 + index)
@@ -160,20 +163,17 @@ namespace shell.native_entry
     let table = joinPath(build.folder, "tests")
     listPush(objects, table + ".o")
     listPush(commands, compileStep(CompileTask("-std=c11 -O0", table + ".c", table + ".o")))
-    let sources = words("sal_rt_core sal_rt_collections sal_rt_values sal_rt_os sal_test_runner")
-    for index in 0..listLength(sources)
-      let name = listGet(sources, index)
-      let path = runtimeFile(build.executablePath, "c_shim/" + name + ".c")
-      if path == ""
-        build.failure = "--native needs the runtime sources: run beside ./runtime or set SAL_RUNTIME"
-        return listNew()
-      end
-      let object = joinPath(build.folder, name + ".o")
-      listPush(objects, object)
-      listPush(commands, compileStep(CompileTask("-std=c11 -O1 -pthread", path, object)))
-    end
-    if not runBuildStep(edit build, commands)
+    let runtime = planRuntime(edit build, edit commands)
+    if build.failure != "" or not runBuildStep(edit build, commands)
       return listNew()
+    end
+    if listLength(runtime.parts) == 0
+      listPush(objects, runtime.kept)
+      return objects
+    end
+    keepRuntime(runtime, build.folder)
+    for index in 0..listLength(runtime.parts)
+      listPush(objects, listGet(runtime.parts, index))
     end
     return objects
   end
@@ -182,7 +182,11 @@ namespace shell.native_entry
   private function linkTests(edit build: TestBuild, objects: List<String>) returns String effects [alloc, ffi]
   do
     let isDarwin = containsText(build.triple, "darwin") or containsText(build.triple, "macos")
-    let library = hostedLibrary(build.executablePath)
+    let library = if build.usesHost
+      hostedLibrary(build.executablePath)
+    else
+      ""
+    end
     let command = if isDarwin
       words("clang -pthread -Wl,-dead_strip")
     else
@@ -195,12 +199,12 @@ namespace shell.native_entry
       listPush(command, library)
     end
     let program = joinPath(build.folder, "run_tests")
-    let tail = words("-lm -ldl -o " + program)
-    for index in 0..listLength(tail)
-      listPush(command, listGet(tail, index))
-    end
+    listPush(command, "-lm")
+    listPush(command, "-ldl")
+    listPush(command, "-o")
+    listPush(command, program)
     if not runBuildStep(edit build, oneCommand(command))
-      if library == ""
+      if build.usesHost and library == ""
         build.failure = build.failure + "\nhosted modules need bash runtime/stdlib_ffi/build_archive.sh first"
       end
       return ""
@@ -209,9 +213,10 @@ namespace shell.native_entry
   end
 
   -- The path of the finished test program, or an empty text.
-  private function buildTests(edit build: TestBuild, plan: NativeTestPlan) returns String effects [alloc, ffi]
+  private function buildTests(edit build: TestBuild, plan: NativeTestPlan, files: List<SourceFile>) returns String
+    effects [alloc, ffi]
   do
-    let shards = emitTestShards(edit build, plan)
+    let shards = emitTestShards(edit build, plan, files)
     if shards == 0
       return ""
     end
@@ -261,22 +266,51 @@ namespace shell.native_entry
     return ShellOutcome(status, lines, messages)
   end
 
+  -- What `emit` calls this machine. Asking Clang takes a process of its own.
+  private function hostTriple() returns String effects [alloc, ffi]
+  do
+    let known = nativeHostTriple()
+    if known != 0
+      return nativeText(known)
+    end
+    let result = listGet(runHostCommands(oneCommand(words("clang -print-target-triple")), 0), 0)
+    return joinText(textLines(result.output.standardOutput), "")
+  end
+
   -- `None` when a build step failed.
-  private function buildAndRunTests(edit build: TestBuild, plan: NativeTestPlan) returns Option<ShellOutcome> effects [alloc, ffi]
+  private function buildAndRunTests(
+    edit build: TestBuild,
+    plan: NativeTestPlan,
+    files: List<SourceFile>
+  ) returns Option<ShellOutcome>
+    effects [alloc, ffi]
   do
     if build.triple == ""
-      let result = listGet(runHostCommands(oneCommand(words("clang -print-target-triple")), 0), 0)
-      build.triple = joinText(textLines(result.output.standardOutput), "")
-      if build.triple == ""
-        build.failure = "cannot run clang"
-        return None
-      end
+      build.failure = "cannot run clang"
+      return None
     end
-    let program = buildTests(edit build, plan)
+    if filesUseHost(files)
+      build.usesHost = true
+    end
+    let program = buildTests(edit build, plan, files)
     if program == ""
       return None
     end
     return Some(runTestProgram(program))
+  end
+
+  -- Why the compiler refused sources in which the checker finds nothing wrong.
+  private function emitRefusal(command: ShellCommand, plan: NativeTestPlan) returns ShellOutcome effects [alloc]
+  do
+    var request = defaultCommand()
+    request.kind = CommandEmit
+    request.targetName = "llvm"
+    request.inputPaths = listClone(command.inputPaths)
+    let refused = executeParsedCommand(take request, plan.files)
+    if refused.exitCode == 0
+      return shellLine("cannot compile the tests", 1)
+    end
+    return refused
   end
 
   -- `test --native`: compiles the selected tests to one program and runs them
@@ -292,8 +326,9 @@ namespace shell.native_entry
     if command.targetName != "" or command.targetTriple != ""
       return shellLine("--native takes no --target or --triple", 2)
     end
-    let plan = planNativeTests(files, command.filterPattern)
-    let maybeLaws = filesMentionLaw(files)
+    let lawPlan = planNativeLaws(files, command.filterPattern)
+    let plan = planTestsAndLaws(lawPlan, command.filterPattern)
+    let maybeLaws = listLength(lawPlan.remainingNames) > 0
     if listLength(plan.tests) == 0
       let archive = loadSourceArchive(listClone(files), command.inputPaths)
       if listLength(archive.diagnostics) > 0
@@ -304,7 +339,7 @@ namespace shell.native_entry
         return shellDiagnostics(archive, checked, command.outputJson)
       end
       if maybeLaws and hasMatchingLaws(archive.modules, command.filterPattern)
-        return runModuleLaws(archive.modules, command.filterPattern, defaultLawTestOptions())
+        return runRemainingModuleLaws(archive.modules, command.filterPattern, lawPlan.lawNames)
       end
       return shellLine("no matching tests", 1)
     end
@@ -312,15 +347,15 @@ namespace shell.native_entry
     if scratch == 0
       return shellLine("cannot make a scratch folder", 1)
     end
-    var build = TestBuild(nativeText(scratch), executablePath, "", "")
-    let outcome = buildAndRunTests(edit build, plan)
+    var build = TestBuild(nativeText(scratch), executablePath, hostTriple(), false, "")
+    let outcome = buildAndRunTests(edit build, plan, files)
     let _ = nativeScratchClose()
     match outcome
       case Some(finished)
         if finished.exitCode == 0 and maybeLaws
           let archive = loadSourceArchive(listClone(files), command.inputPaths)
           if listLength(archive.diagnostics) == 0 and hasMatchingLaws(archive.modules, command.filterPattern)
-            return combineShellOutcomes(finished, runModuleLaws(archive.modules, command.filterPattern, defaultLawTestOptions()))
+            return combineShellOutcomes(finished, runRemainingModuleLaws(archive.modules, command.filterPattern, lawPlan.lawNames))
           end
         end
         return finished
@@ -328,6 +363,9 @@ namespace shell.native_entry
         let diagnostics = checkCommandSources(files, command).diagnostics
         if listLength(diagnostics) > 0
           return shellDiagnostics(SourceArchive(files, listNew(), ModuleSeqNil, diagnostics), diagnostics, command.outputJson)
+        end
+        if build.failure == ""
+          return emitRefusal(command, plan)
         end
         return shellLine(build.failure, 1)
     end

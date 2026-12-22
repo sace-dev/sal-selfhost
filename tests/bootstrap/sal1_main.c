@@ -38,6 +38,7 @@ static _Thread_local int requested_jobs;
 #include "../../runtime/c_shim/sal_host_commands.inc"
 #include "../../runtime/c_shim/sal_host_scratch.inc"
 #include "../../runtime/c_shim/sal_host_environment.inc"
+#include "../../runtime/c_shim/sal_host_tests.inc"
 
 static int jobs_option(int argc, char **argv) {
     if (argc < 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "emit") && strcmp(argv[1], "prove") &&
