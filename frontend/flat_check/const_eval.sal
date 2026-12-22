@@ -1,0 +1,386 @@
+namespace frontend.flat_check.const_eval
+  use types::ast_expr
+
+  use types::ty
+
+  use kernels::arith
+
+  use frontend::check::const_eval_arith
+
+  use frontend::flat::ast
+
+  use frontend::flat::bridge_expressions
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  -- Folds constant expressions straight from the syntax tree. Checked arithmetic, shift counts and
+  -- cast ranges come from the proved predicates of `kernels::arith`, through the same helpers as in
+  -- the boxed checker.
+  --   Integer    number
+  --   Unsigned   number = the bits of the `UInt64`
+  --   Boolean    number = 0 or 1
+  --   Text       text
+  --   Failure    number = error code, text = message, node = the failing operation
+  record ConstantValue
+    kind: Int
+    number: Int
+    text: String
+    node: Int
+  end
+
+  function constantUnknown() returns Int
+  do
+    return 0
+  end
+
+  function constantInteger() returns Int
+  do
+    return 1
+  end
+
+  function constantUnsigned() returns Int
+  do
+    return 2
+  end
+
+  function constantBoolean() returns Int
+  do
+    return 3
+  end
+
+  function constantText() returns Int
+  do
+    return 4
+  end
+
+  function constantFailure() returns Int
+  do
+    return 5
+  end
+
+  function isConstant(value: ConstantValue) returns Bool
+  do
+    return value.kind >= constantInteger() and value.kind <= constantText()
+  end
+
+  function unknownConstant() returns ConstantValue
+  do
+    return ConstantValue(constantUnknown(), 0, "", 0)
+  end
+
+  function booleanConstant(flag: Bool) returns ConstantValue
+  do
+    let number = if flag
+      1
+    else
+      0
+    end
+    return ConstantValue(constantBoolean(), number, "", 0)
+  end
+
+  function outcomeConstant(outcome: ArithOutcome, node: Int) returns ConstantValue
+  do
+    return match outcome
+      case ArithSigned(number)
+        ConstantValue(constantInteger(), number, "", node)
+      case ArithUnsigned(number)
+        ConstantValue(constantUnsigned(), wrapBits(number), "", node)
+      case ArithBool(flag)
+        booleanConstant(flag)
+      case ArithError(code, message)
+        ConstantValue(constantFailure(), code as Int, message, node)
+      case ArithNonConstant
+        unknownConstant()
+    end
+  end
+
+  function wrapBits(number: UInt64) returns Int
+  do
+    if number > 9223372036854775807
+      return -(~number) as Int - 1
+    end
+    return number as Int
+  end
+
+  function unsignedBits(number: Int) returns UInt64
+  do
+    if number < 0
+      return ~(-(number + 1)) as UInt64
+    end
+    return number as UInt64
+  end
+
+  -- An integer literal, or a bound such as `Int128::MAX`, which the language treats as a literal
+  -- with a cast to its type; `castTo` is that type or 0.
+  record WideLiteral
+    magnitude: UInt128
+    isNegative: Bool
+    castTo: Int
+  end
+
+  function literalAt(index: FlatIndex, node: AstNode) returns Option<WideLiteral>
+  do
+    if nodeTag(node) == tagInteger()
+      let magnitude = if hasFlag(node, flagWide())
+        listGet(index.wides, node.links)
+      else
+        node.links as UInt128
+      end
+      return Some(WideLiteral(magnitude, hasFlag(node, flagNegative()), 0))
+    end
+    if nodeTag(node) != tagName() or not hasFlag(node, flagQualified())
+      return None
+    end
+    let home = pathParent(index, rightOf(node))
+    let bound = pathSymbol(index, rightOf(node))
+    let scalar = scalarOfWord(pathSymbol(index, home))
+    if pathParent(index, home) != 0 or scalar < typeInt128() or bound != wordMinimum() and bound != wordMaximum()
+      return None
+    end
+    let largest = 170141183460469231731687303715884105727 as UInt128
+    if scalar == typeInt128()
+      if bound == wordMinimum()
+        return Some(WideLiteral(largest + 1, true, scalar))
+      end
+      return Some(WideLiteral(largest, false, scalar))
+    end
+    if bound == wordMinimum()
+      return Some(WideLiteral(0 as UInt128, false, scalar))
+    end
+    return Some(WideLiteral(~0 as UInt128, false, scalar))
+  end
+
+  function evaluateConstant(index: FlatIndex, id: Int) returns ConstantValue effects [alloc]
+  do
+    return evaluateAt(index, id, 0)
+  end
+
+  -- `depth` guards against overly nested syntax. Whatever is not constant is unknown, not an error.
+  function evaluateAt(index: FlatIndex, id: Int, depth: Int) returns ConstantValue effects [alloc]
+  do
+    if depth >= 128
+      return unknownConstant()
+    end
+    let node = nodeAt(index.tree, id)
+    match literalAt(index, node)
+      case Some(literal)
+        let value = outcomeConstant(evalIntegerLiteral(literal.magnitude, literal.isNegative), id)
+        if literal.castTo != 0 and value.kind != constantFailure()
+          return unknownConstant()
+        end
+        return value
+      case None
+        let _ = 0
+    end
+    let tag = nodeTag(node)
+    if tag == tagBool()
+      return booleanConstant(node.links == 1)
+    end
+    if tag == tagText()
+      let source = listGet(index.sources, index.site.file)
+      return ConstantValue(constantText(), 0, literalToken(source, placedAt(nodeOffset(node), 0) | kindString()).text, id)
+    end
+    if tag == tagBinary()
+      return evaluateBinary(index, id, depth)
+    end
+    if tag == tagCall()
+      return evaluateCall(index, id, depth)
+    end
+    if tag != tagUnary() and tag != tagCast() and tag != tagIf()
+      return unknownConstant()
+    end
+    let operand = evaluateAt(index, leftOf(node), depth + 1)
+    if not isConstant(operand)
+      return operand
+    end
+    if tag == tagUnary()
+      return foldUnary(unaryOperator(node), operand, id)
+    end
+    if tag == tagCast()
+      return foldCast(operand, scalarNode(index, rightOf(node)), id)
+    end
+    return unknownConstant()
+  end
+
+  -- The scalar that a type node names, or 0.
+  function scalarNode(index: FlatIndex, id: Int) returns Int
+  do
+    let node = nodeAt(index.tree, id)
+    if nodeTag(node) != tagTypeName() or leftOf(node) != 0 or hasFlag(node, flagQualified())
+      return 0
+    end
+    return scalarOfWord(rightOf(node))
+  end
+
+  function foldUnary(operator: UnaryOperator, operand: ConstantValue, node: Int) returns ConstantValue
+  do
+    let number = operand.number
+    if operator == UnaryNot
+      if operand.kind != constantBoolean()
+        return unknownConstant()
+      end
+      return booleanConstant(number == 0)
+    end
+    if operand.kind != constantInteger() and operand.kind != constantUnsigned()
+      return unknownConstant()
+    end
+    if operator == UnaryBitNot
+      return ConstantValue(operand.kind, ~number, "", node)
+    end
+    if operand.kind == constantInteger()
+      if negateFitsI64(number)
+        return ConstantValue(constantInteger(), checkedNegateI64(number), "", node)
+      end
+      return ConstantValue(constantFailure(), 3001, "constant integer negation overflows `Int`", node)
+    end
+    if number == 0 or number == minimumSigned(ArithW64)
+      return ConstantValue(constantInteger(), number, "", node)
+    end
+    return ConstantValue(constantFailure(), 3001, "constant unsigned negation overflows `Int`", node)
+  end
+
+  function foldCast(operand: ConstantValue, scalar: Int, node: Int) returns ConstantValue
+  do
+    let target = boxedScalar(scalar)
+    if operand.kind == constantInteger()
+      return outcomeConstant(evalSignedCast(operand.number, target), node)
+    end
+    if operand.kind == constantUnsigned()
+      return outcomeConstant(evalUnsignedCast(unsignedBits(operand.number), target), node)
+    end
+    return unknownConstant()
+  end
+
+  -- The boxed spelling of an integer scalar, for helpers shared with the boxed checker. Everything
+  -- else becomes `Unit`.
+  function boxedScalar(scalar: Int) returns TypeExpression
+  do
+    if scalar == typeInt128()
+      return TypeInt128
+    end
+    if scalar == typeUInt128()
+      return TypeUInt128
+    end
+    if not isIntegerScalar(scalar)
+      return TypeUnit
+    end
+    let integers = [TypeInteger, TypeInt8, TypeInt16, TypeInt32, TypeInt64, TypeUInt8, TypeUInt16, TypeUInt32, TypeUInt64]
+    return arrayGet(integers, scalar - typeInteger())
+  end
+
+  function evaluateBinary(index: FlatIndex, id: Int, depth: Int) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let operator = binaryOperator(node)
+    let left = evaluateAt(index, leftOf(node), depth + 1)
+    if not isConstant(left)
+      return left
+    end
+    let isLogical = operator == BinaryAnd or operator == BinaryOr or operator == BinaryImplies
+    if isLogical
+      if left.kind != constantBoolean()
+        return unknownConstant()
+      end
+      if operator == BinaryOr == (left.number == 1)
+        return booleanConstant(operator != BinaryAnd)
+      end
+    end
+    let right = evaluateAt(index, rightOf(node), depth + 1)
+    if not isConstant(right)
+      return right
+    end
+    if isLogical
+      if right.kind == constantBoolean()
+        return right
+      end
+      return unknownConstant()
+    end
+    return foldBinary(operator, ConstantPair(left, right), id)
+  end
+
+  record ConstantPair
+    left: ConstantValue
+    right: ConstantValue
+  end
+
+  function foldBinary(operator: BinaryOperator, operands: ConstantPair, node: Int) returns ConstantValue effects [alloc]
+  do
+    let left = operands.left
+    let right = operands.right
+    if left.kind != right.kind
+      return unknownConstant()
+    end
+    if left.kind == constantInteger()
+      return outcomeConstant(evalSignedBinary(operator, left.number, right.number), node)
+    end
+    if left.kind == constantUnsigned()
+      return outcomeConstant(evalUnsignedBinary(operator, unsignedBits(left.number), unsignedBits(right.number)), node)
+    end
+    if left.kind == constantText() and operator == BinaryAdd
+      return ConstantValue(constantText(), 0, left.text + right.text, node)
+    end
+    if operator != BinaryEqual and operator != BinaryNotEqual
+      return unknownConstant()
+    end
+    let isSame = left.number == right.number and left.text == right.text
+    return booleanConstant(isSame == (operator == BinaryEqual))
+  end
+
+  -- `min`, `max`, the wrapping operations and the rotations of two constants.
+  function evaluateCall(index: FlatIndex, id: Int, depth: Int) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let callee = nodeAt(index.tree, leftOf(node))
+    let list = rightOf(node)
+    let first = nodeExtra(node)
+    if nodeTag(callee) != tagName() or hasFlag(callee, flagQualified()) or childListLength(index.tree, list) != first + 2
+      return unknownConstant()
+    end
+    let leftNode = readArgument(index, childAt(index.tree, list, first))
+    let rightNode = readArgument(index, childAt(index.tree, list, first + 1))
+    if leftNode == 0 or rightNode == 0
+      return unknownConstant()
+    end
+    let left = evaluateAt(index, leftNode, depth + 1)
+    if not isConstant(left)
+      return left
+    end
+    let right = evaluateAt(index, rightNode, depth + 1)
+    if not isConstant(right)
+      return right
+    end
+    let name = symbolName(index, rightOf(callee))
+    if left.kind == constantInteger() and right.kind == constantInteger()
+      return outcomeConstant(evalSignedWrapping(name, left.number, right.number), id)
+    end
+    if left.kind == constantUnsigned() and right.kind == constantUnsigned()
+      return outcomeConstant(evalUnsignedWrapping(name, unsignedBits(left.number), unsignedBits(right.number)), id)
+    end
+    return unknownConstant()
+  end
+
+  -- The value node of a call argument, or 0 when it is passed with `edit` or `take`.
+  function readArgument(index: FlatIndex, id: Int) returns Int
+  do
+    let node = nodeAt(index.tree, id)
+    if nodeTag(node) != tagArgument()
+      return id
+    end
+    if hasFlag(node, flagEdit() | flagTake())
+      return 0
+    end
+    return leftOf(node)
+  end
+end

@@ -1,0 +1,334 @@
+namespace frontend.flat_check.closure_escape
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::closure_captures
+
+  use frontend::flat_check::effects_calls
+
+  use frontend::flat_check::linear_joins
+
+  use frontend::flat_check::mvs_views
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_targets
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  -- A closure that borrows from a local must not get to a place that outlives the local. `reason` is
+  -- the first borrow that forbids it, `origins` are all locals that the closure reaches into.
+  record ClosureBorrow
+    reason: String
+    origins: List<Int>
+  end
+
+  -- A call counts by the declaration of the callee, whatever its type parameters stand for. What goes
+  -- into a constructor is checked there.
+  function mayHoldFunction(edit walk: SafetyWalk, node: Int) returns Bool effects [alloc]
+  do
+    var id = typeOf(walk, node)
+    if nodeTag(nodeOf(walk, node)) == tagCall()
+      let target = callTarget(edit walk, node)
+      if target.kind == targetConstructor()
+        return false
+      end
+      if target.kind == targetFunction()
+        id = listGet(walk.index.declarations, target.row).valueType
+      end
+    end
+    return id == 0 or factsOf(walk.index.types, id) & (factHoldsFunction() | factHoldsParameter()) != 0
+  end
+
+  function holdsFunction(walk: SafetyWalk, id: Int) returns Bool
+  do
+    return factsOf(walk.index.types, id) & factHoldsFunction() != 0
+  end
+
+  -- A view in the value, or in what a closure in it returns.
+  function holdsView(walk: SafetyWalk, id: Int) returns Bool
+  do
+    let row = typeAt(walk.index.types, id)
+    if rowKind(row) == kindFunctionType()
+      return holdsView(walk, row.second)
+    end
+    return rowFacts(row) & factContainsBorrow() != 0
+  end
+
+  -- A closure of the same signature somewhere in the value: then the closure could hold itself.
+  function holdsFamily(edit walk: SafetyWalk, id: Int, signature: Int) returns Bool effects [alloc]
+  do
+    let wanted = shapeRow(walk, signature)
+    if not holdsFunction(walk, id) or rowKind(wanted) != kindFunctionType()
+      return false
+    end
+    var graph = walkFrom(walk.index.types, id)
+    while graph.steps < 4096
+      let current = nextType(edit graph)
+      if current < 0
+        return false
+      end
+      let row = typeAt(walk.index.types, current)
+      let kind = rowKind(row)
+      if kind == kindFunctionType()
+        if row.first == wanted.first and sameType(walk.index.types, row.second, wanted.second)
+          return true
+        end
+      else if kind != kindOwnType() and holdsFunction(walk, current) and not isVisited(graph, current)
+        listPush(graph.visited, current)
+        pushContained(edit walk.index, current, edit graph.stack)
+      end
+    end
+    return true
+  end
+
+  -- Why a closure with this capture cannot leave, or an empty text. `signature` is its type.
+  function captureReason(edit walk: SafetyWalk, capture: PlaceUse, signature: Int) returns String effects [alloc]
+  do
+    let slot = capture.root
+    let valueType = slotAt(walk, slot).valueType
+    if capture.mode == 1
+      return "captures `" + slotName(walk, slot) + "` by `edit` borrow (a dangling stack mutable borrow once it escapes)"
+    end
+    if holdsView(walk, valueType)
+      return "captures borrowed view `" + slotText(walk, slot) + "` (a non-escaping `Slice` / `StrSlice`)"
+    end
+    if hasOrigins(walk, slot)
+      return "captures non-escaping closure `" + slotName(walk, slot) + "`"
+    end
+    if isBorrowedCallback(walk, slot)
+      return "captures borrowed function parameter `" + slotName(walk, slot) + "` (it may capture its caller's storage)"
+    end
+    if holdsFamily(edit walk, valueType, signature)
+      return "captures `" + slotText(walk, slot) + "`, which holds a closure of its own type (a self-referential closure is never a first-class value)"
+    end
+    return ""
+  end
+
+  -- A callback parameter may borrow from the caller, also one that is taken to be called once.
+  function isBorrowedCallback(walk: SafetyWalk, slot: Int) returns Bool
+  do
+    let valueType = slotAt(walk, slot).valueType
+    if not holdsFunction(walk, valueType)
+      return false
+    end
+    let row = shapeRow(walk, valueType)
+    return isBorrowed(walk, slot) or slotHas(walk, slot, bitParameter()) and rowKind(row) == kindFunctionType() and rowIsOnce(row)
+  end
+
+  function addReason(edit borrow: ClosureBorrow, reason: String) effects [alloc]
+  do
+    if stringLength(borrow.reason) == 0
+      borrow.reason = reason
+    end
+  end
+
+  function collectBorrows(edit walk: SafetyWalk, node: Int, edit borrow: ClosureBorrow) effects [alloc]
+  do
+    if not mayHoldFunction(edit walk, node)
+      return
+    end
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagLambda()
+      collectCaptures(edit walk, node, edit borrow)
+    else if tag == tagName()
+      let slot = localOf(walk, row)
+      collectLocal(edit walk, slot, edit borrow)
+    else if tag == tagFieldAccess()
+      if holdsFunction(walk, typeOf(walk, node))
+        collectBorrows(edit walk, leftOf(row), edit borrow)
+      end
+    else if tag == tagCall()
+      for position in 0..argumentCount(walk, node)
+        let value = argumentValue(walk, argumentAt(walk, node, position))
+        collectBorrows(edit walk, value, edit borrow)
+      end
+    else if tag == tagIf() or tag == tagMatch()
+      for position in 0..branchCount(walk, node)
+        let tail = tailOf(walk, branchBody(walk, node, position))
+        if tail != 0
+          collectBorrows(edit walk, tail, edit borrow)
+        end
+      end
+    else if tag == tagTry()
+      collectBorrows(edit walk, leftOf(row), edit borrow)
+    end
+  end
+
+  function collectCaptures(edit walk: SafetyWalk, node: Int, edit borrow: ClosureBorrow) effects [alloc]
+  do
+    let captures = capturesOf(edit walk, node)
+    let signature = typeOf(walk, node)
+    for position in 0..listLength(captures)
+      let capture = listGet(captures, position)
+      let reason = captureReason(edit walk, capture, signature)
+      if stringLength(reason) > 0
+        addReason(edit borrow, reason)
+        if capture.mode == 1 or not addOrigins(walk, BorrowQuery(capture.root, false), edit borrow.origins)
+          addOnce(edit borrow.origins, capture.root)
+        end
+      end
+    end
+  end
+
+  function collectLocal(edit walk: SafetyWalk, slot: Int, edit borrow: ClosureBorrow) effects [alloc]
+  do
+    if slot == 0 or not holdsFunction(walk, slotAt(walk, slot).valueType)
+      return
+    end
+    if addOrigins(walk, BorrowQuery(slot, false), edit borrow.origins)
+      addReason(edit borrow, "borrows local storage through an `edit` or borrowed-view capture")
+    else if isBorrowedCallback(walk, slot)
+      addReason(edit borrow, "is a borrowed function parameter (it may capture its caller's storage)")
+      addOnce(edit borrow.origins, slot)
+    end
+  end
+
+  -- `context` says where the value goes.
+  function checkEscape(edit walk: SafetyWalk, node: Int, context: String) effects [alloc]
+  do
+    if not mayHoldFunction(edit walk, node)
+      return
+    end
+    var borrow = ClosureBorrow("", listNew())
+    collectBorrows(edit walk, node, edit borrow)
+    if stringLength(borrow.reason) > 0
+      let message = "escaping closure `" + closureText(walk, node) + "` " + context + ", but it " + borrow.reason
+      let hint = "capture by value (`read`) or move with `take` (a callee that keeps a callback takes it with `take`), or only call the closure locally"
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  function closureText(walk: SafetyWalk, node: Int) returns String effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagLambda()
+      let signature = shapeRow(walk, typeOf(walk, node))
+      return functionTypeText(walk.index.types, TypeRow(signature.head & ~onceBit(), signature.first, signature.second))
+    end
+    if tag == tagName()
+      return writtenName(walk.index, row)
+    end
+    if tag == tagCall()
+      return "call result"
+    end
+    if tag == tagFieldAccess()
+      return "." + symbolName(walk.index, rightOf(row))
+    end
+    if tag == tagTry()
+      return "`try` value"
+    end
+    return "branch value"
+  end
+
+  -- The locals that the closure in `node` changes when it is called.
+  function changedOrigins(edit walk: SafetyWalk, node: Int) returns List<Int> effects [alloc]
+  do
+    var origins: List<Int> = listNew()
+    let row = nodeOf(walk, node)
+    if nodeTag(row) == tagName()
+      let _ = addOrigins(walk, BorrowQuery(localOf(walk, row), true), edit origins)
+    else if nodeTag(row) == tagLambda()
+      let captures = capturesOf(edit walk, node)
+      for position in 0..listLength(captures)
+        let capture = listGet(captures, position)
+        if capture.mode == 1
+          addOnce(edit origins, capture.root)
+        end
+        let _ = addOrigins(walk, BorrowQuery(capture.root, true), edit origins)
+      end
+    end
+    return origins
+  end
+
+  -- A local that holds a closure keeps what the closure borrows.
+  function noteClosure(edit walk: SafetyWalk, slot: Int, value: Int) effects [alloc]
+  do
+    if not holdsFunction(walk, slotAt(walk, slot).valueType)
+      return
+    end
+    var borrow = ClosureBorrow("", listNew())
+    collectBorrows(edit walk, value, edit borrow)
+    for position in 0..listLength(borrow.origins)
+      let row = borrowRow(slot, listGet(borrow.origins, position), false)
+      addBorrow(edit walk, row)
+    end
+    let changed = changedOrigins(edit walk, value)
+    for position in 0..listLength(changed)
+      let origin = listGet(changed, position)
+      if origin != slot
+        let row = borrowRow(slot, origin, true)
+        addBorrow(edit walk, row)
+      end
+    end
+  end
+
+  -- Whether the place on the left of an assignment outlives the closure on the right.
+  function assignmentEscapes(edit walk: SafetyWalk, place: Int, value: Int) returns Bool effects [alloc]
+  do
+    let slot = localOf(walk, nodeOf(walk, place))
+    if slot == 0
+      return true
+    end
+    if holdsFunction(walk, slotAt(walk, slot).valueType)
+      var held: List<Int> = listNew()
+      let incoming = changedOrigins(edit walk, value)
+      if addOrigins(walk, BorrowQuery(slot, true), edit held)
+        let name = slotName(walk, listGet(held, 0))
+        let message = "cannot re-assign `" + slotName(walk, slot) + "`: it holds a closure capturing `" + name + "` by `edit`, which cannot become a first-class `Fn` value"
+        reportSafety(edit walk, Note(place, message, "bind each closure with its own `let`, or capture `" + name + "` by value"))
+      else if listLength(incoming) > 0
+        let message = "a closure capturing `" + slotName(walk, listGet(incoming, 0)) + "` by `edit` cannot be assigned to a variable (a re-assigned closure is a first-class value)"
+        reportSafety(edit walk, Note(value, message, "call the chosen closure inside each branch, or bind each closure with its own `let`"))
+      end
+    end
+    return slotAt(walk, slot).depth < walk.depth
+  end
+
+  record PassedArgument
+    argument: Int
+    parameter: ParameterRow
+  end
+
+  -- An argument that its callee may keep.
+  function checkPassedClosure(edit walk: SafetyWalk, site: CallSite, passed: PassedArgument) effects [alloc]
+  do
+    let value = argumentValue(walk, passed.argument)
+    if not mayHoldFunction(edit walk, value)
+      return
+    end
+    let wanted = typeAt(walk.index.types, passed.parameter.valueType)
+    let isCallback = rowKind(wanted) == kindFunctionType()
+    let isDeclared = site.target.kind == targetFunction() and site.target.builtin == 0
+    if argumentMode(walk, passed.argument) == 2
+      if not isDeclared or not isCallback or not rowIsOnce(wanted)
+        checkEscape(edit walk, value, "is moved (`take`) into a callee that may keep it")
+      end
+    else if site.target.builtin != 0 and builtinHas(walk.index.builtins, site.target.builtin, traitStoresArguments())
+      checkEscape(edit walk, value, "is stored in a record, choice or container")
+    else if isDeclared and rowFacts(wanted) & factHoldsParameter() != 0 and not (isCallback and not rowIsOnce(wanted))
+      let parameter = symbolName(walk.index, passed.parameter.symbol) + ": " + typeText(walk, passed.parameter.valueType)
+      let context = "is passed as opaque `" + parameter + "` to generic `" + calleeName(walk, site) + "`, which may store it"
+      checkEscape(edit walk, value, context)
+    end
+  end
+end

@@ -1,0 +1,181 @@
+namespace pkg.resolve
+  use frontend::flat::ast
+
+  use frontend::flat::headers
+
+  use frontend::flat::interner
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::words
+
+  -- pkg.resolve (scan): what one file writes about other modules, read from flat syntax without
+  -- building a box. Namespaces and `use` declarations are complete after `parseFileHeaders`, so the
+  -- module graph never needs a body. References inside bodies need `parseFile`; both give a
+  -- `FileSyntax`, and every function here takes either.
+  record HeaderSource
+    path: String
+    text: String
+    fileId: UInt32
+  end
+
+  -- The graph node of a source text. Syntax errors go to `parser.diagnostics`.
+  function headerModuleNode(edit parser: FlatParser, source: HeaderSource) returns ModuleNode effects [alloc]
+  do
+    let syntax = parseFileHeaders(edit parser, source.text, source.fileId)
+    return syntaxModuleNode(parser, syntax, source.path)
+  end
+
+  -- Each file is a compilation unit. Its first namespace orders it, and a file without one gets a
+  -- synthetic root. Imports are as written: strict imports replace them by `syntaxUses`, which
+  -- expands aliases.
+  function syntaxModuleNode(parser: FlatParser, syntax: FileSyntax, path: String) returns ModuleNode effects [alloc]
+  do
+    let items = scopedItems(parser, syntax)
+    let imports: List<String> = listNew()
+    var name = ""
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      if name == ""
+        name = item.scope
+      end
+      let node = nodeAt(parser.tree, item.node)
+      if nodeTag(node) == tagUse()
+        listPush(imports, pathSpelling(parser, leftOf(node)))
+      end
+    end
+    if name == ""
+      name = "root"
+    end
+    return newModuleNode(ModuleNode(syntax.fileId, name, path, imports, false))
+  end
+
+  -- An item other than a `namespace` block, and the namespace it stands in ("" at top level).
+  record ScopedItem
+    scope: String
+    node: Int
+  end
+
+  record NamespaceBlock
+    scope: String
+    items: Int
+  end
+
+  -- All items of a file in source order.
+  function scopedItems(parser: FlatParser, syntax: FileSyntax) returns List<ScopedItem> effects [alloc]
+  do
+    var found: List<ScopedItem> = listNew()
+    collectItems(parser, NamespaceBlock("", syntax.items), edit found)
+    return found
+  end
+
+  function collectItems(parser: FlatParser, block: NamespaceBlock, edit found: List<ScopedItem>) effects [alloc]
+  do
+    for index in 0..childListLength(parser.tree, block.items)
+      let id = childAt(parser.tree, block.items, index)
+      let node = nodeAt(parser.tree, id)
+      if nodeTag(node) == tagNamespace()
+        var scope = pathSpelling(parser, leftOf(node))
+        if block.scope != ""
+          scope = block.scope + "::" + scope
+        end
+        collectItems(parser, NamespaceBlock(scope, rightOf(node)), edit found)
+      else
+        listPush(found, ScopedItem(block.scope, id))
+      end
+    end
+  end
+
+  -- A row of `parser.paths` as `a::b::c`.
+  function pathSpelling(parser: FlatParser, path: Int) returns String effects [alloc]
+  do
+    let last = listGet(parser.paths.rows, path)
+    let name = symbolText(parser.lexer.names, last.second)
+    if last.first == 0
+      return name
+    end
+    return pathSpelling(parser, last.first) + "::" + name
+  end
+
+  -- Every `use` of a file. The text of symbol 0 is "", so a missing alias needs no test.
+  function syntaxUses(parser: FlatParser, syntax: FileSyntax) returns UseScan effects [alloc]
+  do
+    let items = scopedItems(parser, syntax)
+    let sites: List<UseSite> = listNew()
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      let node = nodeAt(parser.tree, item.node)
+      if nodeTag(node) == tagUse()
+        let alias = symbolText(parser.lexer.names, rightOf(node))
+        listPush(sites, UseSite(item.scope, pathSpelling(parser, leftOf(node)), alias))
+      end
+    end
+    return expandUses(sites)
+  end
+
+  -- Qualified names in types, expressions and patterns, each once per run of items in one
+  -- namespace. Nodes of an item stand between the previous item's node and its own, so no walk
+  -- down the tree is needed, and what an error left without a parent is never read.
+  function syntaxReferences(parser: FlatParser, syntax: FileSyntax) returns List<ReferenceSite> effects [alloc]
+  do
+    let items = scopedItems(parser, syntax)
+    let references: List<ReferenceSite> = listNew()
+    var seen: Set<Int> = setNew()
+    var scope = ""
+    var next = syntax.firstNode
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      if item.scope != scope
+        scope = item.scope
+        seen = setNew()
+      end
+      for id in next..item.node
+        let node = nodeAt(parser.tree, id)
+        if isReference(parser, node) and setInsert(seen, rightOf(node)) == 1
+          listPush(references, ReferenceSite(scope, pathSpelling(parser, rightOf(node))))
+        end
+      end
+      next = item.node + 1
+    end
+    return references
+  end
+
+  -- A unit suffix such as `5 money::Cents` is no reference, and neither is a 128-bit bound, which
+  -- is a literal.
+  function isReference(parser: FlatParser, node: AstNode) returns Bool
+  do
+    let tag = nodeTag(node)
+    if not hasFlag(node, flagQualified())
+      return false
+    end
+    if tag == tagName()
+      return not isBoundPath(parser, rightOf(node))
+    end
+    return tag == tagTypeName() or tag == tagPatternVariant() or tag == tagPatternRecord()
+  end
+
+  -- `Int128::MIN`, `UInt128::MAX` and their like.
+  function isBoundPath(parser: FlatParser, path: Int) returns Bool
+  do
+    let last = listGet(parser.paths.rows, path)
+    if last.second != wordMinimum() and last.second != wordMaximum()
+      return false
+    end
+    let owner = listGet(parser.paths.rows, last.first)
+    return owner.first == 0 and (owner.second == wordInt128() or owner.second == wordUInt128())
+  end
+
+  -- Namespaces of the qualified names in a file, with the aliases of its `uses` expanded.
+  function syntaxNamespaces(parser: FlatParser, syntax: FileSyntax, uses: UseScan) returns List<String> effects [alloc]
+  do
+    return referencedNamespaces(syntaxReferences(parser, syntax), uses.aliases)
+  end
+
+  function syntaxStdlibRoots(parser: FlatParser, syntax: FileSyntax) returns List<String> effects [alloc]
+  do
+    let uses = syntaxUses(parser, syntax)
+    return withStandardRoots(uses.imports, syntaxNamespaces(parser, syntax, uses))
+  end
+end

@@ -1,0 +1,325 @@
+namespace frontend.flat_check.expr_operators
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::bridge_expressions
+
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::const_checks
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::expr_core
+
+  use frontend::flat_check::expr_literals
+
+  use frontend::flat_check::expr_operands
+
+  use frontend::flat_check::generics_linear
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::traits
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::units_rules
+
+  -- An operator at a node. The node of an interpolated string stands for the `+` between its parts.
+  record OperatorUse
+    node: Int
+    operator: Int
+  end
+
+  -- How tight a binary operator binds: 0 `implies`, 1 `or`, 2 `and`, 3 comparisons, 4 `|`, 5 `^`,
+  -- 6 `&`, 7 shifts, 8 `+ -`, 9 `* / %`.
+  function operatorLevel(kind: Int) returns Int
+  do
+    if kind >= kindStar() and kind <= kindPercent()
+      return 9
+    end
+    if kind == kindPlus() or kind == kindMinus()
+      return 8
+    end
+    if kind >= kindEqualEqual() and kind <= kindGreaterEqual() or kind == kindLess() or kind == kindGreater()
+      return 3
+    end
+    if kind == kindShiftLeft() or kind == kindShiftRight()
+      return 7
+    end
+    if kind == kindAmpersand()
+      return 6
+    end
+    if kind == kindCaret()
+      return 5
+    end
+    if kind == kindPipe()
+      return 4
+    end
+    if kind == kindIdentifier()
+      return 0
+    end
+    if kind == kindAnd()
+      return 2
+    end
+    return 1
+  end
+
+  function operatorText(checker: BodyChecker, use: OperatorUse) returns String
+  do
+    if nodeTag(bodyNode(checker, use.node)) != tagBinary()
+      return "+"
+    end
+    return frontend::check::binary_ops::binaryOperatorSymbol(binaryOperator(bodyNode(checker, use.node)))
+  end
+
+  function checkBinary(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let use = OperatorUse(id, nodeOperator(node))
+    let level = operatorLevel(use.operator)
+    if level <= 2
+      return checkLogical(edit checker, use)
+    end
+    if level == 3
+      let compared = checkOperands(edit checker, OperandUse(leftOf(node), rightOf(node), 0))
+      if compared.left != typeInteger() or compared.right != typeInteger()
+        checkComparison(edit checker, use, compared)
+      end
+      return typeBool()
+    end
+    let hint = plainType(checker, expected)
+    if level == 7
+      let shifted = checkExpression(edit checker, leftOf(node), hint)
+      let countHint = plainType(checker, shifted)
+      let count = checkExpression(edit checker, rightOf(node), countHint)
+      let result = checkBitwise(edit checker, use, OperandTypes(shifted, count))
+      checkShiftCount(edit checker, rightOf(node), shifted)
+      return result
+    end
+    let operands = checkOperands(edit checker, OperandUse(leftOf(node), rightOf(node), hint))
+    if level < 8
+      return checkBitwise(edit checker, use, operands)
+    end
+    let result = if operands.left == typeInteger() and operands.right == typeInteger()
+      typeInteger()
+    else
+      checkArithmetic(edit checker, use, operands)
+    end
+    if startsConstant(checker, id) or isWide(plainType(checker, result)) and use.operator >= kindSlash()
+      if not checker.isMuted and sameType(checker.index.types, plainType(checker, operands.left), plainType(checker, operands.right))
+        checkConstantRange(edit checker.index, ConstantUse(id, result))
+      end
+    end
+    return result
+  end
+
+  -- Whether the first operand of a chain can be a constant. Folding stops at any other one.
+  function startsConstant(checker: BodyChecker, id: Int) returns Bool
+  do
+    var node = bodyNode(checker, id)
+    while nodeTag(node) == tagBinary()
+      node = bodyNode(checker, leftOf(node))
+    end
+    let tag = nodeTag(node)
+    return tag == tagInteger() or tag == tagUnary() or tag == tagCast() or tag == tagCall() or tag == tagName() and hasFlag(node, flagQualified())
+  end
+
+  function checkLogical(edit checker: BodyChecker, use: OperatorUse) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, use.node)
+    let left = checkExpression(edit checker, leftOf(node), typeBool())
+    let returned = checker.hasReturned
+    let right = checkExpression(edit checker, rightOf(node), typeBool())
+    checker.hasReturned = returned
+    if plainType(checker, left) != typeBool() or plainType(checker, right) != typeBool()
+      let message = "logical `" + operatorText(checker, use) + "` requires `Bool` operands, got " + quotedType(checker, left) + " and " + quotedType(checker, right)
+      reportBody(edit checker, use.node, message)
+    end
+    return typeBool()
+  end
+
+  -- Secret operands are the business of the flow checks.
+  function checkComparison(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) effects [alloc]
+  do
+    let base = frontend::flat_check::type_graph::peeledType(checker.index, operands.left)
+    let isOrdering = use.operator > kindNotEqual()
+    let isOrdered = not isOrdering or base != typeStringSlice() and kindOf(checker.index.types, base) != kindIdType()
+    let isSame = sameType(checker.index.types, plainType(checker, operands.left), plainType(checker, operands.right))
+    if isSame and isOrdered and hasFact(checker.index.types, operands.left, factComparable())
+      return
+    end
+    if checker.isMuted or holdsSecret(checker, operands.left) or holdsSecret(checker, operands.right)
+      return
+    end
+    let symbol = "`" + operatorText(checker, use) + "`"
+    let left = quotedType(checker, operands.left)
+    let right = quotedType(checker, operands.right)
+    if isLinearType(edit checker, operands.left) or isLinearType(edit checker, operands.right)
+      let message = "cannot compare linear `must` values " + left + " and " + right + " with " + symbol
+      reportHinted(edit checker, Note(use.node, message, "pattern-match or destructure linear `must` values instead of comparing them"))
+    else if not isSame
+      reportBody(edit checker, use.node, "cannot compare " + left + " and " + right + " with " + symbol)
+    else if not isOrdered
+      let name = if base == typeStringSlice()
+        "`StrSlice`"
+      else
+        left
+      end
+      reportBody(edit checker, use.node, "cannot apply " + symbol + " to " + name + ": no structural ordering")
+    else
+      let reason = traitViolation(edit checker.index, operands.left, false)
+      reportBody(edit checker, use.node, "cannot apply " + symbol + " to " + left + ": " + reason)
+    end
+  end
+
+  -- `| ^ &` and shifts.
+  function checkBitwise(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let isShift = use.operator == kindShiftLeft() or use.operator == kindShiftRight()
+    if isIntegerScalar(left) and isIntegerScalar(right)
+      if sameType(checker.index.types, left, right) or isShift and right == typeUInt32()
+        return left
+      end
+    end
+    let leftName = quotedType(checker, operands.left)
+    let rightName = quotedType(checker, operands.right)
+    if not isIntegerScalar(left) or not isIntegerScalar(right)
+      let message = "bitwise operator `" + operatorText(checker, use) + "` requires integer operands, got " + leftName + " and " + rightName
+      reportHinted(edit checker, Note(use.node, message, "bitwise operators reject `Float`, `Decimal`, `Bool`, `String`, units, and records"))
+    else if isShift
+      reportBody(edit checker, use.node, "shift count for " + leftName + " must be " + leftName + " or `UInt32`, got " + rightName)
+    else
+      let message = "cannot apply `" + operatorText(checker, use) + "` to mismatched types " + leftName + " and " + rightName
+      reportHinted(edit checker, Note(use.node, message, "convert widths explicitly with `as` if intended"))
+    end
+    return left
+  end
+
+  -- `+ - * / %`, on numbers, units and, for `+`, strings.
+  function checkArithmetic(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    if use.operator == kindPlus() and left == typeString() and right == typeString()
+      return left
+    end
+    let symbol = "`" + operatorText(checker, use) + "`"
+    if not sameType(checker.index.types, left, right)
+      let hint = if use.operator == kindPlus() and (left == typeString() or right == typeString())
+        "string concatenation (`+` and `$\"...\"`) requires `String` operands"
+      else
+        "convert widths or units explicitly with `as` if intended"
+      end
+      let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+      reportHinted(edit checker, Note(use.node, message, hint))
+      return left
+    end
+    let base = frontend::flat_check::type_graph::peeledType(checker.index, left)
+    let name = quotedType(checker, operands.left)
+    if not hasFact(checker.index.types, base, factNumeric())
+      reportBody(edit checker, use.node, "arithmetic operator " + symbol + " requires numeric type, got " + name)
+    else if base == typeDecimal() and use.operator >= kindSlash()
+      reportBody(edit checker, use.node, "operator " + symbol + " is not supported on exact `Decimal` without explicit rounding")
+    else if use.operator == kindPercent() and isFloatScalar(base)
+      reportBody(edit checker, use.node, "operator `%` is not supported on floating-point " + name)
+    end
+    return left
+  end
+
+  -- A constant shift count has to be smaller than the width of the shifted type.
+  function checkShiftCount(edit checker: BodyChecker, count: Int, shifted: Int) effects [alloc]
+  do
+    let width = scalarWidth(plainType(checker, shifted))
+    if width == 0 or not isIntegerScalar(plainType(checker, shifted))
+      return
+    end
+    let node = bodyNode(checker, count)
+    let inner = if nodeTag(node) == tagCast()
+      leftOf(node)
+    else
+      count
+    end
+    let value = evaluateConstant(checker.index, inner)
+    if value.kind != constantInteger() and value.kind != constantUnsigned()
+      return
+    end
+    if value.number < 0 or value.number >= width
+      let message = "shift count is out of range for " + quotedType(checker, shifted) + " (valid range 0..=" + integerText(width - 1) + ")"
+      reportBody(edit checker, count, message)
+    end
+  end
+
+  function checkUnary(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let operator = nodeOperator(node)
+    let operand = leftOf(node)
+    if operator == kindMinus()
+      let tag = nodeTag(bodyNode(checker, operand))
+      if tag == tagInteger() or tag == tagFloat()
+        return checkNegative(edit checker, LiteralUse(operand, id, expected))
+      end
+    end
+    let hint = if operator == kindNot()
+      typeBool()
+    else
+      plainType(checker, expected)
+    end
+    let actual = checkExpression(edit checker, operand, hint)
+    let plain = plainType(checker, actual)
+    if operator == kindNot()
+      if plain != typeBool()
+        let report = "`not` requires `Bool`, got " + quotedType(checker, actual)
+        reportBody(edit checker, id, report)
+      end
+      return typeBool()
+    end
+    if operator == kindTilde()
+      if not isIntegerScalar(plain)
+        let message = "`~` requires an integer operand, got " + quotedType(checker, actual)
+        reportBody(edit checker, id, message)
+      end
+      return plain
+    end
+    if not hasFact(checker.index.types, plain, factNumeric())
+      let report = "cannot negate non-numeric type " + quotedType(checker, actual)
+      reportBody(edit checker, id, report)
+    else if hasFact(checker.index.types, plain, factUnsigned())
+      let message = "cannot negate unsigned integer type " + quotedType(checker, actual)
+      reportBody(edit checker, id, message)
+    end
+    if startsConstant(checker, operand) and not checker.isMuted
+      checkConstantRange(edit checker.index, ConstantUse(id, plain))
+    end
+    return plain
+  end
+
+  -- `-` right in front of a number.
+  function checkNegative(edit checker: BodyChecker, use: LiteralUse) returns Int effects [alloc]
+  do
+    let valueType = if nodeTag(bodyNode(checker, use.literal)) == tagFloat()
+      checkFloat(edit checker, use)
+    else
+      literalType(edit checker, use)
+    end
+    setNodeType(edit checker, use.literal, valueType)
+    checkLiteralPredicate(edit checker, use.place, valueType)
+    return valueType
+  end
+end

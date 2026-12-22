@@ -1,0 +1,275 @@
+namespace frontend.flat_check.safety_driver
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::linear_scopes
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_expressions
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_statements
+
+  use frontend::flat_check::secret_flow
+
+  use frontend::flat_check::signatures
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_facts
+
+  -- The safety pass: ownership, linear values, effects, secrets and closures, in one walk over each
+  -- body. The type checker runs before it and leaves two numbers per syntax node:
+  --   nodeTypes    the type of an expression, 0 for unknown. Values of unknown type break no rule.
+  --   nodeTargets  on a call or its callee: a row of `declarations`, a negated row of `variants`,
+  --                or 0 to look the name up here
+  -- Both have an entry for every node. Reports go to `index.reports`.
+  record SafetyContext
+    nodeTypes: List<Int32>
+    nodeTargets: List<Int32>
+  end
+
+  -- A walk keeps both lists next to its own state. It never writes to them, so it takes them out of a
+  -- list as values that it may hold.
+  function checkAllSafety(edit index: FlatIndex, context: SafetyContext) effects [alloc]
+  do
+    let shared: List<SafetyContext> = listNew()
+    listPush(shared, context)
+    var walk = startWalk(edit index, listGet(shared, 0))
+    for file in 0..index.programFiles
+      walk.index.site.file = file
+      let rows = listGet(walk.index.files, file)
+      for declaration in rows.firstDeclaration..rows.endDeclaration
+        visitDeclaration(edit walk, declaration)
+      end
+    end
+    index = walk.index
+  end
+
+  -- Checks one declaration of the file that `index.site` is in.
+  function checkDeclarationSafety(edit index: FlatIndex, context: SafetyContext, declarationRow: Int) effects [alloc]
+  do
+    let shared: List<SafetyContext> = listNew()
+    listPush(shared, context)
+    var walk = startWalk(edit index, listGet(shared, 0))
+    visitDeclaration(edit walk, declarationRow)
+    index = walk.index
+  end
+
+  -- `result` and `self` have no declaration, and a program may not mention them.
+  function startWalk(edit index: FlatIndex, context: SafetyContext) returns SafetyWalk effects [alloc]
+  do
+    let _ = resultSymbol(edit index)
+    let _ = selfSymbol(edit index)
+    return newWalk(index, context.nodeTypes, context.nodeTargets)
+  end
+
+  -- Names of up to eight bytes are their own bytes, the first one lowest.
+  function resultSymbol(edit index: FlatIndex) returns Int effects [alloc]
+  do
+    return internPairRow(edit index.types.names, 128009175786866, 0)
+  end
+
+  function selfSymbol(edit index: FlatIndex) returns Int effects [alloc]
+  do
+    return internPairRow(edit index.types.names, 1718379891, 0)
+  end
+
+  function visitDeclaration(edit walk: SafetyWalk, declaration: Int) effects [alloc]
+  do
+    let row = listGet(walk.index.declarations, declaration)
+    let kind = declarationKind(row)
+    if declarationHas(row, declarationMethod())
+      return
+    end
+    if kind == declaredFunction() or kind == declaredTest() or kind == declaredLaw() or kind == declaredAlias()
+      enterDeclaration(edit walk.index, declaration)
+      walk.flow = emptyFlow()
+      walk.linearSymbols = listNew()
+      if kind == declaredFunction()
+        visitFunction(edit walk, row)
+      else if kind == declaredTest()
+        let node = nodeOf(walk, row.node)
+        walk.flow.effectBits = nodeExtra(node)
+        let start = openScope(edit walk)
+        visitBlock(edit walk, rightOf(node))
+        closeScope(edit walk, start, row.node)
+      else if kind == declaredLaw()
+        visitLaw(edit walk, row)
+      else
+        visitPredicate(edit walk, row)
+      end
+      settleWalk(edit walk)
+    end
+  end
+
+  -- Nothing of one declaration stays for the next.
+  function settleWalk(edit walk: SafetyWalk) effects [alloc]
+  do
+    walk.moves.count = 0
+    walk.borrows.count = 0
+    walk.marks.count = 0
+    walk.pendingMoves.count = 0
+    walk.pendingBorrows.count = 0
+    walk.exclusiveUses = 0
+  end
+
+  function visitFunction(edit walk: SafetyWalk, row: DeclarationRow) effects [alloc]
+  do
+    let node = nodeOf(walk, row.node)
+    let contracts = partOf(walk.index.tree, rightOf(node), 3)
+    let body = partOf(walk.index.tree, rightOf(node), 4)
+    let overrides = partOf(walk.index.tree, rightOf(node), 5)
+    walk.flow.effectBits = nodeExtra(node)
+    walk.flow.returnType = row.valueType
+    if row.typeParameters != 0
+      findLinearSymbols(edit walk, row)
+    end
+    if childListLength(walk.index.tree, contracts) > 0
+      visitContracts(edit walk, row, contracts)
+    end
+    if declarationHas(row, declarationExtern())
+      return
+    end
+    visitFunctionBody(edit walk, row, body)
+    for position in 0..childListLength(walk.index.tree, overrides)
+      let changed = rightOf(nodeOf(walk, childAt(walk.index.tree, overrides, position)))
+      visitFunctionBody(edit walk, row, changed)
+    end
+  end
+
+  -- A type parameter counts as linear unless a parameter that is only borrowed has a value of it:
+  -- then callers can keep such a value, so it can be copied.
+  function findLinearSymbols(edit walk: SafetyWalk, row: DeclarationRow) effects [alloc]
+  do
+    for position in 0..childListLength(walk.index.tree, row.typeParameters)
+      let symbol = childAt(walk.index.tree, row.typeParameters, position)
+      var isLinearSymbol = true
+      for place in row.firstMember..row.firstMember + row.memberCount
+        let parameter = listGet(walk.index.parameters, place)
+        if parameter.mode != 2 and flowThrough(walk.index.types, parameter.valueType, symbol) != 0
+          isLinearSymbol = false
+        end
+      end
+      if isLinearSymbol
+        listPush(walk.linearSymbols, symbol)
+      end
+    end
+  end
+
+  function bindMembers(edit walk: SafetyWalk, row: DeclarationRow, extra: Int) effects [alloc]
+  do
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(walk.index.parameters, position)
+      var bits = parameterBits(walk, parameter.valueType, parameter.mode) | bitParameter() | extra
+      if parameter.mode == 1
+        bits = bits | bitEditParameter()
+      end
+      let _ = bindSlot(edit walk, Binding(parameter.symbol, parameter.node, parameter.valueType, bits))
+    end
+  end
+
+  function visitFunctionBody(edit walk: SafetyWalk, row: DeclarationRow, body: Int) effects [alloc]
+  do
+    walk.flow.hasReturned = false
+    let start = openScope(edit walk)
+    bindMembers(edit walk, row, 0)
+    visitBlock(edit walk, body)
+    closeScope(edit walk, start, row.node)
+  end
+
+  -- Clauses only look at values. In `ensures`, `result` is the value that the function gives.
+  function visitContracts(edit walk: SafetyWalk, row: DeclarationRow, contracts: Int) effects [alloc]
+  do
+    let start = openScope(edit walk)
+    bindMembers(edit walk, row, 0)
+    walk.flow.inContract = true
+    for position in 0..childListLength(walk.index.tree, contracts)
+      let clause = childAt(walk.index.tree, contracts, position)
+      let inner = openScope(edit walk)
+      if nodeTag(nodeOf(walk, clause)) == tagEnsures()
+        let symbol = resultSymbol(edit walk.index)
+        bindClauseValue(edit walk, Binding(symbol, clause, row.valueType, 0))
+      end
+      let condition = leftOf(nodeOf(walk, clause))
+      visitClause(edit walk, condition, clause)
+      closeScope(edit walk, inner, clause)
+    end
+    walk.flow.hasReturned = true
+    closeScope(edit walk, start, row.node)
+    walk.flow.hasReturned = false
+    walk.flow.inContract = false
+  end
+
+  function bindClauseValue(edit walk: SafetyWalk, binding: Binding) effects [alloc]
+  do
+    let bits = bitReadParameter() | bitContract()
+    let _ = bindSlot(edit walk, Binding(binding.symbol, binding.node, binding.valueType, bits))
+  end
+
+  function visitClause(edit walk: SafetyWalk, condition: Int, node: Int) effects [alloc]
+  do
+    visit(edit walk, condition)
+    let decided = typeOf(walk, condition)
+    checkDecision(edit walk, decided, node)
+  end
+
+  function visitLaw(edit walk: SafetyWalk, row: DeclarationRow) effects [alloc]
+  do
+    let clauses = partOf(walk.index.tree, rightOf(nodeOf(walk, row.node)), 1)
+    walk.flow.inContract = true
+    let start = openScope(edit walk)
+    bindMembers(edit walk, row, bitContract())
+    for position in 0..childListLength(walk.index.tree, clauses)
+      let clause = childAt(walk.index.tree, clauses, position)
+      let node = nodeOf(walk, clause)
+      if nodeTag(node) == tagLet()
+        visitLawBinding(edit walk, clause)
+      else
+        visitClause(edit walk, leftOf(node), clause)
+      end
+    end
+    walk.flow.hasReturned = true
+    closeScope(edit walk, start, row.node)
+  end
+
+  function visitLawBinding(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let value = boundValue(walk, row)
+    visit(edit walk, value)
+    let written = declaredType(edit walk, node)
+    let actual = typeOf(walk, value)
+    if written == 0
+      bindClauseValue(edit walk, Binding(leftOf(row), node, actual, 0))
+    else
+      checkDowngrade(edit walk, SecretPair(node, actual, written))
+      bindClauseValue(edit walk, Binding(leftOf(row), node, written, 0))
+    end
+  end
+
+  function visitPredicate(edit walk: SafetyWalk, row: DeclarationRow) effects [alloc]
+  do
+    let predicate = partOf(walk.index.tree, rightOf(nodeOf(walk, row.node)), 1)
+    if predicate == 0
+      return
+    end
+    walk.flow.inContract = true
+    let symbol = selfSymbol(edit walk.index)
+    let start = openScope(edit walk)
+    bindClauseValue(edit walk, Binding(symbol, row.node, row.valueType, 0))
+    visitClause(edit walk, predicate, row.node)
+    closeScope(edit walk, start, row.node)
+  end
+end

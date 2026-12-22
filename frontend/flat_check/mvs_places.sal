@@ -1,0 +1,265 @@
+namespace frontend.flat_check.mvs_places
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::resolve_types
+
+  use frontend::flat_check::safety_state
+
+  -- A place is a name with any number of fields behind it. A scan lists the local places that an
+  -- expression uses, as the caller of a function or the maker of a closure sees them: names that
+  -- the expression itself binds do not count.
+  -- The name at the start of a place, or 0 when the expression is no place.
+  function rootOf(walk: SafetyWalk, node: Int) returns Int
+  do
+    var current = node
+    while true
+      let row = nodeOf(walk, current)
+      let tag = nodeTag(row)
+      if tag == tagName() and not hasFlag(row, flagQualified())
+        return current
+      end
+      if tag != tagFieldAccess()
+        return 0
+      end
+      current = leftOf(row)
+    end
+    return 0
+  end
+
+  -- The local at the start of a place, or 0.
+  function rootSlot(walk: SafetyWalk, node: Int) returns Int
+  do
+    let root = rootOf(walk, node)
+    if root == 0
+      return 0
+    end
+    return listGet(walk.innermost, rightOf(nodeOf(walk, root)))
+  end
+
+  function placeText(walk: SafetyWalk, node: Int) returns String effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    if nodeTag(row) == tagFieldAccess()
+      return placeText(walk, leftOf(row)) + "." + symbolName(walk.index, rightOf(row))
+    end
+    return writtenName(walk.index, row)
+  end
+
+  -- Uses with these modes stand for control flow, which a `defer` must not contain.
+  function useNestedDefer() returns Int
+  do
+    return 3
+  end
+
+  function useExit() returns Int
+  do
+    return 4
+  end
+
+  function useTry() returns Int
+  do
+    return 5
+  end
+
+  function addUse(edit walk: SafetyWalk, use: PlaceUse) effects [alloc]
+  do
+    if walk.useCount == listLength(walk.uses)
+      listPush(walk.uses, use)
+    else
+      let _ = listSet(walk.uses, walk.useCount, use)
+    end
+    walk.useCount = walk.useCount + 1
+  end
+
+  function hideName(edit walk: SafetyWalk, symbol: Int) effects [alloc]
+  do
+    let slot = listGet(walk.innermost, symbol)
+    pushTrail(edit walk.shadows, symbol)
+    pushTrail(edit walk.shadows, slot)
+    let _ = listSet(walk.innermost, symbol, 0)
+  end
+
+  -- Makes the names visible again that were hidden since `mark`.
+  function showNames(edit walk: SafetyWalk, mark: Int) effects [alloc]
+  do
+    while walk.shadows.count > mark
+      walk.shadows.count = walk.shadows.count - 2
+      let symbol = listGet(walk.shadows.items, walk.shadows.count)
+      let slot = listGet(walk.shadows.items, walk.shadows.count + 1)
+      let _ = listSet(walk.innermost, symbol, slot)
+    end
+  end
+
+  function hidePattern(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagPatternBind()
+      hideName(edit walk, rightOf(row))
+    else if tag == tagPatternField()
+      hidePattern(edit walk, rightOf(row))
+    else if tag == tagPatternVariant() or tag == tagPatternRecord()
+      for position in 0..childListLength(walk.index.tree, leftOf(row))
+        let part = childAt(walk.index.tree, leftOf(row), position)
+        hidePattern(edit walk, part)
+      end
+    end
+  end
+
+  -- Adds the uses in an expression. `mode` is how the place itself is used, if it is one.
+  function scanUses(edit walk: SafetyWalk, node: Int, mode: Int) effects [alloc]
+  do
+    let root = rootOf(walk, node)
+    if root != 0
+      let slot = listGet(walk.innermost, rightOf(nodeOf(walk, root)))
+      if slot != 0
+        addUse(edit walk, PlaceUse(slot, node, mode))
+      end
+      return
+    end
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagCall()
+      scanUses(edit walk, leftOf(row), 0)
+      for position in nodeExtra(row)..childListLength(walk.index.tree, rightOf(row))
+        let argument = childAt(walk.index.tree, rightOf(row), position)
+        scanUses(edit walk, argument, 0)
+      end
+    else if tag == tagArgument()
+      let first = walk.useCount
+      scanUses(edit walk, leftOf(row), modeOfNode(row))
+      if walk.scansDefer and rootOf(walk, leftOf(row)) != 0 and walk.useCount > first
+        let used = listGet(walk.uses, first)
+        let _ = listSet(walk.uses, first, PlaceUse(used.root, node, used.mode))
+      end
+    else if tag == tagBinary() or tag == tagIndex()
+      scanUses(edit walk, leftOf(row), 0)
+      scanUses(edit walk, rightOf(row), 0)
+    else if tag == tagTry()
+      if walk.scansDefer
+        addUse(edit walk, PlaceUse(0, node, useTry()))
+      end
+      scanUses(edit walk, leftOf(row), 0)
+    else if tag == tagFieldAccess() or tag == tagUnary() or tag == tagCast() or tag == tagUnitWrap()
+      scanUses(edit walk, leftOf(row), 0)
+    else if tag == tagOld() or tag == tagArrayRepeat() or tag == tagGroup()
+      scanUses(edit walk, leftOf(row), 0)
+    else if tag == tagArray() or tag == tagInterpolated()
+      for position in 0..childListLength(walk.index.tree, leftOf(row))
+        let part = childAt(walk.index.tree, leftOf(row), position)
+        scanUses(edit walk, part, 0)
+      end
+    else if tag == tagLambda()
+      scanLambda(edit walk, node)
+    else if tag == tagIf() or tag == tagMatch()
+      scanBranches(edit walk, node)
+    end
+  end
+
+  function scanBranches(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    scanUses(edit walk, leftOf(row), 0)
+    if nodeTag(row) == tagIf()
+      let thenBody = partOf(walk.index.tree, rightOf(row), 0)
+      let elseBody = partOf(walk.index.tree, rightOf(row), 1)
+      scanBlock(edit walk, thenBody)
+      scanBlock(edit walk, elseBody)
+      return
+    end
+    for position in 0..childListLength(walk.index.tree, rightOf(row))
+      let arm = nodeOf(walk, childAt(walk.index.tree, rightOf(row), position))
+      let mark = walk.shadows.count
+      hidePattern(edit walk, leftOf(arm))
+      scanBlock(edit walk, rightOf(arm))
+      showNames(edit walk, mark)
+    end
+  end
+
+  -- The places that a closure captures. Control flow in it stays in it.
+  function scanLambda(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let parts = leftOf(nodeOf(walk, node))
+    let parameters = partOf(walk.index.tree, parts, 1)
+    let body = partOf(walk.index.tree, parts, 2)
+    let mark = walk.shadows.count
+    let scansDefer = walk.scansDefer
+    walk.scansDefer = false
+    for position in 0..childListLength(walk.index.tree, parameters)
+      let symbol = leftOf(nodeOf(walk, childAt(walk.index.tree, parameters, position)))
+      hideName(edit walk, symbol)
+    end
+    scanBlock(edit walk, body)
+    walk.scansDefer = scansDefer
+    showNames(edit walk, mark)
+  end
+
+  function scanBlock(edit walk: SafetyWalk, list: Int) effects [alloc]
+  do
+    let mark = walk.shadows.count
+    for position in 0..childListLength(walk.index.tree, list)
+      let statement = childAt(walk.index.tree, list, position)
+      scanStatement(edit walk, statement)
+    end
+    showNames(edit walk, mark)
+  end
+
+  function scanStatement(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagLet() or tag == tagVariable()
+      let value = boundValue(walk, row)
+      scanUses(edit walk, value, 0)
+      hideName(edit walk, leftOf(row))
+    else if tag == tagLetPattern()
+      scanUses(edit walk, rightOf(row), 0)
+      hidePattern(edit walk, leftOf(row))
+    else if tag == tagAssign()
+      scanUses(edit walk, leftOf(row), 1)
+      scanUses(edit walk, rightOf(row), 0)
+    else if tag == tagWhile()
+      let body = partOf(walk.index.tree, rightOf(row), 2)
+      scanUses(edit walk, leftOf(row), 0)
+      scanBlock(edit walk, body)
+    else if tag == tagFor()
+      let source = partOf(walk.index.tree, rightOf(row), 0)
+      let finish = partOf(walk.index.tree, rightOf(row), 1)
+      let body = partOf(walk.index.tree, rightOf(row), 3)
+      scanUses(edit walk, source, 0)
+      scanUses(edit walk, finish, 0)
+      let mark = walk.shadows.count
+      hideName(edit walk, leftOf(row))
+      scanBlock(edit walk, body)
+      showNames(edit walk, mark)
+    else if tag == tagReturn() or tag == tagBreak() or tag == tagContinue()
+      if walk.scansDefer
+        addUse(edit walk, PlaceUse(0, node, useExit()))
+      else if tag == tagReturn()
+        scanUses(edit walk, leftOf(row), 0)
+      end
+    else if tag == tagDefer()
+      if walk.scansDefer
+        addUse(edit walk, PlaceUse(0, node, useNestedDefer()))
+      else
+        scanStatement(edit walk, leftOf(row))
+      end
+    else
+      scanUses(edit walk, node, 0)
+    end
+  end
+
+  -- The value behind `=`, without the type in front of it.
+  function boundValue(walk: SafetyWalk, row: AstNode) returns Int
+  do
+    let bound = nodeOf(walk, rightOf(row))
+    if nodeTag(bound) == tagAnnotated()
+      return leftOf(bound)
+    end
+    return rightOf(row)
+  end
+end

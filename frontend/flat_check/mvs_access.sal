@@ -1,0 +1,248 @@
+namespace frontend.flat_check.mvs_access
+  use kernels::mvs as mvsKernel
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::mvs_views
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- The arguments of one call are all there at the same time, so none of them may change or move what
+  -- another one uses. `leading` is the receiver of a method or a closure that is called, or 0, and
+  -- `exclusiveBefore` is what `exclusiveUses` was before the arguments.
+  record CallAccess
+    site: CallSite
+    leading: Int
+    leadingMode: Int
+    exclusiveBefore: Int
+  end
+
+  -- A value that is passed: reports about it go to `node`.
+  record LentValue
+    node: Int
+    value: Int
+    mode: Int
+  end
+
+  function checkAccesses(edit walk: SafetyWalk, access: CallAccess) effects [alloc]
+  do
+    let builtin = access.site.target.builtin
+    let borrows = builtin == builtinAsSlice() or builtin == builtinAsStringSlice()
+    if walk.exclusiveUses == access.exclusiveBefore and not borrows and walk.borrows.count == 0
+      return
+    end
+    walk.useCount = 0
+    if access.leading != 0
+      lendValue(edit walk, access, LentValue(access.leading, access.leading, access.leadingMode))
+    end
+    for position in 0..argumentCount(walk, access.site.node)
+      let argument = argumentAt(walk, access.site.node, position)
+      let lent = LentValue(argument, argumentValue(walk, argument), argumentMode(walk, argument))
+      lendValue(edit walk, access, lent)
+    end
+  end
+
+  function lendValue(edit walk: SafetyWalk, access: CallAccess, lent: LentValue) effects [alloc]
+  do
+    if lent.mode == 0
+      checkBorrowedValue(edit walk, access.site, lent)
+    else
+      checkLentStorage(edit walk, access.site, lent)
+    end
+    let first = walk.useCount
+    scanUses(edit walk, lent.value, lent.mode)
+    addChangedOrigins(edit walk, first)
+    for position in first..walk.useCount
+      checkUse(edit walk, access.site, ArgumentUse(position, first, lent.node))
+    end
+  end
+
+  -- Calling a closure changes what it captured by `edit`.
+  function addChangedOrigins(edit walk: SafetyWalk, first: Int) effects [alloc]
+  do
+    if walk.borrows.count == 0
+      return
+    end
+    for position in first..walk.useCount
+      let root = listGet(walk.uses, position).root
+      var origins: List<Int> = listNew()
+      let _ = addOrigins(walk, BorrowQuery(root, true), edit origins)
+      for place in 0..listLength(origins)
+        addUse(edit walk, PlaceUse(listGet(origins, place), 0, 1))
+      end
+    end
+  end
+
+  -- The use at `position` against all uses of earlier arguments, which end at `first`.
+  record ArgumentUse
+    position: Int
+    first: Int
+    node: Int
+  end
+
+  function checkUse(edit walk: SafetyWalk, site: CallSite, argument: ArgumentUse) effects [alloc]
+  do
+    let later = listGet(walk.uses, argument.position)
+    var position = argument.first
+    while position > 0
+      position = position - 1
+      let earlier = listGet(walk.uses, position)
+      if later.root == earlier.root and usesConflict(walk, earlier, later)
+        if position > 0 or later.mode != 0 or earlier.mode != 1 or not copiesOut(site.target.builtin)
+          reportConflict(edit walk, site, Conflict(earlier.mode, later, argument.node))
+          return
+        end
+      end
+    end
+  end
+
+  -- These read their other arguments before they write to the first one.
+  function copiesOut(builtin: Int) returns Bool
+  do
+    return builtin == builtinSliceSet() or builtin == builtinPartOfEditSlice() or builtin == builtinArraySet()
+  end
+
+  record Conflict
+    earlierMode: Int
+    later: PlaceUse
+    node: Int
+  end
+
+  function reportConflict(edit walk: SafetyWalk, site: CallSite, conflict: Conflict) effects [alloc]
+  do
+    let place = if conflict.later.node == 0
+      slotName(walk, conflict.later.root)
+    else
+      placeText(walk, conflict.later.node)
+    end
+    let rule = if conflict.later.mode == 1
+      "cannot be passed as `edit` while also accessed in the same call to `" + calleeName(walk, site) + "`"
+    else if conflict.later.mode == 2
+      "cannot be moved via `take` while also accessed in the same call"
+    else if conflict.earlierMode == 2
+      "cannot be passed as `read` while moved via `take` in the same call"
+    else
+      "cannot be passed as `read` while exclusively borrowed via `edit` in the same call"
+    end
+    reportPlain(edit walk, conflict.node, "MVS aliasing violation: `" + place + "` " + rule)
+  end
+
+  -- How many fields a place has behind its root.
+  function placeDepth(walk: SafetyWalk, node: Int) returns Int
+  do
+    var depth = 0
+    var current = node
+    while current != 0
+      let row = nodeOf(walk, current)
+      if nodeTag(row) != tagFieldAccess()
+        break
+      end
+      depth = depth + 1
+      current = leftOf(row)
+    end
+    return depth
+  end
+
+  -- Field `position` behind the root, from 0, or 0 when the place ends before.
+  function placeField(walk: SafetyWalk, node: Int, position: Int) returns Int
+  do
+    let above = placeDepth(walk, node) - 1 - position
+    if above < 0
+      return 0
+    end
+    var current = node
+    for _ in 0..above
+      current = leftOf(nodeOf(walk, current))
+    end
+    return rightOf(nodeOf(walk, current))
+  end
+
+  -- The kernel compares a root and two fields; what lies deeper is compared here.
+  function usesConflict(walk: SafetyWalk, earlier: PlaceUse, later: PlaceUse) returns Bool
+  do
+    if not mvsKernel::accessConflict(kernelAccess(walk, earlier), kernelAccess(walk, later))
+      return false
+    end
+    var position = 2
+    while true
+      let first = placeField(walk, earlier.node, position)
+      let second = placeField(walk, later.node, position)
+      if first == 0 or second == 0
+        return true
+      end
+      if first != second
+        return false
+      end
+      position = position + 1
+    end
+    return true
+  end
+
+  function kernelAccess(walk: SafetyWalk, use: PlaceUse) returns mvsKernel::PlaceAccess
+  do
+    let depth = placeDepth(walk, use.node)
+    let segments = if depth > 2
+      3
+    else
+      depth + 1
+    end
+    let path = mvsKernel::PlacePath(segments, use.root, placeField(walk, use.node, 0), placeField(walk, use.node, 1))
+    let mode = if use.mode == 0
+      mvsKernel::ModeRead
+    else if use.mode == 1
+      mvsKernel::ModeEdit
+    else
+      mvsKernel::ModeTake
+    end
+    return mvsKernel::PlaceAccess(path, mode)
+  end
+
+  -- A view of a value without a name would outlive the value.
+  function checkBorrowedValue(edit walk: SafetyWalk, site: CallSite, lent: LentValue) effects [alloc]
+  do
+    let builtin = site.target.builtin
+    if builtin != builtinAsSlice() and builtin != builtinAsStringSlice() or rootSlot(walk, lent.value) != 0
+      return
+    end
+    if builtin == builtinAsSlice() and rowKind(shapeRow(walk, typeOf(walk, lent.value))) == kindArrayType()
+      return
+    end
+    let message = "`" + calleeName(walk, site) + "` needs a variable or field to borrow, not a temporary value"
+    reportSafety(edit walk, Note(lent.node, message, "bind the value with `let` first, then borrow the variable"))
+  end
+
+  function checkLentStorage(edit walk: SafetyWalk, site: CallSite, lent: LentValue) effects [alloc]
+  do
+    let slot = rootSlot(walk, lent.value)
+    if slot == 0
+      return
+    end
+    let action = if lent.mode == 2
+      "move (`take`)"
+    else if site.target.builtin == builtinArraySet()
+      "mutate"
+    else
+      "mutate (`edit`)"
+    end
+    checkStorage(edit walk, StorageChange(slot, lent.node, action))
+    if lent.mode == 1 and slotHas(walk, slot, bitView()) and slotHas(walk, slot, bitMutable())
+      reportPlain(edit walk, lent.node, "only an edit Slice parameter can be reborrowed for mutation")
+    end
+  end
+end

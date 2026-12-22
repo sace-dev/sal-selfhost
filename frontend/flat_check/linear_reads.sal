@@ -1,0 +1,192 @@
+namespace frontend.flat_check.linear_reads
+  use diag::hints
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::linear_scopes
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_targets
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- What a use of a local means for its value: a read leaves it, and only a value that is not linear
+  -- may be read. A linear one has to be consumed exactly once.
+  function reportMoved(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    let message = "use of moved value `" + slotName(walk, slot) + "` (previously consumed via `take`)"
+    reportPlain(edit walk, node, message)
+  end
+
+  function readSlot(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    let valueType = listGet(walk.slots, slot).valueType
+    if slotHas(walk, slot, bitMoved())
+      reportMoved(edit walk, slot, node)
+    else if isLinear(walk, valueType)
+      let rendered = typeText(walk, valueType)
+      let hint = linearReadHint(LinearReadHintInputs(slotName(walk, slot), linearHead(walk, valueType), rendered))
+      let message = "cannot copy or read linear `must` value `" + slotText(walk, slot) + "` without `take` or `return`"
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  -- A field is copied out of its base, which a linear field forbids.
+  function readField(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let base = leftOf(nodeOf(walk, node))
+    if not isLinear(walk, typeOf(walk, node))
+      return
+    end
+    let slot = localOf(walk, nodeOf(walk, base))
+    if slot == 0
+      if nodeTag(nodeOf(walk, base)) != tagName()
+        reportPlain(edit walk, base, "cannot copy linear field; destructure with `take`")
+      end
+    else if not walk.flow.inContract and not slotHas(walk, slot, bitContract())
+      let message = "cannot copy or read linear `must` value `" + slotText(walk, slot) + "` without `take` or `return`"
+      reportPlain(edit walk, base, message)
+    end
+  end
+
+  -- The value of a linear local goes where the expression goes.
+  function consumeSlot(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    if slotHas(walk, slot, bitMoved())
+      reportMoved(edit walk, slot, node)
+      return
+    end
+    if walk.flow.inContract
+      return
+    end
+    moveSlot(edit walk, slot, node)
+  end
+
+  -- Moves a local that is still there, now or when the pending `defer` runs.
+  function moveSlot(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    if walk.flow.inDefer
+      if not slotHas(walk, slot, bitDeferTake())
+        deferTake(edit walk, slot, node)
+      end
+      return
+    end
+    checkDeferred(edit walk, slot, node)
+    markMoved(edit walk, slot)
+  end
+
+  -- A `defer` that waits for the value forbids moving it away.
+  function checkDeferred(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    let name = slotName(walk, slot)
+    if slotHas(walk, slot, bitDeferTake())
+      let message = "linear `must` value `" + name + "` is already scheduled for consumption by `defer`"
+      reportSafety(edit walk, Note(node, message, "remove `" + name + "` consumption here or remove the `defer`"))
+    else if slotHas(walk, slot, bitDeferRead())
+      let message = "cannot move `" + name + "` while a live `defer` still uses it"
+      reportSafety(edit walk, Note(node, message, "move `" + name + "` inside `defer` or remove the `defer` using `" + name + "`"))
+    end
+  end
+
+  -- A `defer` consumes the local when its scope ends, so it must not run once per loop round.
+  function deferTake(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    if slotHas(walk, slot, bitMoved())
+      reportMoved(edit walk, slot, node)
+    else if slotHas(walk, slot, bitDeferTake())
+      checkDeferred(edit walk, slot, node)
+    else if walk.flow.loopDepth > 0 and slotAt(walk, slot).depth < walk.flow.loopDepth
+      let name = slotName(walk, slot)
+      let action = if slotHas(walk, slot, bitMust())
+        "consume outer linear `must` value"
+      else
+        "move outer value"
+      end
+      let message = "cannot use `defer` inside a loop to " + action + " `" + name + "`"
+      reportSafety(edit walk, Note(node, message, "place `defer` where `" + name + "` is declared outside the loop"))
+    else
+      markSlot(edit walk, slot, bitDeferTake())
+    end
+  end
+
+  -- A value of type `id` that nothing holds after `node`.
+  function checkDiscard(edit walk: SafetyWalk, id: Int, node: Int) effects [alloc]
+  do
+    if isLinear(walk, id)
+      let message = "linear `must` value of type `" + typeText(walk, id) + "` cannot be discarded outside a consuming sink"
+      let hint = discardHint(linearHead(walk, id))
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  -- `_` in a pattern for the record type `owner` drops the field.
+  function checkIgnoredFields(edit walk: SafetyWalk, pattern: Int, owner: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, pattern)
+    for position in 0..childListLength(walk.index.tree, leftOf(row))
+      let field = childAt(walk.index.tree, leftOf(row), position)
+      let part = nodeOf(walk, rightOf(nodeOf(walk, field)))
+      let isIgnored = nodeTag(part) == tagPatternWildcard() or nodeTag(part) == tagPatternBind() and rightOf(part) == walk.ignored
+      let symbol = leftOf(nodeOf(walk, field))
+      if not isIgnored
+        continue
+      end
+      let valueType = memberType(edit walk, owner, symbol)
+      if isLinear(walk, valueType)
+        let name = symbolName(walk.index, symbol)
+        reportPlain(edit walk, field, "cannot ignore linear field `" + name + "` in record pattern")
+      end
+    end
+  end
+
+  -- A builtin that gives up on a value lets it go. `first` and `second` are its argument types.
+  record DroppingCall
+    node: Int
+    builtin: Int
+    first: Int
+    second: Int
+  end
+
+  function checkDrops(edit walk: SafetyWalk, call: DroppingCall) effects [alloc]
+  do
+    let row = shapeRow(walk, call.first)
+    let isResult = rowKind(row) == kindResultType()
+    if call.builtin == builtinSomeOrFailure()
+      checkDropped(edit walk, call, call.second)
+    else if call.builtin == builtinWithContext()
+      if isResult
+        checkDropped(edit walk, call, row.second)
+      end
+      checkDropped(edit walk, call, call.second)
+    else if isResult
+      checkDropped(edit walk, call, row.first)
+      checkDropped(edit walk, call, row.second)
+    else if rowKind(row) == kindOptionType()
+      checkDropped(edit walk, call, row.first)
+    else
+      checkDropped(edit walk, call, call.second)
+    end
+  end
+
+  function checkDropped(edit walk: SafetyWalk, call: DroppingCall, id: Int) effects [alloc]
+  do
+    if isLinear(walk, id)
+      let symbol = pathSymbol(walk.index, listGet(walk.index.declarations, walk.index.builtins.firstDeclaration + call.builtin - 1).path)
+      let message = "`" + symbolName(walk.index, symbol) + "` would silently drop a linear `must` value of type `" + typeText(walk, id) + "`"
+      reportSafety(edit walk, Note(call.node, message, "`match` on the value and consume every linear payload explicitly"))
+    end
+  end
+end

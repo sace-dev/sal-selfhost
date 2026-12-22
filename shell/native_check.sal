@@ -15,17 +15,13 @@ namespace shell.native_entry
 
   use diag::render
 
-  record CheckPlan
-    nodes: List<ModuleNode>
-    order: List<Int>
-    parseOnly: Bool
-  end
-
   use frontend::check::table_index
 
   use frontend::check::uses_scope
 
   use frontend::check::prepare
+
+  use frontend::flat_check::graph
 
   -- Stage 0 cannot box a container or put an Own inside a List. Keep
   -- the trees and the flat indexes in separate, opaque runtime handles.
@@ -157,171 +153,48 @@ namespace shell.native_entry
     return order
   end
 
-  -- Each phase reads one frozen plan. Workers return new trees that the
-  -- coordinator adopts before it freezes the next phase.
-  record NativePlan
-    modules: Own<ModuleSeq>
-    names: NativeStream
-    imports: List<OpenIndex>
-  end
-
-  -- Headers without imports may already be settled.
-  function nativeHasUses(edit plan: NativePlan) returns Bool effects [alloc]
+  -- Whether `runtime/c_shim` finds no errors in the files. It never says which there are. A file that
+  -- is listed twice is one.
+  function acceptsNativeFiles(paths: List<String>, strictImports: Bool) returns Bool effects [alloc, ffi]
   do
-    let imports: List<OpenIndex> = listNew()
-    listPush(imports, buildOpenIndex(ModuleSeqNil))
-    plan.imports = imports
-    return frontend::check::resolve::programHasUses(unbox(plan.modules))
-  end
-
-  function nativeOpenHeaders(edit plan: NativePlan) effects [alloc]
-  do
-    let imports: List<OpenIndex> = listNew()
-    listPush(imports, openSignatures(unbox(plan.modules)))
-    plan.imports = imports
-  end
-
-  function nativeNameHeaders(edit plan: NativePlan) effects [alloc]
-  do
-    plan.names = nativeStream(indexTypeNames(unbox(plan.modules)), buildOpenIndex(ModuleSeqNil))
-  end
-
-  function nativeResolveHeader(edit plan: NativePlan, header: NativeHeader) returns Own<NativeHeader> effects [alloc]
-  do
-    var context = newCheckContext(emitSymbolTable(plan.names), true)
-    let resolved = resolveSignatures(header.moduleItem, listGet(plan.imports, 0), edit context)
-    return own(NativeHeader(resolved, listLength(context.diagnostics) > 0))
-  end
-
-  function nativeStackHeader(edit pending: NativeHeaders, header: NativeHeader) effects [alloc]
-  do
-    pending.modules = own(ModuleSeqCons(header.moduleItem, pending.modules))
-    pending.parseOnly = pending.parseOnly or header.parseOnly
-  end
-
-  function nativeJoinParts(edit plan: NativePlan, edit parts: NativeParts, edit shared: NativeStream) returns Bool
-    effects [alloc]
-  do
-    let functions = FunctionPart(unbox(parts.functions), listGet(parts.functionIndexes, 0))
-    let types = TypePart(unbox(parts.types), listGet(parts.typeIndexes, 0))
-    let variants = VariantPart(unbox(parts.variants), listGet(parts.variantIndexes, 0))
-    let joined = joinSignatures(SignatureParts(functions, types, variants))
-    shared = nativeStream(joined.table, listGet(plan.imports, 0))
-    return joined.distinct
-  end
-
-  function nativeCheckWorkerFile(edit shared: NativeStream, source: String, identifier: UInt32) returns Int
-    effects [alloc]
-  do
-    let parsed = parseOwnedSource(source, identifier, false)
-    if listLength(parsed.diagnostics) > 0
-      return 1
-    end
-    let imports = listGet(shared.indexes, 0).imports
-    let context = newCheckContext(emitSymbolTable(shared), true)
-    let stream = StreamingCheck(context, imports, listNew(), listNew(), listNew(), 0)
-    return listLength(checkOneStreamModule(take stream, parsed.module))
-  end
-
-  -- Neither source text nor lexer tokens escape this call.
-  private function nativeParse(path: String, fileId: UInt32, headersOnly: Bool) returns Result<ParseResult, String>
-    effects [alloc, ffi]
-  do
-    let handle = nativeReadFile(asStrSlice(path))
-    if handle == 0
-      return Err("cannot read " + path)
-    end
-    return Ok(parseOwnedSource(nativeText(handle), fileId, headersOnly))
-  end
-
-  private function prepareNativeCheck(paths: List<String>, edit plan: CheckPlan) returns Result<StreamingCheck, String>
-    effects [alloc, ffi]
-  do
-    var headers = ModuleSeqNil
     var firstPath = newTextIndex()
-    var cached = types::ast_stmt::FieldDeclarationNil
+    for index in 0..listLength(paths)
+      if indexFirstText(edit firstPath, listGet(paths, index), index) >= 0
+        return false
+      end
+    end
+    let batch = nativeBeginCheck(listLength(paths))
+    if batch == 0
+      return false
+    end
     for index in 0..listLength(paths)
       let path = listGet(paths, index)
+      nativeQueuePath(batch, asStrSlice(path), index as UInt32)
+    end
+    return nativeParallelCheck(batch, strictImports) == 1
+  end
+
+  -- One thread reads the files again and reports in a fixed order.
+  function diagnoseNativeFiles(paths: List<String>, strictImports: Bool) returns Result<List<Diagnostic>, String>
+    effects [alloc, ffi]
+  do
+    var firstPath = newTextIndex()
+    let files: List<HeaderSource> = listNew()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        return Err("cannot read " + path)
+      end
       let previous = indexFirstText(edit firstPath, path, index)
       let identifier = if previous < 0
         index
       else
         previous
       end
-      let parsed = try nativeParse(path, identifier as UInt32, true)
-      listPush(plan.nodes, sourceModuleNode(parsed.module, path))
-      let header = shell::header_layout::compactHeaders(parsed.module, edit cached)
-      headers = ModuleSeqCons(header, own(headers))
-      if listLength(parsed.diagnostics) > 0
-        plan.parseOnly = true
-      end
+      listPush(files, HeaderSource(path, nativeText(handle), identifier as UInt32))
     end
-    let graph = resolveModuleGraph(plan.nodes)
-    if plan.parseOnly or listLength(graph.diagnostics) > 0
-      plan.parseOnly = true
-      for index in 0..listLength(paths)
-        listPush(plan.order, index)
-      end
-      let empty = ModuleSeqNil
-      return Ok(startStreamingCheck(take empty, true))
-    end
-    plan.order = graph.order
-    let ordered = orderCheckModules(headers, graph.order, listNew())
-    return Ok(startStreamingCheck(take ordered, true))
-  end
-
-  -- A syntax error suppresses semantic diagnostics for the entire command.
-  -- Reconstruct the graph from partial modules only on the error path.
-  private function checkNativeFiles(take paths: List<String>) returns Result<CheckResult, String> effects [alloc, ffi]
-  do
-    let batch = nativeBeginCheck(listLength(paths))
-    if batch != 0
-      var firstPath = newTextIndex()
-      for index in 0..listLength(paths)
-        let path = listGet(paths, index)
-        let previous = indexFirstText(edit firstPath, path, index)
-        let identifier = if previous < 0
-          index
-        else
-          previous
-        end
-        nativeQueuePath(batch, asStrSlice(path), identifier as UInt32)
-      end
-      if nativeParallelCheck(batch) == 1
-        return Ok(CheckResult(listNew(), 0))
-      end
-    end
-    var plan = CheckPlan(listNew(), listNew(), false)
-    var stream = try prepareNativeCheck(paths, edit plan)
-    let failures: List<List<Diagnostic>> = listNew()
-    let empty: List<Diagnostic> = listNew()
-    for index in 0..listLength(paths)
-      listPush(failures, empty)
-    end
-    for index in 0..listLength(plan.order)
-      let position = listGet(plan.order, index)
-      let node = listGet(plan.nodes, position)
-      let parsed = try nativeParse(listGet(paths, position), node.id as UInt32, false)
-      if listLength(parsed.diagnostics) > 0
-        plan.parseOnly = true
-        listSet(failures, position, parsed.diagnostics)
-        listSet(plan.nodes, position, sourceModuleNode(parsed.module, node.filePath))
-      else if not plan.parseOnly
-        checkStreamModule(edit stream, parsed.module)
-      end
-    end
-    if plan.parseOnly
-      var diagnostics: List<Diagnostic> = listNew()
-      for index in 0..listLength(failures)
-        appendDiagnostics(edit diagnostics, listGet(failures, index))
-      end
-      appendDiagnostics(edit diagnostics, resolveModuleGraph(plan.nodes).diagnostics)
-      if listLength(diagnostics) == 0
-        return Err("source headers changed during check")
-      end
-      return Ok(CheckResult(diagnostics, 0))
-    end
-    return Ok(finishStreamingCheck(take stream))
+    return Ok(diagnoseFiles(files, strictImports))
   end
 
   private function printCheckErrors(command: ShellCommand, diagnostics: List<Diagnostic>) effects [alloc, ffi]
@@ -362,25 +235,17 @@ namespace shell.native_entry
           let _ = 0
       end
     end
-    let paths = listClone(command.inputPaths)
-    let checked: Result<CheckResult, String> = if command.strictImports
-      var files: List<SourceFile> = listNew()
-      for position in 0..listLength(paths)
-        if not nativeLoad(edit files, listGet(paths, position))
-          return 1
-        end
-      end
-      Ok(checkCommandSources(files, command))
-    else
-      checkNativeFiles(take paths)
+    let isAccepted = acceptsNativeFiles(command.inputPaths, command.strictImports)
+    if isAccepted
+      return 0
     end
-    match checked
+    match diagnoseNativeFiles(command.inputPaths, command.strictImports)
       case Err(message)
         nativeErrorLine(asStrSlice(message))
         return 1
-      case Ok(result)
-        if listLength(result.diagnostics) > 0
-          printCheckErrors(command, result.diagnostics)
+      case Ok(diagnostics)
+        if listLength(diagnostics) > 0
+          printCheckErrors(command, diagnostics)
           return 1
         end
         return 0
@@ -399,6 +264,4 @@ namespace shell.native_entry
     end
     return 0
   end
-
-  use shell::main
 end

@@ -1,0 +1,321 @@
+namespace frontend.flat_check.safety_state
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_facts
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  -- The state of the safety pass: one walk over a body, with every local in a flat slot. A slot
+  -- keeps what never changes, and one word in `states` holds its bits (`safety_bits`). Slots count
+  -- from 1, and `innermost` gives the slot that a name means right now, by symbol.
+  record LocalSlot
+    symbol: Int
+    node: Int
+    valueType: Int
+    shadowed: Int
+    depth: Int
+  end
+
+  -- A stack that keeps its storage. `count` items are live.
+  record Trail
+    items: List<Int>
+    count: Int
+  end
+
+  -- What holds for the function, closure or clause that is walked. A closure starts a frame of its
+  -- own: `firstSlot` and `firstDepth` say where. `loopDepth` is the scope of the innermost loop, 0
+  -- outside of loops; `loopMoves` and `loopSlots` count what was there when it began.
+  record BodyFlow
+    effectBits: Int
+    returnType: Int
+    firstSlot: Int
+    firstDepth: Int
+    loopDepth: Int
+    loopMoves: Int
+    loopSlots: Int
+    inContract: Bool
+    inOld: Bool
+    inDefer: Bool
+    hasTaint: Bool
+    hasReturned: Bool
+  end
+
+  -- One use of a place while an expression is scanned. `node` is 0 for a whole local.
+  record PlaceUse
+    root: Int
+    node: Int
+    mode: Int
+  end
+
+  --   moves     slots in the order they moved; a branch or a loop undoes its tail
+  --   borrows   view << 33 | origin << 1 | 1 for an `edit` capture (`mvs_views`)
+  --   marks     slot << 32 | bit: state bits that end with a scope (`linear_scopes`)
+  --   pending   moves and borrows of the finished arms of open branches (`linear_joins`)
+  --   shadows   pairs of a symbol and its slot while a scan hides names (`mvs_places`)
+  -- `exclusiveUses` counts `edit` and `take` arguments, so most calls skip the aliasing check.
+  -- `linearSymbols` are the type parameters that may stand for a linear type here, and `ignored` is
+  -- the symbol of `_`. `scansDefer` asks a scan for control flow as well (`mvs_defer`).
+  record SafetyWalk
+    index: FlatIndex
+    nodeTypes: List<Int32>
+    nodeTargets: List<Int32>
+    slots: List<LocalSlot>
+    states: List<Int>
+    slotCount: Int
+    innermost: List<Int>
+    depth: Int
+    flow: BodyFlow
+    moves: Trail
+    borrows: Trail
+    marks: Trail
+    pendingMoves: Trail
+    pendingBorrows: Trail
+    shadows: Trail
+    uses: List<PlaceUse>
+    useCount: Int
+    linearSlots: Int
+    exclusiveUses: Int
+    linearSymbols: List<Int>
+    handleTypes: List<Int>
+    ignored: Int
+    scansDefer: Bool
+  end
+
+  function newTrail() returns Trail effects [alloc]
+  do
+    return Trail(listNew(), 0)
+  end
+
+  function pushTrail(edit trail: Trail, value: Int) effects [alloc]
+  do
+    if trail.count == listLength(trail.items)
+      listPush(trail.items, value)
+    else
+      let _ = listSet(trail.items, trail.count, value)
+    end
+    trail.count = trail.count + 1
+  end
+
+  function emptyFlow() returns BodyFlow
+  do
+    return BodyFlow(0, 0, 0, 0, 0, 0, 0, false, false, false, false, false)
+  end
+
+  function newWalk(index: FlatIndex, nodeTypes: List<Int32>, nodeTargets: List<Int32>) returns SafetyWalk effects [alloc]
+  do
+    let slots: List<LocalSlot> = listNew()
+    listPush(slots, LocalSlot(0, 0, 0, 0, 0))
+    let uses: List<PlaceUse> = listNew()
+    return SafetyWalk(
+      index: index,
+      nodeTypes: nodeTypes,
+      nodeTargets: nodeTargets,
+      slots: slots,
+      states: zeroSlots(1),
+      slotCount: 0,
+      innermost: zeroSlots(listLength(index.types.names.rows)),
+      depth: 0,
+      flow: emptyFlow(),
+      moves: newTrail(),
+      borrows: newTrail(),
+      marks: newTrail(),
+      pendingMoves: newTrail(),
+      pendingBorrows: newTrail(),
+      shadows: newTrail(),
+      uses: uses,
+      useCount: 0,
+      linearSlots: 0,
+      exclusiveUses: 0,
+      linearSymbols: listNew(),
+      handleTypes: zeroSlots(listLength(index.types.rows)),
+      ignored: findPair(index.types.names, 95, 0),
+      scansDefer: false,
+    )
+  end
+
+  function reportSafety(edit walk: SafetyWalk, note: Note) effects [alloc]
+  do
+    reportNode(edit walk.index, stageSafety(), note)
+  end
+
+  function reportPlain(edit walk: SafetyWalk, node: Int, message: String) effects [alloc]
+  do
+    reportNode(edit walk.index, stageSafety(), Note(node, message, ""))
+  end
+
+  -- The type that inference gave a node, 0 when it has none. Unknown types break no rule.
+  function typeOf(walk: SafetyWalk, node: Int) returns Int
+  do
+    return listGet(walk.nodeTypes, node) as Int
+  end
+
+  function nodeOf(walk: SafetyWalk, node: Int) returns AstNode
+  do
+    return listGet(walk.index.tree.nodes, node)
+  end
+
+  function slotAt(walk: SafetyWalk, slot: Int) returns LocalSlot
+  do
+    return listGet(walk.slots, slot)
+  end
+
+  function slotName(walk: SafetyWalk, slot: Int) returns String effects [alloc]
+  do
+    return symbolName(walk.index, listGet(walk.slots, slot).symbol)
+  end
+
+  function typeText(walk: SafetyWalk, id: Int) returns String effects [alloc]
+  do
+    return formatType(walk.index.types, id)
+  end
+
+  -- `name: Type` of a local.
+  function slotText(walk: SafetyWalk, slot: Int) returns String effects [alloc]
+  do
+    return slotName(walk, slot) + ": " + typeText(walk, listGet(walk.slots, slot).valueType)
+  end
+
+  function slotHas(walk: SafetyWalk, slot: Int, bits: Int) returns Bool
+  do
+    return listGet(walk.states, slot) & bits != 0
+  end
+
+  function addSlotBits(edit walk: SafetyWalk, slot: Int, bits: Int) effects [alloc]
+  do
+    let _ = listSet(walk.states, slot, listGet(walk.states, slot) | bits)
+  end
+
+  function clearSlotBits(edit walk: SafetyWalk, slot: Int, bits: Int) effects [alloc]
+  do
+    let _ = listSet(walk.states, slot, listGet(walk.states, slot) & ~bits)
+  end
+
+  -- The slot of a name on its own, or 0.
+  function localOf(walk: SafetyWalk, node: AstNode) returns Int
+  do
+    if nodeTag(node) != tagName() or hasFlag(node, flagQualified())
+      return 0
+    end
+    return listGet(walk.innermost, rightOf(node))
+  end
+
+  -- The type behind aliases. Units stay.
+  function shapeOf(index: FlatIndex, id: Int) returns Int
+  do
+    var current = id
+    for _ in 0..17
+      let row = typeAt(index.types, current)
+      if rowKind(row) != kindNamedType() or rowFacts(row) & factIsRefined() == 0
+        break
+      end
+      let declared = declaredOf(index.types, current)
+      if declared.kind != declaredAlias()
+        break
+      end
+      current = listGet(index.declarations, declared.declaration).valueType
+    end
+    return current
+  end
+
+  function shapeRow(walk: SafetyWalk, id: Int) returns TypeRow
+  do
+    return typeAt(walk.index.types, shapeOf(walk.index, id))
+  end
+
+  -- Whether a value of this type has to be consumed. In a generic function that also holds for a
+  -- type parameter which no borrowed parameter shows to be copyable.
+  function isLinear(walk: SafetyWalk, id: Int) returns Bool
+  do
+    let facts = factsOf(walk.index.types, id)
+    if facts & factMust() != 0
+      return true
+    end
+    if facts & factHoldsParameter() == 0
+      return false
+    end
+    for position in 0..listLength(walk.linearSymbols)
+      if flowThrough(walk.index.types, id, listGet(walk.linearSymbols, position)) & factMust() != 0
+        return true
+      end
+    end
+    return false
+  end
+
+  function holdsSecret(walk: SafetyWalk, id: Int) returns Bool
+  do
+    return factsOf(walk.index.types, id) & factSecret() != 0
+  end
+
+  -- A `Secret` in the type as it is written, not behind the name of a record or choice.
+  function mentionsSecret(walk: SafetyWalk, id: Int) returns Bool
+  do
+    let row = typeAt(walk.index.types, id)
+    if rowFacts(row) & factSecret() == 0
+      return false
+    end
+    let kind = rowKind(row)
+    if kind == kindSecretType()
+      return true
+    end
+    if kind == kindNamedType()
+      var rest = row.second
+      while rest != 0
+        if mentionsSecret(walk, listItem(walk.index.types, rest))
+          return true
+        end
+        rest = listRest(walk.index.types, rest)
+      end
+      return false
+    end
+    return mentionsSecret(walk, row.first) or (kind == kindResultType() or kind == kindMapType()) and mentionsSecret(walk, row.second)
+  end
+
+  -- The 1-based line of a node in the file of the site.
+  function lineOf(edit walk: SafetyWalk, node: Int) returns Int effects [alloc]
+  do
+    let file = walk.index.site.file
+    let offset = nodeOffset(nodeOf(walk, node))
+    let origin = ReportSource(file, 0, listGet(walk.index.sources, file))
+    return placeSpan(edit walk.index.reports, ReportPlace(stageBodies(), file, 0, offset, offset + 1), origin).line as Int
+  end
+
+  -- The head of a type as hints name it: `Result`, `Option` or the name of a declared type.
+  function linearHead(walk: SafetyWalk, id: Int) returns String effects [alloc]
+  do
+    let kind = kindOf(walk.index.types, id)
+    if kind == kindResultType()
+      return "Result"
+    end
+    if kind == kindOptionType()
+      return "Option"
+    end
+    if kind == kindNamedType()
+      let text = typeText(walk, id)
+      for position in 0..stringLength(text)
+        if byteAt(text, position) == 60
+          return stringSlice(text, 0, position)
+        end
+      end
+      return text
+    end
+    return typeText(walk, id)
+  end
+end

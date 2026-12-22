@@ -1,0 +1,199 @@
+namespace frontend.flat_check.wellformed_types
+  use frontend::flat_check::container_slots
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  -- Whether a written type makes sense: views stay at the top, containers hold what they can, and
+  -- the fields of generic instances are fine as well. Each type is checked once per program.
+  -- `index.memory.typeMarks` remembers types without a violation:
+  --   1 = fine inside another type; 2 = fine by itself, with all generic instances in it.
+  function isMarked(index: FlatIndex, id: Int, mark: Int) returns Bool
+  do
+    return id < listLength(index.memory.typeMarks) and listGet(index.memory.typeMarks, id) & mark != 0
+  end
+
+  function markType(edit index: FlatIndex, id: Int, mark: Int) effects [alloc]
+  do
+    while listLength(index.memory.typeMarks) <= id
+      listPush(index.memory.typeMarks, 0)
+    end
+    let _ = listSet(index.memory.typeMarks, id, listGet(index.memory.typeMarks, id) | mark)
+  end
+
+  -- Why the type cannot be written in a signature, a field or a `let`, or "".
+  function typeViolation(edit index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    if isLeaf(index, id) or isMarked(index, id, 2)
+      return ""
+    end
+    let direct = nestedViolation(edit index, id, true)
+    if stringLength(direct) > 0
+      return direct
+    end
+    let reason = instanceViolation(edit index, id)
+    if stringLength(reason) == 0
+      markType(edit index, id, 2)
+    end
+    return reason
+  end
+
+  -- Types without parts: scalars, type parameters and names without type arguments.
+  function isLeaf(index: FlatIndex, id: Int) returns Bool
+  do
+    let row = typeAt(index.types, id)
+    let kind = rowKind(row)
+    return kind == kindScalarType() or kind == kindParameterType() or kind == kindNamedType() and row.second == 0
+  end
+
+  -- `atTop` allows a view.
+  function nestedViolation(edit index: FlatIndex, id: Int, atTop: Bool) returns String effects [alloc]
+  do
+    if isMarked(index, id, 1)
+      return ""
+    end
+    let holdsView = hasFact(index.types, id, factContainsBorrow())
+    if holdsView and not atTop
+      return "borrowed view `" + formatType(index.types, id) + "` cannot be nested inside another type"
+    end
+    if isLeaf(index, id)
+      return ""
+    end
+    let row = typeAt(index.types, id)
+    let reason = partsViolation(edit index, row)
+    if stringLength(reason) == 0 and not holdsView
+      markType(edit index, id, 1)
+    end
+    return reason
+  end
+
+  function partsViolation(edit index: FlatIndex, row: TypeRow) returns String effects [alloc]
+  do
+    let kind = rowKind(row)
+    if kind == kindNamedType()
+      return listViolation(edit index, row.second)
+    end
+    if kind == kindFunctionType()
+      return signatureViolation(edit index, row)
+    end
+    if kind == kindMapType()
+      let key = slotViolation(edit index, SlotUse(kind, row.first, true))
+      if stringLength(key) > 0
+        return key
+      end
+      let stored = slotViolation(edit index, SlotUse(kind, row.second, false))
+      if stringLength(stored) > 0
+        return stored
+      end
+    end
+    if kind == kindSliceType() or kind >= kindListType() and kind <= kindIdType()
+      let element = slotViolation(edit index, SlotUse(kind, row.first, kind == kindSetType()))
+      if stringLength(element) > 0
+        return element
+      end
+    end
+    let first = nestedViolation(edit index, row.first, false)
+    if stringLength(first) > 0 or kind != kindMapType() and kind != kindResultType()
+      return first
+    end
+    return nestedViolation(edit index, row.second, false)
+  end
+
+  function listViolation(edit index: FlatIndex, list: Int) returns String effects [alloc]
+  do
+    var rest = list
+    while rest != 0
+      let item = listItem(index.types, rest)
+      let reason = nestedViolation(edit index, item, false)
+      if stringLength(reason) > 0
+        return reason
+      end
+      rest = listRest(index.types, rest)
+    end
+    return ""
+  end
+
+  function signatureViolation(edit index: FlatIndex, row: TypeRow) returns String effects [alloc]
+  do
+    var rest = row.first
+    while rest != 0
+      let item = listItem(index.types, rest)
+      let valueType = item >> 2
+      if item & 3 != 0 and hasFact(index.types, valueType, factContainsBorrow())
+        return "borrowed view `" + formatType(index.types, valueType) + "` can only be a `read` parameter"
+      end
+      let reason = nestedViolation(edit index, valueType, true)
+      if stringLength(reason) > 0
+        return reason
+      end
+      rest = listRest(index.types, rest)
+    end
+    return nestedViolation(edit index, row.second, false)
+  end
+
+  -- Looks for a violation in the fields of every generic instance that `id` mentions.
+  function instanceViolation(edit index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    var walk = walkFrom(index.types, id)
+    while walk.steps < 1024
+      let current = nextType(edit walk)
+      if current < 0
+        break
+      end
+      if isLeaf(index, current) or isMarked(index, current, 2)
+        continue
+      end
+      let row = typeAt(index.types, current)
+      if rowKind(row) == kindFunctionType()
+        pushType(edit walk.stack, row.second)
+        pushListed(index, TypeItems(row.first, 2), edit walk.stack)
+      else if rowKind(row) != kindNamedType()
+        pushContained(edit index, current, edit walk.stack)
+      else if typeDepth(index.types, current) <= walk.depthLimit and listLength(walk.visited) < 128 and not isVisited(walk, current)
+        listPush(walk.visited, current)
+        pushListed(index, TypeItems(row.second, 0), edit walk.stack)
+        let reason = pushCheckedFields(edit index, current, edit walk.stack)
+        if stringLength(reason) > 0
+          return "`" + formatType(index.types, current) + "` instantiates an invalid field: " + reason
+        end
+      end
+    end
+    return ""
+  end
+
+  function pushListed(index: FlatIndex, items: TypeItems, edit stack: TypeStack) effects [alloc]
+  do
+    var rest = items.list
+    while rest != 0
+      pushType(edit stack, listItem(index.types, rest) >> (items.shift & 63))
+      rest = listRest(index.types, rest)
+    end
+  end
+
+  -- The boxed checker looks at the last field first.
+  function pushCheckedFields(edit index: FlatIndex, instance: Int, edit stack: TypeStack) returns String effects [alloc]
+  do
+    var fields = TypeStack(listNew(), 0)
+    pushInline(edit index, instance, edit fields)
+    var position = fields.count - 1
+    while position >= 0
+      let field = listGet(fields.items, position)
+      let reason = nestedViolation(edit index, field, false)
+      if stringLength(reason) > 0
+        return reason
+      end
+      pushType(edit stack, field)
+      position = position - 1
+    end
+    return ""
+  end
+end

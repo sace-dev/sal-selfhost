@@ -90,7 +90,7 @@ int64_t nativeBeginCheck(int64_t count) { (void)count; return 0; }
 void nativeQueuePath(int64_t batch, const char *path, int64_t length, uint32_t identifier) {
     (void)batch; (void)path; (void)length; (void)identifier;
 }
-int64_t nativeParallelCheck(int64_t batch) { (void)batch; return 0; }
+int64_t nativeParallelCheck(int64_t batch, _Bool strict) { (void)batch; (void)strict; return 0; }
 #define SAL_ENTRY sal_ns_5shell12native_entry13nativeCliMain
 #endif
 #include "../../runtime/c_shim/sal_emit.inc"

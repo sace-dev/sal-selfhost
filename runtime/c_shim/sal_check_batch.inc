@@ -11,12 +11,16 @@ static int64_t begin_paths(int64_t count, long workers) {
     batch->count = count;
     batch->workers = workers < count ? workers : count;
     atomic_init(&batch->next, 0);
+    atomic_init(&batch->taken, 0);
+    atomic_init(&batch->failed, 0);
     return (intptr_t)batch;
 }
 
+// Starting threads costs more than checking a few files.
 int64_t nativeBeginCheck(int64_t count) {
-    if (count < 2 || (!requested_jobs && count < 16)) return 0;
-    return begin_paths(count, requested_jobs ? requested_jobs : sysconf(_SC_NPROCESSORS_ONLN));
+    if (count < 1) return 0;
+    if (requested_jobs) return begin_paths(count, requested_jobs);
+    return begin_paths(count, count < 16 ? 1 : sysconf(_SC_NPROCESSORS_ONLN));
 }
 
 // All pointers belong to the same input array. Equal sizes keep input order.
@@ -49,35 +53,17 @@ void nativeQueuePath(int64_t handle, const char *data, int64_t length, uint32_t 
         qsort(batch->dispatch, batch->count, sizeof(*batch->dispatch), largest_first);
 }
 
-static void body_task(CheckBatch *batch, size_t index, int64_t *layout) {
-    (void)layout;
-    CheckFile *file = batch->dispatch[index];
-    NativeStream local = batch->stream;
-    file->errors = CHECK_ENTRY(nativeCheckWorkerFile)(&local, file->source, file->identifier);
-}
-
-// Every handle except the CLI's own paths lives and dies with this thread.
-// A fault here never leaves the caller's arena half updated.
-static void *coordinate_check(void *argument) {
-    CheckBatch *batch = argument;
-    // Even one reader needs fresh TLS to rewind independently of the owner.
-    batch->success = read_headers(batch) && prepare_stream(batch) &&
-                     run_phase(batch, (CheckPhase){body_task, batch->count, 0, 1});
-    for (size_t index = 0; index < batch->count; ++index)
-        if (batch->files[index].errors) batch->success = 0;
-    close_pool(batch);
-    sal_rt_reset_runtime();
-    return NULL;
-}
-
 // The normal diagnostic renderer owns phase ordering and parse-only recovery.
 // Workers only report whether the caller needs that path. Never expose a
 // partial set of diagnostics, including when thread creation fails.
-int64_t nativeParallelCheck(int64_t handle) {
+int64_t nativeParallelCheck(int64_t handle, _Bool strict) {
     CheckBatch *batch = (CheckBatch *)(intptr_t)handle;
     pthread_t coordinator;
-    if (batch->queued == batch->count && !start_worker(&coordinator, coordinate_check, batch) &&
-        pthread_join(coordinator, NULL)) abort();
+    batch->strict = strict;
+    if (batch->queued != batch->count) batch->success = 0;
+    else if (batch->workers == 1) batch->success = check_serial(batch);
+    else if (!start_worker(&coordinator, coordinate_check, batch) &&
+             pthread_join(coordinator, NULL)) abort();
     int64_t success = batch->success;
     for (size_t index = 0; index < batch->count; ++index) nativeTextDrop(batch->files[index].path);
     free(batch->dispatch);

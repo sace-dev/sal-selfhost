@@ -1,0 +1,235 @@
+namespace frontend.flat_check.mvs_views
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::linear_joins
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_targets
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- Which local borrows from which. A row of `borrows` says that the local `view` reaches into the
+  -- storage of the local `origin`:
+  --   view << 33 | origin << 1 | 1 when a closure changes the origin
+  -- Rows live as long as their view does, and nothing may change an origin before that.
+  function borrowRow(view: Int, origin: Int, isEdit: Bool) returns Int
+  do
+    let row = view << 33 | origin << 1
+    if isEdit
+      return row | 1
+    end
+    return row
+  end
+
+  function rowView(row: Int) returns Int
+  do
+    return row >> 33
+  end
+
+  function rowOrigin(row: Int) returns Int
+  do
+    return row >> 1 & 4294967295
+  end
+
+  function rowIsEdit(row: Int) returns Bool
+  do
+    return row & 1 != 0
+  end
+
+  function isViewType(walk: SafetyWalk, id: Int) returns Bool
+  do
+    let shape = shapeOf(walk.index, id)
+    return shape == typeStringSlice() or kindOf(walk.index.types, shape) == kindSliceType()
+  end
+
+  -- Adds what `view` borrows for reading, or what it changes. True when there is anything.
+  function addOrigins(walk: SafetyWalk, borrow: BorrowQuery, edit origins: List<Int>) returns Bool effects [alloc]
+  do
+    var isFound = false
+    for position in 0..walk.borrows.count
+      let row = listGet(walk.borrows.items, position)
+      if rowView(row) == borrow.view and rowIsEdit(row) == borrow.isEdit
+        addOnce(edit origins, rowOrigin(row))
+        isFound = true
+      end
+    end
+    return isFound
+  end
+
+  function hasOrigins(walk: SafetyWalk, slot: Int) returns Bool
+  do
+    for position in 0..walk.borrows.count
+      let row = listGet(walk.borrows.items, position)
+      if rowView(row) == slot and not rowIsEdit(row)
+        return true
+      end
+    end
+    return false
+  end
+
+  record BorrowQuery
+    view: Int
+    isEdit: Bool
+  end
+
+  function addOnce(edit slots: List<Int>, slot: Int) effects [alloc]
+  do
+    for position in 0..listLength(slots)
+      if listGet(slots, position) == slot
+        return
+      end
+    end
+    listPush(slots, slot)
+  end
+
+  -- A change of a local: `action` says which, for the message.
+  record StorageChange
+    slot: Int
+    node: Int
+    action: String
+  end
+
+  function checkStorage(edit walk: SafetyWalk, change: StorageChange) effects [alloc]
+  do
+    for position in 0..walk.borrows.count
+      let row = listGet(walk.borrows.items, position)
+      if rowOrigin(row) == change.slot and not rowIsEdit(row)
+        reportBorrowed(edit walk, change, rowView(row))
+        return
+      end
+    end
+  end
+
+  function reportBorrowed(edit walk: SafetyWalk, change: StorageChange, view: Int) effects [alloc]
+  do
+    let name = slotName(walk, change.slot)
+    let start = "cannot " + change.action + " `" + name + "` while "
+    if slotHas(walk, view, bitView())
+      let message = start + "slice `" + slotName(walk, view) + "` borrows it"
+      reportSafety(edit walk, Note(change.node, message, "finish using the slice (end its block) before changing `" + name + "`"))
+    else
+      let message = start + "closure `" + slotName(walk, view) + "` captures it"
+      reportSafety(edit walk, Note(change.node, message, "end the closure's block before changing `" + name + "`"))
+    end
+  end
+
+  -- The locals that a view expression points into; 0 stands for a value without a name.
+  function viewOrigins(edit walk: SafetyWalk, node: Int, edit origins: List<Int>) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagName() and not hasFlag(row, flagQualified())
+      placeOrigins(walk, listGet(walk.innermost, rightOf(row)), edit origins)
+    else if tag == tagIf() or tag == tagMatch()
+      for position in 0..branchCount(walk, node)
+        let tail = tailOf(walk, branchBody(walk, node, position))
+        if tail != 0
+          viewOrigins(edit walk, tail, edit origins)
+        end
+      end
+    else if tag == tagCall()
+      let site = CallSite(node, callTarget(edit walk, node))
+      let source = firstOperand(walk, site)
+      let builtin = site.target.builtin
+      if source == 0
+        return
+      end
+      if builtin == builtinAsSlice() or builtin == builtinAsEditSlice() or builtin == builtinAsStringSlice()
+        placeOrigins(walk, rootSlot(walk, source), edit origins)
+      else if builtin == builtinPartOfSlice() or builtin == builtinPartOfEditSlice() or builtin == builtinPartOfStringSlice()
+        viewOrigins(edit walk, source, edit origins)
+      end
+    end
+  end
+
+  function placeOrigins(walk: SafetyWalk, slot: Int, edit origins: List<Int>) effects [alloc]
+  do
+    if slot == 0 or not slotHas(walk, slot, bitView())
+      addOnce(edit origins, slot)
+    else
+      let _ = addOrigins(walk, BorrowQuery(slot, false), edit origins)
+    end
+  end
+
+  -- A value that a local gets, by its binding or by an assignment.
+  record BoundValue
+    slot: Int
+    value: Int
+    node: Int
+    isAssignment: Bool
+  end
+
+  -- A local view borrows what its value points into, which has to live at least as long.
+  function noteView(edit walk: SafetyWalk, bound: BoundValue) effects [alloc]
+  do
+    if bound.isAssignment and not slotHas(walk, bound.slot, bitView())
+      reportPlain(edit walk, bound.node, "cannot rebind a slice parameter; use sliceSet to write elements")
+      return
+    end
+    var origins: List<Int> = listNew()
+    viewOrigins(edit walk, bound.value, edit origins)
+    addSlotBits(edit walk, bound.slot, bitView())
+    for position in 0..listLength(origins)
+      let origin = listGet(origins, position)
+      if origin == 0
+        reportPlain(edit walk, bound.node, "a slice binding needs a variable or field, not a temporary value")
+        return
+      end
+      if slotAt(walk, origin).depth > slotAt(walk, bound.slot).depth
+        reportShortLife(edit walk, bound, origin)
+      else
+        let row = borrowRow(bound.slot, origin, false)
+        addBorrow(edit walk, row)
+      end
+    end
+  end
+
+  function reportShortLife(edit walk: SafetyWalk, bound: BoundValue, origin: Int) effects [alloc]
+  do
+    let view = slotName(walk, bound.slot)
+    let name = slotName(walk, origin)
+    let message = "slice `" + view + "` cannot borrow `" + name + "`: `" + name + "` does not live as long as `" + view + "`"
+    reportSafety(edit walk, Note(bound.node, message, "declare `" + name + "` in the same block as `" + view + "` (or an enclosing one)"))
+  end
+
+  -- The value of a branch must not point into the locals of that branch.
+  function checkBranchView(edit walk: SafetyWalk, tail: Int) effects [alloc]
+  do
+    let id = typeOf(walk, tail)
+    if not isViewType(walk, id)
+      return
+    end
+    var origins: List<Int> = listNew()
+    viewOrigins(edit walk, tail, edit origins)
+    for position in 0..listLength(origins)
+      let origin = listGet(origins, position)
+      if origin == 0 or slotAt(walk, origin).depth >= walk.depth - 1
+        let name = if origin == 0
+          "temporary array"
+        else
+          slotName(walk, origin)
+        end
+        let message = "branch result `" + typeText(walk, id) + "` borrows `" + name + "`, which does not outlive the branch"
+        reportSafety(edit walk, Note(tail, message, "declare `" + name + "` before the `if` / `match` expression"))
+        return
+      end
+    end
+  end
+end

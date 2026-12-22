@@ -1,0 +1,291 @@
+namespace frontend.flat_check.patterns_exhaustive
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_names
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::imports
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::wellformed
+
+  -- Which values the arms of a `match` cover. The names of the variants seen so far are a set of
+  -- symbols, and `true` and `false` are bits of `seenFlags`.
+  record ArmScan
+    subject: Int
+    base: Int
+    arms: Int
+    position: Int
+    seenFlags: Int
+    hasWildcard: Bool
+  end
+
+  -- Reports unreachable, repeated and missing arms, and finds the variant of every pattern. Gives
+  -- whether some arm always matches.
+  function checkExhaustive(edit checker: BodyChecker, id: Int, subject: Int) returns Bool effects [alloc]
+  do
+    clearNames(edit checker.index)
+    let arms = rightOf(bodyNode(checker, id))
+    var scan = ArmScan(subject, plainType(checker, subject), arms, 0, 0, false)
+    while scan.position < childListLength(checker.index.tree, arms)
+      let arm = childAt(checker.index.tree, arms, scan.position)
+      let pattern = leftOf(bodyNode(checker, arm))
+      if pattern != 0 and nodeTag(bodyNode(checker, pattern)) == tagPatternVariant()
+        findArmVariant(edit checker, pattern, scan.base)
+      end
+      if scan.hasWildcard
+        let message = "unreachable `match` arm: it follows the wildcard `else` arm, which matches every value"
+        reportHinted(edit checker, Note(arm, message, "move this arm before the `else` arm, or remove it"))
+      else
+        scanArm(edit checker, edit scan, arm)
+      end
+      scan.position = scan.position + 1
+    end
+    return scan.hasWildcard or reportMissing(edit checker, id, scan)
+  end
+
+  function scanArm(edit checker: BodyChecker, edit scan: ArmScan, arm: Int) effects [alloc]
+  do
+    let pattern = leftOf(bodyNode(checker, arm))
+    let node = bodyNode(checker, pattern)
+    let tag = nodeTag(node)
+    var isRepeated = false
+    if tag == tagPatternVariant()
+      if listGet(checker.output.nodeTargets, pattern) != 0 or not hasFlag(node, flagQualified())
+        let symbol = variantSymbol(checker, pattern)
+        isRepeated = repeatsName(edit checker.index, symbol)
+      end
+    else if tag == tagBool()
+      let flag = 1 << node.links
+      isRepeated = scan.seenFlags & flag != 0
+      scan.seenFlags = scan.seenFlags | flag
+    else if tag == tagInteger()
+      isRepeated = repeatsInteger(edit checker, scan, pattern)
+    else
+      scan.hasWildcard = true
+    end
+    if isRepeated
+      let message = "duplicate `match` arm `case " + armText(edit checker, pattern) + "`: an earlier arm already matches it, so this one never runs"
+      reportHinted(edit checker, Note(arm, message, "remove the duplicate arm"))
+    end
+  end
+
+  -- The variant of `base` that a pattern names, as a call target in `nodeTargets`.
+  function findArmVariant(edit checker: BodyChecker, id: Int, base: Int) effects [alloc]
+  do
+    let meaning = meaningOf(edit checker, id, wantsPattern())
+    let kind = kindOf(checker.index.types, base)
+    if meaning.kind == meansBuiltin()
+      let isOption = kind == kindOptionType() and (meaning.row == builtinNone() or meaning.row == builtinSome())
+      if isOption or kind == kindResultType() and (meaning.row == builtinSuccess() or meaning.row == builtinFailure())
+        let chosen = targetOf(checker, meaning)
+        setNodeTarget(edit checker, id, chosen)
+      end
+    end
+    let declared = declaredOf(checker.index.types, base)
+    if declared.kind != declaredChoice()
+      return
+    end
+    if meaning.kind == meansVariant() and listGet(checker.index.variants, meaning.row).owner == declared.declaration
+      setNodeTarget(edit checker, id, -meaning.row)
+      return
+    end
+    let choiceRow = listGet(checker.index.declarations, declared.declaration)
+    let variant = if meaning.kind == meansVariant()
+      meaning.row
+    else
+      0
+    end
+    if isNamedNear(checker, id, NearVariant(variant, declared.declaration))
+      let value = -findVariant(checker.index, choiceRow, variantSymbol(checker, id))
+      setNodeTarget(edit checker, id, value)
+    end
+  end
+
+  -- The variant that a pattern means, or 0, and the choice that is matched.
+  record NearVariant
+    variant: Int
+    choiceRow: Int
+  end
+
+  -- Whether a pattern that means no variant of the choice may still name one of its variants: by
+  -- its bare name, behind the choice, or because another choice of the namespace shares the name.
+  function isNamedNear(checker: BodyChecker, id: Int, near: NearVariant) returns Bool
+  do
+    let node = bodyNode(checker, id)
+    let choicePath = listGet(checker.index.declarations, near.choiceRow).path
+    if near.variant != 0
+      let owner = listGet(checker.index.variants, near.variant).owner
+      return pathParent(checker.index, listGet(checker.index.declarations, owner).path) == pathParent(checker.index, choicePath)
+    end
+    if not hasFlag(node, flagQualified())
+      return true
+    end
+    let prefix = pathParent(checker.index, rightOf(node))
+    return pathParent(checker.index, prefix) == 0 and pathSymbol(checker.index, prefix) == pathSymbol(checker.index, choicePath)
+  end
+
+  -- The last name of a variant pattern.
+  function variantSymbol(checker: BodyChecker, id: Int) returns Int
+  do
+    let node = bodyNode(checker, id)
+    if hasFlag(node, flagQualified())
+      return pathSymbol(checker.index, rightOf(node))
+    end
+    return rightOf(node)
+  end
+
+  -- Whether an earlier arm has the same number. The set of names is a cheap filter in front of the
+  -- search: numbers with different remainders are different.
+  function repeatsInteger(edit checker: BodyChecker, scan: ArmScan, pattern: Int) returns Bool effects [alloc]
+  do
+    let node = bodyNode(checker, pattern)
+    if not repeatsName(edit checker.index, node.links & 1023)
+      return false
+    end
+    for position in 0..scan.position
+      let earlier = bodyNode(checker, leftOf(bodyNode(checker, childAt(checker.index.tree, scan.arms, position))))
+      if nodeTag(earlier) == tagInteger() and armNumber(checker, earlier) == armNumber(checker, node) and isBelowZero(checker, earlier) == isBelowZero(checker, node)
+        return true
+      end
+    end
+    return false
+  end
+
+  function armNumber(checker: BodyChecker, node: AstNode) returns UInt128
+  do
+    return match literalAt(checker.index, node)
+      case Some(literal)
+        literal.magnitude
+      case None
+        0 as UInt128
+    end
+  end
+
+  function isBelowZero(checker: BodyChecker, node: AstNode) returns Bool
+  do
+    return hasFlag(node, flagNegative()) and armNumber(checker, node) > 0
+  end
+
+  function armText(edit checker: BodyChecker, pattern: Int) returns String effects [alloc]
+  do
+    let node = bodyNode(checker, pattern)
+    if nodeTag(node) == tagPatternVariant()
+      if listGet(checker.output.nodeTargets, pattern) == 0
+        return resolvedName(edit checker, pattern, wantsPattern())
+      end
+      return symbolName(checker.index, variantSymbol(checker, pattern))
+    end
+    if nodeTag(node) == tagBool()
+      if node.links == 0
+        return "false"
+      end
+      return "true"
+    end
+    let digits = unsignedText(armNumber(checker, node))
+    if isBelowZero(checker, node)
+      return "-" + digits
+    end
+    return digits
+  end
+
+  -- Reports every variant without an arm.
+  function reportMissing(edit checker: BodyChecker, id: Int, scan: ArmScan) returns Bool effects [alloc]
+  do
+    let kind = kindOf(checker.index.types, scan.base)
+    if scan.base == typeBool()
+      reportUncovered(edit checker, id, UncoveredArm("Bool", "true", scan.seenFlags & 2 != 0))
+      reportUncovered(edit checker, id, UncoveredArm("Bool", "false", scan.seenFlags & 1 != 0))
+      return scan.seenFlags == 3
+    end
+    if kind == kindOptionType() or kind == kindResultType()
+      let first = if kind == kindOptionType()
+        builtinSome()
+      else
+        builtinSuccess()
+      end
+      return reportBuiltins(edit checker, id, first)
+    end
+    let declared = declaredOf(checker.index.types, scan.base)
+    if declared.kind != declaredChoice()
+      let message = "non-exhaustive `match` on " + quotedType(checker, scan.subject) + ": missing wildcard `else` arm"
+      reportHinted(edit checker, Note(id, message, "add an `else` arm to cover remaining values"))
+      return false
+    end
+    var isComplete = true
+    let row = listGet(checker.index.declarations, declared.declaration)
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let symbol = listGet(checker.index.variants, position).symbol
+      if not hasSeen(checker, symbol)
+        isComplete = false
+        let owner = declarationName(checker.index, declared.declaration)
+        let uncovered = UncoveredArm(owner, symbolName(checker.index, symbol), false)
+        reportUncovered(edit checker, id, uncovered)
+      end
+    end
+    return isComplete
+  end
+
+  -- `Some` and `None`, or `Ok` and `Err`, from the first of the two on.
+  function reportBuiltins(edit checker: BodyChecker, id: Int, first: Int) returns Bool effects [alloc]
+  do
+    var isComplete = true
+    for builtin in first..first + 2
+      let path = listGet(checker.index.declarations, checker.index.builtins.firstDeclaration + builtin - 1).path
+      let symbol = pathSymbol(checker.index, path)
+      if not hasSeen(checker, symbol)
+        isComplete = false
+        let owner = if first == builtinSuccess()
+          "Result"
+        else
+          "Option"
+        end
+        let uncovered = UncoveredArm(owner, symbolName(checker.index, symbol), false)
+        reportUncovered(edit checker, id, uncovered)
+      end
+    end
+    return isComplete
+  end
+
+  function hasSeen(checker: BodyChecker, symbol: Int) returns Bool
+  do
+    let stamps = checker.index.memory.nameStamps
+    return symbol < listLength(stamps) and listGet(stamps, symbol) == checker.index.memory.stamp
+  end
+
+  record UncoveredArm
+    owner: String
+    name: String
+    isCovered: Bool
+  end
+
+  function reportUncovered(edit checker: BodyChecker, id: Int, uncovered: UncoveredArm) effects [alloc]
+  do
+    if not uncovered.isCovered
+      let message = "non-exhaustive `match` on `" + uncovered.owner + "`: missing `" + uncovered.name + "`"
+      reportHinted(edit checker, Note(id, message, "add arm `case " + uncovered.name + "`"))
+    end
+  end
+end

@@ -47,7 +47,7 @@ fi
 sources_for() {
     local roots=(kernels) folder listing
     if (($1 >= 2)); then roots+=(types util diag frontend/lexer frontend/parser); fi
-    if (($1 >= 3)); then roots+=(frontend/check frontend/fmt pkg); fi
+    if (($1 >= 3)); then roots+=(frontend/check frontend/flat frontend/flat_check frontend/fmt pkg); fi
     if (($1 >= 4)); then roots+=(ir prove backends runtime shell); fi
     for folder in "${roots[@]}"; do
         [[ -d $folder ]] || die "missing $folder/"

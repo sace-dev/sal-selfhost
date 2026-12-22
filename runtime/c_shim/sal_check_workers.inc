@@ -15,14 +15,11 @@ static int start_worker(pthread_t *thread, void *(*entry)(void *), void *argumen
 #define CHECK_ENTRY(name) sal_fn_shell_3a_3anative_5fentry_3a_3a##name
 typedef struct { int64_t modules, nodes; _Bool parse_only; } NativeHeaders;
 typedef struct { int64_t trees, indexes; } NativeStream;
-typedef struct { int64_t modules; NativeStream names; int64_t imports; } NativePlan;
-typedef struct { int64_t trees[3], indexes[3]; } NativeParts;
 extern void CHECK_ENTRY(nativeEmptyHeaders)(NativeHeaders *);
 extern int64_t CHECK_ENTRY(nativeEmptyLayout)(void);
 extern int64_t CHECK_ENTRY(nativeWorkerHeader)(int64_t, uint32_t, int64_t *);
 extern void CHECK_ENTRY(nativeCollectHeader)(NativeHeaders *, const void *, int64_t);
 extern int64_t CHECK_ENTRY(nativePrepareStream)(NativeHeaders *, NativeStream *);
-extern int64_t CHECK_ENTRY(nativeCheckWorkerFile)(NativeStream *, int64_t, uint32_t);
 
 typedef struct {
     int64_t path, source, header;
@@ -30,7 +27,6 @@ typedef struct {
     char short_name[8];
     int64_t length;
     uint32_t identifier;
-    int64_t errors;
     off_t bytes, source_offset;
     FILE *spool;
 } CheckFile;
@@ -49,15 +45,14 @@ typedef struct {
 
 struct CheckBatch {
     const SalSnapshot *snapshot;
-    NativeStream stream;
-    NativePlan plan;
-    NativeParts parts;
-    int64_t order, entry, triple, layout;
+    int64_t entry, triple, layout, shared;
+    int64_t *runs;
     size_t count, workers, queued;
-    atomic_size_t next;
+    atomic_size_t next, taken;
+    atomic_int failed;
     CheckPhase phase;
     CheckPool *pool;
-    _Bool settled, success;
+    _Bool strict, success;
     CheckFile **dispatch;
     CheckFile files[];
 };
@@ -73,5 +68,5 @@ static void read_header(CheckFile *file, int64_t *layout) {
 
 #include "sal_check_pool.inc"
 #include "sal_check_layout.inc"
-#include "sal_check_prepare.inc"
+#include "sal_check_flat.inc"
 #include "sal_check_batch.inc"

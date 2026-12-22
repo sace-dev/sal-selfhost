@@ -1,0 +1,370 @@
+namespace frontend.flat_check.safety_calls
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::closure_escape
+
+  use frontend::flat_check::effects_calls
+
+  use frontend::flat_check::linear_reads
+
+  use frontend::flat_check::mvs_access
+
+  use frontend::flat_check::mvs_handles
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::mvs_targets
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_expressions
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_targets
+
+  use frontend::flat_check::secret_closures
+
+  use frontend::flat_check::secret_flow
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- Calls: first what is called and on what, then every argument, then all of them together.
+  function visitCall(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let target = callTarget(edit walk, node)
+    let site = CallSite(node, target)
+    if target.kind == targetConstructor()
+      visitConstructor(edit walk, site)
+      return
+    end
+    checkTakenCopies(edit walk, node)
+    if walk.flow.hasTaint
+      checkCallTaint(edit walk, site, target.effectBits)
+    end
+    let before = walk.exclusiveUses
+    if target.kind == targetClosure()
+      visitClosureCall(edit walk, site, before)
+    else if target.receiver != 0
+      visitMethodCall(edit walk, site, before)
+    else
+      if target.builtin == builtinAsEditSlice() or target.builtin == builtinPartOfEditSlice()
+        reportPlain(edit walk, node, "an exclusive slice must be passed directly to an edit parameter")
+      end
+      visitFunctionCall(edit walk, site, before)
+    end
+  end
+
+  -- Without `alloc`, a boxed value can be moved into a call but not copied into it.
+  function checkTakenCopies(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    if walk.flow.effectBits & allocationBit() != 0 or walk.flow.inContract
+      return
+    end
+    for position in 0..argumentCount(walk, node)
+      let argument = argumentAt(walk, node, position)
+      let value = argumentValue(walk, argument)
+      let slot = localOf(walk, nodeOf(walk, value))
+      if argumentMode(walk, argument) == 2 and slot != 0
+        let site = OwnerSite(slotAt(walk, slot).valueType, 0)
+        checkCopy(edit walk, value, site)
+      end
+    end
+  end
+
+  function checkTargetEffects(edit walk: SafetyWalk, site: CallSite) effects [alloc]
+  do
+    let needed = site.target.effectBits
+    if needsEffectReport(walk, needed)
+      let name = calleeName(walk, site)
+      checkCallEffects(edit walk, EffectUse(site.node, name, needed))
+    end
+  end
+
+  -- `before` is what `exclusiveUses` was before the call.
+  function visitFunctionCall(edit walk: SafetyWalk, site: CallSite, before: Int) effects [alloc]
+  do
+    let builtin = site.target.builtin
+    if builtin != 0 and builtinHas(walk.index.builtins, builtin, traitMutatesHandle()) and argumentCount(walk, site.node) > 0
+      let operand = firstOperand(walk, site)
+      checkMutation(edit walk, operand, site.node)
+    end
+    checkTargetEffects(edit walk, site)
+    for position in 0..argumentCount(walk, site.node)
+      visitArgument(edit walk, site, position)
+    end
+    checkAccesses(edit walk, CallAccess(site, 0, 0, before))
+    if builtin != 0
+      checkBuiltinCall(edit walk, site)
+    end
+  end
+
+  -- What some builtins ask of the types of their arguments.
+  function checkBuiltinCall(edit walk: SafetyWalk, site: CallSite) effects [alloc]
+  do
+    let builtin = site.target.builtin
+    let first = typeOf(walk, firstOperand(walk, site))
+    let shift = if site.target.receiver != 0
+      0
+    else
+      1
+    end
+    let second = if argumentCount(walk, site.node) > shift
+      typeOf(walk, argumentValue(walk, argumentAt(walk, site.node, shift)))
+    else
+      0
+    end
+    if builtinHas(walk.index.builtins, builtin, traitDropsLinear())
+      checkDrops(edit walk, DroppingCall(site.node, builtin, first, second))
+    else if builtin == builtinArrayGet() or builtin == builtinArraySet()
+      checkSecretIndex(edit walk, second, site.node)
+    else if builtin == builtinAssertEq()
+      checkAssertion(edit walk, SecretPair(site.node, first, second))
+    end
+  end
+
+  function visitArgument(edit walk: SafetyWalk, site: CallSite, position: Int) effects [alloc]
+  do
+    let argument = argumentAt(walk, site.node, position)
+    let value = argumentValue(walk, argument)
+    let mode = argumentMode(walk, argument)
+    let parameter = if site.target.kind == targetClosure()
+      closureParameter(walk, typeOf(walk, leftOf(nodeOf(walk, site.node))), position)
+    else
+      targetParameter(walk, site.target, position)
+    end
+    checkPassedClosure(edit walk, site, PassedArgument(argument, parameter))
+    if mode == 2
+      visitTaken(edit walk, value, argument)
+    else if parameter.mode == 1 and isExclusiveSlice(edit walk, value)
+      visitExclusiveSlice(edit walk, value, argument)
+    else if mode == 1
+      checkEditTarget(edit walk, value, argument)
+      visitPlace(edit walk, value)
+    else
+      visit(edit walk, value)
+      checkReadArgument(edit walk, site, LentArgument(value, position, parameter.mode))
+    end
+    checkArgumentValue(edit walk, site, argument)
+  end
+
+  record LentArgument
+    value: Int
+    position: Int
+    wantedMode: Int
+  end
+
+  -- A linear value without a name would be gone after the call that only reads it.
+  function checkReadArgument(edit walk: SafetyWalk, site: CallSite, lent: LentArgument) effects [alloc]
+  do
+    let builtin = site.target.builtin
+    let slot = rootSlot(walk, lent.value)
+    if lent.wantedMode == 1
+      if slot != 0 and not slotHas(walk, slot, bitMutable())
+        reportImmutable(edit walk, slot, Refusal(lent.value, "pass", " as `edit`"))
+      end
+      return
+    end
+    if lent.wantedMode != 0 or slot != 0 or walk.flow.inContract or builtin == builtinAssertEq()
+      return
+    end
+    if builtin != 0 and lent.position == 0 and site.target.receiver == 0 and builtinHas(walk.index.builtins, builtin, traitKeepsTemporary())
+      return
+    end
+    let valueType = typeOf(walk, lent.value)
+    checkDiscard(edit walk, valueType, lent.value)
+  end
+
+  -- What the type of an argument alone decides: the effects of a callback, and secrets.
+  function checkArgumentValue(edit walk: SafetyWalk, site: CallSite, argument: Int) effects [alloc]
+  do
+    let id = typeOf(walk, argumentValue(walk, argument))
+    let builtin = site.target.builtin
+    if isScalar(walk, id)
+      return
+    end
+    let row = shapeRow(walk, id)
+    if rowKind(row) == kindFunctionType() and (builtin == 0 or not builtinHas(walk.index.builtins, builtin, traitStoresArguments()))
+      let callback = rowEffects(row)
+      if missingEffects(callback, site.target.effectBits | walk.flow.effectBits) != 0 or walk.flow.inContract and callback != 0
+        let name = calleeName(walk, site)
+        checkCallbackEffects(edit walk, EffectUse(argument, name, site.target.effectBits), callback)
+      end
+    end
+    checkSinkValue(edit walk, site, SunkValue(argument, id))
+  end
+
+  record SunkValue
+    node: Int
+    valueType: Int
+  end
+
+  function checkSinkValue(edit walk: SafetyWalk, site: CallSite, sunk: SunkValue) effects [alloc]
+  do
+    if isSink(site.target.effectBits) and holdsSecret(walk, sunk.valueType)
+      let name = calleeName(walk, site)
+      checkSinkArgument(edit walk, EffectUse(sunk.node, name, site.target.effectBits), sunk.valueType)
+    end
+  end
+
+  -- `asEditSlice(edit ...)` and `subSliceEdit(edit ...)` exist only as arguments for `edit`.
+  function isExclusiveSlice(edit walk: SafetyWalk, node: Int) returns Bool effects [alloc]
+  do
+    if nodeTag(nodeOf(walk, node)) != tagCall()
+      return false
+    end
+    let builtin = callTarget(edit walk, node).builtin
+    return builtin == builtinAsEditSlice() or builtin == builtinPartOfEditSlice()
+  end
+
+  function visitExclusiveSlice(edit walk: SafetyWalk, node: Int, argument: Int) effects [alloc]
+  do
+    if walk.flow.inContract
+      reportPlain(edit walk, argument, "cannot edit a slice in a contract")
+    end
+    let site = CallSite(node, callTarget(edit walk, node))
+    let before = walk.exclusiveUses
+    visitFunctionCall(edit walk, site, before)
+  end
+
+  -- A closure in a local, or in any other expression.
+  function visitClosureCall(edit walk: SafetyWalk, site: CallSite, before: Int) effects [alloc]
+  do
+    let callee = leftOf(nodeOf(walk, site.node))
+    let slot = localOf(walk, nodeOf(walk, callee))
+    let isOnce = slot != 0 and rowIsOnce(shapeRow(walk, slotAt(walk, slot).valueType))
+    var leading = 0
+    if slot != 0
+      leading = callee
+      if walk.flow.inContract
+        let message = "specification cannot call or pass callback parameter `" + slotName(walk, slot) + "`: a caller may supply an effectful or state-mutating closure"
+        reportSafety(edit walk, Note(site.node, message, "compute the value in the body instead"))
+      end
+      if slotHas(walk, slot, bitMoved())
+        let message = "use of moved value `" + slotName(walk, slot) + "` (a single-use `FnOnce` is consumed by its first call)"
+        reportPlain(edit walk, site.node, message)
+      end
+    else if site.target.receiver != 0
+      visit(edit walk, site.target.receiver)
+    else
+      if walk.flow.inContract
+        reportPlain(edit walk, site.node, "specification must be pure: no edit, take, try or closures")
+      end
+      visit(edit walk, callee)
+    end
+    checkTargetEffects(edit walk, site)
+    for position in 0..argumentCount(walk, site.node)
+      visitArgument(edit walk, site, position)
+    end
+    checkAccesses(edit walk, CallAccess(site, leading, 0, before))
+    if isOnce and not walk.flow.inContract and not slotHas(walk, slot, bitMoved())
+      moveSlot(edit walk, slot, site.node)
+    end
+  end
+
+  function visitMethodCall(edit walk: SafetyWalk, site: CallSite, before: Int) effects [alloc]
+  do
+    let receiver = site.target.receiver
+    let row = listGet(walk.index.declarations, site.target.row)
+    let isInterface = declarationHas(row, declarationMethod())
+    let mode = if isInterface or row.memberCount == 0
+      0
+    else
+      listGet(walk.index.parameters, row.firstMember).mode
+    end
+    if localOf(walk, nodeOf(walk, receiver)) == 0
+      visit(edit walk, receiver)
+    end
+    if not useReceiver(edit walk, site, mode)
+      for position in 0..argumentCount(walk, site.node)
+        visitArgument(edit walk, site, position)
+      end
+      return
+    end
+    let builtin = site.target.builtin
+    if builtin != 0 and builtinHas(walk.index.builtins, builtin, traitMutatesHandle())
+      checkMutation(edit walk, receiver, site.node)
+    end
+    for position in 0..argumentCount(walk, site.node)
+      visitArgument(edit walk, site, position)
+    end
+    checkTargetEffects(edit walk, site)
+    let sunk = SunkValue(site.node, typeOf(walk, receiver))
+    checkSinkValue(edit walk, site, sunk)
+    checkAccesses(edit walk, CallAccess(site, receiver, mode, before))
+    if builtin != 0
+      checkBuiltinCall(edit walk, site)
+    end
+  end
+
+  -- False when the method cannot work on this receiver at all.
+  function useReceiver(edit walk: SafetyWalk, site: CallSite, mode: Int) returns Bool effects [alloc]
+  do
+    let receiver = site.target.receiver
+    let slot = rootSlot(walk, receiver)
+    if mode == 2
+      let name = calleeName(walk, site)
+      let written = symbolName(walk.index, rightOf(nodeOf(walk, leftOf(nodeOf(walk, site.node)))))
+      let message = "method `" + written + "` consumes its receiver; write `" + name + "(take ...)` explicitly"
+      reportSafety(edit walk, Note(site.node, message, "explicitly transfer ownership with `" + name + "(take ...)`"))
+      return false
+    end
+    if mode == 1
+      if not walk.flow.inContract and (slot == 0 or not slotHas(walk, slot, bitMutable()))
+        let written = symbolName(walk.index, rightOf(nodeOf(walk, leftOf(nodeOf(walk, site.node)))))
+        let message = "cannot call mutating method `" + written + "` on immutable value; declare it `var` or `edit`"
+        reportSafety(edit walk, Note(receiver, message, "declare the binding with `var` or receive it as an `edit` parameter"))
+        return false
+      end
+      checkEditTarget(edit walk, receiver, receiver)
+    else if localOf(walk, nodeOf(walk, receiver)) != 0
+      visit(edit walk, receiver)
+    end
+    return true
+  end
+
+  -- The arguments of a constructor become fields, so each one is moved or copied by itself.
+  function visitConstructor(edit walk: SafetyWalk, site: CallSite) effects [alloc]
+  do
+    let made = typeOf(walk, site.node)
+    for position in 0..argumentCount(walk, site.node)
+      let argument = argumentAt(walk, site.node, position)
+      let value = argumentValue(walk, argument)
+      checkEscape(edit walk, value, "is stored in a record, choice or container")
+      if argumentMode(walk, argument) == 2
+        visitTaken(edit walk, value, argument)
+      else
+        visitCopied(edit walk, value)
+      end
+      let given = typeOf(walk, value)
+      if mentionsSecret(walk, given)
+        let place = FieldPlace(made, position, argumentName(walk, argument))
+        let wanted = constructedType(edit walk, site.target, place)
+        checkDowngrade(edit walk, SecretPair(argument, given, wanted))
+      end
+    end
+  end
+
+  function argumentName(walk: SafetyWalk, argument: Int) returns Int
+  do
+    let row = nodeOf(walk, argument)
+    if nodeTag(row) == tagArgument()
+      return rightOf(row)
+    end
+    return 0
+  end
+end
