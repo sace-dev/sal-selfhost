@@ -1,3 +1,4 @@
+#include "sal_rt_test_integers.inc"
 static void buffers(void) {
     int64_t text = string("\xf0\x9f\x93\x80");
     int64_t bytes = sal_rt_bytes_from_str(text);
@@ -46,6 +47,7 @@ static void buffers(void) {
 }
 
 static void decimals(void) {
+    decimal_integers();
     int64_t one = sal_rt_dec_from_int(1);
     int64_t half = sal_rt_dec_from_scaled(50, 2);
     int64_t parsed = sal_rt_dec_from_str("-0.5", 4);

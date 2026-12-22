@@ -36,7 +36,8 @@ Of every ten cases, seven are positive and three negative.
 |---|---|
 | `arithmetic.py`, `integers.py` | all ten integer widths, checked and wrapping operators, shifts, rotates, casts, `Decimal` |
 | `texts.py`, `rawbytes.py` | `String` and `Bytes` around the 7-byte inline limit, slices, UTF-8 |
-| `collections_cow.py` | `List`, `Map` and arrays, clones versus shared handles |
+| `collections_cow.py` | `List`, `Map` and arrays of every width, clones versus shared handles |
+| `ordered.py`, `keys.py` | `Set`, `Queue`, `for` over a `List`, and 128-bit, record, choice and array keys |
 | `shapes.py` | records, choices, nested `match`, recursive `Own<T>` trees, generics |
 | `control.py`, `faults.py` | loops, recursion, closures, contracts, `defer`, traps with live owners |
 | `ownership.py` | `edit`, `take`, `read`, `Own<T>` copies, `Result` with `try`, `Option` |
@@ -46,11 +47,11 @@ Of every ten cases, seven are positive and three negative.
 
 ## Known gaps
 
-`known_gaps.py` holds minimal programs where the VM and native code disagree
-today, or where `check` accepts something neither can run. The generators avoid
-those shapes. Each run with `--native` above 0 replays them as `XFAIL`, outside
-the pass counts. When a gap is fixed the run fails with `XPASS` until its entry
-is deleted.
+None are open. `known_gaps.py` holds minimal programs where the VM and native
+code disagree, or where `check` accepts something neither can run. Add one there
+when a gap turns up, and keep the generators away from its shape. Each run with
+`--native` above 0 replays the list as `XFAIL`, outside the pass counts. When a
+gap is fixed the run fails with `XPASS` until its entry is deleted.
 
 Floats, `Pool`, `Slice` views, the `io`, `net` and `ffi` effects, and the
 standard library are not generated.

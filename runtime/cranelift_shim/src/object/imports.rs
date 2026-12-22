@@ -46,16 +46,16 @@ pub(super) fn symbol(name: &str) -> &str {
         "sal_rt_own_same" => "sal_dev_own_same",
         "sal_rt_list_push" => "sal_dev_push",
         "sal_rt_list_set" => "sal_dev_set",
+        "sal_rt_queue_push" => "sal_dev_queue_push",
         "sal_rt_list_drop"
         | "sal_rt_map_drop"
+        | "sal_rt_set_drop"
+        | "sal_rt_queue_drop"
         | "sal_rt_bytes_drop"
         | "sal_rt_str_drop"
         | "sal_rt_own_drop"
         | "sal_rt_dec_drop"
         | "sal_rt_list_drop_direct" => "sal_dev_drop",
-        "sal_rt_dec_cmp" => "sal_dev_compare",
-        "sal_rt_dec_neg" => "sal_dev_negate",
-        "sal_rt_dec_to_int" => "sal_dev_integer",
         "sal_rt_dec_from_i64" => "sal_rt_dec_from_int",
         "sal_user_7368656c6c3a3a6e61746976655f656e7472793a3a6e6174697665436c694d61696e" => {
             "sal_fn_shell_3a_3anative_5fentry_3a_3anativeCliMain"
@@ -78,6 +78,15 @@ pub(super) fn produces_handle(name: &str) -> bool {
             | "sal_rt_map_new"
             | "sal_rt_map_clone"
             | "sal_rt_map_retain"
+            | "sal_rt_set_new"
+            | "sal_rt_set_clone"
+            | "sal_rt_set_retain"
+            | "sal_rt_queue_new"
+            | "sal_rt_queue_clone"
+            | "sal_rt_queue_retain"
+            | "sal_dev_queue_take"
+            | "sal_dev_key_pack"
+            | "sal_dev_key_unpack"
             | "sal_rt_bytes_new"
             | "sal_rt_bytes_slice"
             | "sal_rt_bytes_from_slice"

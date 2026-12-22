@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include "sal_rt_hooks.h"
 #include "sal_rt_own.h"
+#include "sal_rt_ordered.h"
+#include "sal_rt_host.h"
 
 // 64-bit native bootstrap ABI. Address words are intptr_t round trips;
 // callers pass live handles and valid spans of the stated lengths. Data views
@@ -87,6 +89,9 @@ int64_t sal_rt_dec_from_scaled(int64_t mantissa, int64_t scale);
 int64_t sal_rt_dec_from_str(const char *text, int64_t length);
 int64_t sal_rt_dec_from_f64(double value);
 double sal_rt_dec_to_f64(int64_t handle);
+int64_t sal_rt_dec_from_u64(int64_t bits);
+int64_t sal_rt_dec_to_int(int64_t handle);
+int64_t sal_rt_dec_to_u64(int64_t handle);
 int64_t sal_rt_dec_add(int64_t left, int64_t right);
 int64_t sal_rt_dec_sub(int64_t left, int64_t right);
 int64_t sal_rt_dec_mul(int64_t left, int64_t right);
@@ -94,13 +99,12 @@ int64_t sal_rt_dec_equals(int64_t left, int64_t right);
 int64_t sal_rt_dec_less_than(int64_t left, int64_t right);
 int64_t sal_rt_dec_eq(int64_t left, int64_t right);
 int64_t sal_rt_dec_lt(int64_t left, int64_t right);
+int64_t sal_rt_dec_cmp(int64_t left, int64_t right);
+int64_t sal_rt_dec_neg(int64_t handle);
 int64_t sal_rt_dec_drop(int64_t handle);
 int64_t sal_rt_dec_mantissa(int64_t handle);
 int64_t sal_rt_dec_scale(int64_t handle);
 int64_t sal_rt_dec_hash(int64_t accumulator, int64_t handle);
-int64_t sal_rt_set_get_at(int64_t handle, int64_t index);
-int64_t sal_rt_queue_pop(int64_t handle);
-int64_t sal_rt_queue_peek(int64_t handle);
 int64_t sal_rt_pool_new_bounded(int64_t capacity);
 int64_t sal_rt_pool_drop(int64_t handle);
 int64_t sal_rt_pool_get(int64_t handle, int64_t key);
@@ -108,9 +112,6 @@ int64_t sal_rt_pool_get(int64_t handle, int64_t key);
 void sal_rt_cli_init(int argc, char **argv);
 int64_t sal_rt_cli_argc(void);
 int64_t sal_rt_cli_argv(int64_t index);
-int64_t sal_rt_fs_file_exists(int64_t path);
-int64_t sal_rt_fs_read_file(int64_t path);
-int64_t sal_rt_fs_write_file(int64_t path, int64_t content);
 void sal_rt_stderr_print_str(int64_t handle);
 void sal_rt_exit(int64_t code);
 

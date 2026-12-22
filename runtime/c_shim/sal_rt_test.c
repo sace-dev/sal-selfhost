@@ -1,7 +1,10 @@
+#define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
 #include "sal_rt.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int64_t string(const char *text) {
@@ -60,6 +63,8 @@ static void strings(void) {
 #include "sal_rt_test_os.inc"
 #include "sal_rt_test_threads.inc"
 #include "sal_rt_test_worker.inc"
+#include "sal_rt_test_ordered.inc"
+#include "sal_rt_test_process.inc"
 int main(int argc, char **argv) {
     sal_rt_cli_init(argc, argv);
     assert(sal_rt_cli_argc() == argc);
@@ -103,10 +108,11 @@ int main(int argc, char **argv) {
     rt_bridge_contract();
     decimals();
     empty_containers();
+    ordered();
     files();
+    processes();
     assert(!sal_rt_has_arith_error());
-    assert(sal_rt_live_allocations() == 0);
-    assert(!sal_rt_live_strings());
+    assert(!sal_rt_live_allocations() && !sal_rt_live_strings());
 #ifdef SAL_RT_CHECKED_SLOTS
     exhaust_generations();
 #endif

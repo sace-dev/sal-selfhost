@@ -108,6 +108,13 @@ def decimals(program):
     operand = f"decimalFromScaled({other}, {places})"
     program.flag(f"{name} == {operand}", left == right)
     program.flag(f"decimalLessThan({name}, {operand})", left < right)
+    target = rng.choice(("Int64", "Int32", "Int8", "UInt16", "UInt64"))
+    whole = abs(mantissa) // 10 ** scale * (-1 if mantissa < 0 else 1)   # truncates toward zero
+    if limits(target)[0] <= whole <= limits(target)[1]:
+        emit_value(program, f"({name} as {target})", whole, target)
+    elif rng.random() < 0.3:
+        program.number(f"({name} as {target}) as Int", 0)
+        program.fault(CAST)
     if rng.random() < 0.05:
         program.number("decimalScale(decimalFromScaled(1, 29))", 29)
         program.fault(CAST)

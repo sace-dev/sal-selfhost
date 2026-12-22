@@ -103,4 +103,12 @@ return listGet(ys, 0) * 10 + listGet(xs, 0)"""),
     "literal": program("let value: Decimal = 1.25\nreturn decimalMantissa(value)"),
     "secret_bytes": program('let text = bytesFromString("abc")\nlet hidden = secret(text)\nreturn n'),
     "narrow": program("let x = n as UInt8\nreturn (x + 1) as Int"),
+    "list_loop": program("let items: List<Int> = listNew()\nlistPush(items, n)\nlistPush(items, 3)\nvar total = 0\n"
+                         "for item in items\n total = total * 10 + item\nend\nreturn total"),
+    "queue": program("let line: Queue<Int> = queueNew()\nqueuePush(line, n)\nqueuePush(line, 3)\nlet copy = queueClone(line)\n"
+                     "return queuePop(line) * 100 + queueLength(copy) * 10 + queuePeek(line)"),
+    "queue_empty": program("let line: Queue<Int> = queueNew()\nreturn queuePop(line)"),
+    "set": program("let seen: Set<Int> = setNew()\nsetInsert(seen, n)\nreturn setInsert(seen, n) * 10 + setLength(seen) + setGetAt(seen, 0)"),
+    "narrow_array": program("var cells: Array<Int32, 2> = [1, 2]\nlet saved = cells\narraySet(edit cells, 0, 11)\n"
+                            "return arrayGet(cells, 0) as Int * 10 + arrayGet(saved, 0) as Int"),
 }

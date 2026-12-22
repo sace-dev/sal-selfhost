@@ -59,13 +59,9 @@ int64_t nativeCacheEqual(const char *path, int64_t length, const char *saved, in
     return equal;
 }
 
-// A cache miss is recoverable. Consume only faults from this optional read.
 int64_t nativeCacheRead(const char *path, int64_t length) {
     if (sal_rt_has_arith_error() || length <= 0 || !path || memchr(path, 0, length)) return 0;
-    int64_t result = nativeReadFile(path, length);
-    if (!sal_rt_take_arith_error()) return result;
-    nativeTextDrop(result);
-    return 0;
+    return nativeReadFile(path, length);
 }
 
 static int cache_parents(char *name) {

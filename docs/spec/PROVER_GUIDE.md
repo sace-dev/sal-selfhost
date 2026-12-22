@@ -66,3 +66,56 @@ Stage 0 (`sal`) is a **disagreement detector, never unquestioned truth**. Withou
    `tests/oracle/run_oracle.sh` **fails loudly** whenever `sal0` disagrees with a spec `-- EXPECT:` unless that exact fixture is quarantined in `KNOWN_STAGE0_BUGS.toml` with a `[[bug]]` entry (`id`, `fixture`, `summary`). Conversely, if a quarantined fixture starts passing on `sal0`, the runner reports an unexpected pass (`XPASS`) so stale quarantines are pruned.
 4. **Mandatory Blind Red-Team Audit Gate:**
    No agent may silently add an `xfail_stage0` entry, weaken a `-- EXPECT:` header, or advance to the next roadmap wave without an independent Blind Red-Team Audit verifying the claim directly against `docs/spec/` and formal semantics.
+
+---
+
+## 6. What a Self-Hosted Tier 0 Proof Means (`prove/`)
+
+**Tier 0 proves partial correctness, not termination.** `PROVED ... (tier0)` means: every run that reaches the site satisfies it. It does not say that the site is reached, or that the function returns.
+
+- A call that Tier 0 does not expand contributes its `ensures` as facts that hold *when it returns*. This includes a recursive call to the function being proved. So the body `return spin(value)` proves any `ensures` for `spin`, because `spin` never returns.
+- A law over such a function is then vacuously true. `ensures spin(1) == 2` can be `PROVED (tier0)` even though no run ever gives `2`.
+- A loop is treated the same way: code after it is analysed for the runs that leave it.
+- `invariant` and `decreases` are obligations of their own (`Contract`): each invariant on entry and after every iteration, and a measure that starts an iteration at zero or above and ends it smaller. Only `prove` sees them; compiled code doesn't check them.
+
+This is safe for check elision, which only removes a check that no returning run can fail. It is **not** a claim of total correctness. If termination matters, read the recursion yourself or use a proof with a termination argument. The SMT and Lean emitters do not weaken this: they reject recursive functions and loops, report them as skipped, and never as proved.
+
+**The search is bounded by work, not by time.** The walk of one owner has a step limit, one entailment query examines at most 200,000 constraints, and all queries of one walk share 20,000,000. The limits count work, so the verdict is the same on every machine. Out of budget means `UNKNOWN`, never `PROVED`.
+
+## 7. External Solvers (`prove/external.sal`)
+
+`prove/` starts no process. It returns requests, and `shell/native_prove.sal` runs them and hands back what happened. Without `--solver`, or with `--solver rust`, only Tier 0 runs.
+
+| `--solver` | Order |
+|---|---|
+| `auto` | Tier 0, then Z3, then Lean for what Z3 leaves open |
+| `z3` | Tier 0, then Z3 |
+| `lean` | Lean alone. `--lean` is short for it |
+
+Real inputs are tried first in every order, so a false claim is refuted without a solver.
+
+Each run writes its scripts to one private scratch folder and removes it afterwards. Lean comes from `$SAL_LEAN`, the search path or `~/.elan/bin`, in that order. Z3 comes from the search path.
+
+Finished verdicts are kept in `proofs.cache`, in `--cache-dir`, `$SAL_CACHE_DIR` or `~/.cache/sal/sal3`. Every entry is signed with a key that stays in `~/.cache/sal/sal3/proofs.key`, and names the compiler and solver versions it came from. An entry that does not verify is ignored. `--no-cache` turns the cache off.
+
+| Answer | Verdict |
+|---|---|
+| Z3: `unsat` and exit code 0 | `PROVED (smt)` |
+| Z3: `sat`, and the model breaks the site in the evaluator | `REFUTED` with those inputs |
+| Z3: `sat` otherwise, `unknown`, timeout, error, missing tool | `UNKNOWN` |
+| Lean: exit code 0, no error, no `sorry`, and an axiom report with only `propext`, `Classical.choice`, `Quot.sound` | `PROVED (kernel)` |
+| Lean: anything else | `UNKNOWN` |
+
+Any `REFUTED` or `UNKNOWN` makes the run fail with exit code 1. The proof cache stores proofs only.
+
+## 8. What the Emitted Lean File Contains (`backends/formal/`)
+
+`sal emit lean` writes one file: a prelude, the definitions, and theorems in dependency order. It needs Lean 4 and no other library. The prelude imports Lean's own metaprogramming (`import Lean`) for one tactic that limits how much work an attempt may use.
+
+- **Goals** are `«f.noFault»`, `«f.ensures.N»` and `«law.ensures.N»`. Only these count as obligations.
+- **Lemmas** connect them. `«f.returns»` says what callers may use of `f` with its body closed: a call returns, and its value satisfies every `ensures`. It follows from the goals of `f`. `«__sal_eq_T.decides»` says that a derived equality agrees with equality.
+- **A proof is a list of attempts**: open every definition; close calls and use `«f.returns»`; close only functions with `ensures`; split on parameters that range over a small choice; search the goal as it stands. A goal that no attempt proves is a Lean error. The file never contains `sorry`, an axiom or `native_decide`.
+
+`goalDocument` cuts out one goal together with the lemmas it cites, so goals can be checked and cached apart. All 967 obligations of the 14 kernels are proved with only `propext`, `Classical.choice` and `Quot.sound` (Lean 4.36.0). `kernels/intern.sal` takes the longest, four to seven minutes.
+
+Z3 alone does not reach that. With 30 seconds each, Z3 4.8.12 proves 1,008 of the 1,018 kernel goals. The other ten, about sums of several 64-bit values in `arith`, `layout`, `scan` and `seq`, time out and stay `UNKNOWN`. Lean closes them.

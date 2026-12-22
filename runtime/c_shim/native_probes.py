@@ -1,5 +1,6 @@
 """Small independent SAL programs with an Int observation boundary."""
 from native_oracle import TRAPS
+from native_shapes import shapes
 
 
 def probes():
@@ -74,7 +75,7 @@ def probes():
 
 
 def fixtures(directory):
-    for name, program, expected in probes():
+    for name, program, expected in (*probes(), *shapes()):
         declarations, body = program if isinstance(program, tuple) else ("", program)
         directive = f"run(entry) == {expected}" if isinstance(expected, int) else f"trap(entry) -> {expected}"
         path = directory / f"{name}.sal"

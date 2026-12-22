@@ -24,6 +24,7 @@ static int64_t make_decimal(Wide mantissa, int scale) {
 
 #include "sal_rt_conversions.inc"
 #include "sal_rt_wide.inc"
+#include "sal_rt_integers.inc"
 
 // Compare without multiplying a 34-digit coefficient by up to 10^28.
 static int compare(Decimal coarse, Decimal fine) {
@@ -43,6 +44,11 @@ int64_t sal_rt_dec_equals(int64_t left, int64_t right) {
 int64_t sal_rt_dec_less_than(int64_t left, int64_t right) {
     Decimal *first = decimal(left), *second = decimal(right);
     return first && second && compare(*first, *second) < 0;
+}
+
+int64_t sal_rt_dec_cmp(int64_t left, int64_t right) {
+    Decimal *first = decimal(left), *second = decimal(right);
+    return first && second ? compare(*first, *second) : -2;
 }
 
 int64_t sal_rt_dec_eq(int64_t left, int64_t right) { return sal_rt_dec_equals(left, right); }

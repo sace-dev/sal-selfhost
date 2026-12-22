@@ -1,0 +1,315 @@
+namespace frontend.fmt.expr
+  use types::span
+
+  use types::token
+
+  use types::ast_expr
+
+  use util::text
+
+  use frontend::check::binary_ops
+
+  use frontend::fmt::types
+
+  use frontend::fmt::blocks
+
+  use frontend::fmt::calls
+
+  -- Canonical expression text (Stage 0 `parser/pretty.rs`). Text starts at column 0: a caller that
+  -- places a multi-line expression inside a block re-indents its later lines.
+  -- `tokens` are the source tokens, `indent` the current block's leading spaces, and
+  -- `previousEnd` the source line where the statement before the next one ended (0 for none).
+  record Layout
+    tokens: List<Token>
+    indent: Int
+    previousEnd: Int
+  end
+
+  -- What surrounds an operand: the weakest binding it may have without parentheses, and whether
+  -- a `<` follows it (a cast to a bare type name would read that `<` as a type argument list).
+  record OperandPlace
+    minimum: Int
+    beforeLess: Bool
+  end
+
+  function columnLimit() returns Int
+  do
+    return 120
+  end
+
+  function textWidth(text: String) returns Int
+  do
+    return codePointCountIn(text, ByteRange(0, stringLength(text)))
+  end
+
+  -- `text` with every line after the first moved right by `pad`, blank lines included.
+  function indentLaterLines(text: String, pad: String) returns String effects [alloc]
+  do
+    if not hasByte(text, 10)
+      return text
+    end
+    return joinText(splitText(text, "\n"), "\n" + pad)
+  end
+
+  -- A SAL string literal: only the escapes the lexer decodes, every other character verbatim.
+  function quotedText(text: String) returns String effects [alloc]
+  do
+    let out = bytesNew()
+    let _ = bytesPush(out, 34 as UInt8)
+    for index in 0..stringLength(text)
+      let byte = stringByteAt(text, index)
+      let escape = match byte
+        case 10
+          110
+        case 9
+          116
+        case 13
+          114
+        case 34
+          34
+        case 92
+          92
+        else
+          0
+      end
+      if escape > 0
+        let _ = bytesPush(out, 92 as UInt8)
+        let _ = bytesPush(out, escape as UInt8)
+      else
+        let _ = bytesPush(out, byte as UInt8)
+      end
+    end
+    let _ = bytesPush(out, 34 as UInt8)
+    return bytesToString(out)
+  end
+
+  -- `~v` for a literal in the upper half of `UInt128`, which prints as the complement of a small one.
+  function upperHalfComplement(expression: Expression) returns Option<UInt128>
+  do
+    return match expression
+      case ExpressionInteger(magnitude, negative, _)
+        if negative or magnitude <= 170141183460469231731687303715884105727 as UInt128
+          None
+        else
+          Some(~magnitude)
+        end
+      else
+        None
+    end
+  end
+
+  -- `UInt128::MAX` parses as a cast at its literal's own position: it is that literal alone.
+  function complementOf(expression: Expression) returns Option<UInt128>
+  do
+    return match expression
+      case ExpressionCast(operand, _, span)
+        if expressionSpan(unbox(operand)).startOffset == span.startOffset
+          upperHalfComplement(unbox(operand))
+        else
+          None
+        end
+      else
+        upperHalfComplement(expression)
+    end
+  end
+
+  -- 0 for block-shaped expressions, 0..9 for binary operators, 10 for prefixes, 11 for the rest.
+  function bindingPower(expression: Expression) returns Int
+  do
+    if complementOf(expression) != None
+      return 10
+    end
+    return match expression
+      case ExpressionBinary(operator, _, _, _)
+        binaryOperatorPrecedence(operator) as Int
+      case ExpressionUnary(_, _, _)
+        10
+      case ExpressionTry(_, _)
+        10
+      case ExpressionIf(_, _, _, _)
+        0
+      case ExpressionMatch(_, _, _)
+        0
+      case ExpressionLambda(_, _, _, _, _)
+        0
+      else
+        11
+    end
+  end
+
+  -- An integer after a minus would fold into a signed literal, and two minus signs start a comment.
+  function needsGroupAfterMinus(expression: Expression) returns Bool
+  do
+    if complementOf(expression) != None
+      return false
+    end
+    return match expression
+      case ExpressionInteger(_, _, _)
+        true
+      case ExpressionUnary(operator, _, _)
+        operator == UnaryNegate
+      case ExpressionFieldAccess(base, _, _)
+        needsGroupAfterMinus(unbox(base))
+      case ExpressionCast(operand, _, _)
+        needsGroupAfterMinus(unbox(operand))
+      case ExpressionUnitWrap(operand, _, _)
+        needsGroupAfterMinus(unbox(operand))
+      case ExpressionCall(callee, _, _, span)
+        isMethodCallee(unbox(callee), span) and needsGroupAfterMinus(unbox(callee))
+      else
+        false
+    end
+  end
+
+  -- `base.name(args)` keeps the dot's span on both nodes; `(base.name)(args)` spans its own `(`.
+  function isMethodCallee(callee: Expression, call: Span) returns Bool
+  do
+    return match callee
+      case ExpressionFieldAccess(_, _, span)
+        span.startOffset == call.startOffset
+      else
+        false
+    end
+  end
+
+  function castEndsInBareName(expression: Expression) returns Bool effects [alloc]
+  do
+    return match expression
+      case ExpressionCast(_, targetType, _)
+        complementOf(expression) == None and endsInBareName(targetType)
+      else
+        false
+    end
+  end
+
+  function expressionText(layout: Layout, expression: Expression) returns String effects [alloc]
+  do
+    return operandText(layout, expression, OperandPlace(0, false))
+  end
+
+  function postfixText(layout: Layout, base: Expression) returns String effects [alloc]
+  do
+    return operandText(layout, base, OperandPlace(11, false))
+  end
+
+  function operandText(layout: Layout, expression: Expression, place: OperandPlace) returns String effects [alloc]
+  do
+    match expression
+      case ExpressionQuantifier(_, _, _, _, _, _)
+        let text = quantifierText(layout, expression)
+        if place.minimum == 0
+          return text
+        end
+        return "(" + text + ")"
+      else
+        if bindingPower(expression) < place.minimum or place.beforeLess and castEndsInBareName(expression)
+          return "(" + groupedText(layout, expression, false) + ")"
+        end
+        return groupedText(layout, expression, place.beforeLess)
+    end
+  end
+
+  function quantifierText(layout: Layout, expression: Expression) returns String effects [alloc]
+  do
+    match expression
+      case ExpressionQuantifier(quantifier, binder, lower, upper, predicate, _)
+        var word = "forall "
+        if quantifier == QuantifierExists
+          word = "exists "
+        end
+        let limits = expressionText(layout, unbox(lower)) + ".." + expressionText(layout, unbox(upper))
+        return word + binder + " in " + limits + " => " + expressionText(layout, unbox(predicate))
+      else
+        return ""
+    end
+  end
+
+  -- The expression itself once its surroundings no longer matter, except for a `<` right after it.
+  function groupedText(layout: Layout, expression: Expression, beforeLess: Bool) returns String effects [alloc]
+  do
+    match complementOf(expression)
+      case Some(value)
+        if beforeLess
+          return "~(" + unsignedText(value) + " as UInt128)"
+        end
+        return "~" + unsignedText(value) + " as UInt128"
+      case None
+        let _ = 0
+    end
+    match expression
+      case ExpressionInteger(magnitude, negative, _)
+        if negative
+          return "-" + unsignedText(magnitude)
+        end
+        return unsignedText(magnitude)
+      case ExpressionFloat(text, _)
+        return text
+      case ExpressionDecimal(text, _)
+        return text
+      case ExpressionBool(value, _)
+        if value
+          return "true"
+        end
+        return "false"
+      case ExpressionString(text, _)
+        return quotedText(text)
+      case ExpressionIdentifier(name, _)
+        return name
+      case ExpressionPath(path, _)
+        return path
+      case ExpressionUnitWrap(operand, unitName, _)
+        return postfixText(layout, unbox(operand)) + " " + unitName
+      case ExpressionCast(operand, targetType, _)
+        return postfixText(layout, unbox(operand)) + " as " + typeText(targetType, false)
+      case ExpressionUnary(operator, operand, _)
+        let inner = unbox(operand)
+        if operator == UnaryNegate and needsGroupAfterMinus(inner)
+          return "-(" + expressionText(layout, inner) + ")"
+        end
+        var sign = "-"
+        if operator == UnaryNot
+          sign = "not "
+        else if operator == UnaryBitNot
+          sign = "~"
+        end
+        return sign + operandText(layout, inner, OperandPlace(10, beforeLess))
+      case ExpressionTry(operand, _)
+        return "try " + operandText(layout, unbox(operand), OperandPlace(10, beforeLess))
+      case ExpressionOld(operand, _)
+        return "old(" + expressionText(layout, unbox(operand)) + ")"
+      case ExpressionBinary(operator, left, right, _)
+        let power = binaryOperatorPrecedence(operator) as Int
+        let leftText = operandText(layout, unbox(left), OperandPlace(max(power, 1), operator == BinaryLess))
+        let rightText = operandText(layout, unbox(right), OperandPlace(power + 1, beforeLess))
+        return leftText + " " + binaryOperatorSymbol(operator) + " " + rightText
+      case ExpressionFieldAccess(base, fieldName, _)
+        return postfixText(layout, unbox(base)) + "." + fieldName
+      case ExpressionIndex(base, index, _)
+        return "arrayGet(" + expressionText(layout, unbox(base)) + ", " + expressionText(layout, unbox(index)) + ")"
+      case ExpressionCall(_, _, _, _)
+        return callText(layout, expression)
+      case ExpressionArray(elements, _)
+        return "[" + elementsText(layout, elements) + "]"
+      case ExpressionArrayRepeat(element, count, _)
+        return "[" + expressionText(layout, unbox(element)) + "; " + unsignedText(count as UInt128) + "]"
+      else
+        return branchText(layout, expression)
+    end
+  end
+
+  function elementsText(layout: Layout, elements: ExpressionSeq) returns String effects [alloc]
+  do
+    let items: List<String> = listNew()
+    var current = elements
+    while true
+      match current
+        case ExpressionSeqNil
+          break
+        case ExpressionSeqCons(head, tail)
+          listPush(items, expressionText(layout, unbox(head)))
+          current = unbox(tail)
+      end
+    end
+    return joinText(items, ", ")
+  end
+end

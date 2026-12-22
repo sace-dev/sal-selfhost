@@ -1,0 +1,160 @@
+namespace backends.llvm.keys
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::storage
+
+  -- The C runtime compares a boxed key by its bytes. Padding and the unused
+  -- part of a choice hold leftovers, so equal keys could differ. Copy only the
+  -- meaningful fields into zeroed storage. The layout stays the type's own.
+  private record KeyCopy
+    valueType: MirType
+    target: String
+    source: String
+  end
+
+  private record FieldCopy
+    fields: MirSeq<MirField>
+    target: StructPointer
+    source: StructPointer
+  end
+
+  private function copyFields(edit builder: LlvmBuilder, copy: FieldCopy) effects [alloc]
+  do
+    var cursor = copy.fields
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let target = memberAddress(edit builder, copy.target, position)
+          let source = memberAddress(edit builder, copy.source, position)
+          copyKey(edit builder, KeyCopy(unbox(head).valueType, target, source))
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private record ElementCopy
+    element: MirType
+    length: Int
+    target: String
+    source: String
+  end
+
+  private function copyElements(edit builder: LlvmBuilder, copy: ElementCopy) effects [alloc]
+  do
+    let counter = LlvmValue(MirTypeInteger(MirInt64), allocateSlot(edit builder, "i64"))
+    instruction(edit builder, "store i64 0, ptr " + counter.operand)
+    let head = freshName(edit builder)
+    let body = freshName(edit builder)
+    let finish = freshName(edit builder)
+    jumpTo(edit builder, head)
+    openBlock(edit builder, head)
+    let index = loadValue(edit builder, counter)
+    let more = registerValue(edit builder, "icmp ult i64 " + index + ", " + integerText(copy.length))
+    finishBlock(edit builder, "br i1 " + more + ", label %" + body + ", label %" + finish)
+    openBlock(edit builder, body)
+    let step = "getelementptr inbounds " + llvmType(copy.element) + ", ptr "
+    let target = registerValue(edit builder, step + copy.target + ", i64 " + index)
+    let source = registerValue(edit builder, step + copy.source + ", i64 " + index)
+    copyKey(edit builder, KeyCopy(copy.element, target, source))
+    let next = registerValue(edit builder, "add i64 " + index + ", 1")
+    instruction(edit builder, "store i64 " + next + ", ptr " + counter.operand)
+    jumpTo(edit builder, head)
+    openBlock(edit builder, finish)
+  end
+
+  private function copyVariants(edit builder: LlvmBuilder, item: MirChoiceDeclaration, copy: KeyCopy) effects [alloc]
+  do
+    let tag = registerValue(edit builder, "load i64, ptr " + copy.source)
+    instruction(edit builder, "store i64 " + tag + ", ptr " + copy.target)
+    var cursor = item.variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let payload = llvmPayload(builder.module, copy.valueType, variant.tag)
+          if payload.position > 0 and payload.spelling != ""
+            let body = freshName(edit builder)
+            let finish = freshName(edit builder)
+            let active = registerValue(edit builder, "icmp eq i64 " + tag + ", " + integerText(variant.tag))
+            finishBlock(edit builder, "br i1 " + active + ", label %" + body + ", label %" + finish)
+            openBlock(edit builder, body)
+            let spelling = llvmType(copy.valueType)
+            let target = payloadPointer(edit builder, StructPointer(spelling, copy.target), payload)
+            let source = payloadPointer(edit builder, StructPointer(spelling, copy.source), payload)
+            copyFields(edit builder, FieldCopy(variant.fields, target, source))
+            jumpTo(edit builder, finish)
+            openBlock(edit builder, finish)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function copyKey(edit builder: LlvmBuilder, copy: KeyCopy) effects [alloc]
+  do
+    match copy.valueType
+      case MirTypeSecret(inner)
+        copyKey(edit builder, KeyCopy(unbox(inner), copy.target, copy.source))
+      case MirTypeRecord(_)
+        let spelling = llvmType(copy.valueType)
+        let fields = llvmRecordFields(builder.module, copy.valueType)
+        copyFields(edit builder, FieldCopy(fields, StructPointer(spelling, copy.target), StructPointer(spelling, copy.source)))
+      case MirTypeArray(element, length)
+        copyElements(edit builder, ElementCopy(unbox(element), length as Int, copy.target, copy.source))
+      case MirTypeChoice(name)
+        match indexedName(builder.module.choices, name)
+          case Some(item)
+            copyVariants(edit builder, item, copy)
+          case None
+            let _ = llvmError(edit builder, "unknown key type " + name)
+        end
+      else
+        let value = loadValue(edit builder, LlvmValue(copy.valueType, copy.source))
+        storeValue(edit builder, copy.target, LlvmValue(copy.valueType, value))
+    end
+  end
+
+  function keyArgument(symbol: String, position: Int) returns Bool
+  do
+    if position != 1
+      return false
+    end
+    if symbol == "sal_rt_set_insert" or symbol == "sal_rt_set_contains" or symbol == "sal_rt_set_remove"
+      return true
+    end
+    return symbol == "sal_rt_map_set" or symbol == "sal_rt_map_get" or symbol == "sal_rt_map_has" or symbol == "sal_rt_map_remove"
+  end
+
+  -- The container keeps its own reference to a new key, so the enclosing scope
+  -- still releases this one.
+  function boxKey(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let source = spillValue(edit builder, value)
+    let target = allocateSlot(edit builder, llvmType(value.valueType))
+    let size = llvmSize(value.valueType)
+    requestDeclaration(edit builder, "void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+    instruction(edit builder, "call void @llvm.memset.p0.i64(ptr " + target + ", i8 0, i64 " + size + ", i1 false)")
+    copyKey(edit builder, KeyCopy(value.valueType, target, source))
+    let pointer = registerValue(edit builder, "ptrtoint ptr " + target + " to i64")
+    let handle = emitInvocation(edit builder, "i64", "sal_rt_own_new_bytes(i64 " + pointer + ", i64 " + size + ")")
+    let boxed = LlvmValue(MirTypeOwn(own(value.valueType)), handle)
+    let address = spillValue(edit builder, boxed)
+    trackSlot(edit builder, LlvmValue(boxed.valueType, address), true)
+    checkSticky(edit builder)
+    return handle
+  end
+end

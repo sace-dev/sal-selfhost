@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
 #include "../../runtime/c_shim/sal_rt.h"
 #include <stdio.h>
@@ -35,9 +35,13 @@ void nativeErrorLine(const char *data, int64_t length) {
 #include "../../runtime/c_shim/sal_artifact_io.inc"
 
 static _Thread_local int requested_jobs;
+#include "../../runtime/c_shim/sal_host_commands.inc"
+#include "../../runtime/c_shim/sal_host_scratch.inc"
+#include "../../runtime/c_shim/sal_host_environment.inc"
 
 static int jobs_option(int argc, char **argv) {
-    if (argc < 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "emit"))) return argc;
+    if (argc < 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "emit") && strcmp(argv[1], "prove") &&
+                     strcmp(argv[1], "test"))) return argc;
     const char *setting = getenv("SAL_JOBS");
     int output = 2;
     int seen = 0, shards = 0;
@@ -106,6 +110,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bootstrap runtime trap %lld\n", (long long)fault);
         status = 1;
     }
+    nativeCommandClear();
+    if (!nativeScratchClose()) fprintf(stderr, "cannot remove the scratch folder\n");
     sal_rt_reset_runtime();
     return status;
 }

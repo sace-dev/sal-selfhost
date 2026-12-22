@@ -9,7 +9,7 @@ use super::{
 /// Arity and address stay together so mismatched imports cannot be linked.
 #[must_use]
 pub(crate) fn symbols() -> Vec<(&'static str, usize, *const u8)> {
-    vec![
+    let mut rows = vec![
         ("sal_rt_set_trap", 1, set_trap as *const u8),
         ("sal_rt_has_arith_error", 0, pending as *const u8),
         ("sal_rt_set_arith_error", 0, overflow as *const u8),
@@ -95,5 +95,7 @@ pub(crate) fn symbols() -> Vec<(&'static str, usize, *const u8)> {
         ("sal_rt_dec_sub", 2, decimal::sub as *const u8),
         ("sal_rt_dec_mul", 2, decimal::mul as *const u8),
         ("sal_rt_dec_hash", 2, decimal::hash as *const u8),
-    ]
+    ];
+    rows.extend(super::ordered::symbols());
+    rows
 }

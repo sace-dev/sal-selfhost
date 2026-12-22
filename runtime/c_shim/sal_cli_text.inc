@@ -24,9 +24,10 @@ static int64_t text(const char *data, int64_t length) {
     return sal_rt_str_from_utf8((intptr_t)data, length);
 }
 
+// Zero when the file is missing, unreadable or not UTF-8. Never traps.
 int64_t nativeReadFile(const char *path, int64_t length) {
     int64_t name = text(path, length);
-    int64_t result = sal_rt_fs_read_file(name);
+    int64_t result = sal_rt_fs_try_read_file(name);
     nativeTextDrop(name);
     return result;
 }

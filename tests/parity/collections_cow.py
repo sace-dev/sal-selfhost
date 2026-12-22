@@ -1,9 +1,8 @@
 """Positive families: List and Map with copy-on-write clones and shared handles."""
-from integers import sample
+from integers import KINDS, limits, sample
+from keys import key_kind
 from program import BOUNDS, OVERFLOW, quote
 from texts import words
-
-KEYS = ("Int", "Int8", "UInt16", "UInt64", "Bool")  # wider keys: see known_gaps.py
 
 
 def element(rng, kind):
@@ -57,22 +56,15 @@ def lists(program):
         program.fault(BOUNDS)
 
 
-def key(rng, kind):
-    if kind == "Bool":
-        value = rng.random() < 0.5
-        return str(value).lower(), value
-    value = rng.randrange(6) if rng.random() < 0.7 else sample(rng, "Int64" if kind == "Int" else kind)
-    return str(value), value
-
-
 def maps(program):
-    rng, kind, stored = program.rng, program.rng.choice(KEYS), program.rng.choice(("Int", "String"))
+    rng, stored = program.rng, program.rng.choice(("Int", "String"))
+    kind, draw = key_kind(program)
     handles = [(program.fresh("table"), {})]
     program.add(f"let {handles[0][0]}: Map<{kind}, {stored}> = mapNew()")
     seen = {}
     for _ in range(rng.randrange(4, 14)):
         name, model = rng.choice(handles)
-        spelling, value = key(rng, kind)
+        spelling, value = draw(rng)
         seen[spelling] = value
         if len(handles) < 4 and rng.random() < 0.2:
             new_alias(program, rng, handles, "mapClone")
@@ -98,13 +90,26 @@ def maps(program):
 
 
 def arrays(program):
-    rng, name = program.rng, program.fresh("cells")
-    model = [rng.randrange(-99, 99) for _ in range(rng.randrange(1, 9))]
-    program.add(f"var {name} = [{', '.join(map(str, model))}]")
-    for _ in range(rng.randrange(4)):
-        index, value = rng.randrange(len(model)), rng.randrange(-99, 99)
+    """Element writes at every width. A copy taken between them keeps its values."""
+    rng, name, copy = program.rng, program.fresh("cells"), program.fresh("cells")
+    kind = rng.choice(sorted(KINDS))
+    model = [sample(rng, kind) for _ in range(rng.randrange(1, 9))]
+    program.add(f"var {name}: Array<{kind}, {len(model)}> = [{', '.join(map(str, model))}]")
+    saved, writes = list(model), rng.randrange(1, 5)
+    for step in range(writes):
+        if step == writes // 2:
+            program.add(f"let {copy} = {name}")
+            saved = list(model)
+        index, value = rng.randrange(len(model)), sample(rng, kind)
         program.add(f"arraySet(edit {name}, {index}, {value})")
         model[index] = value
     program.number(f"arrayLength({name})", len(model))
-    program.add(f"for cell in {name}", "  log = log + numberText(cell) + \" \"", "end")
-    program.text('"."', "".join(f"{value} " for value in model) + ".")
+    wide, helper = ("Int128", "signedText") if limits(kind)[0] else ("UInt128", "unsignedText")
+    program.helpers.add(helper)
+    for cells, values in ((name, model), (copy, saved)):
+        program.add(f"for cell in {cells}", f'  log = log + {helper}(cell as {wide}) + " "', "end")
+        program.text('"."', "".join(f"{value} " for value in values) + ".")
+    if rng.random() < 0.08:
+        index = program.fresh("index")
+        program.add(f"let {index} = {len(model)}", f"arraySet(edit {name}, {index}, {model[0]})")
+        program.fault(BOUNDS)

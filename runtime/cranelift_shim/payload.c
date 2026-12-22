@@ -72,7 +72,7 @@ int64_t sal_dev_own_same(int64_t left, int64_t right) {
     return sal_rt_own_data(left) == sal_rt_own_data(right);
 }
 
-// C11 list mutations consume their element. Map mutations retain it themselves.
+// C11 list and queue mutations consume their element. Map mutations retain it.
 static int64_t list_element(int64_t handle, int64_t value) {
     Block *block = require_block(handle, LIST);
     if (block && block->retain) block->retain(&value);
@@ -87,21 +87,11 @@ int64_t sal_dev_set(int64_t handle, int64_t index, int64_t value) {
     return sal_rt_list_set(handle, index, list_element(handle, value));
 }
 
-int64_t sal_dev_compare(int64_t left, int64_t right) {
-    return sal_rt_dec_lt(right, left) - sal_rt_dec_lt(left, right);
+int64_t sal_dev_queue_push(int64_t handle, int64_t value) {
+    return sal_rt_queue_push(handle, list_element(handle, value));
 }
 
-int64_t sal_dev_negate(int64_t handle) {
-    int64_t zero = sal_rt_dec_from_int(0);
-    int64_t result = sal_rt_dec_sub(zero, handle);
-    sal_rt_dec_drop(zero);
-    return result;
-}
+// The caller roots this result. Scalar elements pop through sal_rt_queue_pop.
+int64_t sal_dev_queue_take(int64_t handle) { return sal_rt_queue_pop(handle); }
 
-extern __int128 sal_dev_decimal_wide(int64_t handle);
-
-int64_t sal_dev_integer(int64_t handle) {
-    __int128 value = sal_dev_decimal_wide(handle);
-    if (value < INT64_MIN || value > INT64_MAX) return sal_rt_set_trap(3);
-    return (int64_t)value;
-}
+#include "keys.inc"

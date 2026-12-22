@@ -57,6 +57,24 @@ int main(void) {
     OK(CALL(f, "sal_rt_dec_drop", sum));
     finish(f, sal_clif_float_op(f, SAL_CLIF_FLOAT_TO_I64, 1, dbl, 0));
 
+    f = BEGIN(m, "ordered", 0);
+    one = CONST(f, 1), answer = CONST(f, 42);
+    Word set = NEW(f, "sal_rt_set_new"), queue = NEW(f, "sal_rt_queue_new");
+    value = CALL(f, "sal_rt_set_insert", set, answer);
+    value = CALL(f, "sal_rt_queue_push", queue, value);
+    copy = CALL(f, "sal_rt_queue_clone", queue);
+    OK(CALL(f, "sal_rt_queue_push", queue, CALL(f, "sal_rt_set_insert", set, answer)));
+    OK(CALL(f, "sal_rt_queue_pop", queue));
+    value = BIN(f, ADD, CALL(f, "sal_rt_queue_peek", queue), CALL(f, "sal_rt_queue_pop", copy));
+    value = BIN(f, ADD, value, CALL(f, "sal_rt_set_get_at", set, CONST(f, 0)));
+    OK(CALL(f, "sal_rt_set_drop", set));
+    OK(CALL(f, "sal_rt_queue_drop", queue));
+    OK(CALL(f, "sal_rt_queue_drop", copy));
+    finish(f, value);
+
+    f = BEGIN(m, "empty", 0);
+    finish(f, CALL(f, "sal_rt_queue_pop", NEW(f, "sal_rt_queue_new")));
+
     f = BEGIN(m, "live", 0);
     finish(f, NEW(f, "sal_rt_live_allocations"));
     f = BEGIN(m, "bad", 0);
@@ -67,7 +85,9 @@ int main(void) {
     check(m, "list", NULL, 0, 42, 0);
     check(m, "text", (Word[]){(intptr_t)"abc"}, 1, 'b', 0);
     check(m, "dec", (Word[]){(intptr_t)"40.5"}, 1, 42, 0);
+    check(m, "ordered", NULL, 0, 43, 0);
     check(m, "bad", NULL, 0, 0, SAL_CLIF_OVERFLOW);
     check(m, "live", NULL, 0, 0, 0);
+    check(m, "empty", NULL, 0, 0, SAL_CLIF_OVERFLOW);
     OK(sal_clif_module_free(m));
 }

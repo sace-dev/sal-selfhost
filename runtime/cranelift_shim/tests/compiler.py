@@ -53,7 +53,7 @@ def build(options, work):
     command = [options.builder, stream, work, str(options.jobs)]
 
     identity = sha256(check_output(["clang", "--version"]) + Path(__file__).read_bytes())
-    for path in sorted([*C_SOURCES, RUNTIME / "sal_rt_values.c", *RUNTIME.glob("*.inc"), *RUNTIME.glob("*.h")]):
+    for path in sorted([*C_SOURCES, RUNTIME / "sal_rt_values.c", *RUNTIME.glob("*.inc"), *RUNTIME.glob("*.h"), *SHIM.glob("*.inc")]):
         identity.update(path.read_bytes())
     runtime_key = identity.hexdigest()
 

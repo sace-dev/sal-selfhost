@@ -19,7 +19,9 @@ namespace backends.formal.lean
     state: LeanState
     definitions: String
     obligations: List<FormalObligation>
+    theorems: List<FormalTheorem>
     skipped: List<SkippedDeclaration>
+    known: LeanKnowledge
   end
 
   function leanParameters(edit state: LeanState, parameters: FirSeq<FirBinding>) returns String effects [alloc]
@@ -74,12 +76,13 @@ namespace backends.formal.lean
     return text
   end
 
-  -- A theorem under construction. `binders` holds the parameters and what is known of them,
-  -- `unfolded` every definition the proof opens.
+  -- What a theorem is about. `binders` holds the parameters and what is known of them,
+  -- `hypotheses` names the second part, `enumerated` the parameters a proof may split on.
   record LeanGoal
     binders: String
     arguments: List<String>
-    unfolded: List<String>
+    hypotheses: List<String>
+    enumerated: List<String>
   end
 
   -- Facts every value of a type has but its Lean type does not express.
@@ -105,10 +108,64 @@ namespace backends.formal.lean
     end
   end
 
+  -- How many values a choice without fields has, else 0.
+  function enumerationSize(moduleValue: FirModule, valueType: FirType) returns Int effects [alloc]
+  do
+    let name = match valueType
+      case FirTypeChoice(choiceName)
+        choiceName
+      else
+        ""
+    end
+    var count = 0
+    match findChoice(moduleValue, name)
+      case Some(declaration)
+        var cursor = declaration.variants
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              if sequenceLength(unbox(head).fields) > 0
+                return 0
+              end
+              count = count + 1
+              cursor = unbox(tail)
+          end
+        end
+      case None
+        let _ = 0
+    end
+    return count
+  end
+
+  -- Parameters that range over a choice without fields, up to 40 combinations in all.
+  function leanEnumerated(moduleValue: FirModule, parameters: FirSeq<FirBinding>) returns List<String> effects [alloc]
+  do
+    let names: List<String> = listNew()
+    var combinations = 1
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let size = enumerationSize(moduleValue, unbox(head).valueType)
+          if size > 0 and size <= 40 and combinations * size <= 40
+            combinations = combinations * size
+            listPush(names, leanVariable(unbox(head)))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
   function newLeanGoal(edit state: LeanState, parameters: FirSeq<FirBinding>) returns LeanGoal effects [alloc]
   do
     var binders = leanParameters(edit state, parameters)
     let arguments: List<String> = listNew()
+    let hypotheses: List<String> = listNew()
     var cursor = parameters
     while true
       match cursor
@@ -117,13 +174,15 @@ namespace backends.formal.lean
         case FirCons(head, tail)
           let fact = leanDomain(unbox(head))
           if fact != ""
-            binders = binders + "\n    (" + leanQuoted("domain." + integerText(listLength(arguments))) + " : " + fact + ")"
+            let hypothesis = leanQuoted("domain." + integerText(listLength(arguments)))
+            binders = binders + "\n    (" + hypothesis + " : " + fact + ")"
+            listPush(hypotheses, hypothesis)
           end
           listPush(arguments, leanVariable(unbox(head)))
           cursor = unbox(tail)
       end
     end
-    return LeanGoal(binders, arguments, listNew())
+    return LeanGoal(binders, arguments, hypotheses, leanEnumerated(state.module, parameters))
   end
 
   -- Assume every clause of `clauses`, whose definitions are named after `owner`.
@@ -138,49 +197,52 @@ namespace backends.formal.lean
           let index = integerText(unbox(head).index as Int)
           let name = owner + "." + index + "»"
           let fact = leanApply(name, goal.arguments) + " = .ok true"
-          goal.binders = goal.binders + "\n    (" + leanQuoted("requires." + index) + " : " + fact + ")"
-          listPush(goal.unfolded, name)
+          let hypothesis = leanQuoted("requires." + index)
+          goal.binders = goal.binders + "\n    (" + hypothesis + " : " + fact + ")"
+          listPush(goal.hypotheses, hypothesis)
           cursor = unbox(tail)
       end
     end
   end
 
-  -- Every definition reachable from the functions named in `roots`, in a fixed order.
-  function leanUnfold(state: LeanState, edit goal: LeanGoal, roots: List<String>) effects [alloc]
+  function leanCompose(scope: LeanScope) returns String effects [alloc]
   do
-    let reached = listClone(roots)
-    var index = 0
-    while index < listLength(reached)
-      match findFunction(state.module, listGet(reached, index))
-        case Some(concrete)
-          listPush(goal.unfolded, leanFunction(concrete.name))
-          var clauses = concrete.requiresClauses
-          while true
-            match clauses
-              case FirNil
-                break
-              case FirCons(head, tail)
-                listPush(goal.unfolded, leanClause(concrete.name, unbox(head).index))
-                clauses = unbox(tail)
-            end
-          end
-          let callees = definitionCallees(concrete)
-          for position in 0..listLength(callees)
-            if not listHas(reached, listGet(callees, position))
-              listPush(reached, listGet(callees, position))
-            end
-          end
-        case None
-          let _ = 0
-      end
-      index = index + 1
+    let lemmas: List<String> = listNew()
+    for index in 0..listLength(scope.lemmas)
+      listPush(lemmas, leanQuoted(listGet(scope.lemmas, index) + ".returns"))
     end
+    let text = "sal_compose [" + joinText(lemmas, ", ") + "] [" + joinText(scope.opened, ", ") + "]"
+    if listLength(scope.delayed) == 0
+      return text
+    end
+    return text + " [" + joinText(scope.delayed, ", ") + "]"
   end
 
-  -- A theorem that the search cannot prove stays an error in Lean: nothing is ever assumed in
-  -- its place.
-  function leanProof(opening: String, unfolded: List<String>) returns String effects [alloc]
+  -- The proof of a goal, as attempts in order: everything opened, calls closed with their
+  -- lemmas at hand, only contracts closed, each value of the enumerated parameters on its own,
+  -- and a search without any preparation. A goal that none of them proves stays an error in
+  -- Lean: nothing is ever assumed in its place.
+  function leanProof(edit used: List<String>, known: LeanKnowledge, roots: LeanRoots) returns String effects [alloc]
   do
-    return " := by\n" + opening + "  sal_prove [" + joinText(unfolded, ", ") + "]\n\n"
+    let whole = leanWholeScope(known, roots)
+    appendNames(edit used, whole.used)
+    let search = "sal_prove [" + joinText(whole.opened, ", ") + "]"
+    let attempts: List<String> = listNew()
+    listPush(attempts, search)
+    let modular = leanModularScope(known, roots)
+    if listLength(modular.lemmas) > 0
+      appendNames(edit used, modular.used)
+      listPush(attempts, leanCompose(modular))
+    end
+    let eager = leanClosedScope(known, LeanReach(roots, listNew(), true))
+    if listLength(eager.lemmas) > 0 and not listHas(attempts, leanCompose(eager))
+      appendNames(edit used, eager.used)
+      listPush(attempts, leanCompose(eager))
+    end
+    if listLength(roots.enumerated) > 0
+      listPush(attempts, "(cases " + joinText(roots.enumerated, " <;> cases ") + " <;> " + search + ")")
+    end
+    listPush(attempts, "sal_direct [" + joinText(whole.opened, ", ") + "]")
+    return "  first\n    | " + joinText(attempts, "\n    | ") + "\n\n"
   end
 end

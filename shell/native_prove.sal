@@ -1,0 +1,251 @@
+namespace shell.native_entry
+  use util::text
+
+  use diag::render
+
+  use frontend::check::table
+
+  use shell::standard_library
+
+  use prove::cache
+
+  use prove::keys
+
+  use prove::source
+
+  use prove::stages
+
+  use prove::driver
+
+  use prove::external
+
+  use shell::proc
+
+  use shell::fs_io
+
+  use shell::outcome
+
+  use shell::cli_args
+
+  use shell::prove_cli
+
+  extern function nativeEnvironment(name: StrSlice) returns Int effects [ffi]
+
+  -- Reads the user's secret cache key, making one when there is none.
+  extern function nativeCacheKey(path: StrSlice) returns Int effects [ffi]
+
+  -- An empty text when the variable isn't set.
+  private function environmentText(name: String) returns String effects [alloc, ffi]
+  do
+    let handle = nativeEnvironment(asStrSlice(name))
+    if handle == 0
+      return ""
+    end
+    return nativeText(handle)
+  end
+
+  -- The programs to start, and exactly which versions they are.
+  record SolverHost
+    leanProgram: String
+    toolchain: ToolchainIdentity
+  end
+
+  -- The first line that `program --version` prints. Empty when it can't run.
+  private function programVersion(program: String) returns String effects [alloc, ffi]
+  do
+    let commands: List<HostCommand> = listNew()
+    listPush(commands, HostCommand(words(program + " --version"), "", "", 60))
+    let result = listGet(runHostCommands(commands, 0), 0)
+    if result.exitCode != Some(0) or result.timedOut
+      return ""
+    end
+    return listGet(splitText(result.output.standardOutput, "\n"), 0)
+  end
+
+  -- Changes whenever this program is built or installed again. Zero when its
+  -- file can't be found.
+  private function compilerStamp(executablePath: String) returns Int effects [ffi]
+  do
+    let running = "/proc/self/exe"
+    let stamp = nativeFileStamp(asStrSlice(running))
+    if stamp != 0
+      return stamp
+    end
+    return nativeFileStamp(asStrSlice(executablePath))
+  end
+
+  -- Lean comes from `$SAL_LEAN`, the search path or elan's own folder.
+  private function solverHost(executablePath: String) returns SolverHost effects [alloc, ffi]
+  do
+    let candidates: List<String> = listNew()
+    let chosen = environmentText("SAL_LEAN")
+    if chosen != ""
+      listPush(candidates, chosen)
+    else
+      listPush(candidates, "lean")
+      listPush(candidates, joinPath(environmentText("HOME"), ".elan/bin/lean"))
+    end
+    var program = listGet(candidates, 0)
+    var version = ""
+    for index in 0..listLength(candidates)
+      if version == ""
+        version = programVersion(listGet(candidates, index))
+        if version != ""
+          program = listGet(candidates, index)
+        end
+      end
+    end
+    let compiler = "sal-selfhost " + integerText(compilerStamp(executablePath))
+    return SolverHost(program, ToolchainIdentity(compiler, programVersion("z3"), version))
+  end
+
+  -- Where proofs are kept between runs. An empty secret keeps none.
+  record ProofStore
+    path: String
+    secret: String
+  end
+
+  -- The key stays in the home folder, so nobody can forge a cache that is
+  -- shared through `--cache-dir`.
+  private function proofStore(command: ShellCommand, executablePath: String) returns ProofStore effects [alloc, ffi]
+  do
+    let home = environmentText("HOME")
+    if command.skipProofCache or home == "" or compilerStamp(executablePath) == 0
+      return ProofStore("", "")
+    end
+    let own = joinPath(home, ".cache/sal/sal3")
+    let configured = environmentText("SAL_CACHE_DIR")
+    let folder = if command.cacheDirectory != ""
+      command.cacheDirectory
+    else if configured != ""
+      configured
+    else
+      own
+    end
+    let keyPath = joinPath(own, "proofs.key")
+    let handle = nativeCacheKey(asStrSlice(keyPath))
+    if handle == 0
+      return ProofStore("", "")
+    end
+    return ProofStore(joinPath(folder, "proofs.cache"), nativeText(handle))
+  end
+
+  private function loadProofCache(store: ProofStore) returns ProofCache effects [alloc, ffi]
+  do
+    if store.secret == ""
+      return newProofCache("")
+    end
+    let handle = nativeCacheRead(asStrSlice(store.path))
+    if handle == 0
+      return newProofCache(store.secret)
+    end
+    return deserializeCache(nativeText(handle), store.secret)
+  end
+
+  -- Runs one round of requests in `folder`. `None` when a script can't be
+  -- written there.
+  private function askSolvers(
+    requests: List<ExternalSolverRequest>,
+    folder: String,
+    leanProgram: String
+  ) returns Option<List<ExternalSolverResponse>>
+    effects [alloc, ffi]
+  do
+    let commands: List<HostCommand> = listNew()
+    var megabytes = 512
+    for index in 0..listLength(requests)
+      let request = listGet(requests, index)
+      let path = joinPath(folder, request.fileName)
+      if nativeWriteFile(asStrSlice(path), asStrSlice(request.script)) == 0
+        return None
+      end
+      let command = listClone(request.command)
+      if request.tool == ToolLean
+        listSet(command, 0, leanProgram)
+        megabytes = 1536
+      end
+      listPush(commands, HostCommand(command, folder, "", request.timeoutSeconds))
+    end
+    let results = runHostCommands(commands, megabytes)
+    let responses: List<ExternalSolverResponse> = listNew()
+    for index in 0..listLength(results)
+      let result = listGet(results, index)
+      listPush(responses, ExternalSolverResponse(listGet(requests, index).script, result.exitCode, result.timedOut, result.output))
+    end
+    return Some(responses)
+  end
+
+  -- Asks each solver what the ones before it left open. A solver that is
+  -- missing, times out or fails settles nothing.
+  private function settledReport(source: ProofSource, initial: ProveOptions, plan: SolverPass) returns Option<ProveReport>
+    effects [alloc, ffi]
+  do
+    var options = initial
+    var report = proveLoaded(source, options)
+    for round in 0..plan.rounds
+      let requests = externalRequests(report, options)
+      if listLength(requests) > 0
+        match askSolvers(requests, plan.folder, plan.leanProgram)
+          case None
+            return None
+          case Some(responses)
+            options = acceptResponses(options, responses)
+            report = proveLoaded(source, options)
+        end
+      end
+    end
+    return Some(report)
+  end
+
+  record SolverPass
+    rounds: Int
+    folder: String
+    leanProgram: String
+  end
+
+  private function proveWithSolvers(modules: ModuleSeq, command: ShellCommand, executablePath: String) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    let kind = match solverNamed(command.solverName)
+      case Some(named)
+        named
+      case None
+        return shellLine("unknown solver: " + command.solverName, 2)
+    end
+    let scratch = nativeScratchOpen()
+    if scratch == 0
+      return shellLine("cannot make a scratch folder", 1)
+    end
+    let folder = nativeText(scratch)
+    let host = solverHost(executablePath)
+    let store = proofStore(command, executablePath)
+    let source = loadProofModules(modules)
+    var options = externalOptions(source, kind, store.secret)
+    options.toolchain = host.toolchain
+    options.cache = loadProofCache(store)
+    let settled = settledReport(source, options, SolverPass(externalRounds(kind), folder, host.leanProgram))
+    let _ = nativeScratchClose()
+    match settled
+      case None
+        return shellLine("cannot write to " + folder, 1)
+      case Some(report)
+        if store.secret != ""
+          let content = serializeCache(report.cache)
+          let _ = nativeCachePublish(asStrSlice(store.path), asStrSlice(content))
+        end
+        return proveOutcome(report, modules, command)
+    end
+  end
+
+  -- `prove` with a solver from outside this process.
+  function nativeProve(command: ShellCommand, files: List<SourceFile>, executablePath: String) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    return match provableModules(command, files)
+      case Err(outcome)
+        outcome
+      case Ok(modules)
+        proveWithSolvers(modules, command, executablePath)
+    end
+  end
+end

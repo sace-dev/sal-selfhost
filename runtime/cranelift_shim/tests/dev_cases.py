@@ -3,6 +3,7 @@ from pathlib import Path
 
 from native_oracle import Case, cases
 from native_probes import fixtures
+from native_shapes import shapes
 
 
 def probes(directory):
@@ -10,7 +11,7 @@ def probes(directory):
              "record", "option", "closure", "tree", "alias", "clone", "references",
              "mapAlias", "mapCopy", "mapReferences", "absent", "bytes", "append",
              "concat", "slice", "view", "editView", "viewBounds", "editBounds",
-             "single", "double", "early", "propagate"}
+             "single", "double", "early", "propagate", *(name for name, _, _ in shapes())}
     for source in fixtures(directory):
         if source.stem in extra:
             extra.remove(source.stem)

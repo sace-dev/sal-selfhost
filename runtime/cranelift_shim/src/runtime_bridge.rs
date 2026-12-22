@@ -87,6 +87,7 @@ mod containers;
 pub(crate) mod decimal;
 mod hooks;
 mod map;
+mod ordered;
 mod payload;
 pub(crate) use bytes::buffer;
 pub(crate) use hooks::symbols;

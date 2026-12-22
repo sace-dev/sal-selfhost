@@ -1,5 +1,15 @@
+#define _POSIX_C_SOURCE 200809L
 #include "sal_rt_internal.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 static int argument_count;
 static char **arguments;
@@ -30,27 +40,34 @@ int64_t sal_rt_fs_file_exists(int64_t path) {
     return 1;
 }
 
-int64_t sal_rt_fs_read_file(int64_t path) {
+static bool load_file(int64_t path, Block *buffer) {
     FILE *file = open_file(path, "rb");
-    if (!file) return sal_rt_set_trap(4);
-    Block buffer = {.width = 1};
+    if (!file) return false;
     bool success = true;
-    for (;;) {
-        if (!reserve(&buffer, buffer.length + 8192)) {
-            success = false;
-            break;
-        }
-        size_t count = fread((char *)buffer.data + buffer.length, 1, 8192, file);
-        buffer.length += count;
-        if (count < 8192) {
-            success = !ferror(file);
-            break;
-        }
+    for (size_t count = 8192; success && count == 8192;) {
+        success = reserve(buffer, buffer->length + 8192);
+        count = success ? fread((char *)buffer->data + buffer->length, 1, 8192, file) : 0;
+        buffer->length += count;
     }
-    if (fclose(file)) success = false;
-    int64_t result = success ? sal_rt_str_from_utf8((intptr_t)buffer.data, buffer.length)
-                             : sal_rt_set_trap(4);
+    if (ferror(file)) success = false;
+    return !fclose(file) && success;
+}
+
+int64_t sal_rt_fs_read_file(int64_t path) {
+    Block buffer = {.width = 1};
+    int64_t result = load_file(path, &buffer) ? sal_rt_str_from_utf8((intptr_t)buffer.data, buffer.length)
+                                              : sal_rt_set_trap(4);
     free_data(&buffer);
+    return result;
+}
+
+// Only the validation below may trap here, so an earlier fault stays pending.
+int64_t sal_rt_fs_try_read_file(int64_t path) {
+    int64_t earlier = sal_rt_has_arith_error();
+    Block buffer = {.width = 1};
+    int64_t result = load_file(path, &buffer) ? sal_rt_str_from_utf8((intptr_t)buffer.data, buffer.length) : 0;
+    free_data(&buffer);
+    if (!result && !earlier) sal_rt_take_arith_error();
     return result;
 }
 
@@ -72,3 +89,5 @@ void sal_rt_exit(int64_t code) {
     sal_rt_reset_runtime();
     exit((int)code);
 }
+
+#include "sal_rt_command.inc"

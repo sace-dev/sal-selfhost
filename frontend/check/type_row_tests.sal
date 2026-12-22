@@ -1,0 +1,254 @@
+namespace frontend.check.type_row_tests
+  use types::span
+
+  use types::ty
+
+  use types::ast_stmt
+
+  use util::text
+
+  use kernels::effect
+
+  use frontend::check::table
+
+  use frontend::check::type_graph
+
+  use frontend::check::type_row
+
+  use frontend::check::type_row_build
+
+  use frontend::check::type_proofs
+
+  use frontend::check::closure_escape
+
+  use frontend::check::wellformed_traits
+
+  use frontend::check::test_helpers
+
+  function namedType(name: String) returns TypeExpression
+  do
+    return TypeNamed(name, TypeSeqNil, dummySpan())
+  end
+
+  function genericType(name: String, argument: TypeExpression) returns TypeExpression effects [alloc]
+  do
+    return TypeNamed(name, TypeSeqCons(own(argument), own(TypeSeqNil)), dummySpan())
+  end
+
+  function tableFrom(source: String) returns SymbolTable effects [alloc]
+  do
+    let context = buildSymbolTable(ModuleSeqCons(parseModuleSource(source, 1), own(ModuleSeqNil)), true)
+    assertEq(formatDiagnostics(context.diagnostics), "")
+    return context.table
+  end
+
+  -- The names whose row carries any of the wanted facts, in the given order.
+  function namesWithFact(table: SymbolTable, names: String, wanted: Int) returns String effects [alloc]
+  do
+    var found = ""
+    let candidates = words(names)
+    for position in 0..listLength(candidates)
+      let name = listGet(candidates, position)
+      let summary = summarizeType(table, namedType(name))
+      assertEq(summary.facts & unsettledFact(), 0)
+      if summary.facts & wanted != 0
+        found = found + name + " "
+      end
+    end
+    return found
+  end
+
+  -- Without rows every query falls back to the exact walk.
+  function withoutRows(table: SymbolTable) returns SymbolTable effects [alloc]
+  do
+    var bare = table
+    bare.variantOwners.typeRows = newTypeRows()
+    return bare
+  end
+
+  function assertSameAnswers(table: SymbolTable, valueType: TypeExpression) effects [alloc]
+  do
+    let bare = withoutRows(table)
+    assertEq(graphTypeIsMust(table, valueType), graphTypeIsMust(bare, valueType))
+    assertEq(graphContainsSecret(table, valueType), graphContainsSecret(bare, valueType))
+    assertEq(graphContainsPayload(table, valueType, SearchInlineBox), graphContainsPayload(bare, valueType, SearchInlineBox))
+    assert(structuralTraitViolation(table, valueType, false) == structuralTraitViolation(bare, valueType, false))
+    assert(structuralTraitViolation(table, valueType, true) == structuralTraitViolation(bare, valueType, true))
+    assert(peelAliasOrUnit(table, valueType, 0) == peelAliasOrUnit(bare, valueType, 0))
+  end
+
+  test "facts travel through every level of a chain and stop at unrelated types" effects [alloc]
+  do
+    let base = "must record Token\n  value: Int\nend\nrecord Key\n  bytes: Secret<Int>\nend\nrecord Boxed\n  inner: Own<Int>\nend\n"
+    let calls = "record Caller\n  run: Fn() returns Int\nend\nrecord Plain\n  count: Int\nend\n"
+    let uses = "choice Holder\n  Empty\n  Held(token: Token)\nend\nrecord Outer\n  key: Key\n  boxed: Boxed\nend\nrecord Top\n  outer: Outer\n  caller: Caller\nend\n"
+    let table = tableFrom(base + calls + uses)
+    let names = "Token Key Boxed Caller Plain Holder Outer Top"
+    assertEq(namesWithFact(table, names, mustFact()), "Token Holder ")
+    assertEq(namesWithFact(table, names, secretFact()), "Key Outer Top ")
+    assertEq(namesWithFact(table, names, ownFact()), "Boxed Outer Top ")
+    assertEq(namesWithFact(table, names, functionFact()), "Caller Top ")
+  end
+
+  test "the order of declarations does not change a fact" effects [alloc]
+  do
+    let first = "record Top\n  middle: Middle\nend\nrecord Middle\n  bottom: Bottom\nend\n"
+    let second = "record Bottom\n  key: Secret<Int>\nend\n"
+    assertEq(namesWithFact(tableFrom(first + second), "Top Middle Bottom", secretFact()), "Top Middle Bottom ")
+    assertEq(namesWithFact(tableFrom(second + first), "Top Middle Bottom", secretFact()), "Top Middle Bottom ")
+  end
+
+  test "facts reach a fixed point around cycles" effects [alloc]
+  do
+    let ring = "record North\n  next: Option<Own<East>>\nend\nrecord East\n  next: Option<Own<South>>\nend\nrecord South\n  next: Option<Own<North>>\n  spur: Spur\nend\n"
+    let spur = "record Spur\n  back: Option<Own<Twin>>\n  key: Secret<Int>\nend\nrecord Twin\n  next: Option<Own<Spur>>\n  run: Fn() returns Int\nend\n"
+    let apart = "choice Tree\n  Leaf(value: Int)\n  Branch(left: Own<Tree>, right: Own<Tree>)\nend\n"
+    let table = tableFrom(ring + spur + apart)
+    let names = "North East South Spur Twin Tree"
+    assertEq(namesWithFact(table, names, secretFact()), "North East South Spur Twin ")
+    assertEq(namesWithFact(table, names, functionFact()), "North East South Spur Twin ")
+    assertEq(namesWithFact(table, names, ownFact()), "North East South Spur Twin Tree ")
+    assertEq(namesWithFact(table, names, mustFact()), "")
+  end
+
+  test "a linear type inside a cycle marks the whole cycle" effects [alloc]
+  do
+    let table = tableFrom("must record Token\n  value: Int\nend\nchoice Tree\n  Leaf(token: Token)\n  Branch(left: Own<Tree>)\nend\nrecord Plain\n  value: Int\nend\n")
+    assertEq(namesWithFact(table, "Token Tree Plain", mustFact()), "Token Tree ")
+    assert(graphTypeIsMust(table, TypeOption(own(namedType("Tree")))))
+    assert(provesAbsent(table, TypeOption(own(namedType("Plain"))), mustFact()))
+  end
+
+  test "wrappers add their own fact and keep those of their content" effects [alloc]
+  do
+    let table = tableFrom("record Key\n  bytes: Secret<Int>\nend\nrecord Plain\n  value: Int\nend\n")
+    let key = namedType("Key")
+    let plain = namedType("Plain")
+    assertEq(summarizeType(table, TypeOption(own(plain))).facts, 0)
+    assertEq(summarizeType(table, TypeResult(own(plain), own(TypeInteger))).facts, 0)
+    assertEq(summarizeType(table, TypeList(own(plain))).facts, handleFact())
+    assertEq(summarizeType(table, TypeOwn(own(plain))).facts, ownFact())
+    assertEq(summarizeType(table, TypeSecret(own(plain))).facts, secretFact())
+    assertEq(summarizeType(table, TypeOption(own(key))).facts, secretFact())
+    assertEq(summarizeType(table, TypeResult(own(TypeInteger), own(key))).facts, secretFact())
+    assertEq(summarizeType(table, TypeResult(own(key), own(TypeInteger))).facts, secretFact())
+    assertEq(summarizeType(table, TypeList(own(key))).facts, handleFact() | secretFact())
+    assertEq(summarizeType(table, TypeOwn(own(key))).facts, ownFact() | secretFact())
+    let once = TypeFunction(ParameterTypeNil, own(key), effectNone(), true)
+    assertEq(summarizeType(table, once).facts, functionFact() | mustFact())
+  end
+
+  test "containers and boxes end inline storage" effects [alloc]
+  do
+    let table = tableFrom("record Wide\n  first: Int\n  second: Int\n  third: Int\nend\n")
+    let wide = namedType("Wide")
+    assertEq(summarizeType(table, wide).cells, 4)
+    assertEq(summarizeType(table, TypeOption(own(wide))).cells, 5)
+    assertEq(summarizeType(table, TypeList(own(wide))).cells, 1)
+    assertEq(summarizeType(table, TypeOwn(own(wide))).cells, 1)
+  end
+
+  test "comparable and hashable types are proved without a walk" effects [alloc]
+  do
+    let table = tableFrom("record Point\n  left: Int\n  right: UInt8\nend\nrecord Label\n  text: String\n  point: Point\nend\nrecord Bag\n  items: List<Int>\nend\n")
+    assert(provesComparable(table, namedType("Point"), true))
+    assert(provesComparable(table, namedType("Label"), false))
+    assert(not provesComparable(table, namedType("Label"), true))
+    assert(not provesComparable(table, namedType("Bag"), false))
+    assert(provesSlot(table, namedType("Point"), true))
+    assert(provesSlot(table, namedType("Label"), false))
+    assert(not provesSlot(table, namedType("Label"), true))
+  end
+
+  test "generic instances take facts from fields and from unused arguments" effects [alloc]
+  do
+    let generic = "record Bag<item>\n  held: List<item>\nend\nrecord Tag<item>\n  value: Int\nend\n"
+    let table = tableFrom(generic + "record User\n  plain: Bag<Int>\n  hidden: Bag<Secret<Int>>\n  boxed: Bag<Own<Int>>\nend\nrecord Caller\n  tag: Tag<Fn() returns Int>\nend\n")
+    let boxed = genericType("Bag", TypeOwn(own(TypeInteger)))
+    assertEq(summarizeType(table, genericType("Bag", TypeInteger)).facts, handleFact())
+    assertEq(summarizeType(table, genericType("Bag", TypeSecret(own(TypeInteger)))).facts, handleFact() | secretFact())
+    assertEq(summarizeType(table, boxed).facts, handleFact() | ownFact() | slotFact())
+    assertEq(namesWithFact(table, "User Caller", functionFact()), "Caller ")
+    assert(provesWellFormed(table, genericType("Bag", TypeInteger), false))
+    assert(not provesWellFormed(table, boxed, false))
+  end
+
+  test "a generic declaration and an unnamed instance stay unsettled" effects [alloc]
+  do
+    let table = tableFrom("record Bag<item>\n  held: List<item>\nend\nrecord User\n  plain: Bag<Int>\nend\n")
+    assertEq(summarizeType(table, namedType("Bag")).facts, unsettledFact())
+    assertEq(summarizeType(table, genericType("Bag", TypeString)).facts, unsettledFact())
+    assertEq(summarizeType(table, namedType("Missing")).facts, unsettledFact())
+    assert(not provesAbsent(table, genericType("Bag", TypeString), 0))
+    assertEq(summarizeType(table, namedType("item")).facts & parameterFact(), parameterFact())
+  end
+
+  test "an endlessly growing generic ends without a proof" effects [alloc]
+  do
+    let table = tableFrom("record Grow<item>\n  next: Option<Own<Grow<List<item>>>>\nend\nrecord Root\n  grow: Grow<Int>\nend\n")
+    assert(summarizeType(table, namedType("Root")).facts & unsettledFact() != 0)
+    assert(not provesAbsent(table, namedType("Root"), secretFact()))
+    assertSameAnswers(table, namedType("Root"))
+  end
+
+  test "units and refined aliases are not plain, and neither is what holds them" effects [alloc]
+  do
+    let table = tableFrom("unit Cents: Int\ntype Port = Int where self >= 1\nrecord Price\n  amount: Cents\nend\nrecord Plain\n  value: Int\nend\n")
+    assert(not isPlainDeclaration(table, "Cents"))
+    assert(not isPlainDeclaration(table, "Port"))
+    assert(not isPlainDeclaration(table, "Price"))
+    assert(isPlainDeclaration(table, "Plain"))
+    assert(peelAliasOrUnit(table, namedType("Cents"), 0) == TypeInteger)
+    assertSameAnswers(table, namedType("Price"))
+  end
+
+  test "types at the limits of the walks are left to the walks" effects [alloc]
+  do
+    var chain = ""
+    for position in 0..140
+      chain = chain + "record Link" + integerText(position) + "\n  next: Link" + integerText(position + 1) + "\nend\n"
+    end
+    let table = tableFrom(chain + "record Link140\n  key: Secret<Int>\nend\nrecord Endless\n  again: Endless\nend\n")
+    assert(not provesAbsent(table, namedType("Link0"), mustFact()))
+    assert(provesAbsent(table, namedType("Link100"), mustFact()))
+    assert(summarizeType(table, namedType("Link0")).facts & secretFact() != 0)
+    assert(summarizeType(table, namedType("Endless")).cells >= rowLimit())
+    assert(not provesSlot(table, namedType("Endless"), false))
+    assertSameAnswers(table, namedType("Link0"))
+    assertSameAnswers(table, namedType("Link100"))
+    assertSameAnswers(table, namedType("Endless"))
+  end
+
+  test "a new declaration drops the rows and a rebuild settles them again" effects [alloc]
+  do
+    let holder = "record Holder\n  key: Secret<Int>\nend\n"
+    var context = buildSymbolTable(ModuleSeqCons(parseModuleSource(holder, 1), own(ModuleSeqNil)), true)
+    assertEq(summarizeType(context.table, namedType("Holder")).facts, secretFact())
+    let nested = FieldDeclaration("nested", namedType("Holder"), dummySpan())
+    let fields = FieldDeclarationCons(nested, own(FieldDeclarationNil))
+    indexTypeDeclaration(edit context, "", DeclarationRecord("Outer", VisibilityPublic, false, NameNil, fields, dummySpan()))
+    assertEq(listLength(context.table.variantOwners.typeRows.rows), 0)
+    assertEq(summarizeType(context.table, namedType("Holder")).facts, unsettledFact())
+    assert(graphContainsSecret(context.table, namedType("Outer")))
+    context.table.variantOwners.typeRows = buildTypeRows(context.table)
+    assertEq(summarizeType(context.table, namedType("Outer")).facts, secretFact())
+  end
+
+  test "rows and walks agree on a mixed program" effects [alloc]
+  do
+    let leaves = "must record Token\n  value: Int\nend\nunit Cents: Int\nrecord Price\n  amount: Cents\nend\nrecord Ratio\n  value: Float64\nend\nrecord Raw\n  data: Bytes\nend\n"
+    let middle = "choice Shape\n  Dot\n  Line(length: Ratio)\n  Many(shapes: List<Shape>)\nend\nrecord Vault\n  key: Secret<Int>\n  price: Price\nend\nrecord Grid\n  cells: Array<Int, 9>\nend\n"
+    let table = tableFrom(leaves + middle + "record World\n  shape: Shape\n  grid: Grid\n  vault: Own<Vault>\nend\n")
+    let names = words("Token Cents Price Ratio Raw Shape Vault Grid World")
+    for position in 0..listLength(names)
+      let valueType = namedType(listGet(names, position))
+      assertSameAnswers(table, valueType)
+      assertSameAnswers(table, TypeOption(own(valueType)))
+      assertSameAnswers(table, TypeList(own(valueType)))
+      assertSameAnswers(table, TypeOwn(own(valueType)))
+      assertSameAnswers(table, TypeResult(own(valueType), own(TypeInteger)))
+      let known = knownCapturePayload(table, valueType, HeldFunction)
+      assert(known == Some(false))
+    end
+  end
+end
