@@ -12,6 +12,7 @@ import arithmetic
 import collections_cow
 import control
 import faults
+import nested
 import ordered
 import ownership
 import rawbytes
@@ -23,6 +24,7 @@ FAMILIES = (
     arithmetic.expressions, arithmetic.comparisons, arithmetic.bits, arithmetic.casts, arithmetic.decimals,
     texts.strings, texts.string_reads, texts.join_loop, rawbytes.buffers,
     collections_cow.lists, collections_cow.maps, collections_cow.arrays,
+    nested.fields, nested.elements,
     ordered.sets, ordered.queues, ordered.list_loops,
     shapes.records, shapes.choices, shapes.trees, shapes.generics,
     control.loops, control.recursion, control.closures, faults.unwinding, faults.contracts,

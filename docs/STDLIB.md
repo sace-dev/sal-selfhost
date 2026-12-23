@@ -78,6 +78,10 @@ sal check --stdlib=stdlib app.sal
 # Run the entire standard library test and law suite
 sal test --stdlib=stdlib
 
-# Build a native object linked with stdlib FFI archives
-sal build --release --stdlib=stdlib --entry main app.sal -o app.o
+# Build the Rust library behind the hosted modules once, then a native program
+bash runtime/stdlib_ffi/build_archive.sh
+sal build --stdlib=stdlib -o app app.sal
+
+# Write LLVM IR instead of a program
+sal build --stdlib=stdlib -o app.ll app.sal
 ```

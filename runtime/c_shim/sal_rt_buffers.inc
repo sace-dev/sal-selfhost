@@ -57,16 +57,18 @@ int64_t sal_rt_bytes_push(int64_t handle, int64_t byte) {
 }
 
 int64_t sal_rt_bytes_slice(int64_t handle, int64_t start, int64_t end) {
+    if (SAL_UNLIKELY(promotion)) return enlist_secret();
     Block *block = require_block(handle, BYTES);
     if (!valid_range(block, start, end)) return 0;
-    return copy_buffer(BYTES, (char *)block->data + start, end - start);
+    // An empty buffer may have no data pointer to add to.
+    return copy_buffer(BYTES, end > start ? (char *)block->data + start : NULL, end - start);
 }
 
 int64_t sal_rt_bytes_append(int64_t destination, int64_t source) {
     Block *first = detach(destination, BYTES);
     Block *second = require_block(source, BYTES);
     if (!first || !second || !reserve(first, first->length + second->length)) return 0;
-    memcpy((char *)first->data + first->length, second->data, second->length);
+    if (second->length) memcpy((char *)first->data + first->length, second->data, second->length);
     first->length += second->length;
     return (int64_t)first->length;
 }

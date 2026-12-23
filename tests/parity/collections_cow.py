@@ -1,4 +1,4 @@
-"""Positive families: List and Map with copy-on-write clones and shared handles."""
+"""Positive families: List and Map copies, arrays. Every copy is a value of its own."""
 from integers import KINDS, limits, sample
 from keys import key_kind
 from program import BOUNDS, OVERFLOW, quote
@@ -18,27 +18,24 @@ def show(program, kind, expression, value):
     (program.number if kind == "Int" else program.text)(expression, value)
 
 
-def new_alias(program, rng, handles, clone):
-    """A clone snapshots in O(1); a plain binding shares the same container."""
-    origin, model = rng.choice(handles)
+def new_copy(program, copies, clone):
+    """A clone and a plain binding mean the same: neither side sees later writes to the other."""
+    origin, model = program.rng.choice(copies)
     name = program.fresh("other")
-    if rng.random() < 0.7:
-        program.add(f"let {name} = {clone}({origin})")
-        handles.append((name, model.copy()))
-    else:
-        program.add(f"let {name} = {origin}")
-        handles.append((name, model))
+    source = f"{clone}({origin})" if program.rng.random() < 0.4 else origin
+    program.add(f"let {name} = {source}")
+    copies.append((name, model.copy()))
 
 
 def lists(program):
     rng, kind = program.rng, program.rng.choice(("Int", "String"))
-    handles = [(program.fresh("items"), [])]
-    program.add(f"let {handles[0][0]}: List<{kind}> = listNew()")
+    copies = [(program.fresh("items"), [])]
+    program.add(f"let {copies[0][0]}: List<{kind}> = listNew()")
     for _ in range(rng.randrange(4, 12)):
-        name, model = rng.choice(handles)
+        name, model = rng.choice(copies)
         literal, value = element(rng, kind)
-        if len(handles) < 4 and rng.random() < 0.25:
-            new_alias(program, rng, handles, "listClone")
+        if len(copies) < 4 and rng.random() < 0.25:
+            new_copy(program, copies, "listClone")
         elif model and rng.random() < 0.4:
             index = rng.randrange(len(model))
             program.add(f"listSet({name}, {index}, {literal})")
@@ -46,12 +43,12 @@ def lists(program):
         else:
             program.add(f"listPush({name}, {literal})")
             model.append(value)
-    for name, model in handles:
+    for name, model in copies:
         program.number(f"listLength({name})", len(model))
         for index, value in enumerate(model):
             show(program, kind, f"listGet({name}, {index})", value)
     if rng.random() < 0.12:
-        name, model = rng.choice(handles)
+        name, model = rng.choice(copies)
         show(program, kind, f"listGet({name}, {rng.choice((-1, len(model)))})", 0 if kind == "Int" else "")
         program.fault(BOUNDS)
 
@@ -59,15 +56,15 @@ def lists(program):
 def maps(program):
     rng, stored = program.rng, program.rng.choice(("Int", "String"))
     kind, draw = key_kind(program)
-    handles = [(program.fresh("table"), {})]
-    program.add(f"let {handles[0][0]}: Map<{kind}, {stored}> = mapNew()")
+    copies = [(program.fresh("table"), {})]
+    program.add(f"let {copies[0][0]}: Map<{kind}, {stored}> = mapNew()")
     seen = {}
     for _ in range(rng.randrange(4, 14)):
-        name, model = rng.choice(handles)
+        name, model = rng.choice(copies)
         spelling, value = draw(rng)
         seen[spelling] = value
-        if len(handles) < 4 and rng.random() < 0.2:
-            new_alias(program, rng, handles, "mapClone")
+        if len(copies) < 4 and rng.random() < 0.2:
+            new_copy(program, copies, "mapClone")
         elif rng.random() < 0.2:
             program.flag(f"mapRemove({name}, {spelling})", value in model)
             model.pop(value, None)
@@ -75,13 +72,13 @@ def maps(program):
             literal, entry = element(rng, stored)
             program.add(f"mapSet({name}, {spelling}, {literal})")
             model[value] = entry
-    for name, model in handles:
+    for name, model in copies:
         program.number(f"mapLength({name})", len(model))
         for spelling, value in seen.items():
             program.flag(f"mapHas({name}, {spelling})", value in model)
             if value in model:
                 show(program, stored, f"mapGet({name}, {spelling})", model[value])
-    missing = [(name, spelling) for name, model in handles
+    missing = [(name, spelling) for name, model in copies
                for spelling, value in seen.items() if value not in model]
     if missing and rng.random() < 0.15:
         name, spelling = rng.choice(missing)

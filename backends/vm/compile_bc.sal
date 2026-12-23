@@ -1,4 +1,6 @@
 namespace backends.vm.compile_bc
+  use backends::vm::borrows
+
   use backends::vm::emission
 
   use backends::vm::expressions
@@ -16,16 +18,19 @@ namespace backends.vm.compile_bc
   function vmBlock(edit emitter: VmEmitter, statements: MirSeq<MirStatement>) effects [alloc]
   do
     let floor = listLength(emitter.locals)
+    let owned = listLength(emitter.owned)
     var cursor = statements
     while true
       match cursor
         case MirNil
           break
         case MirCons(head, tail)
-          vmStatement(edit emitter, unbox(head))
           cursor = unbox(tail)
+          vmStatement(edit emitter, unbox(head), cursor)
+          vmRetire(edit emitter, owned)
       end
     end
+    vmEndOwned(edit emitter, owned)
     vmEndScope(edit emitter, floor)
   end
 
@@ -44,6 +49,8 @@ namespace backends.vm.compile_bc
   do
     let outerBreak = emitter.breakTarget
     let outerContinue = emitter.continueTarget
+    let outerFloor = emitter.loopFloor
+    emitter.loopFloor = listLength(emitter.owned)
     let branch = vmPosition(emitter)
     vmEmit(edit emitter, BytecodeBranchIfFalse(0))
 
@@ -57,6 +64,7 @@ namespace backends.vm.compile_bc
     vmPatch(edit emitter, branch + 2)
     emitter.breakTarget = outerBreak
     emitter.continueTarget = outerContinue
+    emitter.loopFloor = outerFloor
   end
 
   function vmRange(edit emitter: VmEmitter, statement: MirStatement) effects [alloc]
@@ -88,69 +96,13 @@ namespace backends.vm.compile_bc
     end
   end
 
-  record VmSubject
-    slot: UInt32
-    valueType: MirType
-  end
-
-  function vmPattern(edit emitter: VmEmitter, subject: VmSubject, pattern: MirPattern) effects [alloc]
-  do
-    vmEmit(edit emitter, BytecodeLoad(subject.slot))
-    match pattern
-      case MirPatternWildcard
-        vmEmit(edit emitter, BytecodePop)
-        vmEmit(edit emitter, BytecodeConstantBool(true))
-      case MirPatternVariant(_, tag, _)
-        vmEmit(edit emitter, BytecodeGetTag)
-        vmEmit(edit emitter, BytecodeConstantInteger(tag as Int128, BytecodeInt64))
-        vmEmit(edit emitter, BytecodeCompareInteger(BytecodeCompareEqual, BytecodeInt64))
-      case MirPatternInteger(value)
-        let width = vmWidth(subject.valueType)
-        vmEmit(edit emitter, BytecodeConstantInteger(value, width))
-        vmEmit(edit emitter, BytecodeCompareInteger(BytecodeCompareEqual, width))
-      case MirPatternBool(flag)
-        vmEmit(edit emitter, BytecodeConstantBool(flag))
-        vmEmit(edit emitter, BytecodeCompareBool(BytecodeCompareEqual))
-    end
-  end
-
-  function vmBindings(edit emitter: VmEmitter, subject: VmSubject, pattern: MirPattern) effects [alloc]
-  do
-    match pattern
-      case MirPatternVariant(_, tag, bindings)
-        let fields = vmLayout(emitter.tables, vmTypeName(subject.valueType), tag)
-        var cursor = bindings
-        var index: UInt32 = 0
-        while true
-          match cursor
-            case MirNil
-              break
-            case MirCons(head, tail)
-              let binding = unbox(head)
-              let slot = vmAllocate(edit emitter, binding.local)
-              let position = vmLookup(fields, binding.field)
-              vmEmit(edit emitter, BytecodeLoad(subject.slot))
-              if position < 0
-                vmEmit(edit emitter, BytecodeGetPayload(index))
-              else
-                vmEmit(edit emitter, BytecodeGetPayload(position as UInt32))
-              end
-              vmEmit(edit emitter, BytecodeStore(slot))
-              index = index + 1
-              cursor = unbox(tail)
-          end
-        end
-      else
-        return
-    end
-  end
-
   function vmMatch(edit emitter: VmEmitter, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
   do
     vmExpression(edit emitter, scrutinee)
     let slot = vmAllocate(edit emitter, "")
     vmEmit(edit emitter, BytecodeStore(slot))
     let subject = VmSubject(slot, scrutinee.valueType)
+    let isOwned = vmHolds(emitter.tables, scrutinee.valueType) and not vmBorrows(scrutinee)
     var exits: List<UInt32> = listNew()
     var cursor = arms
     while true
@@ -163,8 +115,13 @@ namespace backends.vm.compile_bc
           let branch = vmPosition(emitter)
           vmEmit(edit emitter, BytecodeBranchIfFalse(0))
           let floor = listLength(emitter.locals)
+          let owned = listLength(emitter.owned)
           vmBindings(edit emitter, subject, arm.pattern)
+          if isOwned
+            vmEmit(edit emitter, BytecodeScrub(slot))
+          end
           vmBlock(edit emitter, arm.body)
+          vmEndOwned(edit emitter, owned)
           vmEndScope(edit emitter, floor)
           listPush(exits, vmPosition(emitter))
           vmEmit(edit emitter, BytecodeJump(0))
@@ -179,23 +136,6 @@ namespace backends.vm.compile_bc
       index = index + 1
     end
     vmEmit(edit emitter, BytecodeDrop(slot))
-  end
-
-  function vmDropPlace(edit emitter: VmEmitter, place: MirPlace) effects [alloc]
-  do
-    match place
-      case PlaceLocal(name, valueType)
-        let slot = vmLocalIndex(emitter, name)
-        match valueType
-          case MirTypeSecret(_)
-            vmEmit(edit emitter, BytecodeScrub(slot))
-          else
-            vmEmit(edit emitter, BytecodeDrop(slot))
-        end
-      case PlaceField(_, _, _)
-        vmEmit(edit emitter, BytecodeConstantUnit)
-        vmStorePlace(edit emitter, place)
-    end
   end
 
   function vmDiscard(edit emitter: VmEmitter, expression: MirExpression) effects [alloc]
@@ -224,26 +164,21 @@ namespace backends.vm.compile_bc
     vmEmit(edit emitter, BytecodePop)
   end
 
-  function vmStatement(edit emitter: VmEmitter, statement: MirStatement) effects [alloc]
+  function vmStatement(edit emitter: VmEmitter, statement: MirStatement, rest: MirSeq<MirStatement>) effects [alloc]
   do
     match statement
-      case MirLet(name, valueType, value)
-        vmExpression(edit emitter, value)
-        match valueType
-          case MirTypeSecret(_)
-            vmEmit(edit emitter, BytecodeCallRuntime("vm.secret", 1, false))
-          else
-            let _ = name
-        end
-        let slot = vmAllocate(edit emitter, name)
-        vmEmit(edit emitter, BytecodeStore(slot))
+      case MirLet(_, _, _)
+        vmLet(edit emitter, statement, rest)
       case MirAssign(place, value)
-        vmExpression(edit emitter, value)
+        vmOwnedValue(edit emitter, value)
+        if vmHolds(emitter.tables, vmPlaceType(place))
+          vmReleasePlace(edit emitter, place)
+        end
         vmStorePlace(edit emitter, place)
       case MirArraySet(place, index, value)
         vmLoadPlace(edit emitter, place)
         vmExpression(edit emitter, index)
-        vmExpression(edit emitter, value)
+        vmOwnedValue(edit emitter, value)
         vmChecked(edit emitter, BytecodeArraySet)
         vmStorePlace(edit emitter, place)
       case MirIf(condition, thenBody, elseBody)
@@ -263,21 +198,19 @@ namespace backends.vm.compile_bc
       case MirForRange(_, _, _, _, _)
         vmRange(edit emitter, statement)
       case MirBreak
+        let floor = emitter.loopFloor
+        vmEmitReleases(edit emitter, floor, 4294967295)
         let target = emitter.breakTarget
         vmEmit(edit emitter, BytecodeJump(target))
       case MirContinue
+        let floor = emitter.loopFloor
+        vmEmitReleases(edit emitter, floor, 4294967295)
         let target = emitter.continueTarget
         vmEmit(edit emitter, BytecodeJump(target))
       case MirMatch(scrutinee, arms)
         vmMatch(edit emitter, scrutinee, arms)
       case MirReturn(value)
-        match value
-          case Some(expression)
-            vmExpression(edit emitter, expression)
-          case None
-            vmEmit(edit emitter, BytecodeConstantUnit)
-        end
-        vmEmitReturn(edit emitter)
+        vmReturn(edit emitter, value)
       case MirExpressionStatement(expression)
         vmDiscard(edit emitter, expression)
       case MirTrapIf(condition, code)
@@ -297,6 +230,7 @@ namespace backends.vm.compile_bc
   do
     var locals: List<String> = listNew()
     var outputs: List<UInt32> = listNew()
+    var lent: List<String> = listNew()
     var parameters = declaration.parameters
     while true
       match parameters
@@ -306,13 +240,18 @@ namespace backends.vm.compile_bc
           if unbox(head).mode == MirModeEdit
             listPush(outputs, listLength(locals) as UInt32)
           end
+          if unbox(head).mode != MirModeTake
+            listPush(lent, unbox(head).name)
+          end
           listPush(locals, unbox(head).name)
           parameters = unbox(tail)
       end
     end
     let arity = listLength(locals) as UInt32
-    var emitter = VmEmitter(tables, locals, listNew(), localSites, 0, 0, 0, outputs)
+    var emitter = VmEmitter(tables, locals, listNew(), localSites, 0, 0, 0, outputs, listNew(), 0, lent)
+    vmTakeParameters(edit emitter, declaration.parameters)
     vmBlock(edit emitter, declaration.body)
+    vmEmitReleases(edit emitter, 0, 4294967295)
     vmEmit(edit emitter, BytecodeConstantUnit)
     vmEmitReturn(edit emitter)
     tables = emitter.tables
@@ -325,10 +264,10 @@ namespace backends.vm.compile_bc
 
   function compileMirToBytecode(module: MirModule, entryName: String) returns BytecodeModule effects [alloc]
   do
-    var tables = VmTables(emptyInterner(), listNew(), listNew(), emptyInterner())
+    var tables = VmTables(emptyInterner(), listNew(), listNew(), emptyInterner(), listNew())
     vmTables(edit tables, module)
-    -- Group once, in source order, so every function sees its own ordered
-    -- diagnostics without a full scan of the module for each routine.
+    vmFindHolding(edit tables, module)
+
     let groups: List<List<TrapSite>> = listNew()
     for index in 0..listLength(tables.functions.names)
       let bucket: List<TrapSite> = listNew()

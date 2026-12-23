@@ -1,0 +1,287 @@
+namespace backends.formal.normal
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_blocks
+
+  use ir::fir_operations
+
+  use backends::formal::terms
+
+  -- Loops in normal form. The state of a loop is what its passes change: a local they only read
+  -- keeps its outer value. Every way through the body ends in `LoopNext` or `LoopBreak` with that
+  -- state. Invariants and measure are terms over it, and the body still checks both.
+  function isLoopExit(primitive: FirPrimitive) returns Bool
+  do
+    return primitive == FirPrimitiveLoopNext or primitive == FirPrimitiveLoopBreak
+  end
+
+  -- The state that the end of a pass hands on. Any other expression is its own value.
+  function loopExitValue(expression: FirExpression) returns FirExpression effects [alloc]
+  do
+    match expression
+      case FirExpressionPrimitive(primitive, values)
+        if isLoopExit(primitive)
+          return unwrapOr(sequenceItem(values, 0), unitValue())
+        end
+      else
+        let _ = 0
+    end
+    return expression
+  end
+
+  -- Whether the body of a loop can return from the function, from loops inside it too.
+  function returnsEarly(body: FirExpression) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case FirExpressionLet(_, value, next)
+          if returnsEarly(unbox(value))
+            return true
+          end
+          cursor = unbox(next)
+        case FirExpressionCheck(_, _, _, continuation)
+          cursor = unbox(continuation)
+        case FirExpressionIfThenElse(_, positive, negative)
+          if returnsEarly(unbox(positive))
+            return true
+          end
+          cursor = unbox(negative)
+        case FirExpressionMatch(_, arms)
+          var members = arms
+          while true
+            match members
+              case FirNil
+                return false
+              case FirCons(head, tail)
+                if returnsEarly(unbox(head).body)
+                  return true
+                end
+                members = unbox(tail)
+            end
+          end
+        case FirExpressionWhile(_, _, _, _, inner, _, _)
+          cursor = unbox(inner)
+        case FirExpressionForRange(_, _, _, _, _, _, _, inner)
+          cursor = unbox(inner)
+        case FirExpressionReturn(_)
+          return true
+        case FirExpressionPrimitive(primitive, _)
+          return primitive == FirPrimitiveLoopReturn
+        else
+          return false
+      end
+    end
+    return false
+  end
+
+  -- What an emitter can't say about a loop, or "".
+  function loopProblem(loop: FirExpression) returns String effects [alloc]
+  do
+    return match loop
+      case FirExpressionWhile(_, invariants, _, measure, body, _, _)
+        if sequenceLength(invariants) == 0
+          "loop without an invariant"
+        else if isNone(measure)
+          "loop without a `decreases` measure"
+        else if returnsEarly(unbox(body))
+          "loop that returns from the function"
+        else
+          ""
+        end
+      else
+        "loop without an invariant"
+    end
+  end
+
+  -- One reading of a loop. `initial` are atoms, and only `kept` components are state.
+  record LoopReading
+    loop: FirExpression
+    initial: FirSeq<FirExpression>
+    kept: List<Bool>
+  end
+
+  -- The bindings of `names` that are kept, in new names. The others stand for their initial value.
+  private function keptBindings(
+    edit state: NormalState,
+    names: FirSeq<FirBinding>,
+    reading: LoopReading
+  ) returns FirSeq<FirBinding>
+    effects [alloc]
+  do
+    var cursor = names
+    var values = reading.initial
+    var members: FirSeq<FirBinding> = FirNil
+    var index = 0
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match values
+            case FirNil
+              listPush(state.errors, "loop with missing state")
+              break
+            case FirCons(value, rest)
+              if listGet(reading.kept, index)
+                members = prepend(renameBinding(edit state, unbox(head)), members)
+              else
+                aliasVariable(edit state, unbox(head).variableId, unbox(value))
+              end
+              values = unbox(rest)
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(members)
+  end
+
+  -- A promise about the state at the loop head. Its checks have numbers of their own, which mean
+  -- nothing outside it.
+  private function normalPromise(edit state: NormalState, clause: FirExpression) returns FirExpression effects [alloc]
+  do
+    let outer = state.scope
+    state.scope.sites = FirNil
+    let value = normalBranch(edit state, clause, FirNil)
+    state.scope = outer
+    return value
+  end
+
+  private function keptValues(reading: LoopReading) returns FirSeq<FirExpression> effects [alloc]
+  do
+    var cursor = reading.initial
+    var members: FirSeq<FirExpression> = FirNil
+    var index = 0
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if listGet(reading.kept, index)
+            members = FirCons(head, own(members))
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(members)
+  end
+
+  private function normalLoop(edit state: NormalState, reading: LoopReading) returns FirExpression effects [alloc]
+  do
+    let outer = state.scope
+    var result = unitValue()
+    match reading.loop
+      case FirExpressionWhile(condition, invariants, sites, measure, body, parameters, _)
+        let names = keptBindings(edit state, parameters, reading)
+        let test = normalBranch(edit state, unbox(condition), FirNil)
+        var cursor = invariants
+        var promises: FirSeq<FirExpression> = FirNil
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              promises = prepend(normalPromise(edit state, unbox(head)), promises)
+              cursor = unbox(tail)
+          end
+        end
+        let bound = match measure
+          case Some(value)
+            Some(own(normalPromise(edit state, unbox(value))))
+          case None
+            None
+        end
+        let passes = normalBranch(edit state, unbox(body), FirNil)
+        let initial = keptValues(reading)
+        result = FirExpressionWhile(own(test), orderedFir(promises), sites, bound, own(passes), names, initial)
+      else
+        let _ = 0
+    end
+    state.scope = outer
+    return result
+  end
+
+  -- Which state components some way through the body changes. `boundary` is above every binder of the loop head.
+  private function changedState(loop: FirExpression, boundary: UInt32) returns List<Bool> effects [alloc]
+  do
+    let changed: List<Bool> = listNew()
+    match loop
+      case FirExpressionWhile(_, _, _, _, body, names, _)
+        let count = sequenceLength(names)
+        for index in 0..count
+          let source = componentSource(unbox(body), ComponentQuery(index, count, boundary))
+          let isSame = match sequenceItem(names, index)
+            case Some(binding)
+              source == ComponentOuter(FirExpressionVariable(binding.variableId))
+            case None
+              false
+          end
+          listPush(changed, not isSame)
+        end
+      else
+        let _ = 0
+    end
+    return changed
+  end
+
+  -- Drops the components that are no state from the ends of every pass.
+  private function projectLoop(loop: FirExpression, kept: List<Bool>) returns FirExpression effects [alloc]
+  do
+    match loop
+      case FirExpressionWhile(condition, invariants, sites, measure, body, names, initial)
+        if sequenceLength(names) == listLength(kept)
+          return loop
+        end
+        let passes = projectLeaves(unbox(body), kept)
+        return FirExpressionWhile(condition, invariants, sites, measure, own(passes), names, initial)
+      else
+        return loop
+    end
+  end
+
+  -- The loop is read twice: once to see what its passes change, then with the rest left out of
+  -- its state. The first reading leaves nothing behind but its errors.
+  function bindLoop(edit state: NormalState, names: FirSeq<FirBinding>, loop: FirExpression) effects [alloc]
+  do
+    let problem = loopProblem(loop)
+    match loop
+      case FirExpressionWhile(_, _, _, _, _, parameters, initial)
+        if problem != ""
+          listPush(state.errors, problem)
+          return
+        end
+        var values: FirSeq<FirExpression> = FirNil
+        let kept: List<Bool> = listNew()
+        var cursor = normalTerms(edit state, initial)
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              values = prepend(namedValue(edit state, "initial", unbox(head)), values)
+              listPush(kept, true)
+              cursor = unbox(tail)
+          end
+        end
+        let atoms = orderedFir(values)
+        let first = state.nextVariable
+        let boundary = first + sequenceLength(parameters) as UInt32
+        let trial = normalLoop(edit state, LoopReading(loop, atoms, kept))
+        state.nextVariable = first
+        let reading = LoopReading(loop, atoms, changedState(trial, boundary))
+        let settled = normalLoop(edit state, reading)
+        let changed = keptBindings(edit state, names, reading)
+        pushStep(edit state, BindStep(changed, projectLoop(settled, reading.kept)))
+      else
+        listPush(state.errors, problem)
+    end
+  end
+end

@@ -5,9 +5,13 @@ static int64_t length_of(int64_t handle, Kind kind) {
     return block ? (int64_t)block->length : 0;
 }
 
+// All owners of this handle, and one for each clone that shares the contents.
+// Frozen values answer UINT32_MAX.
 static int64_t references(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
-    return block ? block->references : 0;
+    if (!block) return 0;
+    uint64_t owners = (uint64_t)load_count(&block->references) + load_count(alias_count(handle));
+    return owners < UINT32_MAX ? (int64_t)owners : UINT32_MAX;
 }
 
 int64_t sal_rt_list_new_words(int64_t count) {
@@ -55,7 +59,7 @@ static Block *scalar_list(int64_t handle) {
 
 static int64_t push_scalar(int64_t handle, Block *block, int64_t value) {
     if (!block) return 0;
-    if (block->references != 1) block = detach_shared(handle, block);
+    if (!writable(block)) block = detach_shared(handle, block);
     if (!block || !reserve(block, block->length + 1)) return 0;
     ((int64_t *)block->data)[block->length++] = value;
     return (int64_t)block->length;
@@ -67,7 +71,7 @@ int64_t sal_rt_list_push(int64_t handle, int64_t value) {
 
 int64_t sal_rt_list_push_unique(int64_t handle, int64_t value) {
     Block *block = require_block(handle, LIST);
-    if (!block || block->references != 1) return sal_rt_set_trap(1);
+    if (!block || load_count(&block->references) != 1) return sal_rt_set_trap(1);
     if (block->width != sizeof(int64_t)) return sal_rt_set_trap(4);
     return push_scalar(handle, block, value);
 }
@@ -86,7 +90,7 @@ int64_t sal_rt_list_set(int64_t handle, int64_t index, int64_t value) {
         if (drop) drop(&value);
         return 0;
     }
-    if (block->references != 1) block = detach_shared(handle, block);
+    if (!writable(block)) block = detach_shared(handle, block);
     if (!block) return 0;
     int64_t *destination = (int64_t *)block->data + index;
     if (block->drop) block->drop(destination);

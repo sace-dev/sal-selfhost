@@ -1,7 +1,7 @@
 # SAL Anti-Poisoned-Oracle Harness & Golden Corpus (`tests/oracle/`)
 
-Stage 0 (`sal`) is a **disagreement detector, never unquestioned truth**.
-Every fixture in `tests/oracle/` states its expected verdict directly from `docs/spec/` so a Stage 0 compiler bug can never silently poison `sal1`.
+A compiler is a **disagreement detector, never unquestioned truth**, and the installed `sal3` is no exception.
+Every fixture in `tests/oracle/` states its expected verdict directly from `docs/spec/`, so a bug in one compiler can never silently poison the next.
 
 ---
 
@@ -32,36 +32,28 @@ SAL line comments begin with `--` (never `//`). Every fixture **must** declare a
 ## Running the Harness
 
 ```bash
-# Default: verify every fixture with the installed compiler (SAL_BIN, then
+# Default: verify every fixture with the installed compiler (SAL3_BIN, then
 # sal3 on PATH, then ~/.local/bin/sal3)
 bash tests/oracle/run_oracle.sh
 
 # Check expectations only, new compiler against the installed one
 bash tests/oracle/run_oracle.sh --mode check --compiler ./build/sal3 --diff
 
-# Full differential mode; `--baseline sal0` compares with Stage 0 instead
-bash tests/oracle/run_oracle.sh --compiler ./build/sal3 --diff
+# Full differential mode against another build
+bash tests/oracle/run_oracle.sh --compiler ./build/sal3 --baseline ./build/sal2 --diff
 
 # Filter to a subset of fixtures
 bash tests/oracle/run_oracle.sh --filter secret
 ```
 
+`--compiler` and `--baseline` take `sal3` or the path of a binary, never another name. Only `SAL3_BIN`
+overrides `sal3`. `SAL_BIN` is ignored here, because the bootstrap exports it to name Stage 0.
+
 ---
 
-## Quarantine Workflow (`KNOWN_STAGE0_BUGS.toml`)
+## When a Compiler Disagrees
 
-1. If `sal0` disagrees with a spec-authored `-- EXPECT:` directive, `run_oracle.sh` **fails loudly** by default.
-2. Never change a `-- EXPECT:` header to match a Stage 0 bug. Instead, verify the rule against `docs/spec/` and formal semantics.
-3. If Stage 0 is genuinely wrong, record a `[[bug]]` entry in `tests/oracle/KNOWN_STAGE0_BUGS.toml`:
-   ```toml
-   [[bug]]
-   id = "stage0-001"
-   fixture = "tests/oracle/example.sal"
-   xfail_stage0 = true
-   summary = "Concise explanation referencing docs/spec/..."
-   ```
-4. While quarantined:
-   - `sal0` failing the fixture reports `XFAIL (stage0-001)` instead of aborting the suite.
-   - If `sal0` starts passing a quarantined fixture, the runner fails with **`XPASS`** so stale quarantines are removed.
-   - `sal1` (`--compiler ./build/sal1`) is **never** exempted from `xfail_stage0`—`sal1` must pass the spec!
-5. Every new `xfail_stage0` entry or `-- EXPECT:` edit requires a **Blind Red-Team Audit** sign-off.
+1. A compiler that fails a spec-authored `-- EXPECT:` directive fails the run. There is no quarantine and no exemption.
+2. Never change an `-- EXPECT:` header to match a compiler. Verify the rule against `docs/spec/` and the formal semantics, then fix the compiler.
+3. With `--diff`, a fixture also fails when only the baseline breaks it, so a stale installed `sal3` shows up too.
+4. Every `-- EXPECT:` edit requires a **Blind Red-Team Audit** sign-off.

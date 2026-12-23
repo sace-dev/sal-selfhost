@@ -53,18 +53,18 @@ arena or `arenaNew(Some(value))` for a singleton.
 
 ### Value semantics and costs
 
-Use the arena operations for all writes. Stage 0 copies a bare list handle on
-assignment. Push and set explicitly clone the handle with `listClone` before
-writing, so the runtime detaches the shared buffer on mutation. Clear replaces
-the entire list. A value snapshot therefore retains its original entries even
-when the caller subsequently edits the arena. Direct writes to `entries`
-bypass this guarantee. Item types must obey the normal list storage rules.
+Use the arena operations for all writes, because they check offsets. An arena
+is a value: after `let snapshot = children`, no later edit of `children` shows
+in `snapshot`, and direct writes to `entries` are isolated too. Item types must
+obey the normal list storage rules.
 
-A handle snapshot is constant time. Detaching can copy the entire list for
-each write, so constructing a large arena with repeated pushes can take
-quadratic time under Stage 0. Measure this cost before migrating hot pools.
-Automatic container copy-on-write would let the mutators omit the explicit
-clone once the compiler guarantees isolation for plain assignments.
+A snapshot takes constant time. The first write after it copies the whole list
+once, so a snapshot before every write makes construction quadratic.
+
+`arenaPush` and `arenaSet` still call `listClone`, from the time when a plain
+copy shared its list. In native code that clone costs no copy of the list. Under
+Stage 0, or a `sal3` from before containers were isolated, each of these writes
+copies the whole list.
 
 ## Checking explicit imports
 

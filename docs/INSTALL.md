@@ -50,6 +50,7 @@ You can also unpack the tarball anywhere and use `bin/sal` in it. Keep the folde
 ```bash
 command -v sal
 cat ~/.sal/VERSION
+sal --version                   # sal 0.1.0
 sal --help
 ```
 
@@ -84,17 +85,22 @@ sal test hello.sal              # PASS double
 sal prove hello.sal             # proves the contract and the absence of overflow
 ```
 
-`sal run` uses a VM that cannot print, so it traps on `main`. To run `main`, build a native program. `sal build` writes LLVM IR, and Clang links it with the runtime:
+`sal run` uses a VM that cannot print, so it traps on `main`. To run `main`, build a native program. One command compiles and links it:
 
 ```bash
-sal build --entry main --triple "$(clang -dumpmachine)" hello.sal -o hello.ll
-clang -O2 hello.ll ~/.sal/lib/libsal_rt.a -pthread -lm -o hello
+sal build -o hello hello.sal
 ./hello                         # hello from SAL
+```
+
+Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. An output that ends in `.ll` gets the LLVM IR instead of a program:
+
+```bash
+sal build -o hello.ll hello.sal
 ```
 
 `sal prove` exits with 0 only when it proves everything. [`examples/hello_sal.sal`](../examples/hello_sal.sal) is a longer program in which it finds a real overflow.
 
-Add `--stdlib` to use the [standard library](./STDLIB.md). The release has all of its sources, but not the Rust library behind the hosted modules (`fs`, `http`, `sqlite` and others). Native programs and tests that use those need a source checkout.
+Add `--stdlib` to use the [standard library](./STDLIB.md). The release has all of its sources, but not the Rust library behind the hosted modules (`fs`, `http`, `sqlite` and others). `sal check`, `sal run` and `sal test` work with `--stdlib` as long as you use no hosted module. A program built with `sal build --stdlib` always links that library, so it needs a source checkout.
 
 ## Uninstall
 

@@ -33,7 +33,7 @@ static inline void unpack_string(uint8_t bytes[8], int64_t handle) {
 }
 
 // Internal operations borrow stack storage. Only foreign data views consume
-// slots from the per-thread ring.
+// slots from the ring below.
 typedef struct {
     const uint8_t *data;
     size_t length;
@@ -53,3 +53,11 @@ static inline bool view_string(StringView *view, int64_t handle) {
     view->length = block->length;
     return true;
 }
+
+// Where the views of inline strings live, each until 32 more are taken. A fiber
+// may hold one while it moves to another thread, so it has a ring of its own.
+typedef struct {
+    uint8_t bytes[32][8];
+    unsigned next;
+} BorrowRing;
+extern _Thread_local BorrowRing *fiber_borrows;

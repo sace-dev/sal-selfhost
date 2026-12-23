@@ -63,7 +63,7 @@ static void retained_values(void) {
     sal_rt_retain_value(&copy);
     assert(bytes == copy && sal_rt_bytes_set(copy, 0, 'y'));
     assert(sal_rt_bytes_get(bytes, 0) == 'y');
-    assert(sal_rt_bytes_drop(bytes) && !sal_rt_bytes_len(copy) && !sal_rt_has_arith_error());
+    assert(sal_rt_bytes_drop(bytes) && sal_rt_bytes_get(copy, 0) == 'y' && !sal_rt_has_arith_error());
     release(copy);
 
     aliased_boxes();

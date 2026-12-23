@@ -1,10 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE // For anonymous mappings and the number of cores.
+#define _DARWIN_C_SOURCE
 #include "sal_rt_internal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/wait.h>
@@ -91,3 +94,4 @@ void sal_rt_exit(int64_t code) {
 }
 
 #include "sal_rt_command.inc"
+#include "sal_rt_fiber.inc"

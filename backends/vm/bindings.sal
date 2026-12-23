@@ -1,0 +1,199 @@
+namespace backends.vm.compile_bc
+  use backends::vm::borrows
+
+  use backends::vm::emission
+
+  use backends::vm::expressions
+
+  use backends::vm::selection
+
+  use types::mir
+
+  use types::bc
+
+  use util::text
+
+  -- A `take` parameter belongs to the callee. Lowering already copies a taken
+  -- container, so only records and choices that hold one are copied here.
+  function vmTakeParameters(edit emitter: VmEmitter, parameters: MirSeq<MirParameter>) effects [alloc]
+  do
+    var slot: UInt32 = 0
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let holds = vmHolds(emitter.tables, parameter.valueType) and not vmIsContainer(parameter.valueType)
+          if holds and parameter.mode == MirModeTake
+            vmEmit(edit emitter, BytecodeLoad(slot))
+            vmEmit(edit emitter, BytecodeDeepClone)
+            vmEmit(edit emitter, BytecodeStore(slot))
+            vmOwn(edit emitter, slot, -1)
+          end
+          slot = slot + 1
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- A binding owns a copy. A compiler temporary lends its source when it can,
+  -- and otherwise gives its copy up right after its last use.
+  function vmLet(edit emitter: VmEmitter, statement: MirStatement, rest: MirSeq<MirStatement>) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        let holds = vmHolds(emitter.tables, valueType)
+        let isSecret = match valueType
+          case MirTypeSecret(_)
+            true
+          else
+            false
+        end
+        let source = if holds and not isSecret
+          vmLends(name, value, rest)
+        else
+          None
+        end
+        match source
+          case Some(borrowed)
+            vmExpression(edit emitter, borrowed)
+            listPush(emitter.lent, name)
+          case None
+            vmOwnedValue(edit emitter, value)
+        end
+        if isSecret
+          vmEmit(edit emitter, BytecodeCallRuntime("vm.secret", 1, false))
+        end
+        let slot = vmAllocate(edit emitter, name)
+        vmEmit(edit emitter, BytecodeStore(slot))
+        if holds and not isSome(source)
+          if startsWith(name, "saved$")
+            vmOwn(edit emitter, slot, vmLastUse(name, rest))
+          else if not vmIsContainer(valueType)
+            vmOwn(edit emitter, slot, -1)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  -- An owned local moves to the caller. Anything borrowed is copied first,
+  -- because the releases that follow may end its source.
+  function vmReturn(edit emitter: VmEmitter, value: Option<MirExpression>) effects [alloc]
+  do
+    var kept: UInt32 = 4294967295
+    match value
+      case Some(expression)
+        match expression.kind
+          case MirExpressionLocal(name)
+            if not listHas(emitter.lent, name)
+              kept = vmLocalIndex(emitter, name)
+            end
+          else
+            let _ = expression
+        end
+        if kept == 4294967295
+          vmOwnedValue(edit emitter, expression)
+        else
+          vmExpression(edit emitter, expression)
+        end
+      case None
+        vmEmit(edit emitter, BytecodeConstantUnit)
+    end
+    vmEmitReleases(edit emitter, 0, kept)
+    vmEmitReturn(edit emitter)
+  end
+
+  function vmDropPlace(edit emitter: VmEmitter, place: MirPlace) effects [alloc]
+  do
+    let holds = vmHolds(emitter.tables, vmPlaceType(place))
+    match place
+      case PlaceLocal(name, valueType)
+        let slot = vmLocalIndex(emitter, name)
+        let isSecret = match valueType
+          case MirTypeSecret(_)
+            true
+          else
+            false
+        end
+        if (holds or isSecret) and not listHas(emitter.lent, name)
+          vmEmit(edit emitter, BytecodeScrub(slot))
+        else
+          vmEmit(edit emitter, BytecodeDrop(slot))
+        end
+      case PlaceField(_, _, _)
+        if holds
+          vmReleasePlace(edit emitter, place)
+        end
+        vmEmit(edit emitter, BytecodeConstantUnit)
+        vmStorePlace(edit emitter, place)
+    end
+  end
+
+  record VmSubject
+    slot: UInt32
+    valueType: MirType
+  end
+
+  function vmPattern(edit emitter: VmEmitter, subject: VmSubject, pattern: MirPattern) effects [alloc]
+  do
+    vmEmit(edit emitter, BytecodeLoad(subject.slot))
+    match pattern
+      case MirPatternWildcard
+        vmEmit(edit emitter, BytecodePop)
+        vmEmit(edit emitter, BytecodeConstantBool(true))
+      case MirPatternVariant(_, tag, _)
+        vmEmit(edit emitter, BytecodeGetTag)
+        vmEmit(edit emitter, BytecodeConstantInteger(tag as Int128, BytecodeInt64))
+        vmEmit(edit emitter, BytecodeCompareInteger(BytecodeCompareEqual, BytecodeInt64))
+      case MirPatternInteger(value)
+        let width = vmWidth(subject.valueType)
+        vmEmit(edit emitter, BytecodeConstantInteger(value, width))
+        vmEmit(edit emitter, BytecodeCompareInteger(BytecodeCompareEqual, width))
+      case MirPatternBool(flag)
+        vmEmit(edit emitter, BytecodeConstantBool(flag))
+        vmEmit(edit emitter, BytecodeCompareBool(BytecodeCompareEqual))
+    end
+  end
+
+  -- Each name gets a copy, so a subject that nobody owns can end before the arm.
+  function vmBindings(edit emitter: VmEmitter, subject: VmSubject, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, tag, bindings)
+        let fields = vmLayout(emitter.tables, vmTypeName(subject.valueType), tag)
+        var cursor = bindings
+        var index: UInt32 = 0
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              let slot = vmAllocate(edit emitter, binding.local)
+              let position = vmLookup(fields, binding.field)
+              vmEmit(edit emitter, BytecodeLoad(subject.slot))
+              if position < 0
+                vmEmit(edit emitter, BytecodeGetPayload(index))
+              else
+                vmEmit(edit emitter, BytecodeGetPayload(position as UInt32))
+              end
+              if vmHolds(emitter.tables, binding.valueType)
+                vmEmit(edit emitter, BytecodeDeepClone)
+                if not vmIsContainer(binding.valueType)
+                  vmOwn(edit emitter, slot, -1)
+                end
+              end
+              vmEmit(edit emitter, BytecodeStore(slot))
+              index = index + 1
+              cursor = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+end

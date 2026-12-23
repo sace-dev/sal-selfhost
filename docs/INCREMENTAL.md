@@ -107,7 +107,7 @@ functions that went through LLVM. Tools that read `--json` diagnostics from
 stderr should leave the option out.
 
 `tests/oracle/check_perf_budget.py` fails when the installed compiler takes too
-long to check or format this repository. Set `SAL_BIN` to time another one.
+long to check or format this repository. Set `SAL3_BIN` to time another one.
 
 | Command | Budget |
 | --- | ---: |

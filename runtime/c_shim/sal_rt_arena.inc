@@ -3,20 +3,23 @@
 #ifndef SAL_RT_CHECKED_SLOTS
 #include "sal_rt_asan.h"
 
-enum { WORKER_CLASSES = sizeof(cells) / sizeof(cells[0]) };
+enum { SLAB_BUCKETS = 4096 };
+static _Thread_local Slab *worker_slabs[SLAB_BUCKETS];
 static _Thread_local struct {
-    Arena classes[WORKER_CLASSES];
-    Slab *first[WORKER_CLASSES];
+    Arena classes[CELL_CLASSES];
+    Slab *first[CELL_CLASSES];
     uint64_t epoch;
 } worker;
 
+static inline bool rewinds_cells(void) { return worker.epoch; }
+
 void sal_rt_worker_arena_begin(void) {
-    if (!frozen_snapshot || worker.epoch || live) {
+    if (!frozen_snapshot || worker.epoch || sal_rt_live_allocations()) {
         sal_rt_set_trap(1);
         return;
     }
     worker.epoch = 1;
-    for (size_t group = 0; group < WORKER_CLASSES; ++group)
+    for (size_t group = 0; group < CELL_CLASSES; ++group)
         worker.classes[group].rewindable = true;
 }
 
@@ -31,7 +34,13 @@ static inline Arena *block_arena(size_t group, bool bump) {
     return bump ? &worker.classes[group] : &cells[group];
 }
 
-static Slab *SAL_COLD arena_alloc_slow(Arena *pool, size_t stride) {
+static void index_chunk(Slab *slab) {
+    size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
+    slab->next_bucket = worker_slabs[bucket];
+    worker_slabs[bucket] = slab;
+}
+
+static Slab *next_chunk(Arena *pool, size_t stride) {
     size_t group = (size_t)(pool - worker.classes);
     Slab **link = pool->head ? &pool->head->previous : &worker.first[group];
     if (!*link) {
@@ -43,19 +52,19 @@ static Slab *SAL_COLD arena_alloc_slow(Arena *pool, size_t stride) {
             sal_rt_set_trap(1);
             return NULL;
         }
-        *slab = (Slab){.bytes = bytes};
-        index_slab(slab, stride);
+        *slab = (Slab){.bytes = bytes, .stride = stride};
+        index_chunk(slab);
         *link = slab;
     }
     pool->head = *link;
-    pool->head->remaining = pool->head->bytes - sizeof(Slab);
+    atomic_store_explicit(&pool->head->remaining, pool->head->bytes - sizeof(Slab), memory_order_relaxed);
     pool->head->epoch = worker.epoch;
     return pool->head;
 }
 
 void sal_rt_worker_arena_reset(void) {
     if (!worker.epoch) return;
-    for (size_t group = 0; group < WORKER_CLASSES; ++group) {
+    for (size_t group = 0; group < CELL_CLASSES; ++group) {
         worker.classes[group].head = NULL;
         worker.classes[group].spare = NULL;
 #ifdef SAL_ADDRESS_SANITIZER
@@ -71,7 +80,7 @@ void sal_rt_worker_arena_reset(void) {
 
 static void free_worker_chunks(void) {
     if (!worker.epoch) return;
-    for (size_t group = 0; group < WORKER_CLASSES; ++group) {
+    for (size_t group = 0; group < CELL_CLASSES; ++group) {
         Slab *slab = worker.first[group];
         while (slab) {
             Slab *next = slab->previous;
@@ -80,6 +89,7 @@ static void free_worker_chunks(void) {
         }
     }
     memset(&worker, 0, sizeof(worker));
+    memset(worker_slabs, 0, sizeof(worker_slabs));
 }
 #else
 static inline bool worker_eligible(Kind kind) { (void)kind; return false; }
@@ -87,5 +97,10 @@ static inline Arena *block_arena(size_t group, bool bump) {
     (void)bump;
     return &cells[group];
 }
+static inline Slab *next_chunk(Arena *pool, size_t stride) {
+    (void)pool, (void)stride;
+    return NULL;
+}
+static inline bool rewinds_cells(void) { return false; }
 static inline void free_worker_chunks(void) {}
 #endif

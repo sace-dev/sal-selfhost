@@ -2,13 +2,13 @@
 
 SAL is a compiled systems language with mutable value semantics, declared effects, linear `Result`s and contracts that can be tested or proved. There is no garbage collector and there are no lifetime annotations.
 
-This repository is the SAL compiler written in SAL. The compiler is called `sal3`. It compiles itself, and the output is byte-identical from one generation to the next. The older Rust compiler, [Stage 0](https://github.com/sace-dev/sal), is only needed to build the first one from source.
+This repository is the SAL compiler written in SAL. The compiler is called `sal3`. It compiles itself, and the output is byte-identical from one generation to the next. To build it from source you start from an earlier `sal3`.
 
 It is a work in progress. [What is proved and what is tested](#what-is-proved-vs-what-is-tested) says exactly what you can rely on.
 
 ## A Taste of SAL
 
-From [`examples/hello_sal.sal`](./examples/hello_sal.sal), an 80-line program with a test and a law:
+From [`examples/hello_sal.sal`](./examples/hello_sal.sal), a small ledger with tests and laws:
 
 ```lua
 -- Linear: a withdrawal must be consumed exactly once. Dropping one is a compile error.
@@ -30,13 +30,24 @@ do
   account.balance = account.balance + amount
 end
 
--- `try` unwraps `Ok` or returns the `Err`. Ignoring a `Result` is a compile error.
-function transfer(edit source: Account, edit target: Account, amount: Cents) returns Result<Cents, TransferError>
-  requires source.balance >= 0 Cents
+-- Moves the fee into `fees` and returns what is left, so no part of the withdrawal is lost.
+function collectFee(edit fees: Account, take withdrawal: Withdrawal) returns Withdrawal
 do
-  let withdrawal = try withdraw(edit source, amount)
-  deposit(edit target, take withdrawal)
-  return Ok(target.balance)
+  let Withdrawal(amount) = take withdrawal
+  let fee = transferFee(amount)
+  deposit(edit fees, take Withdrawal(amount: fee))
+  return Withdrawal(amount: amount - fee)
+end
+
+-- `try` unwraps `Ok` or returns the `Err`. Ignoring a `Result` is a compile error.
+function transfer(edit ledger: Ledger, amount: Cents) returns Result<Cents, TransferError>
+  requires ledger.source.balance >= 0 Cents
+  ensures ledger.source.balance + ledger.target.balance + ledger.fees.balance == old(ledger.source.balance + ledger.target.balance + ledger.fees.balance)
+do
+  let withdrawal = try withdraw(edit ledger.source, amount)
+  let remainder = collectFee(edit ledger.fees, take withdrawal)
+  deposit(edit ledger.target, take remainder)
+  return Ok(ledger.target.balance)
 end
 ```
 
@@ -49,8 +60,8 @@ end
 
 | Area | State |
 |---|---|
-| Self-hosting | Fixed point on Linux x86_64 and macOS ARM64. `sal2`, `sal3` and later generations are byte-identical on the same host and toolchain. |
-| Commands | `check`, `run`, `test`, `fmt`, `prove` and `emit` work. `prove` exits with 0 only when every obligation is proved. `build` writes LLVM IR, so linking with Clang is a separate step. `build --target wasm` writes a module and a JavaScript loader. `fmt` takes files, not folders. `test` runs both `test` and `law` blocks as native code, or in the VM with `--vm`. |
+| Self-hosting | Fixed point on Linux x86_64 and macOS ARM64. `sal3` and every later generation are byte-identical on the same host and toolchain. |
+| Commands | `check`, `run`, `test`, `fmt`, `prove` and `emit` work. `prove` exits with 0 only when every obligation is proved. `build -o NAME` compiles and links a native program with Clang, and `-o NAME.ll` writes its LLVM IR instead. `build --target wasm` writes a module and a JavaScript loader. `check`, `fmt` and `test` take files and folders. `test` runs both `test` and `law` blocks as native code, or in the VM with `--vm`. |
 | LLVM backend | Emits textual IR, in 64 parallel shards for compiler builds. Clang optimizes and links it. |
 | Other targets | `emit` also writes `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean` and `quint`. A target that cannot express a program refuses it. The formal targets warn about each declaration they leave out. `wasm` writes a binary file with `-o` and hex to stdout. |
 | Tests | `sal3 test` compiles the tests with Clang and runs them on all cores. `--filter` picks tests and laws by name. |
@@ -113,39 +124,37 @@ Quint models of `cow`, `pool` and `mvs` are also explored by simulation, and the
 
 ## Quickstart
 
-To use SAL, install a release as [`docs/INSTALL.md`](./docs/INSTALL.md) describes. The rest of this section builds the compiler from source.
-
-You need Bash, Python 3.9+ and Clang. Linux also needs `lld` and GNU `objcopy` (`apt install clang lld binutils python3`). macOS needs the Xcode command line tools.
-
-With `sal3` installed, let it compile this source tree. The result is `build/sal3`:
+Install the latest release, which gives you `sal` and `sal3`, two names for the same compiler:
 
 ```bash
-bash tests/bootstrap/bootstrap.sh --from-sal2 "$(command -v sal3)"
+curl -fsSL https://sal-lang.org/install.sh | sh
 ```
 
-This builds `build/sal4` with `build/sal3`, too, and fails unless both are identical.
+[`docs/INSTALL.md`](./docs/INSTALL.md) has the requirements, the options and a first program.
 
-Without a `sal3`, for example on a platform that has no release, build Stage 0 first. It needs Rust 1.96 or later. On four CPU cores this takes about two minutes for Stage 0 and six for the bootstrap:
+### Build from source
+
+The compiler is written in SAL, so you need a `sal3` to build it. This one is called the seed. An installed release will do, and so will an earlier build of this repository.
+
+You also need Bash, Python 3.10 or later and Clang. On Linux, install `lld` too (`apt install clang lld python3`). On macOS, install the Xcode command line tools and a newer Python than the one they bring.
 
 ```bash
-git clone https://github.com/sace-dev/sal.git ../sal
-cargo build --release --manifest-path ../sal/Cargo.toml -p sal-cli
-export CARGO_TARGET_DIR="$(cd ../sal && pwd)/target"
-export SAL_BIN="$CARGO_TARGET_DIR/release/sal"
-
-bash tests/bootstrap/bootstrap.sh
+git clone https://github.com/sace-dev/sal-selfhost.git
+cd sal-selfhost
+bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3
 ```
 
-This builds `sal1` with Stage 0, `sal2` with `sal1` and `sal3` with `sal2`, fails unless `sal2` and `sal3` are identical, and compares `sal2` with Stage 0 on the oracle fixtures.
+Without `--from-sal2`, the script takes the seed from `SAL3_SEED` or finds `sal3` on your `PATH`.
 
-Try the example. `sal3 test` runs its test and its law as native code. The VM behind `sal3 run` cannot print, so the last step compiles `main`:
+The seed builds `build/sal3`, which then builds `build/sal4`. The script fails unless the two are identical, and then checks `build/sal3` against the oracle fixtures. If the seed is older than the code generator in the source tree, the script builds one more generation before it compares. [`tests/bootstrap/README.md`](./tests/bootstrap/README.md) has the details.
+
+Try the example. `sal3 test` runs its tests and laws as native code. The VM behind `sal3 run` cannot print, so the last step builds `main`:
 
 ```bash
 ./build/sal3 check examples/hello_sal.sal
 ./build/sal3 test examples/hello_sal.sal
 
-./build/sal3 emit llvm --triple "$(clang -dumpmachine)" --entry main examples/hello_sal.sal -o build/hello.ll
-clang -std=c11 -O2 build/hello.ll runtime/c_shim/sal_rt_{core,collections,values,os}.c -lm -o build/hello
+./build/sal3 build examples/hello_sal.sal -o build/hello
 ./build/hello      # exits with the low byte of the returned balance
 ```
 

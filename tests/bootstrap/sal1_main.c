@@ -55,12 +55,8 @@ static int jobs_option(int argc, char **argv) {
         }
         if (!strcmp(argv[index], "--shards") || !strncmp(argv[index], "--shards=", 9)) shards = 1;
         if (!strcmp(argv[index], "--out-dir") && !strcmp(argv[1], "emit")) {
-#ifdef SAL_SELFHOST
             if (requested_out_dir || ++index == argc || !*argv[index] || argv[index][0] == '-') return -2;
             requested_out_dir = argv[index];
-#else
-            return -2;
-#endif
         } else if (!strcmp(argv[index], "--only-shard") && !strcmp(argv[1], "emit")) {
             if (requested_shard >= 0 || ++index == argc || !*argv[index] ||
                 strspn(argv[index], "0123456789") != strlen(argv[index])) return -2;
@@ -83,18 +79,8 @@ static int jobs_option(int argc, char **argv) {
     return output;
 }
 
-#ifdef SAL_SELFHOST
 #include "../../runtime/c_shim/sal_check_workers.inc"
 #define SAL_ENTRY sal_fn_shell_3a_3anative_5fentry_3a_3anativeCliMain
-#else
-// Stage 0 generated code owns a different runtime and stays sequential.
-int64_t nativeBeginCheck(int64_t count) { (void)count; return 0; }
-void nativeQueuePath(int64_t batch, const char *path, int64_t length, uint32_t identifier) {
-    (void)batch; (void)path; (void)length; (void)identifier;
-}
-int64_t nativeParallelCheck(int64_t batch, _Bool strict) { (void)batch; (void)strict; return 0; }
-#define SAL_ENTRY sal_ns_5shell12native_entry13nativeCliMain
-#endif
 #include "../../runtime/c_shim/sal_emit.inc"
 extern int64_t SAL_ENTRY(void);
 

@@ -1,26 +1,22 @@
-static _Thread_local Arena handles;
-
 #include "sal_rt_key_lookup.inc"
 
-static inline bool increment(uint32_t *count) {
-    if (*count == UINT32_MAX) return true;
-    if (*count == UINT32_MAX - 1) return sal_rt_set_trap(1);
-    ++*count;
-    return true;
+// Set while another thread may hold the handle. Text has no cell to mark.
+static _Atomic uint8_t *roaming_mark(int64_t handle) {
+    return handle & 1 ? (_Atomic uint8_t *)&handle_cell(handle)->roaming : NULL;
 }
 
 static inline int64_t bind_block(Block *block) {
     Kind kind = block->kind;
     int64_t handle = (intptr_t)block;
     if (kind == OWN || kind == LIST || kind == MAP || kind == BYTES) {
-        Cell *cell = take_cell(&handles, sizeof(Cell), true);
+        Cell *cell = take_cell(&local.arenas[HANDLE_HOME], sizeof(Cell));
         if (SAL_UNLIKELY(!cell)) return 0;
         *cell = (Cell){.block = block, .kind = kind};
         handle = (intptr_t)cell | 1;
     } else {
-        strings += kind == STRING;
+        local.strings += kind == STRING;
     }
-    ++live;
+    ++local.live;
     return handle;
 }
 
@@ -31,44 +27,44 @@ int64_t retain_alias(int64_t handle, Kind kind) {
         if (handle & 1) return sal_rt_set_trap(1);
         Block *block = (Block *)(uintptr_t)handle;
         if (block->kind != STRING) return sal_rt_set_trap(1);
-        return increment(&block->references) ? handle : 0;
+        return increment(&block->references, is_shared(block)) ? handle : 0;
     }
     if (!(handle & 1)) return sal_rt_set_trap(1);
     Cell *cell = handle_cell(handle);
     if (cell->kind != kind) return sal_rt_set_trap(1);
-    return increment(&cell->aliases) ? handle : 0;
+    return increment(&cell->aliases, is_shared(cell->block)) ? handle : 0;
 }
 
+// Only a sole owner may do this. At home, nobody else can hold the handle then.
 static inline void redirect(int64_t handle, Block *copy) {
-    handle_cell(handle)->block = copy;
+    Cell *cell = handle_cell(handle);
+    cell->block = copy;
+    if (cell->roaming && slab_of(cell)->owner == local.owner) cell->roaming = 0;
 }
 
-static void clear_storage(void) {
-    memset(handle_slabs, 0, sizeof(handle_slabs));
-    free_arena(&handles);
-}
-
-static int64_t SAL_COLD release_zero_block(Block *block) {
-    strings -= block->kind == STRING;
-    --live;
+static int64_t SAL_COLD release_last(Block *block) {
+    forget_handle(home_owner(block), block->kind == STRING);
     destroy_block(block);
     return 1;
 }
 
-// Redirectable handles count aliases separately. A tombstone has already
-// paid its live-count debit, and a clone can still point at a frozen block.
-static int64_t SAL_NOINLINE release_cell(Cell *cell) {
-    if (SAL_UNLIKELY(cell->aliases)) {
-        if (cell->aliases == UINT32_MAX) return 1;
-        --cell->aliases;
-        return 1;
-    }
-    Block *block = cell->block;
+static int64_t SAL_NOINLINE release_shared_block(Block *block) {
+    return last_shared_owner(&block->references, 1) ? release_last(block) : 1;
+}
+
+static inline void free_handle(Cell *cell) {
     cell->kind = STRING;
-    put_cell(&handles, cell);
-    if (!block) return 1;
-    --live;
-    if (block->references != UINT32_MAX && !--block->references) destroy_block(block);
+    give_cell(HANDLE_HOME, cell);
+}
+
+// Redirectable handles count aliases separately. The other owners of a handle
+// keep its contents, and a clone can still point at a frozen block.
+static int64_t SAL_NOINLINE release_cell(Cell *cell) {
+    Block *block = cell->block;
+    if (!last_alias(&cell->aliases, is_shared(block))) return 1;
+    forget_handle(slab_of(cell)->owner, false);
+    free_handle(cell);
+    if (last_reference(block)) destroy_block(block);
     return 1;
 }
 
@@ -76,12 +72,13 @@ int64_t SAL_HOT sal_rt_handle_release(int64_t handle, int64_t keep) {
     if (handle <= 0 || handle == keep) return 0;
     if (handle & 1) return release_cell(handle_cell(handle));
     Block *block = (Block *)(uintptr_t)handle;
+    if (SAL_UNLIKELY(is_shared(block))) return release_shared_block(block);
     if (SAL_LIKELY(block->references > 1)) {
         if (block->references != UINT32_MAX) --block->references;
         return 1;
     }
     block->references = 0;
-    return release_zero_block(block);
+    return release_last(block);
 }
 
 int64_t drop_block(int64_t handle, Kind kind) {
@@ -93,15 +90,5 @@ int64_t drop_block(int64_t handle, Kind kind) {
     }
     if (!(handle & 1)) return sal_rt_set_trap(1);
     Cell *cell = handle_cell(handle);
-    if (cell->kind != kind) return sal_rt_set_trap(1);
-    if (kind == OWN) return release_cell(cell);
-    Block *block = cell->block;
-    if (cell->aliases == UINT32_MAX) return 1;
-    cell->block = NULL;
-    if (cell->aliases) --cell->aliases;
-    else { cell->kind = STRING; put_cell(&handles, cell); }
-    if (!block) return strict ? sal_rt_set_trap(1) : 0;
-    --live;
-    if (block->references != UINT32_MAX && !--block->references) destroy_block(block);
-    return 1;
+    return cell->kind == kind ? release_cell(cell) : sal_rt_set_trap(1);
 }

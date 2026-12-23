@@ -25,13 +25,21 @@ static void *read_snapshot(void *argument) {
         release(retained);
         release(sal_rt_map_retain(values->map));
         release(sal_rt_str_clone(values->text));
-        assert(sal_rt_list_drop(values->list));
+        assert(sal_rt_list_drop(values->list) && sal_rt_list_rc(values->list) == UINT32_MAX);
         int64_t list = sal_rt_list_clone(values->list);
         assert(sal_rt_list_set(list, 0, string("private")));
         assert(sal_rt_list_get(values->list, 0) == values->text);
         release(list);
         int64_t map = sal_rt_map_clone(values->map);
         assert(sal_rt_map_set(map, local, 99));
+        release(map);
+        // A frozen handle always has other owners, so every reader gets a copy.
+        list = sal_rt_list_cow(values->list);
+        map = sal_rt_map_cow(values->map);
+        assert(list != values->list && sal_rt_list_push(list, string("private")) == 2);
+        assert(map != values->map && sal_rt_map_remove(map, local));
+        assert(sal_rt_list_len(values->list) == 1 && sal_rt_map_len(values->map) == 33);
+        release(list);
         release(map);
     }
     assert(!sal_rt_list_push(values->list, 0));
@@ -54,11 +62,7 @@ static void normal_reference_limits(void) {
     fault(1);
     assert(block->references == UINT32_MAX - 1);
     block->references = 1;
-#ifdef SAL_RT_CHECKED_SLOTS
-    uint32_t *aliases = &match_slot(list)->aliases;
-#else
-    uint32_t *aliases = &handle_cell(list)->aliases;
-#endif
+    uint32_t *aliases = alias_count(list);
     *aliases = UINT32_MAX - 1;
     assert(!sal_rt_list_retain(list));
     fault(1);
@@ -86,7 +90,7 @@ static void parallel_snapshots(void) {
         assert(!pthread_create(&readers[index], NULL, read_snapshot, &values));
     for (int index = 0; index < 8; ++index) assert(!pthread_join(readers[index], NULL));
     sal_rt_thaw_immortal();
-    assert(sal_rt_list_rc(alias) == 2);
+    assert(sal_rt_list_rc(alias) == 3 && sal_rt_list_rc(clone) == 2);
     assert(sal_rt_map_get(values.map, values.text) == 11);
     release(alias);
     release(clone);

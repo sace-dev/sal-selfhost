@@ -36,7 +36,8 @@ Of every ten cases, seven are positive and three negative.
 |---|---|
 | `arithmetic.py`, `integers.py` | all ten integer widths, checked and wrapping operators, shifts, rotates, casts, `Decimal` |
 | `texts.py`, `rawbytes.py` | `String` and `Bytes` around the 7-byte inline limit, slices, UTF-8 |
-| `collections_cow.py` | `List`, `Map` and arrays of every width, clones versus shared handles |
+| `collections_cow.py` | `List`, `Map` and arrays of every width, where each clone and each plain copy is its own value |
+| `nested.py` | copies of records that hold a `List`, `Map` or `Bytes`, and of a `List` of lists |
 | `ordered.py`, `keys.py` | `Set`, `Queue`, `for` over a `List`, and 128-bit, record, choice and array keys |
 | `shapes.py` | records, choices, nested `match`, recursive `Own<T>` trees, generics |
 | `control.py`, `faults.py` | loops, recursion, closures, contracts, `defer`, traps with live owners |

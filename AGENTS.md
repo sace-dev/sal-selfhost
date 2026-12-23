@@ -8,7 +8,7 @@
 - **`sal3 test` is native by default:** it compiles the selected tests and laws with Clang and runs them on all cores. Pass `--filter <name>` to select some, and `--vm` only to test the bytecode VM itself. `--replay` and `--entry` always use the VM.
 - **SACE CLI pitfalls (zero friction):** Always read whole docs with `sgp read --no-tx <path> --scope file` (NEVER `path::@sN` — `@sN` handles are standalone, not prefixed by a path). To discover sibling commits across split files, use `sgp search <symbol>` or `sgp list --prefix <dir>` (never poll a single filename). `sgp status`, `sgp diff`, `sgp delete-file <path>`, and automatic derived-ref rebinding all work cleanly on `main`.
 - **Source-of-Truth Hierarchy:** Trust (1) `sal-selfhost/docs/spec/*`, `docs/patterns/*`, and `docs/DEFERRED_TO_SAL2.md`, (2) live `sal3` probes via `sgp test`, and (3) the compiler's own source here. You may read the Stage 0 repo (`sgp --repo sal read ...`) for historical design intent (*why*), **never** as proof of what `sal3` does—always verify with a live `sal3` probe.
-- **Bootstrap Discipline (`docs/DEFERRED_TO_SAL2.md`):** The installed `sal3` must compile this tree, and CI still bootstraps it from Stage 0. So the compiler's own source may only use what both accept. Log anything that has to wait in `docs/DEFERRED_TO_SAL2.md`.
+- **Bootstrap Discipline (`docs/DEFERRED_TO_SAL2.md`):** The installed `sal3` must compile this tree, and so must the `sal3` seed that CI starts from (`tests/bootstrap/README.md`). So the compiler's own source may only use what both accept. Until both are built from a tree with container value isolation, it must not depend on a plain container copy being isolated, nor on it being shared. Log anything that has to wait in `docs/DEFERRED_TO_SAL2.md`.
 
 ## Hard Code-Craft & Conciseness Rules (Enforced by `tests/oracle/check_style.py` & `tests/oracle/check_naming.py`)
 - **HARD RULE — Zero Single-Letter Identifiers & Zero Unclear Abbreviations (SAL Core Tenet):**
@@ -57,11 +57,12 @@
 
 ## Golden Differential-Oracle Rule
 - `docs/spec/` decides what is right. Another engine or compiler is a **disagreement detector, never unquestioned truth**.
-- When the VM and native code disagree, or `sal3` and an older compiler do, fix whichever breaks the spec. Never copy a bug to make them agree. Known bugs of Stage 0 are in `tests/oracle/KNOWN_STAGE0_BUGS.toml`.
+- When the VM and native code disagree, or `sal3` and an older compiler do, fix whichever breaks the spec. Never copy a bug to make them agree.
 
 ## SAL Mental Model & Fast-Code Idioms
-- **Core thesis:** Values use Mutable Value Semantics (**MVS**), `Own<T>` is automatic O(1) CoW while `List`/`Map`/`Set`/`Queue` use explicit O(1) CoW snapshots (`listClone`/`mapClone`/`setClone`/`queueClone`), and side effects are labeled up front (**Effects**)—so provers can verify core code and delete runtime checks for maximum speed.
-- **Fast flat writes:** Pass big `List`/`Map`/`Set`/`Queue` buffers by **`edit`** (keeping `rc == 1`, zero copies, in-place C speed) and call `listClone` only when you explicitly want an O(1) CoW snapshot (never rely on bare `let snap = xs` for snapshot isolation; automatic container CoW is deferred to `docs/DEFERRED_TO_SAL2.md`).
+- **Core thesis:** Values use Mutable Value Semantics (**MVS**): `List`/`Map`/`Set`/`Queue`/`Bytes` and `Own<T>` are all automatic O(1) CoW in native code and the VM, and side effects are labeled up front (**Effects**)—so provers can verify core code and delete runtime checks for maximum speed.
+- **Fast flat writes:** Pass big `List`/`Map`/`Set`/`Queue`/`Bytes` buffers by **`edit`** (keeping `rc == 1`, zero copies, in-place C speed). `let snap = xs` is an isolated O(1) snapshot, the same as `listClone(xs)`. The first write while both live copies the buffer.
+- **Never write through a copy:** `let items = state.items` followed by `listPush(items, value)` leaves `state.items` unchanged. Write `listPush(state.items, value)`, or store the copy back. A record built from fields (`DeriveState(seen: state.seen, ...)`) is a copy too.
 - **Recursive compiler trees:** Use **CoW `Own<T>`** for `Ast`, `Mir`, `Fir`, and snapshots (`O(1)` clone, in-place when statically exclusive via `own_pass`)—no manual index-arena boilerplate. Note `List` cannot hold `Own` (`DEFERRED_TO_SAL2.md` D6), so variable-arity tree children use `Own`-linked cons-lists (`*Seq`).
 - **Linear & `Secret<T>` idioms:** Consume linear `Result` with `match r` (never `isErr`/`isOk` in place) or apply `try` directly to the producing call (`let v = try f(...)`); never print or branch on `Secret<T>` (use `stdlib::crypto::secretEq`).
 

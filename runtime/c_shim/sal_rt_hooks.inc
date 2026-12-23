@@ -1,6 +1,6 @@
 void sal_rt_set_hooks(int64_t handle, SalValueHook retain, SalValueHook drop) {
     Block *block = lookup(handle);
-    if (!block || !retain || !drop || block->drop || block->references != 1 ||
+    if (!block || !retain || !drop || block->drop || !writable(block) ||
         (block->kind != OWN && ((block->kind != LIST && block->kind != MAP) || block->length))) {
         sal_rt_set_trap(1);
         return;
@@ -13,13 +13,16 @@ void sal_rt_retain_value(void *address) {
     int64_t handle;
     memcpy(&handle, address, sizeof(handle));
     if (handle <= 0) return;
+    if (SAL_UNLIKELY(promotion)) {
+        enlist_value(handle);
+        return;
+    }
 #ifdef SAL_RT_CHECKED_SLOTS
     Slot *slot = match_slot(handle);
-    if (slot && add_alias(slot)) return;
+    if (slot && increment(&slot->aliases, is_shared(slot->block))) return;
 #else
-    uint32_t *count = handle & 1 ? &handle_cell(handle)->aliases
-                                 : &((Block *)(uintptr_t)handle)->references;
-    if (increment(count)) return;
+    Block *block = lookup(handle);
+    if (increment(handle & 1 ? alias_count(handle) : &block->references, is_shared(block))) return;
 #endif
     handle = 0;
     memcpy(address, &handle, sizeof(handle));

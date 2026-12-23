@@ -13,16 +13,11 @@ if __name__ == "__main__":
 from native_oracle import Outcome, invoke
 
 
-# Stage 0's internal noreturn helper discards the fault number at abort().
-# Observe it at that boundary, not by guessing from a signal or the fixture.
-ABORT = re.compile(
-    r"(^define internal void @\.sal\.trap\(i32 %code\)[^{]*\{\s*entry:\s*)"
-    r"call void @abort\(\)", re.MULTILINE)
-
-
-def entry_driver(case, options):
-    stage = options.stage
-    symbol = 'sal_fn_' + case.entry.replace('_', '_5f') if stage else case.entry
+def entry_driver(case, module):
+    # sal3 mangles what it exports; the module of the self-test is plain LLVM.
+    symbol = "sal_fn_" + case.entry.replace("_", "_5f")
+    generated = f"@{symbol}(" in module
+    symbol = symbol if generated else case.entry
     parameters = ", ".join(["int64_t"] * len(case.arguments)) or "void"
     arguments = ", ".join(case.arguments)
     cleanup = f"""
@@ -32,8 +27,8 @@ def entry_driver(case, options):
         // Match llvmMain: take the fault before draining the runtime arena.
         sal_rt_reset_runtime();
         if (sal_rt_live_allocations()) return 3;
-    """ if stage else ""
-    if stage and case.scrub:
+    """ if generated else ""
+    if generated and case.scrub:
         cleanup += """
         extern _Thread_local int sal_test_scrubbed;
         if (!sal_test_scrubbed) return 4;
@@ -51,7 +46,7 @@ extern int64_t sal_rt_take_arith_error(void) __attribute__((weak_import));
 extern int64_t sal_rt_take_arith_error(void) __attribute__((weak));
 #endif
 _Noreturn void report_sal_fault(int32_t code) {{
-    fprintf(stderr, "trap: %d\\n", (int)code);
+    fprintf(stderr, "main: trap %d\\n", (int)code);
     exit(1);
 }}
 int main(void) {{
@@ -75,7 +70,7 @@ def compile_run(directory, sources, sanitize):
     process = invoke([binary], check=False)
     trap = 0
     if process.stderr:
-        match = re.fullmatch(rb"trap: ([1-6])\n", process.stderr)
+        match = re.fullmatch(rb"main: trap ([1-6])\n", process.stderr)
         if not match:
             raise ValueError(f"unexpected native stderr: {process.stderr!r}")
         trap = int(match[1])
@@ -86,10 +81,7 @@ def native(options, module, case):
     with tempfile.TemporaryDirectory(prefix="sal-native-") as temporary:
         directory = Path(temporary)
         driver = directory / "main.c"
-        driver.write_text(entry_driver(case, options), encoding="utf-8")
-        module, changed = ABORT.subn(r"\1call void @report_sal_fault(i32 %code)", module)
-        if changed:
-            module += "\ndeclare void @report_sal_fault(i32) noreturn\n"
+        driver.write_text(entry_driver(case, module), encoding="utf-8")
         llvm = directory / "program.ll"
         llvm.write_text(module, encoding="utf-8")
         return compile_run(directory, [llvm, driver, *options.shims], options.asan)

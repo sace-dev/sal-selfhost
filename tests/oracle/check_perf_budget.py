@@ -4,7 +4,7 @@
 The budgets are about three to five times what an idle 32-CPU host needs, and the fastest of
 several runs counts, so a busy host passes and a large regression does not.
 
-This times the installed sal3. Set $SAL_BIN to time a compiler before it is installed.
+This times the installed sal3. Set $SAL3_BIN to time a compiler before it is installed.
 """
 import os
 import subprocess

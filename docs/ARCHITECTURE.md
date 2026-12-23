@@ -6,7 +6,7 @@
 |---|---|---|
 | **Phase 0** | Locked contracts & spec pack | Land `types/`, `backends/caps.sal`, `runtime/abi.sal`, `docs/spec/`, `docs/patterns/`, and `tests/oracle/` first so parallel agents build against frozen SAL types. |
 | **Stage 1A** | **Tier 0 Execution: Pure-SAL Bytecode VM** (`backends/vm/`, ~1.5k lines) | Build **FIRST** right after `frontend/` + `ir/`. Compiles `SAL-MIR` to compact bytecode in <1 ms with zero external tools—handles **95% of `sal test` / `sal run` / ITF replay** and serves as an instant second oracle. |
-| **Stage 1C** | **Tier 2 / Bootstrap: Pure-SAL LLVM IR `.ll`** (`backends/llvm/`, ~3.5k lines) + `runtime/c_shim/` (~400–600 lines C11) | Build **SECOND** for `--release` / `-O2`/`-O3` peak native speed and **fixed-point self-hosting (`sha256(sal2) == sha256(sal3)`)**. |
+| **Stage 1C** | **Tier 2 / Bootstrap: Pure-SAL LLVM IR `.ll`** (`backends/llvm/`, ~3.5k lines) + `runtime/c_shim/` (~6,000 lines C11, plus tests) | Build **SECOND** for `--release` / `-O2`/`-O3` peak native speed and **fixed-point self-hosting (`sha256(sal2) == sha256(sal3)`)**. |
 | **Stage 1D** | **Parallel Fan-Out: Remaining 8 Backends + Full `stdlib/`** | Once `sal1` self-hosts over locked `ir/` + `TargetCaps`, fan out parallel agents for `wasm`, `c11`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `formal/` (`lean`, `quint`, `smt`), and the full 95-file `stdlib/`. |
 
 ---
@@ -104,7 +104,7 @@ sal-selfhost/
 
   runtime/                  # Canonical runtime ABI + minimal native C11 shim for LLVM builds
     abi.sal                 # Single authority for sal_rt_* signatures & TrapCode IDs
-    c_shim/                 # Minimal C11 runtime (~400-600 lines) linked by LLVM-emitted sal1/sal2
+    c_shim/                 # C11 runtime (~6,000 lines, plus tests) linked by LLVM-emitted sal1/sal2
 
   shell/                    # Effectful outer shell (effects [alloc, io, ffi]) — tested only
     main.sal                # CLI dispatch (check, test, run, build, prove, emit, fmt)
@@ -113,7 +113,7 @@ sal-selfhost/
     itf_replay.sal          # Quint .itf.json trace replay (on backends/vm or native)
 
   tests/
-    oracle/                 # Golden Stage 0 corpus + KNOWN_STAGE0_BUGS.toml
+    oracle/                 # Golden corpus with spec-authored EXPECT headers
     kernels/                # Proof + unit + Quint tests for kernels/
     passes/                 # Differential parity tests (sal1 vs sal0)
     bootstrap/              # sal1 -> sal2 -> sal3 sha256 fixed-point test
@@ -129,7 +129,7 @@ sal-selfhost/
 2. **`types/diag.sal`**
    - `Diag { severity: Severity, code: UInt16, span: Span, message: String, hint: Option<String>, secondary: Option<String> }`
 3. **`backends/caps.sal`**
-   - `TrapStyle = HardwareTrap | ReturnFault | OutFlag | HostCallback`
+   - `TrapStyle = TrapHardware | TrapReturnFault | TrapOutFlag | TrapHostCallback`
    - `TargetCaps { id: TargetId, hasHeap: Bool, hasInt128: Bool, hasFloat64: Bool, hasCheckedOps: Bool, needsStructuredCf: Bool, trapStyle: TrapStyle, secretScrub: SecretScrub, maxStackBytes: UInt32, targetOverrideKey: String }`
 4. **`types/fir.sal`**
    - `ObligationSite { id: UInt32, kind: SiteKind, part: SitePart, callee: Option<CalleeRef>, span: Option<Span> }` *(canonical equality & `fir_fn_hash` ignore `span`)*

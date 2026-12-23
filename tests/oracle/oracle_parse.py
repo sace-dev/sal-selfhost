@@ -3,51 +3,25 @@ import re
 import shutil
 import subprocess
 
-HOME_BIN = os.path.expanduser("~/.local/bin")
+INSTALLED = os.path.expanduser("~/.local/bin/sal3")
 
 
-def resolve_compiler(arg: str) -> str:
-    """A path as it is, or `sal3` (the installed compiler) and `sal0` (Stage 0) by name."""
-    if arg not in ("sal3", "sal0"):
-        return arg
-    name = "sal3" if arg == "sal3" else "sal"
-    installed = os.path.join(HOME_BIN, name)
-    found = os.environ.get("SAL_BIN") or shutil.which(name) or (installed if os.path.isfile(installed) else None)
+def resolve_compiler(name: str) -> str:
+    """The installed compiler for `sal3`, else `name` itself, which must be the path of a program.
+
+    Only SAL3_BIN overrides `sal3`. SAL_BIN names Stage 0 in the bootstrap, so it has no say here.
+    """
+    if name != "sal3":
+        found = shutil.which(name) if os.path.dirname(name) else None
+        if not found:
+            raise SystemExit(f"unknown compiler {name!r}: give `sal3` or the path of a binary")
+        return found
+    override = os.environ.get("SAL3_BIN")
+    found = shutil.which(override or "sal3") or (None if override else shutil.which(INSTALLED))
     if not found:
-        raise SystemExit(f"cannot find {name}: put it on PATH or set SAL_BIN")
+        raise SystemExit(f"cannot run SAL3_BIN={override}" if override else
+                         "cannot find sal3: put it on PATH or in ~/.local/bin, or set SAL3_BIN")
     return found
-
-
-def load_known_bugs(toml_path: str) -> dict:
-    bugs = {}
-    if not os.path.exists(toml_path):
-        return bugs
-    cur = None
-    with open(toml_path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line == "[[bug]]":
-                if cur and cur.get("fixture") and cur.get("xfail_stage0", False):
-                    bugs[cur["fixture"]] = cur
-                cur = {"xfail_stage0": False}
-                continue
-            if cur is None:
-                continue
-            m = re.match(r"^([A-Za-z0-9_]+)\s*=\s*(.+)$", line)
-            if not m:
-                continue
-            k, v = m.group(1), m.group(2).strip()
-            if v.startswith('"') and v.endswith('"'):
-                cur[k] = v[1:-1]
-            elif v in ("true", "false"):
-                cur[k] = v == "true"
-            else:
-                cur[k] = v
-    if cur and cur.get("fixture") and cur.get("xfail_stage0", False):
-        bugs[cur["fixture"]] = cur
-    return bugs
 
 
 def parse_directives(path: str) -> dict:

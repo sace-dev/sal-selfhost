@@ -1,10 +1,9 @@
-//! End to end through the real `sal` binary (`$SAL_BIN`, else `sal` next to the test's
-//! `deps` directory, which `cargo build -p sal-cli` produces): the stored `stdlib/os` and
-//! `stdlib/fs` sources check, a dropped `FileLock` is a compile-time error, `exit` sets the
-//! process status, and `stdinReadLine` reads a pipe line by line.
+//! End to end through the real `sal3` binary (`$SAL3_BIN`, else `sal3` on `PATH` or in
+//! `~/.local/bin`): the stored `stdlib/os` and `stdlib/fs` sources check, a dropped `FileLock`
+//! is a compile-time error, `exit` sets the process status, and `stdinReadLine` reads a pipe
+//! line by line.
 //!
-//! Without a built `sal` these tests print why and return early. The `sal-cli` crate depends on
-//! this one, so it cannot be a build dependency here.
+//! Without an installed `sal3` these tests print why and return early.
 
 use super::common::{TempDir, run_sal, sal_bin};
 

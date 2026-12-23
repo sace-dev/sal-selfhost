@@ -69,7 +69,17 @@ static void *worker_reuse(void *argument) {
     assert(!__asan_address_is_poisoned(address));
     assert(__asan_address_is_poisoned((const void *)(intptr_t)last));
 #endif
-    release(reused);
+    // A value that reaches into the arena can't leave this thread, not even in part.
+    int64_t boxes[40] = {reused};
+    for (int depth = 1; depth < 40; ++depth) {
+        boxes[depth] = sal_rt_own_new(boxes[depth - 1]);
+        sal_rt_set_hooks(boxes[depth], sal_rt_retain_value, sal_rt_drop_value);
+    }
+    assert(!sal_rt_share_promote(boxes[39]) && !is_shared(address));
+    fault(1);
+    for (int depth = 1; depth < 40; ++depth)
+        assert(!lookup(boxes[depth])->flags && !handle_cell(boxes[depth])->roaming);
+    release(boxes[39]);
     worker_snapshots();
     assert(!sal_rt_has_arith_error());
     sal_rt_reset_runtime();

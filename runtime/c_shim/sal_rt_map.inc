@@ -10,6 +10,12 @@ void visit_map_values(Block *map, SalValueHook visit) {
     for (size_t index = 0; index < map->length; ++index) visit(&entries[index].value);
 }
 
+void visit_map_keys(Block *map, void (*visit)(int64_t key)) {
+    Entry *entries = map->data;
+    for (size_t index = 0; index < map->length; ++index)
+        if (entries[index].managed) visit(entries[index].key);
+}
+
 static bool managed_key(int64_t key) {
     Block *block = key_block(key);
     return block && (block->kind == STRING || block->kind == OWN || block->kind == DECIMAL);

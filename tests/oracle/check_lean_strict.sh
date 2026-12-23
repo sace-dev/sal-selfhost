@@ -3,9 +3,9 @@
 # no `sorry` or `admit` in any declaration, nothing left out, and only the three standard axioms.
 set -euo pipefail
 export PATH="$PATH:$HOME/.local/bin:$HOME/.elan/bin"
-SAL_BIN="${SAL_BIN:-$HOME/.local/bin/sal3}"
-if ! command -v "$SAL_BIN" >/dev/null; then
-  echo "cannot find sal3: install it at ~/.local/bin/sal3 or set SAL_BIN" >&2
+SAL3_BIN="${SAL3_BIN:-$HOME/.local/bin/sal3}"
+if ! command -v "$SAL3_BIN" >/dev/null; then
+  echo "cannot find sal3: install it at ~/.local/bin/sal3 or set SAL3_BIN" >&2
   exit 1
 fi
 if [ "$#" -gt 0 ]; then
@@ -26,7 +26,7 @@ fail() {
 for f in "${files[@]}"; do
   lean="$tmp/$(basename "$f" .sal).lean"
   log="$tmp/log"
-  "$SAL_BIN" emit lean "$f" >"$lean" 2>"$log" || fail "$f" "cannot emit Lean" "$log"
+  "$SAL3_BIN" emit lean "$f" >"$lean" 2>"$log" || fail "$f" "cannot emit Lean" "$log"
   [ ! -s "$log" ] || fail "$f" "not everything is modeled" "$log"
   if grep -nwE 'sorry|axiom|native_decide' "$lean" >"$log"; then
     fail "$f" "an unproved claim in the emitted file" "$log"

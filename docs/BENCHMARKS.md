@@ -4,20 +4,52 @@ All measurements below are from standalone `sal3` (self-hosted SAL, `-O2` + Thin
 
 ## Current Numbers
 
-Measured on the Linux host with other jobs running, so times are ranges. The compiler sources are 783 files with 157,580 lines, of which 143,931 are dense. Later sections are older milestones, each on the sources of its own commit.
+Measured at `e0bd59c2ed61`, where containers copy on write. Each number is the median of 3 runs, in wall time. The host had other jobs (load 5–13). The column before copy-on-write is from an earlier session on the same host and nearly the same files, so small differences are noise.
 
-| Command | Time | Notes |
-|---|---:|---|
-| `sal3 check` (1 job) | **98–101 ms** | 1.43–1.47M dense lines/s |
-| `sal3 check` (16–32 jobs) | **24–28 ms** | 5.1–6.0M dense lines/s |
-| `sal3 check` on a corpus of 1M lines (32 jobs) | **112 ms** | 418 MB peak RSS |
-| `sal3 emit llvm` (1 job) | **1.8–2.1 s** | |
-| `sal3 test --impacted`, no change | **10–19 ms** | |
-| `sal3 test --impacted`, edit to a leaf function | **256–322 ms** | |
-| `sal3 build --cache-dir`, small project | **50–65 ms** | |
-| `sal3 build --cache-dir`, the compiler itself | **585 ms** | 5,415 objects |
+| Command | Files | Before copy-on-write | Now | Peak RSS now |
+|---|---:|---:|---:|---:|
+| `sal3 check` (1 job) | 807 | 122 ms | **122 ms** (1.22M dense lines/s) | 85 MiB |
+| `sal3 check` (16 jobs) | 807 | 36 ms | **33 ms** (4.5M dense lines/s) | 108 MiB |
+| `sal3 check` (32 jobs) | 807 | 36 ms | **27 ms** (5.5M dense lines/s) | 145 MiB |
+| `sal3 fmt --check` | 835 | 152 ms | **170 ms** (909k dense lines/s) | 28 MiB |
+| `sal3 emit llvm --shards 64` (1 job) | 712 | 1,802 ms | **1,739 ms** | 459 MiB |
+| `sal3 emit llvm --shards 64` (32 jobs) | 712 | 498 ms | **507 ms** | 509 MiB |
 
-The `sal3` binary has 15.25 MB on Linux x86_64 and 10.8 MB on macOS arm64.
+The 807 files are the whole repository with `stdlib/`: 162,968 lines, of which 148,898 are dense. The 712 are the compiler alone: 146,988 lines, 134,316 dense. `check` on those 712 takes 108 ms with 1 job and 27 ms with 16 or 32.
+
+`--timings` leaves out process start and exit, so it prints less: 118 ms, 31 ms and 26 ms for `check` with 1, 16 and 32 jobs, and 168 ms for `fmt --check`.
+
+`fmt --check` is about 12% slower than before copy-on-write. The first compiler with copy-on-write, `ffce585a63ea`, took 420 ms for `check` with 1 job, because each file copied the parser's tables. `e0bd59c2ed61` fixed that.
+
+The `sal3` binary has 18.03 MB on Linux x86_64 and 14.55 MB on macOS arm64.
+
+These were measured before copy-on-write, at `af3e690f32bd`, and not since:
+
+| Command | Time |
+|---|---:|
+| `sal3 check` on a corpus of 1M lines (32 jobs) | 112 ms, 418 MB peak RSS |
+| `sal3 test --impacted`, no change | 10–19 ms |
+| `sal3 test --impacted`, edit to a leaf function | 256–322 ms |
+| `sal3 build --cache-dir`, small project | 50–65 ms |
+| `sal3 build --cache-dir`, the compiler itself (5,415 objects) | 585 ms |
+
+## Fiber Runtime (`624b866b87d6`)
+
+The C runtime alone, measured when it landed and not since the audit fixes that followed. SAL code cannot start fibers yet. The Linux host had other load.
+
+| | macOS arm64, 1 worker | Linux, 1 worker | Linux, 32 workers |
+|---|---:|---:|---:|
+| Context switch | **14 ns** | **14 ns** | — |
+| Spawn + join, many parents | **57 ns** | **80 ns** | **78–89M/s** in total |
+| Spawn + join, one parent | 64–86 ns | 107–131 ns | about 355 ns |
+| Channel of capacity 256, one sender and one receiver | **39M msg/s** | **30M msg/s** | 5.6M msg/s |
+
+With one parent, more workers make a spawn slower, as they contend for the lock of its scope.
+
+## Formal Gates (`e0bd59c2ed61`)
+
+- Lean 4: 17 of 17 kernels, 1,815 of 1,815 obligations, no `sorry`
+- Quint: 6 of 6 models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`), each with planted bugs that it must find
 
 ## Historical Progression (Compiler Self-Check, 1 Core vs Multi-Core)
 
@@ -28,6 +60,7 @@ The `sal3` binary has 15.25 MB on Linux x86_64 and 10.8 MB on macOS arm64.
 | Wave F3 (`frontend/flat` + `flat_check`) | `995f9f18d72e` | 892 files (~177k dense / 193k total) | **127.1 ms** | **1.39M/s** | **1.52M/s** | **39.8 ms** (32j) | **4.45M/s** (29.0M tok/s) | **75 MiB** | 23.6 MB |
 | Wave F4 (100% flat, boxed deleted) | `1cd31e80ff0c` | 764 files (136.3k dense / 154.0k total) | **100.4 ms** | **1.36M/s** | **1.53M/s** | **30.2 ms** (16j) | **4.51M/s** (30.4M tok/s) | **66 MiB** | **14.7 MB** |
 | Converged | `af3e690f32bd` | 783 files (143.9k dense / 157.6k total) | **98–101 ms** | **1.43–1.47M/s** | **1.56–1.61M/s** | **24–28 ms** (16–32j) | **5.1–6.0M/s** | **66 MiB** | **15.25 MB** |
+| Copy-on-write containers | `e0bd59c2ed61` | 807 files with `stdlib/` (148.9k dense / 163.0k total) | **122 ms** | **1.22M/s** | **1.34M/s** | **27–33 ms** (16–32j) | **4.5–5.5M/s** | **85 MiB** | **18.03 MB** |
 
 ## Wave F4 Full Pipeline Breakdown (`1cd31e80ff0c`, 764 files / 154k total / 136.3k dense lines)
 

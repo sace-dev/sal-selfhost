@@ -42,6 +42,7 @@ static void add_bucket(MapIndex *table, Block *map, size_t index) {
     size_t slot = key_hash(entry.key, entry.managed) & table->mask;
     while (table->buckets[slot]) slot = (slot + 1) & table->mask;
     table->buckets[slot] = (uint32_t)(index + 1);
+    if (entry.managed || inline_string(entry.key)) table->has_handles = true;
 }
 
 static void discard_index(Block *map) {
@@ -55,15 +56,16 @@ static MapIndex *map_index(Block *map) {
     if (map->length <= 8 || map->length > UINT32_MAX) return NULL;
     Buffer *buffer = (Buffer *)map->data - 1;
     MapIndex *table = buffer->index;
-    // Freeze validates indexes on the owner. Workers never install or
-    // invalidate one, even after scrubbing a private key.
-    if (map->references == UINT32_MAX || (table && table->epoch == key_epoch)) return table;
+    // Freezing and sharing both build the index first. Readers never install
+    // or invalidate one, even after scrubbing a private key.
+    uint64_t epoch = atomic_load_explicit(&key_epoch, memory_order_relaxed);
+    if (is_shared(map) || map->references == UINT32_MAX || (table && table->epoch == epoch)) return table;
     discard_index(map);
     size_t count = 32;
     while (count < 2 * map->length) count *= 2;
     table = take_index(count);
     if (!table) return NULL; // Ordered entries still allow a linear lookup.
-    table->epoch = key_epoch;
+    table->epoch = epoch;
     for (size_t index = 0; index < map->length; ++index) add_bucket(table, map, index);
     buffer->index = table;
     return table;
@@ -92,8 +94,12 @@ static size_t probe(Block *map, int64_t key, uint64_t hash) {
     return map->length;
 }
 
+// Between integers, the bits of a key decide. One that looks like a handle of
+// another thread must not be followed, as that thread may free it meanwhile.
 static size_t find_key(Block *map, int64_t key) {
-    if (map_index(map)) {
+    MapIndex *table = map_index(map);
+    if (table && !table->has_handles) return probe(map, key, key_hash(key, false));
+    if (table) {
         bool managed = managed_key(key);
         size_t index = probe(map, key, key_hash(key, managed));
         // A raw integer inserted before a handle was issued can equal its bits.

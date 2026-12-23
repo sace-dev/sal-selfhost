@@ -1,3 +1,5 @@
+#include "sal_rt_test_cow.inc"
+
 static int64_t boxed(const void *bytes, int64_t size) {
     return sal_rt_own_new_bytes((intptr_t)bytes, size);
 }
@@ -88,6 +90,7 @@ static void ordered(void) {
     boxed_keys();
     queue_words();
     queue_owners();
+    copy_on_write();
     assert(!sal_rt_queue_len(0));
     fault(1);
 }

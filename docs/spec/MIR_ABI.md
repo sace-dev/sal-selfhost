@@ -50,36 +50,47 @@ Grounded 100% in Stage 0 `crates/sal-mir/src/{mir.rs,trap.rs,mir/sites.rs,rt_man
 
 Every backend consumes the output of **ONE** shared `ir/` pipeline parameterized by `TargetCaps`—backends **never** duplicate lowering passes:
 
-1. **`ir/lower_ast.sal`** — Typed AST → `SAL-MIR` (attaches optional diagnostic `TrapSiteInfo`; desugars `requires`/`ensures`/`old(...)` into `TrapIf` & snapshots; evaluates short-circuit/branch preambles in order).
-2. **`ir/mono.sal`** — Monomorphizes generics, derives structural `==`/`<`/`hash`, resolves `target(...)` overrides for `TargetCaps.id`, tree-shakes from `--entry`.
+1. **`ir/flat_lower.sal`** — Checked flat program → `SAL-MIR`, with `ir/flat_contracts.sal` for contracts and `ir/flat_refinements.sal` for refined parameters and results (attaches optional diagnostic `TrapSiteInfo`; desugars `requires`/`ensures`/`old(...)` into `TrapIf` & snapshots; evaluates short-circuit/branch preambles in order).
+2. **`ir/flat_mono.sal`** — Monomorphizes generics, derives structural `==`/`<`/`hash`, resolves `target(...)` overrides for `TargetCaps.id`, tree-shakes from `--entry`.
 3. **`ir/elide_apply.sal`** — Consults `kernels/elide.sal` (Lean-proved fail-closed) to drop certified contracts/checks and synthesize `f$proved` clones for certified call sites.
 4. **`ir/secret_lower.sal`** — Inserts explicit `Secret<T>` zeroization on every normal exit, overwrite, and trap path when `TargetCaps.scrub_secrets` is true.
-5. **`ir/cow_lower.sal`** — Inserts explicit CoW `retain`/`detach`/`Drop` and direct-ownership (`*_unique`/`*_drop_direct`) rewrites via `kernels/cow.sal`.
+5. **`ir/cow_lower.sal`** — Inserts explicit CoW `retain`/`detach`/`Drop` and one local direct-ownership rewrite (`sal_rt_list_push` → `sal_rt_list_push_unique`), gated by `kernels/cow.sal`. See [Direct Ownership](#direct-ownership-what-is-proved-and-what-is-not).
 6. **`ir/opt.sal`** — Constant folding (never folds a trap) and interval narrowing via `kernels/arith.sal`.
 7. **`ir/check_lower.sal`** — Expands checked arithmetic/cast/bounds into explicit `TrapIf` or target checked intrinsics according to `TargetCaps.has_checked_ops` and `TargetCaps.trap_style`.
 - *(Verification branch)* **`ir/fir_lower.sal`** — Lowers contract-free spec MIR into pure `FIR` + canonical alpha-normal printer/hash (runs before `secret_lower`/`cow_lower`).
+
+### Direct Ownership: What Is Proved and What Is Not
+
+`decideOwnDirect` in `kernels/cow.sal` decides whether a write may skip the shared-handle path. It takes three flags in an `OwnContext`: `unique`, `escaped` and `sharedAlias`.
+
+- **Proved:** the law `ownDirectSoundAndComplete` states that, for every value of the three flags, `decideOwnDirect` returns true exactly when `unique and not escaped and not sharedAlias`. "Sound and complete" refers to that condition only.
+- **Not proved:** that the compiler computes the flags correctly. The law takes them as inputs. It says nothing about real handles, aliases or reference counts, and it is not a proof of an escape analysis.
+- **Where the flags come from:** `directPush` in `ir/cow_values.sal` is the only caller in the compiler. It sets `unique` only for a push of one integer literal onto a list that the statement directly before it bound to a new `listNew()`. It passes `escaped = false` as a constant and `sharedAlias = not unique`. The constant fits this site because no statement between the allocation and the push could let the handle escape. It must not be reused at other sites.
+- **Everywhere else:** the pass is conservative. It keeps the ordinary runtime calls, which read the reference count and detach a shared handle.
+- **Runtime check:** in the C11 runtime, `sal_rt_list_push_unique` still reads the count and traps `Overflow` when it is not 1, so a wrong `unique` flag traps instead of changing a shared list.
+- **Future work:** escape analysis, both within a function and across calls. The `*_unique` rewrites for other operations and all `*_drop_direct` rewrites depend on it, and Stage 1 emits none of them today.
 
 ---
 
 ## 4. `TargetCaps` & 10-Backend Preset Matrix
 
 Locked Phase 0 shape (`backends/caps.sal`):
-- `TrapStyle = HardwareTrap | ReturnFault | OutFlag | HostCallback`
+- `TrapStyle = TrapHardware | TrapReturnFault | TrapOutFlag | TrapHostCallback`
 - `SecretScrub = ScrubFull | ScrubStackOnly | ScrubNone`
 - `TargetCaps { id: TargetId, hasHeap: Bool, hasInt128: Bool, hasFloat64: Bool, hasCheckedOps: Bool, needsStructuredCf: Bool, trapStyle: TrapStyle, secretScrub: SecretScrub, maxStackBytes: UInt32, targetOverrideKey: String }`
 
 | Backend (`TargetId`) | Heap & `Own` | `Int128` | `Float64` | Struct CF? | `TrapStyle` | Secret Scrub | Notes (Stage 0 `TargetProfile`) |
 |---|---|---|---|---|---|---|---|
-| **VM** (Tier 0) | Full | Yes | Yes | No (BC) | `ReturnFault` | Full | Pure-SAL bytecode VM (`<1ms` tests) |
-| **LLVM** (Tier 2) | Full | Yes | Yes | No (SSA) | `HardwareTrap` | Full | `.ll` emitter + C11 shim; self-hosting |
-| **WASM** | Full (linear) | Yes | Yes | **Yes** | `HardwareTrap` | Full | Matches Native row for row |
-| **C11** | No | Yes | Yes | **Yes** | `OutFlag` / abort | StackOnly | Zero-heap C11; `Secret` stack-scrubbed |
-| **Rust** | No | Yes | Yes | **Yes** | `HardwareTrap` | None | Panics `sal: <message>` |
-| **Swift** | No | No | Yes | **Yes** | `HardwareTrap` | None | Host binding (`SAL <message>`) |
-| **Kotlin** | No | No | Yes | **Yes** | `HardwareTrap` | None | No `edit` scalars/choices/slices |
-| **JS** | No | No | Yes | **Yes** | `HardwareTrap` | None | No `Bytes`; no `edit` scalars |
-| **ST (PLC)** | No | No | Yes | **Yes** | `OutFlag` | None | Zero-heap device; no payload choice/recursion |
-| **WGSL / GLSL** | No | No | No (32b) | **Yes** | `OutFlag` | None | Pure GPU kernels; no 8/16/64b, no `match` |
+| **VM** (Tier 0) | Full | Yes | Yes | No (BC) | `TrapReturnFault` | Full | Pure-SAL bytecode VM (`<1ms` tests) |
+| **LLVM** (Tier 2) | Full | Yes | Yes | No (SSA) | `TrapHardware` | Full | `.ll` emitter + C11 shim; self-hosting |
+| **WASM** | Full (linear) | Yes | Yes | **Yes** | `TrapHardware` | Full | Matches Native row for row |
+| **C11** | No | Yes | Yes | **Yes** | `TrapOutFlag` / abort | StackOnly | Zero-heap C11; `Secret` stack-scrubbed |
+| **Rust** | No | Yes | Yes | **Yes** | `TrapHardware` | None | Panics `sal: <message>` |
+| **Swift** | No | No | Yes | **Yes** | `TrapHardware` | None | Host binding (`SAL <message>`) |
+| **Kotlin** | No | No | Yes | **Yes** | `TrapHardware` | None | No `edit` scalars/choices/slices |
+| **JS** | No | No | Yes | **Yes** | `TrapHardware` | None | No `Bytes`; no `edit` scalars |
+| **ST (PLC)** | No | No | Yes | **Yes** | `TrapOutFlag` | None | Zero-heap device; no payload choice/recursion |
+| **WGSL / GLSL** | No | No | No (32b) | **Yes** | `TrapOutFlag` | None | Pure GPU kernels; no 8/16/64b, no `match` |
 
 ---
 
@@ -106,7 +117,7 @@ Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 gr
 | `Own` | `sal_rt_own_{new,mark_child,get_word,set_word,take_child,clone,drop,make_unique,same}` | CoW `Own<T>` box operations |
 | `Decimal` | `sal_rt_dec_{from_*,add,sub,mul,neg,eq,lt,cmp,hash,mantissa,scale,to_*,drop,mark,keep,release_from}` | Checked `Overflow`/`Cast` |
 | `Bytes` | `sal_rt_bytes_{new,drop,len,push,get,set,from_str,to_str,slice,append}` | `get`/`slice` → `Bounds`; `to_str` → `Cast` |
-| `DirectOwn` | `sal_rt_{list,map,set,queue}_*_{unique,drop_direct}` | `rc == 1` fast paths; traps `Overflow` if shared |
+| `DirectOwn` | `sal_rt_{list,map,set,queue}_*_{unique,drop_direct}` | `rc == 1` fast paths; traps `Overflow` if shared. The Stage 1 shim implements only `sal_rt_list_push_unique` and `sal_rt_list_drop_direct` |
 | `MultiWord` | `sal_rt_{words,list,map,set,queue,pool}_*_words` | Multi-word aggregate container slots |
 | `Secret` | `sal_rt_secret_scrub_{str,bytes}`, `sal_rt_own_scrub` | `Void`; volatile zeroize before free |
 | `Ffi` | `sal_rt_{str,bytes}_data`, `sal_rt_bytes_from_slice`, `sal_rt_str_from_utf8_owned` | Borrowed views & fresh handles for `sal_std_*` |
@@ -115,5 +126,5 @@ Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 gr
 
 ## 6. Tiered Execution Boundaries
 
-1. **Tier 0 — Pure-SAL Bytecode VM (`backends/vm/`):** Compiles pre-lowered `SAL-MIR` to compact stack/register bytecode in `<1ms`, zero external tools; traps return `Fault(TrapCode)` directly (`TrapStyle::ReturnFault`).
-2. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/c_shim/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the ~400–600 line C11 runtime shim to produce standalone `sal1`/`sal2`/`sal3` binaries.
+1. **Tier 0 — Pure-SAL Bytecode VM (`backends/vm/`):** Compiles pre-lowered `SAL-MIR` to compact stack/register bytecode in `<1ms`, zero external tools; traps return `Fault(TrapCode)` directly (`TrapReturnFault`).
+2. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/c_shim/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the C11 runtime shim (about 6,100 lines of `.c`, `.h` and `.inc` files, without its tests) to produce standalone `sal1`/`sal2`/`sal3` binaries.

@@ -1,0 +1,390 @@
+namespace kernels.fiber_mem
+  -- Fiber-runtime microkernel: the write/drop/recycle decision API for blocks that several workers
+  -- share (`SAL_FLAG_SHARED`), and a 2-slot, 2-worker machine wired through it (Lean 4 kernel-proved;
+  -- Quint `--mbt` + replay). A step is one atomic runtime operation; memory orderings are not modeled.
+  choice SharedWriteAction
+    WriteInPlace
+    DetachShared
+    WriteInvalid
+  end
+
+  choice SharedDropAction
+    ZeroizeAndFree
+    FreePlain
+    DecrementOnly
+    SharedInvalid
+  end
+
+  choice RecycleTarget
+    RecycleLocal
+    RecycleRemote
+  end
+
+  -- Write through one reference: the count alone decides, so a stale flag can never allow a write in
+  -- place. `isShared` only tells the caller whether that count needs an atomic load.
+  function decideSharedWrite(referenceCount: Int, isShared: Bool) returns SharedWriteAction
+    ensures result == WriteInPlace == (referenceCount == 1)
+    ensures result == DetachShared == (referenceCount > 1)
+    ensures result == WriteInvalid == (referenceCount <= 0)
+  do
+    if referenceCount > 1
+      return DetachShared
+    end
+    if referenceCount == 1
+      return WriteInPlace
+    end
+    return WriteInvalid
+  end
+
+  -- Drop one reference: only the last one frees, and it zeroizes a secret first.
+  function decideSharedDrop(referenceCount: Int, isShared: Bool, isSecret: Bool) returns SharedDropAction
+    ensures result == ZeroizeAndFree == (referenceCount == 1 and isSecret)
+    ensures result == FreePlain == (referenceCount == 1 and not isSecret)
+    ensures result == DecrementOnly == (referenceCount > 1)
+    ensures result == SharedInvalid == (referenceCount <= 0)
+  do
+    if referenceCount > 1
+      return DecrementOnly
+    end
+    if referenceCount == 1 and isSecret
+      return ZeroizeAndFree
+    end
+    if referenceCount == 1
+      return FreePlain
+    end
+    return SharedInvalid
+  end
+
+  -- A freed block goes back to the worker that owns its slab.
+  function decideRecycle(ownerWorker: Int, currentWorker: Int) returns RecycleTarget
+    ensures result == RecycleLocal == (ownerWorker == currentWorker)
+    ensures result == RecycleRemote == (ownerWorker != currentWorker)
+  do
+    if ownerWorker == currentWorker
+      return RecycleLocal
+    end
+    return RecycleRemote
+  end
+
+  -- Promotion sets the flag and never clears it.
+  function promoteSharedFlag(alreadyShared: Bool) returns Bool
+    ensures result and (alreadyShared implies result)
+  do
+    return true
+  end
+
+  law sharedWriteNeverInPlace(referenceCount: Int, isShared: Bool)
+    requires referenceCount > 1
+    ensures decideSharedWrite(referenceCount, isShared) == DetachShared and decideSharedWrite(referenceCount, isShared) != WriteInPlace
+  end
+
+  law sharedFlagNeverChangesDecision(referenceCount: Int, isSecret: Bool)
+    ensures decideSharedWrite(referenceCount, true) == decideSharedWrite(referenceCount, false)
+    ensures decideSharedDrop(referenceCount, true, isSecret) == decideSharedDrop(referenceCount, false, isSecret)
+  end
+
+  law secretNeverFreedPlain(referenceCount: Int, isShared: Bool)
+    ensures decideSharedDrop(referenceCount, isShared, true) != FreePlain and (referenceCount == 1 implies decideSharedDrop(referenceCount, isShared, true) == ZeroizeAndFree)
+  end
+
+  law sharedFlagMonotonic(alreadyShared: Bool)
+    ensures alreadyShared implies promoteSharedFlag(alreadyShared)
+    ensures promoteSharedFlag(promoteSharedFlag(alreadyShared)) == promoteSharedFlag(alreadyShared)
+  end
+
+  -- The slab of one worker: its owner, its block, and where that block is when it is free, either in
+  -- the owner's pool (`localFree`) or on the owner's remote-free queue (`remotePending`). A free
+  -- block keeps `value` and `isSecret` as the residue of its last use.
+  record FiberSlab
+    ownerWorker: Int
+    localFree: Int
+    remotePending: Int
+    referenceCount: Int
+    value: Int
+    isShared: Bool
+    isSecret: Bool
+    scrubbed: Bool
+  end
+
+  -- Slot 0 is the slab of worker 0 and slot 1 that of worker 1. `detached` and `drained` record that
+  -- a detach and a nonempty drain have happened.
+  record FiberMemState
+    slab0: FiberSlab
+    slab1: FiberSlab
+    detached: Bool
+    drained: Bool
+  end
+
+  -- The block is live, pooled or queued, and only one of them. Several references imply the flag, and
+  -- a free block holds no secret.
+  function slabValid(slab: FiberSlab) returns Bool
+  do
+    if slab.referenceCount == 0
+      let isPooled = slab.localFree == 1 and slab.remotePending == 0
+      let isQueued = slab.localFree == 0 and slab.remotePending == 1
+      return (isPooled or isQueued) and not slab.isShared and (slab.isSecret implies slab.scrubbed) and (slab.scrubbed implies slab.value == 0)
+    end
+    return slab.referenceCount >= 1 and slab.referenceCount <= 8 and slab.localFree == 0 and slab.remotePending == 0 and not slab.scrubbed and (slab.referenceCount > 1 implies slab.isShared)
+  end
+
+  function invariantAll(state: FiberMemState) returns Bool
+  do
+    return slabValid(state.slab0) and slabValid(state.slab1) and state.slab0.ownerWorker == 0 and state.slab1.ownerWorker == 1
+  end
+
+  -- One step on one slab: while several references exist, the flag, the payload and its secrecy stay;
+  -- a secret that is freed has been scrubbed.
+  function slabStepValid(before: FiberSlab, after: FiberSlab) returns Bool
+  do
+    if before.referenceCount > 1
+      return after.referenceCount >= 1 and after.value == before.value and after.isSecret == before.isSecret and (before.isShared implies after.isShared)
+    end
+    return before.referenceCount == 1 and before.isSecret and after.referenceCount == 0 implies after.scrubbed and after.value == 0
+  end
+
+  function stepValid(before: FiberMemState, after: FiberMemState) returns Bool
+  do
+    return slabStepValid(before.slab0, after.slab0) and slabStepValid(before.slab1, after.slab1)
+  end
+
+  -- Slot conservation, counted over the whole machine.
+  function accountedSlots(state: FiberMemState) returns Int
+    requires invariantAll(state)
+    ensures result == 2
+  do
+    var live = 0
+    if state.slab0.referenceCount > 0
+      live = live + 1
+    end
+    if state.slab1.referenceCount > 0
+      live = live + 1
+    end
+    return live + state.slab0.localFree + state.slab1.localFree + state.slab0.remotePending + state.slab1.remotePending
+  end
+
+  -- `slot` is also the number of the worker that owns the slab.
+  function slabAt(state: FiberMemState, slot: Int) returns FiberSlab
+    requires slot == 0 or slot == 1
+    ensures slot == 0 implies result == state.slab0
+    ensures slot == 1 implies result == state.slab1
+  do
+    if slot == 0
+      return state.slab0
+    end
+    return state.slab1
+  end
+
+  function withSlab(state: FiberMemState, slot: Int, slab: FiberSlab) returns FiberMemState
+    requires slot == 0 or slot == 1
+    ensures slot == 0 implies result == FiberMemState(slab, state.slab1, state.detached, state.drained)
+    ensures slot == 1 implies result == FiberMemState(state.slab0, slab, state.detached, state.drained)
+  do
+    if slot == 0
+      return FiberMemState(slab, state.slab1, state.detached, state.drained)
+    end
+    return FiberMemState(state.slab0, slab, state.detached, state.drained)
+  end
+
+  function initialState() returns FiberMemState
+    ensures invariantAll(result) and result.slab0.localFree == 1 and result.slab1.localFree == 1 and not result.detached and not result.drained
+  do
+    return FiberMemState(FiberSlab(0, 1, 0, 0, 0, false, false, true), FiberSlab(1, 1, 0, 0, 0, false, false, true), false, false)
+  end
+
+  -- A live block with this count, payload and flag; it keeps its slab.
+  function liveSlab(slab: FiberSlab, referenceCount: Int, isShared: Bool) returns FiberSlab
+    ensures result == FiberSlab(slab.ownerWorker, 0, 0, referenceCount, slab.value, isShared, slab.isSecret, false)
+  do
+    return FiberSlab(slab.ownerWorker, 0, 0, referenceCount, slab.value, isShared, slab.isSecret, false)
+  end
+
+  -- Pop the block of the worker's own slab; an empty pool is a no-op.
+  function allocateLocal(state: FiberMemState, worker: Int, isSecret: Bool) returns FiberMemState
+    requires worker == 0 or worker == 1
+    requires invariantAll(state)
+    ensures invariantAll(result) and stepValid(state, result)
+    ensures slabAt(state, worker).localFree == 0 implies result == state
+    ensures slabAt(state, worker).localFree == 1 implies result == withSlab(state, worker, FiberSlab(worker, 0, 0, 1, 0, false, isSecret, false))
+  do
+    let slab = slabAt(state, worker)
+    if slab.localFree == 0
+      return state
+    end
+    return withSlab(state, worker, FiberSlab(worker, slab.localFree - 1, slab.remotePending, 1, 0, false, isSecret, false))
+  end
+
+  -- Flag a live block before a second worker can see it.
+  function promoteShared(state: FiberMemState, slot: Int) returns FiberMemState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result) and stepValid(state, result)
+    ensures slabAt(state, slot).referenceCount == 0 implies result == state
+    ensures slabAt(state, slot).referenceCount > 0 implies result == withSlab(state, slot, liveSlab(slabAt(state, slot), slabAt(state, slot).referenceCount, true))
+  do
+    let slab = slabAt(state, slot)
+    if slab.referenceCount == 0
+      return state
+    end
+    return withSlab(state, slot, liveSlab(slab, slab.referenceCount, promoteSharedFlag(slab.isShared)))
+  end
+
+  -- Another worker takes a reference; an unflagged, dead or saturated block is a no-op.
+  function retainShared(state: FiberMemState, slot: Int) returns FiberMemState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result) and stepValid(state, result)
+    ensures not slabAt(state, slot).isShared or slabAt(state, slot).referenceCount == 8 implies result == state
+    ensures slabAt(state, slot).isShared and slabAt(state, slot).referenceCount < 8 implies result == withSlab(state, slot, liveSlab(slabAt(state, slot), slabAt(state, slot).referenceCount + 1, true))
+  do
+    let slab = slabAt(state, slot)
+    if not slab.isShared or slab.referenceCount >= 8
+      return state
+    end
+    return withSlab(state, slot, liveSlab(slab, slab.referenceCount + 1, true))
+  end
+
+  record SharedWrite
+    slot: Int
+    worker: Int
+    nextValue: Int
+  end
+
+  -- `DetachShared`: the writer gives up its reference and fills a private copy, equally secret, from
+  -- its own pool. The old block keeps its payload and its flag.
+  function detachShared(state: FiberMemState, request: SharedWrite) returns FiberMemState
+    requires request.slot == 0 and request.worker == 1 or request.slot == 1 and request.worker == 0
+    requires invariantAll(state)
+    requires slabAt(state, request.slot).referenceCount > 1 and slabAt(state, request.worker).localFree == 1
+    ensures invariantAll(result) and stepValid(state, result) and result.detached
+    ensures slabAt(result, request.slot) == liveSlab(slabAt(state, request.slot), slabAt(state, request.slot).referenceCount - 1, true)
+    ensures slabAt(result, request.worker) == FiberSlab(request.worker, 0, 0, 1, request.nextValue, false, slabAt(state, request.slot).isSecret, false)
+  do
+    let slab = slabAt(state, request.slot)
+    let released = withSlab(state, request.slot, liveSlab(slab, slab.referenceCount - 1, slab.isShared))
+    let written = withSlab(released, request.worker, FiberSlab(request.worker, 0, 0, 1, request.nextValue, false, slab.isSecret, false))
+    return FiberMemState(written.slab0, written.slab1, true, written.drained)
+  end
+
+  -- Write via `decideSharedWrite`. A unique block is written in place and is private again; a shared
+  -- one detaches, or stays as it is when the writer's pool is empty.
+  -- Clearing `isShared` at count 1 models `reclaim_shared` in `runtime/c_shim/sal_rt_storage.inc`.
+  function writeShared(state: FiberMemState, request: SharedWrite) returns FiberMemState
+    requires request.slot == 0 or request.slot == 1
+    requires request.worker == 0 or request.worker == 1
+    requires invariantAll(state)
+    ensures invariantAll(result) and stepValid(state, result)
+    ensures slabAt(state, request.slot).referenceCount == 0 or slabAt(state, request.slot).referenceCount > 1 and slabAt(state, request.worker).localFree == 0 implies result == state
+    ensures slabAt(state, request.slot).referenceCount == 1 implies result == withSlab(state, request.slot, FiberSlab(request.slot, 0, 0, 1, request.nextValue, false, slabAt(state, request.slot).isSecret, false))
+    ensures slabAt(state, request.slot).referenceCount > 1 and slabAt(state, request.worker).localFree == 1 implies result == detachShared(state, request)
+  do
+    let slab = slabAt(state, request.slot)
+    let decision = decideSharedWrite(slab.referenceCount, slab.isShared)
+    if decision == WriteInPlace
+      return withSlab(state, request.slot, FiberSlab(slab.ownerWorker, 0, 0, 1, request.nextValue, false, slab.isSecret, false))
+    end
+    if decision == DetachShared and slabAt(state, request.worker).localFree == 1
+      return detachShared(state, request)
+    end
+    return state
+  end
+
+  -- One reference dropped on `worker` via `decideSharedDrop`. The last one frees the block: only a
+  -- secret is wiped, and `decideRecycle` picks the owner's pool or, from another worker, its queue.
+  -- Both counters of a live slab are 0, so each free sets one of them to 1.
+  function droppedSlab(slab: FiberSlab, worker: Int) returns FiberSlab
+    requires slabValid(slab)
+    ensures slabValid(result) and slabStepValid(slab, result) and result.ownerWorker == slab.ownerWorker
+    ensures slab.referenceCount == 0 implies result == slab
+    ensures slab.referenceCount > 1 implies result == liveSlab(slab, slab.referenceCount - 1, true)
+    ensures slab.referenceCount == 1 implies result.referenceCount == 0 and result.isSecret == slab.isSecret and result.scrubbed == slab.isSecret
+    ensures slab.referenceCount == 1 and slab.ownerWorker == worker implies result.localFree == slab.localFree + 1 and result.remotePending == slab.remotePending
+    ensures slab.referenceCount == 1 and slab.ownerWorker != worker implies result.localFree == slab.localFree and result.remotePending == slab.remotePending + 1
+  do
+    let action = decideSharedDrop(slab.referenceCount, slab.isShared, slab.isSecret)
+    if action == SharedInvalid
+      return slab
+    end
+    if action == DecrementOnly
+      return liveSlab(slab, slab.referenceCount - 1, slab.isShared)
+    end
+    let mustScrub = action == ZeroizeAndFree
+    var residue = slab.value
+    if mustScrub
+      residue = 0
+    end
+    if decideRecycle(slab.ownerWorker, worker) == RecycleLocal
+      return FiberSlab(slab.ownerWorker, 1, 0, 0, residue, false, slab.isSecret, mustScrub)
+    end
+    return FiberSlab(slab.ownerWorker, 0, 1, 0, residue, false, slab.isSecret, mustScrub)
+  end
+
+  function dropOnWorker(state: FiberMemState, slot: Int, worker: Int) returns FiberMemState
+    requires slot == 0 or slot == 1
+    requires worker == 0 or worker == 1
+    requires invariantAll(state)
+    ensures invariantAll(result) and stepValid(state, result)
+    ensures result == withSlab(state, slot, droppedSlab(slabAt(state, slot), worker))
+  do
+    return withSlab(state, slot, droppedSlab(slabAt(state, slot), worker))
+  end
+
+  -- The owner takes its whole remote-free queue back into its pool; an empty queue is a no-op.
+  function drainRemote(state: FiberMemState, worker: Int) returns FiberMemState
+    requires worker == 0 or worker == 1
+    requires invariantAll(state)
+    ensures invariantAll(result) and stepValid(state, result)
+    ensures slabAt(state, worker).remotePending == 0 implies result == state
+    ensures slabAt(state, worker).remotePending == 1 implies slabAt(result, worker).localFree == 1 and slabAt(result, worker).remotePending == 0 and result.drained
+  do
+    let slab = slabAt(state, worker)
+    if slab.remotePending == 0
+      return state
+    end
+    let drained = withSlab(state, worker, FiberSlab(slab.ownerWorker, slab.localFree + slab.remotePending, 0, slab.referenceCount, slab.value, slab.isShared, slab.isSecret, slab.scrubbed))
+    return FiberMemState(drained.slab0, drained.slab1, drained.detached, true)
+  end
+
+  test "decision API covers every action, and a stale flag or a dead count changes nothing" effects none
+  do
+    assert(decideSharedWrite(1, true) == WriteInPlace and decideSharedWrite(1, false) == WriteInPlace and decideSharedWrite(2, false) == DetachShared and decideSharedWrite(8, true) == DetachShared)
+    assert(decideSharedWrite(0, true) == WriteInvalid and decideSharedWrite(-3, false) == WriteInvalid)
+    assert(decideSharedDrop(1, true, true) == ZeroizeAndFree and decideSharedDrop(1, false, false) == FreePlain and decideSharedDrop(2, true, true) == DecrementOnly and decideSharedDrop(7, false, false) == DecrementOnly)
+    assert(decideSharedDrop(0, true, true) == SharedInvalid and decideSharedDrop(-1, false, false) == SharedInvalid)
+    assert(decideRecycle(1, 1) == RecycleLocal and decideRecycle(0, 1) == RecycleRemote and decideRecycle(1, 0) == RecycleRemote and promoteSharedFlag(false) and promoteSharedFlag(true))
+  end
+
+  test "machine: no-ops, saturation, detach both ways, scrub, remote free and drain" effects none
+  do
+    let empty = initialState()
+    let request = SharedWrite(0, 1, 42)
+    assert(promoteShared(empty, 0) == empty and retainShared(empty, 1) == empty and writeShared(empty, request) == empty)
+    assert(dropOnWorker(empty, 0, 0) == empty and drainRemote(empty, 0) == empty and accountedSlots(empty) == 2)
+    let secret = writeShared(allocateLocal(empty, 0, true), SharedWrite(0, 0, 7))
+    assert(secret.slab0 == FiberSlab(0, 0, 0, 1, 7, false, true, false) and allocateLocal(secret, 0, false) == secret and retainShared(secret, 0) == secret)
+    let shared = retainShared(promoteShared(secret, 0), 0)
+    assert(shared.slab0 == FiberSlab(0, 0, 0, 2, 7, true, true, false) and promoteShared(shared, 0) == shared and writeShared(shared, SharedWrite(0, 0, 9)) == shared)
+    var full = shared
+    for _ in 0..6
+      full = retainShared(full, 0)
+    end
+    assert(full.slab0.referenceCount == 8 and retainShared(full, 0) == full and dropOnWorker(full, 0, 1).slab0.referenceCount == 7)
+    let split = writeShared(shared, request)
+    assert(split.detached and split.slab0 == FiberSlab(0, 0, 0, 1, 7, true, true, false) and split.slab1 == FiberSlab(1, 0, 0, 1, 42, false, true, false))
+    assert(not writeShared(split, SharedWrite(0, 0, 5)).slab0.isShared and writeShared(retainShared(promoteShared(split, 1), 1), SharedWrite(1, 0, 5)).slab1.referenceCount == 2)
+    let queued = dropOnWorker(split, 0, 1)
+    assert(queued.slab0 == FiberSlab(0, 0, 1, 0, 0, false, true, true) and allocateLocal(queued, 0, false) == queued and drainRemote(queued, 1) == queued)
+    let drained = drainRemote(queued, 0)
+    assert(drained.drained and drained.slab0 == FiberSlab(0, 1, 0, 0, 0, false, true, true) and accountedSlots(drained) == 2)
+    let mirrored = writeShared(retainShared(promoteShared(drained, 1), 1), SharedWrite(1, 0, 3))
+    assert(mirrored.slab0 == FiberSlab(0, 0, 0, 1, 3, false, true, false) and mirrored.slab1 == FiberSlab(1, 0, 0, 1, 42, true, true, false))
+    let plain = dropOnWorker(writeShared(allocateLocal(empty, 1, false), SharedWrite(1, 1, 6)), 1, 1)
+    assert(plain.slab1 == FiberSlab(1, 1, 0, 0, 6, false, false, false) and invariantAll(plain) and allocateLocal(plain, 1, true).slab1.value == 0)
+  end
+
+  test "invariant rejects a secret left behind, a lost block, a doubled block and a missing flag" effects none
+  do
+    let empty = initialState()
+    assert(not invariantAll(withSlab(empty, 0, FiberSlab(0, 1, 0, 0, 7, false, true, false))) and not invariantAll(withSlab(empty, 0, FiberSlab(0, 0, 0, 0, 0, false, false, true))))
+    assert(not invariantAll(withSlab(empty, 1, FiberSlab(1, 1, 1, 0, 0, false, false, true))) and not invariantAll(withSlab(empty, 1, FiberSlab(1, 0, 0, 2, 7, false, false, false))))
+  end
+end

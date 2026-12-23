@@ -4,6 +4,8 @@
 
 // The owner makes no runtime calls until all readers join. Fresh threads
 // borrow its snapshot until their own reset. Never export worker handles.
+// The result is NULL if the owner called sal_rt_share_promote or cloned a
+// shared value since its last reset: others may change those counts meanwhile.
 typedef struct SalSnapshot SalSnapshot;
 const SalSnapshot *sal_rt_freeze_immortal(void);
 void sal_rt_attach_immortal(const SalSnapshot *snapshot);

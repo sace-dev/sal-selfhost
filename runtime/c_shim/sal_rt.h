@@ -1,15 +1,17 @@
 #ifndef SAL_RT_H
 #define SAL_RT_H
-
 #include <stdint.h>
 #include "sal_rt_hooks.h"
 #include "sal_rt_own.h"
 #include "sal_rt_ordered.h"
+#include "sal_rt_cow.h"
 #include "sal_rt_host.h"
+#include "sal_rt_share.h"
+#include "sal_rt_fiber.h"
 
 // 64-bit native bootstrap ABI. Address words are intptr_t round trips;
 // callers pass live handles and valid spans of the stated lengths. Data views
-// last until mutation or release, except inline string data (32 simultaneous TLS borrows).
+// last until mutation or release, except inline string data (32 borrows at once per fiber).
 _Static_assert(sizeof(intptr_t) == sizeof(int64_t), "64-bit runtime required");
 
 int64_t sal_rt_set_trap(int64_t code);

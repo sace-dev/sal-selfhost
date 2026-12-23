@@ -12,8 +12,9 @@ _Static_assert(sizeof(MapIndex) == sizeof(Buffer), "shared backing stride");
 
 MapIndex *take_index(size_t count) {
     size_t bytes = count * sizeof(uint32_t);
-    MapIndex *table = take_cell(&backing[buffer_group(bytes)], sizeof(MapIndex) + bytes, false);
+    MapIndex *table = take_cell(&backing[buffer_group(bytes)], sizeof(MapIndex) + bytes);
     if (table) {
+        table->has_handles = false;
         table->mask = count - 1;
         memset(table->buckets, 0, bytes);
     }
@@ -22,21 +23,20 @@ MapIndex *take_index(size_t count) {
 
 void return_index(MapIndex *table) {
     size_t bytes = (table->mask + 1) * sizeof(uint32_t);
-    put_cell(&backing[buffer_group(bytes)], table);
+    give_cell(CELL_CLASSES + buffer_group(bytes), table);
 }
 
 static Buffer *take_buffer(size_t bytes, size_t width) {
     if (bytes > (UINT64_C(1) << 62)) return NULL;
     size_t group = buffer_group(bytes);
     size_t space = UINT64_C(1) << group;
-    Buffer *buffer = take_cell(&backing[group], sizeof(Buffer) + space, false);
+    Buffer *buffer = take_cell(&backing[group], sizeof(Buffer) + space);
     if (buffer) *buffer = (Buffer){.capacity = space / width};
     return buffer;
 }
 
 static void return_buffer(Buffer *buffer, size_t width) {
-    size_t group = buffer_group(buffer->capacity * width);
-    put_cell(&backing[group], buffer);
+    give_cell(CELL_CLASSES + buffer_group(buffer->capacity * width), buffer);
 }
 
 void free_data(Block *block) {

@@ -1,0 +1,389 @@
+namespace kernels.sched
+  -- Work-stealing scheduler: the Chase-Lev deque and parking decisions for the runtime, and a machine
+  -- of two workers that runs on them (Lean 4 kernel-proved; Quint `--mbt` + replay). Worker 0 owns the
+  -- deque and worker 1 steals from it. A steal is two steps (see `top`, then compare-and-swap it) and so
+  -- is parking (announce, then look again): these are the windows for a double run and a lost wakeup.
+  choice TaskPhase
+    TaskQueued
+    TaskRunning
+    TaskDone
+  end
+
+  choice WorkerMode
+    WorkerAwake
+    WorkerRunning
+    WorkerParking
+    WorkerParked
+  end
+
+  -- Deque indices: the owner pushes and pops at `bottom`, thieves take at `top`, and `top` never falls.
+  record DequeBounds
+    top: Int
+    bottom: Int
+  end
+
+  function dequeSize(top: Int, bottom: Int) returns Int
+    requires top >= 0
+    ensures result >= 0
+    ensures top <= bottom implies result == bottom - top
+    ensures top >= bottom implies result == 0
+  do
+    if top >= bottom
+      return 0
+    end
+    return bottom - top
+  end
+
+  function canPushDeque(bounds: DequeBounds, capacity: Int) returns Bool
+    requires bounds.top >= 0
+    ensures result == (capacity > 0 and bounds.bottom >= bounds.top and bounds.bottom - bounds.top < capacity)
+  do
+    return capacity > 0 and bounds.bottom >= bounds.top and bounds.bottom - bounds.top < capacity
+  end
+
+  function canStealDeque(top: Int, bottom: Int) returns Bool
+    ensures result == (bottom > top)
+  do
+    return bottom > top
+  end
+
+  -- One item is left, so owner and thief want the same one: whoever moves `top` first has it.
+  function claimLastItem(top: Int, bottom: Int) returns Bool
+    requires top >= 0
+    ensures result == (bottom > top and bottom - top == 1)
+  do
+    return bottom > top and bottom - top == 1
+  end
+
+  -- A worker sleeps only when it sees no work anywhere and no wakeup is on its way.
+  function shouldParkWorker(localCount: Int, globalCount: Int, pendingWake: Bool) returns Bool
+    ensures result == (localCount <= 0 and globalCount <= 0 and not pendingWake)
+  do
+    return localCount <= 0 and globalCount <= 0 and not pendingWake
+  end
+
+  -- A task is claimed and finished at most once: no phase leads back to `TaskQueued`.
+  function nextPhase(phase: TaskPhase) returns TaskPhase
+    ensures result == TaskRunning == (phase == TaskQueued) and result != TaskQueued
+  do
+    if phase == TaskQueued
+      return TaskRunning
+    end
+    return TaskDone
+  end
+
+  law taskRunsAtMostOnce(phase: TaskPhase)
+    ensures nextPhase(phase) != TaskQueued and nextPhase(nextPhase(phase)) == TaskDone
+  end
+
+  law lastItemHasOneWinner(top: Int, bottom: Int)
+    requires top >= 0 and top < 1000000
+    ensures claimLastItem(top, bottom) implies not claimLastItem(top + 1, bottom) and not canStealDeque(top + 1, bottom)
+    ensures canStealDeque(top, bottom) and not claimLastItem(top, bottom) implies bottom - 1 > top
+  end
+
+  law workOrWakeForbidsParking(localCount: Int, globalCount: Int, pendingWake: Bool)
+    ensures localCount > 0 or globalCount > 0 or pendingWake implies not shouldParkWorker(localCount, globalCount, pendingWake)
+  end
+
+  -- `stealTicket` is the `top` that the thief saw, or -1. `stolen` and `woken` are witness flags.
+  record SchedState
+    top: Int
+    bottom: Int
+    stealTicket: Int
+    globalCount: Int
+    spawnedCount: Int
+    claimedCount: Int
+    doneCount: Int
+    ownerMode: WorkerMode
+    thiefMode: WorkerMode
+    pendingWake: Bool
+    stolen: Bool
+    woken: Bool
+  end
+
+  function dequeCapacity() returns Int
+    ensures result == 2
+  do
+    return 2
+  end
+
+  -- Far above any real run, and low enough that no sum of task counts can overflow.
+  function taskLimit() returns Int
+    ensures result == 1152921504606846976
+  do
+    return 1152921504606846976
+  end
+
+  function isUp(mode: WorkerMode) returns Bool
+    ensures result == (mode == WorkerAwake or mode == WorkerRunning)
+  do
+    return mode == WorkerAwake or mode == WorkerRunning
+  end
+
+  -- `top <= bottom`, at most a full deque, and a ticket that still matches `top` has an item to take.
+  function invariantDeque(state: SchedState) returns Bool
+  do
+    return state.top >= 0 and state.bottom >= state.top and state.bottom - state.top <= dequeCapacity() and state.stealTicket >= -1 and state.stealTicket <= state.top and (state.stealTicket < state.top or state.top < state.bottom)
+  end
+
+  -- Conservation: every spawned task is queued, running or done, and was claimed at most once. The bounds
+  -- come first, so no sum can overflow. A worker runs one task, so its mode is what counts it.
+  function invariantTasks(state: SchedState) returns Bool
+  do
+    let deque = state.top >= 0 and state.bottom >= state.top and state.bottom <= state.spawnedCount and state.spawnedCount <= taskLimit()
+    let counts = state.globalCount >= 0 and state.globalCount <= state.spawnedCount and state.doneCount >= 0 and state.doneCount <= state.claimedCount and state.claimedCount <= state.spawnedCount
+    let ownerRuns = state.ownerMode == WorkerRunning
+    let thiefRuns = state.thiefMode == WorkerRunning
+    return deque and counts and state.bottom - state.top + state.globalCount + state.claimedCount == state.spawnedCount and state.claimedCount <= state.doneCount + 2 and state.claimedCount == state.doneCount == (not ownerRuns and not thiefRuns) and state.claimedCount == state.doneCount + 2 == (ownerRuns and thiefRuns)
+  end
+
+  -- No lost wakeup: queued work has a worker that is up or a wakeup on its way, to a worker that is not up.
+  function invariantWake(state: SchedState) returns Bool
+  do
+    if state.pendingWake
+      return not isUp(state.ownerMode) or not isUp(state.thiefMode)
+    end
+    return isUp(state.ownerMode) or isUp(state.thiefMode) or state.bottom <= state.top and state.globalCount <= 0
+  end
+
+  function invariantAll(state: SchedState) returns Bool
+  do
+    return invariantDeque(state) and invariantTasks(state) and invariantWake(state)
+  end
+
+  function initialState() returns SchedState
+    ensures invariantAll(result) and result.spawnedCount == 0 and result.ownerMode == WorkerAwake and result.thiefMode == WorkerAwake
+  do
+    return SchedState(0, 0, -1, 0, 0, 0, 0, WorkerAwake, WorkerAwake, false, false, false)
+  end
+
+  function modeOf(state: SchedState, worker: Int) returns WorkerMode
+    ensures worker == 0 implies result == state.ownerMode
+    ensures worker != 0 implies result == state.thiefMode
+  do
+    if worker == 0
+      return state.ownerMode
+    end
+    return state.thiefMode
+  end
+
+  function withMode(state: SchedState, worker: Int, mode: WorkerMode) returns SchedState
+    ensures worker == 0 implies result.ownerMode == mode and result.thiefMode == state.thiefMode
+    ensures worker != 0 implies result.thiefMode == mode and result.ownerMode == state.ownerMode
+    ensures result.top == state.top and result.bottom == state.bottom and result.stealTicket == state.stealTicket and result.globalCount == state.globalCount and result.pendingWake == state.pendingWake and result.spawnedCount == state.spawnedCount and result.claimedCount == state.claimedCount and result.doneCount == state.doneCount and result.stolen == state.stolen and result.woken == state.woken
+  do
+    var updated = state
+    if worker == 0
+      updated.ownerMode = mode
+    else
+      updated.thiefMode = mode
+    end
+    return updated
+  end
+
+  -- Every step keeps `invariantAll`: each `ensures` below proves a part of it, which is far quicker.
+  -- The running owner spawns a task into its deque, and calls the thief back if it is parking or parked.
+  function ownerPush(state: SchedState) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures not isUp(state.ownerMode) or state.bottom - state.top >= dequeCapacity() or state.spawnedCount >= taskLimit() implies result == state
+    ensures result != state implies result.bottom == state.bottom + 1 and result.spawnedCount == state.spawnedCount + 1 and (result.pendingWake or isUp(state.thiefMode))
+  do
+    var updated = state
+    if isUp(state.ownerMode) and canPushDeque(DequeBounds(state.top, state.bottom), dequeCapacity()) and state.spawnedCount < taskLimit()
+      updated.bottom = state.bottom + 1
+      updated.spawnedCount = state.spawnedCount + 1
+      updated.pendingWake = state.pendingWake or not isUp(state.thiefMode)
+    end
+    return updated
+  end
+
+  -- A thread outside the scheduler spawns a task: with no worker up, only the wakeup can get it run.
+  function injectTask(state: SchedState) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures state.spawnedCount >= taskLimit() implies result == state
+    ensures result != state implies result.globalCount == state.globalCount + 1 and (result.pendingWake or isUp(state.ownerMode) or isUp(state.thiefMode))
+  do
+    var updated = state
+    if state.spawnedCount < taskLimit()
+      updated.globalCount = state.globalCount + 1
+      updated.spawnedCount = state.spawnedCount + 1
+      updated.pendingWake = state.pendingWake or not isUp(state.ownerMode) and not isUp(state.thiefMode)
+    end
+    return updated
+  end
+
+  -- The owner takes its newest task. The last one it has to win at `top`, which voids the thief's ticket.
+  function ownerPop(state: SchedState) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures state.ownerMode != WorkerAwake or state.bottom <= state.top implies result == state
+    ensures state.ownerMode == WorkerAwake and state.bottom > state.top implies result.claimedCount == state.claimedCount + 1 and result.ownerMode == WorkerRunning
+    ensures state.ownerMode == WorkerAwake and claimLastItem(state.top, state.bottom) implies result.top == state.top + 1 and result.bottom == state.bottom
+  do
+    if state.ownerMode != WorkerAwake or not canStealDeque(state.top, state.bottom)
+      return state
+    end
+    var updated = state
+    if claimLastItem(state.top, state.bottom)
+      updated.top = state.top + 1
+    else
+      updated.bottom = state.bottom - 1
+    end
+    updated.claimedCount = state.claimedCount + 1
+    updated.ownerMode = WorkerRunning
+    return updated
+  end
+
+  function takeGlobal(state: SchedState, worker: Int) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures modeOf(state, worker) != WorkerAwake or state.globalCount <= 0 implies result == state
+    ensures modeOf(state, worker) == WorkerAwake and state.globalCount > 0 implies result.globalCount + 1 == state.globalCount and result.claimedCount == state.claimedCount + 1 and modeOf(result, worker) == WorkerRunning
+  do
+    if modeOf(state, worker) != WorkerAwake or state.globalCount <= 0
+      return state
+    end
+    var updated = withMode(state, worker, WorkerRunning)
+    updated.globalCount = state.globalCount - 1
+    updated.claimedCount = state.claimedCount + 1
+    return updated
+  end
+
+  -- Two calls: note `top` as the ticket, then compare-and-swap it. A ticket that still matches has an item.
+  function thiefSteal(state: SchedState) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures state.thiefMode != WorkerAwake or state.stealTicket < 0 and state.bottom <= state.top implies result == state
+    ensures state.thiefMode == WorkerAwake and state.stealTicket < 0 and state.bottom > state.top implies result.stealTicket == state.top and result.claimedCount == state.claimedCount
+    ensures state.thiefMode == WorkerAwake and state.stealTicket == state.top implies result.top == state.top + 1 and result.claimedCount == state.claimedCount + 1 and result.stolen
+    ensures state.stealTicket != state.top implies result.top == state.top and result.claimedCount == state.claimedCount and result.thiefMode == state.thiefMode
+  do
+    if state.thiefMode != WorkerAwake or state.stealTicket < 0 and not canStealDeque(state.top, state.bottom)
+      return state
+    end
+    var updated = state
+    if state.stealTicket < 0
+      updated.stealTicket = state.top
+      return updated
+    end
+    updated.stealTicket = -1
+    if state.stealTicket == state.top
+      updated.top = state.top + 1
+      updated.claimedCount = state.claimedCount + 1
+      updated.thiefMode = WorkerRunning
+      updated.stolen = true
+    end
+    return updated
+  end
+
+  -- Two calls: announce the sleep, then look again. Work or a wakeup in between sends the worker back.
+  function workerPark(state: SchedState, worker: Int) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures modeOf(state, worker) == WorkerRunning or modeOf(state, worker) == WorkerParked implies result == state
+    ensures modeOf(state, worker) == WorkerParking and (state.bottom > state.top or state.globalCount > 0 or state.pendingWake) implies modeOf(result, worker) == WorkerAwake
+    ensures modeOf(state, worker) == WorkerAwake and (state.bottom > state.top or state.globalCount > 0 or state.pendingWake) implies result == state
+  do
+    let mode = modeOf(state, worker)
+    let idle = shouldParkWorker(dequeSize(state.top, state.bottom), state.globalCount, state.pendingWake)
+    if mode == WorkerAwake and idle
+      return withMode(state, worker, WorkerParking)
+    end
+    if mode != WorkerParking
+      return state
+    end
+    if idle
+      return withMode(state, worker, WorkerParked)
+    end
+    var updated = withMode(state, worker, WorkerAwake)
+    updated.pendingWake = false
+    return updated
+  end
+
+  function workerWake(state: SchedState, worker: Int) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures modeOf(state, worker) != WorkerParked or not state.pendingWake implies result == state
+    ensures modeOf(state, worker) == WorkerParked and state.pendingWake implies modeOf(result, worker) == WorkerAwake and not result.pendingWake
+  do
+    if modeOf(state, worker) != WorkerParked or not state.pendingWake
+      return state
+    end
+    var updated = withMode(state, worker, WorkerAwake)
+    updated.pendingWake = false
+    updated.woken = state.woken or state.bottom > state.top or state.globalCount > 0
+    return updated
+  end
+
+  function completeTask(state: SchedState, worker: Int) returns SchedState
+    requires invariantAll(state)
+    ensures invariantDeque(result) and invariantWake(result)
+    ensures invariantTasks(result)
+    ensures modeOf(state, worker) != WorkerRunning implies result == state
+    ensures modeOf(state, worker) == WorkerRunning implies modeOf(result, worker) == WorkerAwake and result.doneCount == state.doneCount + 1 and result.claimedCount == state.claimedCount
+  do
+    if modeOf(state, worker) != WorkerRunning
+      return state
+    end
+    var updated = withMode(state, worker, WorkerAwake)
+    updated.doneCount = state.doneCount + 1
+    return updated
+  end
+
+  test "decisions: deque bounds, last-item race, parking guard, task phases" effects none
+  do
+    assert(dequeSize(3, 5) == 2 and dequeSize(4, 4) == 0 and dequeSize(5, 4) == 0 and canStealDeque(0, 1) and not canStealDeque(1, 1))
+    assert(canPushDeque(DequeBounds(0, 1), 2) and not canPushDeque(DequeBounds(0, 2), 2) and not canPushDeque(DequeBounds(0, 0), 0) and not canPushDeque(DequeBounds(2, 1), 2))
+    assert(claimLastItem(6, 7) and not claimLastItem(7, 7) and not claimLastItem(5, 7) and not claimLastItem(8, 7))
+    assert(shouldParkWorker(0, 0, false) and not shouldParkWorker(1, 0, false) and not shouldParkWorker(0, 1, false) and not shouldParkWorker(0, 0, true))
+    assert(nextPhase(TaskQueued) == TaskRunning and nextPhase(TaskRunning) == TaskDone and nextPhase(TaskDone) == TaskDone)
+  end
+
+  test "push, pop and steal: capacity, both ends, and one winner for the last item" effects none
+  do
+    let empty = initialState()
+    let single = ownerPush(empty)
+    let full = ownerPush(single)
+    assert(ownerPop(empty) == empty and thiefSteal(empty) == empty and completeTask(empty, 0) == empty and takeGlobal(empty, 1) == empty)
+    assert(full.bottom == 2 and full.spawnedCount == 2 and ownerPush(full) == full)
+    let observed = thiefSteal(single)
+    let ownerWon = ownerPop(observed)
+    let thiefLost = thiefSteal(ownerWon)
+    assert(observed.stealTicket == 0 and observed.claimedCount == 0 and ownerWon.top == 1 and ownerWon.bottom == 1 and ownerWon.claimedCount == 1)
+    assert(thiefLost.claimedCount == 1 and thiefLost.stealTicket == -1 and not thiefLost.stolen and thiefLost.thiefMode == WorkerAwake)
+    let thiefWon = thiefSteal(observed)
+    assert(thiefWon.top == 1 and thiefWon.claimedCount == 1 and thiefWon.stolen and thiefWon.thiefMode == WorkerRunning and ownerPop(thiefWon) == thiefWon)
+    let shared = thiefSteal(ownerPop(thiefSteal(full)))
+    assert(shared.top == 1 and shared.bottom == 1 and shared.claimedCount == 2 and shared.ownerMode == WorkerRunning and shared.thiefMode == WorkerRunning)
+    let finished = completeTask(completeTask(shared, 0), 1)
+    assert(finished.doneCount == 2 and finished.spawnedCount == 2 and completeTask(finished, 1) == finished and invariantAll(finished))
+  end
+
+  test "park and unpark: work or a wakeup in the window keeps a worker up" effects none
+  do
+    let empty = initialState()
+    assert(workerWake(empty, 0) == empty and workerPark(ownerPush(empty), 1) == ownerPush(empty) and workerPark(empty, 1).thiefMode == WorkerParking)
+    let asleep = workerPark(workerPark(workerPark(workerPark(empty, 0), 0), 1), 1)
+    assert(asleep.ownerMode == WorkerParked and asleep.thiefMode == WorkerParked and workerWake(asleep, 1) == asleep and ownerPush(asleep) == asleep)
+    let called = injectTask(asleep)
+    let awake = workerWake(called, 1)
+    assert(called.pendingWake and awake.thiefMode == WorkerAwake and awake.ownerMode == WorkerParked and awake.woken and not awake.pendingWake and workerPark(awake, 1) == awake)
+    let finished = completeTask(takeGlobal(awake, 1), 1)
+    assert(finished.doneCount == 1 and finished.globalCount == 0 and finished.thiefMode == WorkerAwake)
+    let recalled = workerPark(ownerPush(workerPark(empty, 1)), 1)
+    assert(recalled.thiefMode == WorkerAwake and not recalled.pendingWake and recalled.bottom == 1)
+    let window = injectTask(workerPark(workerPark(empty, 0), 1))
+    let returned = workerPark(workerPark(window, 0), 1)
+    assert(window.pendingWake and returned.ownerMode == WorkerAwake and returned.thiefMode == WorkerAwake and invariantAll(returned))
+  end
+end

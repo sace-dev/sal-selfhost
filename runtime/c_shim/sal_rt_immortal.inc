@@ -1,3 +1,7 @@
+struct SalSnapshot {
+    size_t count;
+    uint32_t counts[];
+};
 static _Thread_local SalSnapshot *owned_snapshot;
 
 // Walk issued cells only. Dead blocks have zero references and dead cells
@@ -5,10 +9,10 @@ static _Thread_local SalSnapshot *owned_snapshot;
 // so a second traversal restores exact counts in the same order.
 static size_t visit_counts(uint32_t *counts, bool restore) {
     size_t used = 0;
-    for (size_t group = 0; group < sizeof(cells) / sizeof(cells[0]); ++group) {
+    for (size_t group = 0; group < CELL_CLASSES; ++group) {
         size_t stride = sizeof(Block) + inline_bytes[group];
         for (Slab *slab = cells[group].head; slab; slab = slab->previous) {
-            size_t start = sizeof(Slab) + slab->remaining;
+            size_t start = sizeof(Slab) + unissued(slab);
             if (!counts) {
                 used += (SLAB_BYTES - start) / stride;
                 continue;
@@ -26,20 +30,21 @@ static size_t visit_counts(uint32_t *counts, bool restore) {
         }
     }
 #ifdef SAL_RT_CHECKED_SLOTS
-    if (!counts) return used + sal_last_slot;
-    for (uint32_t index = 1; index <= sal_last_slot; ++index) {
-        Slot *slot = slot_at(index);
-        if (restore) slot->aliases = counts[used++];
-        else {
-            counts[used++] = slot->aliases;
-            // Dropped aliases can survive a null payload. Protect their
-            // slot too. The saved union word restores free-list links.
-            slot->aliases = UINT32_MAX;
+    for (SlotPage *page = slot_page; page; page = page->previous) {
+        for (uint32_t offset = 0; offset < page->issued; ++offset) {
+            Slot *slot = &page->slots[offset];
+            if (restore) slot->aliases = counts[used];
+            else if (counts) {
+                counts[used] = slot->aliases;
+                // The saved union word restores free-list links too.
+                slot->aliases = UINT32_MAX;
+            }
+            ++used;
         }
     }
 #else
-    for (Slab *slab = handles.head; slab; slab = slab->previous) {
-        size_t start = sizeof(Slab) + slab->remaining;
+    for (Slab *slab = local.arenas[HANDLE_HOME].head; slab; slab = slab->previous) {
+        size_t start = sizeof(Slab) + unissued(slab);
         if (!counts) {
             used += (SLAB_BYTES - start) / sizeof(Cell);
             continue;
@@ -58,20 +63,12 @@ static size_t visit_counts(uint32_t *counts, bool restore) {
 }
 
 const SalSnapshot *sal_rt_freeze_immortal(void) {
-    if (owned_snapshot || frozen_snapshot) return NULL;
-#ifdef SAL_RT_CHECKED_SLOTS
-    if (sal_last_slot > INT32_MAX) return NULL;
-#endif
+    // Other threads may change the counts of shared values at any time.
+    if (owned_snapshot || frozen_snapshot || local.roaming) return NULL;
     size_t count = visit_counts(NULL, false);
     SalSnapshot *snapshot = malloc(sizeof(*snapshot) + count * sizeof(uint32_t));
     if (!snapshot) return NULL;
-    visit_counts(snapshot->counts, false);
-#ifdef SAL_RT_CHECKED_SLOTS
-    memcpy(snapshot->pages, sal_slot_pages, sizeof(snapshot->pages));
-    snapshot->last = sal_last_slot;
-#else
-    memcpy(snapshot->buckets, handle_slabs, sizeof(snapshot->buckets));
-#endif
+    snapshot->count = visit_counts(snapshot->counts, false);
     owned_snapshot = snapshot;
     return snapshot;
 }

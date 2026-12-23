@@ -1,25 +1,24 @@
 static void lists(void) {
     int64_t list = sal_rt_list_new();
     int64_t alias = sal_rt_list_retain(list);
-    assert(alias == list && sal_rt_list_ref_count(list) == 1);
+    assert(alias == list && sal_rt_list_ref_count(list) == 2);
     assert(sal_rt_list_push_unique(alias, 5) == 1);
     int64_t clone = sal_rt_list_clone(list);
-    assert(sal_rt_list_rc(list) == 2 && clone != list);
+    assert(sal_rt_list_rc(list) == 3 && sal_rt_list_rc(clone) == 2 && clone != list);
     assert(!sal_rt_list_push_unique(clone, 8));
     fault(1);
     assert(!sal_rt_list_drop_direct(list));
     fault(1);
     assert(!sal_rt_list_set(alias, -1, 9));
     assert(!sal_rt_has_arith_error());
-    assert(sal_rt_list_ref_count(list) == 2);
+    assert(sal_rt_list_ref_count(list) == 3);
     assert(sal_rt_list_set(alias, 0, 9));
     assert(sal_rt_list_get(list, 0) == 9 && sal_rt_list_get(clone, 0) == 5);
     assert(sal_rt_list_push(list, 6) == 2 && sal_rt_list_len(clone) == 1);
     assert(!sal_rt_list_get(clone, 1));
     fault(5);
-    assert(sal_rt_list_drop(alias) && !sal_rt_list_len(list));
-    fault(1);
-    assert(sal_rt_list_drop_direct(clone) && !sal_rt_list_drop(list));
+    assert(sal_rt_list_drop(alias) && sal_rt_list_len(list) == 2 && sal_rt_list_rc(list) == 1);
+    assert(sal_rt_list_drop_direct(clone) && sal_rt_list_drop(list) && !sal_rt_list_drop(0));
     fault(1);
 
     int64_t words[] = {7, 9}, result[2];
@@ -37,14 +36,14 @@ static void lists(void) {
 static void maps(void) {
     int64_t map = sal_rt_map_new();
     int64_t alias = sal_rt_map_retain(map);
-    assert(alias == map && sal_rt_map_rc(map) == 1);
+    assert(alias == map && sal_rt_map_rc(map) == 2);
     int64_t key = string("key"), equal = string("key");
     assert(sal_rt_map_set(alias, key, 1));
     release(key);
     assert(sal_rt_map_get(map, equal) == 1);
     assert(sal_rt_map_set(map, INT64_MIN, 2));
     int64_t clone = sal_rt_map_clone(map);
-    assert(sal_rt_map_ref_count(map) == 2);
+    assert(sal_rt_map_ref_count(map) == 3 && sal_rt_map_rc(clone) == 2);
     assert(sal_rt_map_set(alias, equal, 3));
     assert(sal_rt_map_len(map) == 2 && sal_rt_map_get(clone, equal) == 1);
     assert(sal_rt_map_get(map, equal) == 3);
@@ -64,9 +63,8 @@ static void maps(void) {
     assert(sal_rt_map_get(map, other) == 77);
     release(record);
     release(other);
-    assert(sal_rt_map_drop(alias) && !sal_rt_map_len(map));
-    fault(1);
-    assert(!sal_rt_map_drop(map));
+    assert(sal_rt_map_drop(alias) && sal_rt_map_len(map) == 2 && sal_rt_map_drop(map));
+    assert(!sal_rt_map_drop(0));
     fault(1);
     assert(sal_rt_map_drop(clone));
 }

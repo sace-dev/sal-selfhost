@@ -1,0 +1,242 @@
+namespace ir.flat_refinements
+  use util::text
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::safety_driver
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_state
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- Types like `Int where self > 0`. Their predicates are part of the contract of every function: one
+  -- for each parameter runs before its `requires`, and one for the value it gives before its
+  -- `ensures`. A proof gets them as clauses, in the same order, so the clauses it proves are the
+  -- checks that the code has.
+  --
+  -- The local that holds a parameter or `result`, its type, and the node to blame.
+  record RefinedValue
+    name: String
+    valueType: Int
+    node: Int
+  end
+
+  -- One predicate: what it does on the way, and whether the value keeps it.
+  record RefinedCheck
+    body: MirSeq<MirStatement>
+    holds: MirExpression
+    span: Span
+  end
+
+  record RefinedChecks
+    parameters: MirSeq<RefinedCheck>
+    results: MirSeq<RefinedCheck>
+  end
+
+  -- Adds the predicates of a function to what `flat_contracts` made of its clauses.
+  function lowerRefinements(edit state: FlatState, row: DeclarationRow) effects [alloc]
+  do
+    var parameters: MirSeq<RefinedCheck> = MirNil
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(state.index.parameters, position)
+      let value = parameterValue(state, parameter.symbol, parameter.node)
+      addChecks(edit state, value, edit parameters)
+    end
+    let node = flatNode(state, row.node)
+    let written = partOf(state.index.tree, rightOf(node), 0)
+    let results = resultChecks(edit state, written)
+    let checks = RefinedChecks(orderedMir(parameters), results)
+    if state.request.mode == ExecutableMir
+      enforceChecks(edit state, checks)
+    else if isLawClause(state.instance.name)
+      assumeChecks(edit state, checks.parameters)
+    else if nodeExtra(node) & 62 == 0
+      proveChecks(edit state, checks)
+    end
+  end
+
+  -- The same for a closure, which has no clauses and so none in a proof. `parts` is its record.
+  function lowerClosureRefinements(edit state: FlatState, parts: Int) effects [alloc]
+  do
+    if state.request.mode != ExecutableMir
+      return
+    end
+    var parameters: MirSeq<RefinedCheck> = MirNil
+    let list = partOf(state.index.tree, parts, 1)
+    for position in 0..childListLength(state.index.tree, list)
+      let child = childAt(state.index.tree, list, position)
+      let value = parameterValue(state, leftOf(flatNode(state, child)), child)
+      addChecks(edit state, value, edit parameters)
+    end
+    let written = partOf(state.index.tree, parts, 0)
+    let results = resultChecks(edit state, written)
+    enforceChecks(edit state, RefinedChecks(orderedMir(parameters), results))
+  end
+
+  function parameterValue(state: FlatState, symbol: Int, node: Int) returns RefinedValue effects [alloc]
+  do
+    let slot = findSlot(state.scope.slots, symbol)
+    return RefinedValue(slot.name, slot.valueType, node)
+  end
+
+  function resultChecks(edit state: FlatState, writtenType: Int) returns MirSeq<RefinedCheck> effects [alloc]
+  do
+    var reverse: MirSeq<RefinedCheck> = MirNil
+    let value = RefinedValue("result", state.returnType, writtenType)
+    addChecks(edit state, value, edit reverse)
+    return orderedMir(reverse)
+  end
+
+  -- The predicates of a type, those of the type it refines first. Each reads in the file that
+  -- declares it and sees nothing but `self`.
+  function addChecks(edit state: FlatState, value: RefinedValue, edit reverse: MirSeq<RefinedCheck>) effects [alloc]
+  do
+    let aliases: List<Int> = listNew()
+    var current = declaredOf(state.index.types, value.valueType)
+    while current.kind == declaredAlias()
+      listPush(aliases, current.declaration)
+      let base = listGet(state.index.declarations, current.declaration).valueType
+      current = declaredOf(state.index.types, base)
+    end
+    if listLength(aliases) == 0
+      return
+    end
+    let span = flatSpan(edit state, value.node)
+    let symbol = selfSymbol(edit state.index)
+    let scope = state.scope
+    let block = state.reverse
+    let file = state.file
+    for position in 0..listLength(aliases)
+      let row = listGet(state.index.declarations, listGet(aliases, listLength(aliases) - 1 - position))
+      let predicate = partOf(state.index.tree, rightOf(flatNode(state, row.node)), 1)
+      if predicate != 0
+        let slot = FlatSlot(symbol, value.name, row.valueType)
+        state.file = listGet(state.index.importScopes.rows, row.scope).file
+        state.scope = FlatScope(MirNil, MirCons(own(slot), own(MirNil)), MirNil, 0, 0, None)
+        state.reverse = MirNil
+        let holds = lowerValue(edit state, predicate)
+        reverse = MirCons(own(RefinedCheck(orderedMir(state.reverse), holds, span)), own(reverse))
+      end
+    end
+    state.scope = scope
+    state.reverse = block
+    state.file = file
+  end
+
+  function enforceChecks(edit state: FlatState, checks: RefinedChecks) effects [alloc]
+  do
+    let clauses = orderedMir(state.reverse)
+    let clauseSites = state.sites
+    let promised = state.postconditionSites
+    state.reverse = MirNil
+    state.sites = listNew()
+    emitChecks(edit state, checks.results, "refined result")
+    appendSites(edit state, promised)
+    state.postconditions = reverseOnto(state.reverse, state.postconditions)
+    state.postconditionSites = state.sites
+    state.reverse = MirNil
+    state.sites = listNew()
+    emitChecks(edit state, checks.parameters, "refined parameter")
+    appendFlat(edit state, clauses)
+    appendSites(edit state, clauseSites)
+  end
+
+  function emitChecks(edit state: FlatState, checks: MirSeq<RefinedCheck>, detail: String) effects [alloc]
+  do
+    var cursor = checks
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let check = unbox(head)
+          appendFlat(edit state, check.body)
+          let site = TrapSite(state.instance.name, check.span, Contract, detail)
+          emitCheck(edit state, check.holds, site)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- `flat_contracts` has just put the clauses of this function in front of all others.
+  function proveChecks(edit state: FlatState, checks: RefinedChecks) effects [alloc]
+  do
+    match state.output.contracts
+      case MirNil
+        return
+      case MirCons(head, tail)
+        var input = unbox(head)
+        input.predicates = refinedClauses(checks.results, true, input.predicates)
+        input.predicates = refinedClauses(checks.parameters, false, input.predicates)
+        state.output.contracts = MirCons(own(input), tail)
+    end
+  end
+
+  function refinedClauses(
+    checks: MirSeq<RefinedCheck>,
+    isPromise: Bool,
+    others: MirSeq<PredicateBody>
+  ) returns MirSeq<PredicateBody>
+    effects [alloc]
+  do
+    var reverse: MirSeq<PredicateBody> = MirNil
+    var cursor = checks
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let check = unbox(head)
+          let answer: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(check.holds))), own(MirNil))
+          let body = reverseOnto(orderedMir(check.body), answer)
+          reverse = MirCons(own(PredicateBody(isPromise, body, check.span)), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return reverseOnto(reverse, others)
+  end
+
+  -- `backends::formal::laws` makes a function of each clause of a law. Only its name has these.
+  function isLawClause(name: String) returns Bool
+  do
+    return containsText(name, "$requires") or containsText(name, "$ensures")
+  end
+
+  -- A law is about the values that its types allow: for others no `requires` holds and every
+  -- `ensures` does.
+  function assumeChecks(edit state: FlatState, checks: MirSeq<RefinedCheck>) effects [alloc]
+  do
+    let answer = MirExpression(MirExpressionBool(containsText(state.instance.name, "$ensures")), MirTypeBool)
+    let leave: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(answer))), own(MirNil))
+    var cursor = checks
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let check = unbox(head)
+          appendFlat(edit state, check.body)
+          emitFlat(edit state, MirIf(negativeCondition(check.holds), leave, MirNil))
+          cursor = unbox(tail)
+      end
+    end
+  end
+end

@@ -6,7 +6,7 @@ This roadmap defines every phase and wave required to take `sal-selfhost` from P
 - **`[Bootstrap]`** — On the critical path to `sal1 -> sal2 -> sal3` self-hosting.
 - **`[Parity]`** — Full feature/backend/stdlib parity beyond the minimal bootstrap fixed point.
 
-Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandatory **Blind Red-Team Audit** (independent reviewer inspecting diffs, spec conformance, `xfail_stage0` entries, and determinism invariants before the next wave opens).
+Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandatory **Blind Red-Team Audit** (independent reviewer inspecting diffs, spec conformance, `-- EXPECT:` edits, and determinism invariants before the next wave opens).
 
 ---
 
@@ -15,7 +15,7 @@ Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandat
 **Goal:** Freeze language/IR/ABI specs, gold proof patterns, anti-poisoned-oracle harness, and compiling core type/capability contracts so parallel Wave 1+ agents never drift.
 
 ### Parallelizable Agent Slices
-1. **Docs & Oracle Slice (this slice):** `docs/ROADMAP.md`, `docs/spec/{GRAMMAR,SEMANTICS,MIR_ABI,PROVER_GUIDE}.md`, `docs/patterns/01..05*.sal` + `05_quint_cow_slot.qnt`, `tests/oracle/{README.md,run_oracle.sh,KNOWN_STAGE0_BUGS.toml}` + starter golden corpus.
+1. **Docs & Oracle Slice (this slice):** `docs/ROADMAP.md`, `docs/spec/{GRAMMAR,SEMANTICS,MIR_ABI,PROVER_GUIDE}.md`, `docs/patterns/01..05*.sal` + `05_quint_cow_slot.qnt`, `tests/oracle/{README.md,run_oracle.sh}` + starter golden corpus.
 2. **Core Types Slice:** phase-scoped `types/{span,diag,token,mir,fir,bc}.sal` (no monolithic `types.sal`).
 3. **Seam Contracts Slice:** `backends/caps.sal` (`TargetCaps`, `TrapStyle`, 10-backend presets) and `runtime/abi.sal` (`TrapCode`, `sal_rt_*` manifest signatures).
 
@@ -38,7 +38,7 @@ bash tests/oracle/run_oracle.sh
 sal check types/*.sal backends/caps.sal runtime/abi.sal docs/patterns/*.sal
 ```
 *(Any post-bootstrap language/prover temptations discovered along the way are parked in `docs/DEFERRED_TO_SAL2.md`.)*
-**Blind Red-Team Audit Gate:** Verify zero guessed syntax/ABI claims vs Stage 0 (`sgp --repo sal`), zero unverified `xfail_stage0` entries, and all containers `<= 450` lines.
+**Blind Red-Team Audit Gate:** Verify zero guessed syntax/ABI claims vs Stage 0 (`sgp --repo sal`), zero unverified `-- EXPECT:` edits, and all containers `<= 450` lines.
 
 ---
 
@@ -103,7 +103,7 @@ sal check --stdlib frontend/**/*.sal diag/*.sal pkg/*.sal
 # Stage 0 95-file stdlib parity check:
 "$SAL1_CHECK" check --stdlib <stage0-stdlib-files>
 ```
-**Blind Red-Team Audit Gate:** Differential fuzzing of parser/checker on malformed/edge inputs; verify zero `sal1` hacks to mimic Stage 0 bugs (only spec-verified `KNOWN_STAGE0_BUGS.toml` entries).
+**Blind Red-Team Audit Gate:** Differential fuzzing of parser/checker on malformed/edge inputs; verify zero `sal1` hacks to mimic Stage 0 bugs (no fixture is exempt from its `-- EXPECT:` header).
 
 ---
 
@@ -134,7 +134,7 @@ This wave added a Cranelift backend and its Rust shim. Both have since been dele
 
 ## Wave 5 — Tier 2 LLVM IR `.ll` + Minimal C11 Runtime Shim + Fixed-Point Bootstrap `[Bootstrap]`
 
-**Goal:** Emit deterministic LLVM IR `.ll` in pure SAL (`backends/llvm/`, `~3.5k` lines), link against the minimal C11 runtime shim (`runtime/c_shim/`, `~400–600` lines), and prove fixed-point self-hosting.
+**Goal:** Emit deterministic LLVM IR `.ll` in pure SAL (`backends/llvm/`, `~3.5k` lines), link against the C11 runtime shim (`runtime/c_shim/`, `~6,000` lines plus tests), and prove fixed-point self-hosting.
 
 ### Parallelizable Agent Slices
 - **Slice 5A (`backends/llvm/`) `[Bootstrap]`:** `ir_emit.sal`, `abi.sal`, `runtime_decls.sal` consuming pre-lowered `SAL-MIR` + `TargetCaps`.

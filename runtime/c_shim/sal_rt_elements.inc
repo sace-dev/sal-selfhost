@@ -20,7 +20,7 @@ int64_t sal_rt_list_edit_slot(int64_t handle, int64_t index, int64_t width) {
     Block *block = require_block(handle, LIST);
     if (!block || (uint64_t)index >= block->length) return 0;
     if (block->width != (uint64_t)width) return sal_rt_set_trap(4);
-    if (block->references != 1) block = detach_shared(handle, block);
+    if (!writable(block)) block = detach_shared(handle, block);
     return block ? (intptr_t)((char *)block->data + (size_t)index * (size_t)width) : 0;
 }
 
@@ -36,7 +36,7 @@ static bool SAL_COLD set_width(Block *block, int64_t width) {
 int64_t SAL_HOT sal_rt_list_append_slot(int64_t handle, int64_t width) {
     Block *block = require_block(handle, LIST);
     if (!block) return 0;
-    if (SAL_UNLIKELY(block->references != 1)) block = detach_shared(handle, block);
+    if (SAL_UNLIKELY(!writable(block))) block = detach_shared(handle, block);
     if (!block) return 0;
     if (SAL_UNLIKELY(block->width != (uint64_t)width) && !set_width(block, width)) return 0;
     if (!reserve(block, block->length + 1)) return 0;
@@ -48,7 +48,7 @@ int64_t sal_rt_list_extend(int64_t handle, int64_t count) {
     Block *block = require_block(handle, LIST);
     if (!block) return 0;
     if (!block->length || count < 0) return sal_rt_set_trap(4);
-    if (block->references != 1) block = detach_shared(handle, block);
+    if (!writable(block)) block = detach_shared(handle, block);
     if (!block || !reserve(block, block->length + (size_t)count)) return 0;
     block->length += (size_t)count;
     return 1;

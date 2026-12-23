@@ -37,12 +37,15 @@ Grounded 100% in Stage 0 Rust source (`crates/sal-core/src/{builtins.rs,builtins
 
 ## 3. Copy-on-Write (CoW), Ownership (`Own<T>`), Pools & Views
 
-- **Explicit-Snapshot CoW Containers (`List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`):**
-  - Backing buffers live in `CowTable<T>` with a reference count (`rc`).
-  - **Stage 0 aliasing rule (`crates/sal-mir/src/mir/ty.rs::needs_drop`, `crates/sal-core/src/builtins.rs`):** Aliasing and release are explicit builtins (`listClone`, `mapClone`, `setClone`, `queueClone` bump `rc += 1` in `O(1)`; `*_drop` decrements). A bare `let snap = xs` copies the container handle rather than cloning; always call `listClone(xs)` when you want an isolated O(1) CoW snapshot (automatic container CoW on `let` copy is deferred to `docs/DEFERRED_TO_SAL2.md`).
-  - **Unique (`rc == 1`) vs Shared (`rc > 1`):** Mutations (`listPush`, `listSet`, `mapSet`, etc.) mutate **in place** when `rc == 1`, and detach/clone on write when `rc > 1`. The Stage 0 direct-ownership pass (`own_pass.rs::apply_direct_ownership`) rewrites provably exclusive accesses to `*_unique` and `*_drop_direct`.
-  - **Fast-code idiom:** pass large containers by `edit` without holding extra clones to stay on the `rc == 1` in-place path.
-- **Bytes & String:** `String` is immutable; `Bytes` is a runtime byte-buffer handle (not a CoW container).
+- **Copy-on-Write Containers (`List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Bytes`):**
+  - **Every copy is a value of its own.** After `let snap = xs`, a write through `xs` never shows in `snap`, and a write through `snap` never shows in `xs`. The same holds for a copy made by an assignment, a record field, a choice payload, an element read with `listGet` or `mapGet`, or a `take` argument.
+  - **A copy costs O(1) in native code.** It shares the buffer and counts one more owner (`rc += 1`). The compiler inserts the matching releases. The VM gives the same results but promises no cost.
+  - **Writes detach.** `listPush`, `listSet`, `mapSet`, `mapRemove`, `setInsert`, `setRemove`, `queuePush`, `queuePop`, `bytesPush`, `bytesSet` and `bytesAppend` write **in place** when `rc == 1`. When `rc > 1` they first copy the buffer and leave the other owners as they were.
+  - **`edit` is how a callee changes the caller's container.** A container taken out of a field or an element is a copy, so store it back (`listSet(rows, index, row)`) or write through the place itself (`listPush(state.items, value)`). An element of a fixed array is a place too: `listPush(rows[0], value)` changes the array `rows`.
+  - **`listClone`, `mapClone`, `setClone` and `queueClone`** mean the same as a plain copy.
+  - **Fast-code idiom:** pass large containers by `edit` and keep no second copy alive while you write, so `rc` stays 1. One copy that outlives a write costs one detach, but a new copy before each write costs one detach per write.
+  - **Where it holds:** native code (LLVM) and the VM, checked against a model by `tests/parity/`. The C, Rust, Swift, Kotlin, JavaScript and WebAssembly targets still let a plain copy share its container. Use the clone functions in programs for those ([`DEFERRED_TO_SAL2.md`](../DEFERRED_TO_SAL2.md) D1). Stage 0 shares too.
+- **String:** immutable, so sharing never shows.
 - **Recursive Heap Boxes (`Own<T>`):**
   - Created via `own(v)` (`effects [alloc]`), inspected via `unbox(b)` (peeking a borrowed box or consuming an owned box when `take = true`).
   - `Own<T>` uses automatic O(1) CoW (`CowTable<OwnBox>`) with direct in-place mutation/drop when statically `Exclusive` (`own_pass`); every owned local is released by an explicit `MirStmt::Drop` on scope exit, overwrite, `break`, `continue`, and `return`.
@@ -96,7 +99,9 @@ Functions without an `effects` clause default to `effects none` (pure). A caller
 ## 7. Refined Types & `FIR` Eligibility
 
 - **Refined Type Aliases:** `type NonZero = Int where self != 0` attaches a pure boolean predicate over `self`.
-  - **Direct refined parameters:** Stage 0 enforces the predicate at call/cast/return sites and exposes it as a known entry assumption on reads.
+  - **What Stage 1 (`sal3`) enforces:** the predicate of every refined parameter when a function or closure is entered, and the predicate of a refined result at every return. A failure traps `Contract` (`4`) and names `refined parameter` or `refined result`. The checks run in this order: refined parameters, `requires`, the body, then the refined result and `ensures`.
+  - **What Stage 1 does not enforce yet:** a cast to a refined type (`raw as Port`) and a refined field given to a record constructor pass without a check. Both are planned next. Until then, state such a bound with `requires`, `ensures` or `assert`.
+  - **Direct refined parameters (Stage 0):** Stage 0 enforces the predicate at call/cast/return sites and exposes it as a known entry assumption on reads.
   - **Refined record fields (Stage 0 caveat):** Stage 0 enforces refined record fields at construction (`guard_ctor_field`). Reading a refined field as its unrefined base type (`Int`) emits no runtime guard, whereas crossing a refinement-enforcing boundary (such as destructuring or returning as `Port`) emits a runtime guard (`TrapIf`, `refined_guards.rs::statically_refined`) because Stage 0 does **not** assume refined record-field predicates as entry preconditions on record parameters. Functions taking a record with refined fields must carry an explicit `requires r.field ...` during bootstrap (see `docs/patterns/03_core_vs_shell.sal` and `docs/DEFERRED_TO_SAL2.md` D2).
 - **`FIR` (Functional Intermediate Representation) Eligibility:**
   - Monomorphized `effects none` and `effects [alloc]` functions, contracts, and `law`s within the supported FIR fragment lower to `FIR` (functions using floats, `break`, `extern` calls, or unsupported container operations are skipped with an explicit diagnostic).

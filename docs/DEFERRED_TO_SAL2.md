@@ -6,12 +6,13 @@
 
 ## Parked Upgrades
 
-### D1. Automatic O(1) CoW on `List` / `Map` / `Set` / `Queue` `let` Copy
-- **Temptation:** Make plain `let snap = xs` automatically bump `rc += 1` (O(1) CoW snapshot) so containers can never alias through a plain binding copy.
-- **Stage 0 Behavior:** `Own<T>` is automatic O(1) CoW, whereas `List`/`Map`/`Set`/`Queue` are `MirType::Container` handles whose snapshotting is **explicit** via `listClone`/`mapClone`/`setClone`/`queueClone` (`crates/sal-mir/src/mir/ty.rs::needs_drop`, `crates/sal-core/src/builtins.rs`). A bare `let snap = xs` copies the handle (mutating `xs` is visible through `snap`).
-- **Why Deferred (Measured Blast Radius):** Extending `Own<T>`'s `DeepClone`/`Drop`/`own_pass` pipeline to `List`/`Map`/`Set`/`Queue` in Stage 0 touches **37 files** across `sal-mir`, `sal-native` (JIT/LLVM/WASM), `sal-emit` (C/JS/Rust/Swift/Kotlin), and `sal-cli`—a multi-day Rust refactor on the compiler we are retiring. Writing `sal1` assuming automatic container CoW would also create silent aliasing bugs when compiled by `sal0`.
-- **Bootstrap Mitigation (Until `sal2`):** Use `Own<T>` (already automatic CoW) for recursive trees and snapshots; mutate flat `List`/`Map` buffers in place via `edit`; always call `listClone`/`mapClone` explicitly when snapshotting (which becomes a harmless no-op in `sal2`); blind audits check every `List`/`Map` binding for accidental bare handle copies.
-- **Target `sal2` Seam:** One single shared pass—`ir/cow_lower.sal` + `kernels/cow.sal`—in front of all 10 backends (insert automatic retain/release on container copies while keeping `own_pass` in-place specialization when `rc == 1`).
+### D1. Automatic O(1) CoW on `List` / `Map` / `Set` / `Queue` / `Bytes` `let` Copy — **Landed in native code and the VM**
+- **Now:** A plain `let snap = xs` is an O(1) snapshot with a value of its own. A write to either side detaches it first when the buffer is shared. `listClone`/`mapClone`/`setClone`/`queueClone` mean the same as a plain copy. The rules are in [`SEMANTICS.md`](./spec/SEMANTICS.md) §3.
+- **Where:** `runtime/c_shim/sal_rt_cow.inc` (detach), `backends/llvm/storage_cow.sal` (native writes), `backends/vm/` (VM values). `tests/parity/` checks both engines against a model, including `Bytes`, records that hold containers and lists of lists.
+- **Still open:** The C, Rust, Swift, Kotlin, JavaScript and WebAssembly targets let a plain copy share its container, so `let second = first` followed by `listPush(first, 3)` changes `second` there. Programs for those targets must call the clone functions.
+- **Stage 0 Behavior:** A bare `let snap = xs` copies the handle, and a write to `xs` shows in `snap`. A `sal3` built before this change does the same.
+- **Bootstrap Rule:** The compiler's own source must not depend on isolation until the installed `sal3` and the CI seed have it. It must no longer depend on sharing at all: write through the field, or store the copy back.
+- **Target `sal2` Seam:** `backends/text/`, `backends/hosts/` and `backends/wasm/`, or one shared pass in `ir/cow_lower.sal` in front of them.
 
 ### D2. Automatic Entry Assumptions for Refined Record Fields
 - **Temptation:** Assume a refined field's predicate (e.g. `must record PortLease { port: Port }`) as a known precondition when a record is passed into a function, avoiding redundant `requires lease.port >= 1 and lease.port <= 65535`.

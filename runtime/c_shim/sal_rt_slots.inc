@@ -1,51 +1,74 @@
-_Thread_local Slot *sal_slot_pages[PAGE_SIZE];
-_Thread_local uint32_t sal_last_slot;
+_Atomic(SlotPage *) sal_slot_pages[PAGE_SIZE];
+static _Thread_local SlotPage *slot_page;
 static _Thread_local uint32_t first_free;
-static _Thread_local Slot *bump_current, *bump_end;
 
 // A generation belongs to a slot, not an allocation anywhere in the arena.
-// After freeing the table, restart above every generation it issued.
+// After leaving its pages, a thread restarts above every generation it issued.
 static _Thread_local uint32_t generation_floor, highest_generation;
 
-static bool add_slot_page(void) {
-    if (sal_last_slot == (frozen_snapshot ? INT32_MAX : UINT32_MAX) || generation_floor == INT32_MAX)
-        return sal_rt_set_trap(1);
-    uint32_t page = (sal_last_slot + 1) >> PAGE_SHIFT;
-    Slot *start = malloc(PAGE_SIZE * sizeof(Slot));
-    if (!start) return sal_rt_set_trap(1);
-    sal_slot_pages[page] = start;
-    bump_current = start + (page == 0); // Slot zero is never issued.
-    bump_end = start + PAGE_SIZE;
+// Look for a page that a thread left behind before adding one to the table.
+static SlotPage *claim_page(void) {
+    SlotPage *fresh = NULL, *page = NULL;
+    for (uint32_t number = 0; number < PAGE_SIZE; ++number) {
+        page = atomic_load_explicit(&sal_slot_pages[number], memory_order_acquire);
+        if (!page) {
+            if (!fresh && !(fresh = calloc(1, sizeof(*fresh)))) return NULL;
+            fresh->number = number;
+            if (atomic_compare_exchange_strong_explicit(&sal_slot_pages[number], &page, fresh,
+                                                        memory_order_acq_rel, memory_order_acquire)) return fresh;
+        }
+        if (atomic_load_explicit(&page->vacant, memory_order_relaxed) &&
+            atomic_exchange_explicit(&page->vacant, 0, memory_order_acquire)) break;
+        page = NULL;
+    }
+    free(fresh);
+    return page;
+}
+
+static bool SAL_COLD refill_slots(void) {
+    if (drain_remote() && first_free) return true;
+    SlotPage *page = generation_floor < INT32_MAX && ensure_owner() ? claim_page() : NULL;
+    if (!page) return sal_rt_set_trap(1);
+    if (page->floor < generation_floor) page->floor = generation_floor;
+    page->owner = local.owner;
+    page->issued = page->number == 0; // Slot zero is never issued.
+    page->exhausted = page->unused = 0;
+    page->previous = slot_page;
+    slot_page = page;
     return true;
+}
+
+static inline void write_slot(Slot *slot, Block *block, uint32_t generation) {
+    atomic_store_explicit((_Atomic(Block *) *)&slot->block, block, memory_order_relaxed);
+    atomic_store_explicit((SharedCount *)&slot->generation, generation, memory_order_relaxed);
+}
+
+// End the generation of a slot, so that no handle to it matches any more.
+static inline void end_slot(Slot *slot) {
+    write_slot(slot, NULL, slot->generation < INT32_MAX ? slot->generation + 1 : 0);
+}
+
+// Set while another thread may hold the handle.
+static _Atomic uint8_t *roaming_mark(int64_t handle) {
+    return &page_at((uint32_t)handle)->roaming[handle & (PAGE_SIZE - 1)];
 }
 
 static inline int64_t bind_block(Block *block) {
-    uint32_t index = first_free;
-    uint32_t generation;
-    Slot *slot;
+    if (!first_free && (!slot_page || slot_page->issued == PAGE_SIZE) && !refill_slots()) return 0;
+    uint32_t index = first_free, generation;
     if (index) {
-        slot = slot_at(index);
-        first_free = slot->next;
-        generation = slot->generation;
+        first_free = slot_at(index)->next;
+        generation = slot_at(index)->generation;
     } else {
-        if (bump_current == bump_end && !add_slot_page()) return 0;
-        slot = bump_current++;
-        index = ++sal_last_slot;
-        generation = generation_floor + 1;
+        index = (slot_page->number << PAGE_SHIFT) + slot_page->issued++;
+        generation = slot_page->floor + 1;
     }
-    highest_generation = generation > highest_generation ? generation : highest_generation;
-    *slot = (Slot){.block = block, .generation = generation, .aliases = 0};
-    ++live;
-    strings += block->kind == STRING;
-    if (frozen_snapshot) index |= UINT32_C(1) << 31;
+    if (generation > highest_generation) highest_generation = generation;
+    write_slot(slot_at(index), block, generation);
+    slot_at(index)->aliases = 0;
+    ++local.live;
+    local.strings += block->kind == STRING;
     return ((int64_t)generation << 32) | index;
-}
-
-static inline bool add_alias(Slot *slot) {
-    if (slot->aliases == UINT32_MAX) return true;
-    if (slot->aliases == UINT32_MAX - 1) return sal_rt_set_trap(1);
-    ++slot->aliases;
-    return true;
 }
 
 int64_t retain_alias(int64_t handle, Kind kind) {
@@ -53,64 +76,42 @@ int64_t retain_alias(int64_t handle, Kind kind) {
     Slot *slot = match_slot(handle);
     if (!slot) return kind == STRING ? sal_rt_set_trap(1) : 0;
     if (slot->block && slot->block->kind != kind) return sal_rt_set_trap(1);
-    return add_alias(slot) ? handle : 0;
+    return increment(&slot->aliases, is_shared(slot->block)) ? handle : 0;
 }
 
+// Only a sole owner may do this. At home, nobody else can hold the handle then.
 static inline void redirect(int64_t handle, Block *copy) {
-    slot_at(local_index(handle))->block = copy;
+    SlotPage *page = page_at((uint32_t)handle);
+    Slot *slot = slot_at((uint32_t)handle);
+    write_slot(slot, copy, slot->generation);
+    if (page->owner == local.owner)
+        atomic_store_explicit(&page->roaming[handle & (PAGE_SIZE - 1)], 0, memory_order_relaxed);
 }
 
-static void clear_storage(void) {
-    for (size_t page = 0; page <= (sal_last_slot >> PAGE_SHIFT); ++page) {
-        free(sal_slot_pages[page]);
-        sal_slot_pages[page] = NULL;
+// Back on its own thread, a slot can be issued again.
+static void reuse_slot(SlotPage *page, uint32_t index) {
+    Slot *slot = slot_at(index);
+    atomic_store_explicit(&page->roaming[index & (PAGE_SIZE - 1)], 0, memory_order_relaxed);
+    if (!slot->generation) {
+        ++page->exhausted;
+        return;
     }
-    bump_current = bump_end = NULL;
-    sal_last_slot = first_free = 0;
-    generation_floor = highest_generation;
+    slot->next = first_free;
+    first_free = index;
 }
 
-static inline void free_slot(Slot *slot, uint32_t index) {
-    slot->block = NULL;
-    if (slot->generation < INT32_MAX) {
-        ++slot->generation;
-        slot->next = first_free;
-        first_free = index;
-    } else {
-        slot->generation = 0;
+static void free_slot(Slot *slot, uint32_t index) {
+    SlotPage *page = page_at(index);
+    SalOwner *owner = page->owner;
+    end_slot(slot);
+    if (owner == local.owner) {
+        reuse_slot(page, index);
+        return;
     }
-}
-
-int64_t sal_rt_handle_release(int64_t handle, int64_t keep) {
-    if (handle <= 0 || handle == keep) return 0;
-    Slot *slot = match_slot(handle);
-    if (!slot) return 0;
-    if (slot->aliases == UINT32_MAX) return 1;
-    if (slot->aliases) { --slot->aliases; return 1; }
-    Block *block = slot->block;
-    free_slot(slot, local_index(handle));
-    if (!block) return 1;
-    strings -= block->kind == STRING;
-    --live;
-    if (block->references == UINT32_MAX || --block->references) return 1;
-    destroy_block(block);
-    return 1;
-}
-
-int64_t drop_block(int64_t handle, Kind kind) {
-    bool strict = kind == LIST || kind == MAP;
-    Slot *slot = match_slot(handle);
-    if (!slot) return strict ? sal_rt_set_trap(1) : 0;
-    Block *block = slot->block;
-    if (block && block->kind != kind) return sal_rt_set_trap(1);
-    if (kind == OWN) return sal_rt_handle_release(handle, 0);
-    if (slot->aliases == UINT32_MAX) return 1;
-    slot->block = NULL;
-    if (slot->aliases) --slot->aliases;
-    else free_slot(slot, local_index(handle));
-    if (!block) return strict ? sal_rt_set_trap(1) : 0;
-    strings -= block->kind == STRING;
-    --live;
-    if (block->references != UINT32_MAX && !--block->references) destroy_block(block);
-    return 1;
+    // Slots link by index, because a stale handle may still read the pointer.
+    void *top = atomic_load_explicit(&owner->remote_cells, memory_order_relaxed);
+    do slot->next = (uint32_t)(uintptr_t)top;
+    while (!atomic_compare_exchange_weak_explicit(&owner->remote_cells, &top, (void *)(uintptr_t)index,
+                                                  memory_order_release, memory_order_relaxed));
+    settle_cell(owner);
 }

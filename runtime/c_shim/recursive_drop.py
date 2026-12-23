@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,22 +9,16 @@ import tempfile
 SHIM = Path(__file__).resolve().parent
 ROOT = SHIM.parents[1]
 BOOTSTRAP = ROOT / "tests/bootstrap"
-sys.path.insert(0, str(BOOTSTRAP))
+sys.path[:0] = [str(BOOTSTRAP), str(ROOT / "tests/oracle")]
+from incremental_units import host_triple
 from native_oracle import invoke
+from oracle_parse import resolve_compiler
 
 
 def emit(directory):
-    fallback = Path.home() / ".local/bin/sal"
-    compiler = os.getenv("SAL_BIN") or shutil.which("sal") or (str(fallback) if fallback.is_file() else None)
-    if not compiler:
-        raise FileNotFoundError("sal not found; set SAL_BIN or put sal on PATH")
     folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
     sources = sorted(path for folder in folders for path in (ROOT / folder).rglob("*.sal"))
-    probe = subprocess.run(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
-                           input=b"", capture_output=True, check=False).stdout.decode()
-    triple = next((line.split("\"")[1] for line in probe.splitlines() if line.startswith("target triple =")),
-                  "") or invoke(["clang", "-dumpmachine"]).stdout.decode().strip()
-    template = (SHIM / "native_driver.sal.in").read_text().replace("TRIPLE", triple)
+    template = (SHIM / "native_driver.sal.in").read_text().replace("TRIPLE", host_triple())
     source = json.dumps((SHIM / "recursive_drop.sal.in").read_text())
     driver = directory / "emit.sal"
     driver.write_text(template + f'''
@@ -37,10 +30,12 @@ def emit(directory):
   end
 end
 ''')
-    command = [compiler, "test", "--filter", "differential::recursiveDrop", *sources, driver]
+    command = [resolve_compiler("sal3"), "test", "--native", "--filter", "differential::recursiveDrop", *sources, driver]
+    environment = {**os.environ, "SAL_RUNTIME": str(ROOT / "runtime")}
     outputs = []
     for index in range(2):
-        text = invoke(command).stdout.decode()
+        # Native tests print to stderr; stdout has only their verdicts.
+        text = invoke(command, env=environment).stderr.decode()
         module = text.partition("BEGIN MODULE\n")[2].partition("\nEND MODULE")[0]
         if not module.startswith("target triple"):
             raise ValueError(module or text[-1000:])

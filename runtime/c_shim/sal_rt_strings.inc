@@ -11,6 +11,7 @@ int64_t sal_rt_str_from_utf8(int64_t pointer, int64_t length) {
 int64_t sal_rt_str_from_utf8_owned(int64_t pointer, int64_t length) {
     // Explicitly owned FFI copies must remain writable even for one byte.
     const void *source = (const void *)(intptr_t)pointer;
+    if (SAL_UNLIKELY(promotion)) return enlist_secret();
     if (length < 0 || (length && !source)) return sal_rt_set_trap(5);
     if (!valid_utf8(source, length)) return sal_rt_set_trap(4);
     Block *block = new_buffer(PRIVATE_STRING, length);
@@ -47,11 +48,13 @@ int64_t SAL_HOT sal_rt_str_len(int64_t handle) {
     return str_len_slow(handle);
 }
 
+_Thread_local BorrowRing *fiber_borrows;
+
 int64_t sal_rt_str_data(int64_t handle) {
     if (inline_string(handle)) {
-        static _Thread_local uint8_t slots[32][8];
-        static _Thread_local unsigned cursor;
-        uint8_t *bytes = slots[cursor++ % 32];
+        static _Thread_local BorrowRing own;
+        BorrowRing *ring = fiber_borrows ? fiber_borrows : &own;
+        uint8_t *bytes = ring->bytes[ring->next++ % 32];
         unpack_string(bytes, handle);
         return (intptr_t)bytes;
     }

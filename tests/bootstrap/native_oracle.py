@@ -1,4 +1,4 @@
-"""Integer fixture directives and Stage 0 subprocess observations."""
+"""Integer fixture directives and what the installed sal3 observes for them."""
 import re
 import shlex
 import subprocess
@@ -6,7 +6,6 @@ from typing import NamedTuple
 
 TRAPS = ("overflow", "division by zero", "cast out of range", "contract violated",
          "index out of bounds", "assertion failed")
-TIMING = re.compile(rb"(?m)^  \[target: [^\n]+ \| check: [^\n]+ \| exec: [^\n]+\]\n\Z")
 DIRECTIVE = re.compile(r"(run|trap)\(([A-Za-z_]\w*)((?:,\s*-?\d+)*)\)\s*(==|->)\s*(.+)", re.ASCII)
 
 
@@ -41,8 +40,8 @@ def cases(source):
         raise ValueError(f"{source}: no run/trap directives")
 
 
-def invoke(command, check=True):
-    process = subprocess.run(command, capture_output=True, timeout=240)
+def invoke(command, check=True, env=None):
+    process = subprocess.run(command, capture_output=True, timeout=240, env=env)
     if ((check and process.returncode) or process.returncode < 0 or
             re.search(rb"Sanitizer|runtime error:", process.stderr)):
         raise ValueError(f"{command[0]} exited {process.returncode}: {process.stderr!r}")
@@ -50,24 +49,23 @@ def invoke(command, check=True):
 
 
 def baseline(compiler, source, case):
+    """Run a case on the VM of `compiler`, which must agree with the directive."""
     process = invoke([compiler, "run", source, case.entry, *case.arguments], check=False)
-    stdout = TIMING.sub(b"", process.stdout)
-    observed = 0
-    if process.returncode or process.stderr:
-        pattern = rf"trap error in `{case.entry}`: ([^\n]+?)(?: at line |\n|$)"
-        match = re.search(pattern, process.stderr.decode("utf-8"))
-        if process.returncode != 1 or not match or match[1] not in TRAPS:
-            raise ValueError(f"unexpected Stage 0 failure: {process!r}")
-        observed = TRAPS.index(match[1]) + 1
-    result = f"{case.entry}([{', '.join(case.arguments)}]) = {case.value}\n".encode()
-    if observed != case.trap or (not observed and stdout != result):
-        raise ValueError(f"unexpected Stage 0 result: {process!r}")
-    return Outcome(process.returncode, stdout, observed)
+    if case.trap:
+        fault = f"{case.entry}: trap {case.trap}: {TRAPS[case.trap - 1]}".encode()
+        agrees = process.returncode == 1 and not process.stdout and process.stderr.startswith(fault)
+    else:
+        result = f"{case.entry}([{', '.join(case.arguments)}]) = {case.value}\n".encode()
+        agrees = not process.returncode and not process.stderr and process.stdout == result
+    if not agrees:
+        raise ValueError(f"unexpected sal3 result: {process!r}")
+    return Outcome(process.returncode, process.stdout, case.trap)
 
 
 def emit(options, source, case):
     if options.compiler:
-        command = [options.compiler, "emit", "llvm", "--entry", case.entry, source]
+        # Without --entry sal3 exports every function, also those with parameters, and adds no main.
+        command = [options.compiler, "emit", "llvm", source]
     else:
         command = [part.format(entry=case.entry, source=source)
                    for part in shlex.split(options.emitter)]
@@ -81,7 +79,7 @@ def emit(options, source, case):
 
 def compare(expected, actual):
     if expected != actual:
-        raise ValueError(f"mismatch: Stage 0 {expected!r}, native {actual!r}")
+        raise ValueError(f"mismatch: sal3 {expected!r}, native {actual!r}")
 
 
 def self_test(options, native):

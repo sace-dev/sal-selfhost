@@ -1,79 +1,56 @@
 // All cells are 16-byte aligned for Decimal. Large cells get a slab of their
-// own. Only reset returns slabs to libc, even when the last handle drops.
+// own. Only a reset or the end of a thread returns slabs to libc.
+#include "sal_rt_owner.inc"
 enum { SLAB_BYTES = 256 * 1024 };
 typedef struct Slab {
     struct Slab *previous;
-    size_t remaining;
-#ifndef SAL_RT_CHECKED_SLOTS
+    SalOwner *owner;
+    // Bytes not handed out yet. Key lookup on another thread reads it too.
+    _Atomic size_t remaining;
+    size_t stride, bytes;
+    // Its place in local.arenas, and cells found free as the thread ends.
+    uint32_t home, unused;
+    // Only for the smaller chunks of worker arenas, which are not aligned.
     struct Slab *next_bucket;
-    size_t stride;
-    _Alignas(16) uint64_t epoch;
-    size_t bytes;
-#endif
+    uint64_t epoch;
 } Slab;
-
-typedef struct {
-    Slab *head;
-    void *spare;
-    bool has_private, rewindable;
-} Arena;
+_Static_assert(sizeof(Slab) % 16 == 0, "cells keep the alignment of the slab");
 
 const size_t inline_bytes[] = {0, 16, 32, 48, 64, 128, 256, 512, 1024, 2048};
-static _Thread_local Arena cells[sizeof(inline_bytes) / sizeof(inline_bytes[0])];
-static _Thread_local Arena backing[64];
+_Static_assert(sizeof(inline_bytes) / sizeof(inline_bytes[0]) == CELL_CLASSES, "one arena per class");
 
-#ifndef SAL_RT_CHECKED_SLOTS
-// Only the untyped map-key ABI needs to distinguish pointers from integers.
-enum { SLAB_BUCKETS = 4096 };
-static _Thread_local Slab *handle_slabs[SLAB_BUCKETS];
-
-static inline void index_slab(Slab *slab, size_t stride) {
-    size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
-    slab->next_bucket = handle_slabs[bucket];
-    slab->stride = stride;
-    handle_slabs[bucket] = slab;
+// Every cell starts within the first SLAB_BYTES of its slab, even a large one.
+static inline Slab *slab_of(void *cell) {
+    return (Slab *)((uintptr_t)cell & ~(uintptr_t)(SLAB_BYTES - 1));
 }
-#endif
 
+static inline SalOwner *home_owner(Block *block) {
+    return load_flags(block) & SAL_FLAG_BUMP ? local.owner : slab_of(block)->owner;
+}
+
+static inline size_t unissued(Slab *slab) {
+    return atomic_load_explicit(&slab->remaining, memory_order_relaxed);
+}
+
+#include "sal_rt_registry.inc"
 #include "sal_rt_arena.inc"
 
-static Slab *SAL_COLD block_alloc_slow(Arena *arena, size_t stride, bool indexed) {
-#ifndef SAL_RT_CHECKED_SLOTS
-    if (arena->rewindable) return arena_alloc_slow(arena, stride);
+static inline void *issue_cell(Arena *arena, Slab *slab, size_t stride) {
+    size_t remaining = unissued(slab) - stride;
+    atomic_store_explicit(&slab->remaining, remaining, memory_order_relaxed);
+    char *cell = (char *)(slab + 1) + remaining;
+#ifdef SAL_ADDRESS_SANITIZER
+    if (arena->rewindable) ASAN_UNPOISON_MEMORY_REGION(cell, stride);
+#else
+    (void)arena;
 #endif
-    size_t bytes = sizeof(Slab) + stride;
-    if (bytes < SLAB_BYTES) bytes = SLAB_BYTES;
-    Slab *slab = malloc(bytes);
-    if (!slab) {
-        if (indexed) sal_rt_set_trap(1);
-        return NULL;
-    }
-    *slab = (Slab){.previous = arena->head, .remaining = bytes - sizeof(Slab)};
-    arena->head = slab;
-#ifndef SAL_RT_CHECKED_SLOTS
-    slab->bytes = bytes;
-    if (indexed) index_slab(slab, stride);
-#endif
-    return slab;
+    return cell;
 }
 
 // A dead cell holds its freelist link in the first pointer-sized word.
-static inline void *take_cell(Arena *arena, size_t stride, bool indexed) {
+static inline void *reuse_cell(Arena *arena) {
     void *cell = arena->spare;
-    if (cell) {
-        memcpy(&arena->spare, cell, sizeof(cell));
-        return cell;
-    }
-    Slab *slab = arena->head;
-    if (SAL_UNLIKELY(!slab || slab->remaining < stride)) {
-        slab = block_alloc_slow(arena, stride, indexed);
-        if (!slab) return NULL;
-    }
-    slab->remaining -= stride;
-    cell = (char *)(slab + 1) + slab->remaining;
-#ifdef SAL_ADDRESS_SANITIZER
-    if (arena->rewindable) ASAN_UNPOISON_MEMORY_REGION(cell, stride);
-#endif
+    memcpy(&arena->spare, cell, sizeof(cell));
     return cell;
 }
 
@@ -82,36 +59,43 @@ static inline void put_cell(Arena *arena, void *cell) {
     arena->spare = cell;
 }
 
-static inline size_t cell_group(size_t bytes) {
-    if (bytes <= 64) return (bytes + 15) >> 4;
-    if (bytes > 2048) return 0;
-    // Classes 5..9 double from 128 to 2048. Index by 128-byte interval.
-    static const uint8_t groups[] = {5, 6, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9};
-    return groups[(bytes - 1) >> 7];
+static Slab *new_slab(Arena *arena, size_t stride) {
+    size_t home = (size_t)(arena - local.arenas), bytes = sizeof(Slab) + stride;
+    bool holds_data = home >= CELL_CLASSES && home != HANDLE_HOME;
+    if (bytes < SLAB_BYTES) bytes = SLAB_BYTES;
+    void *memory = NULL;
+    if (ensure_owner() && !posix_memalign(&memory, SLAB_BYTES, bytes)) {
+        Slab *slab = memory;
+        *slab = (Slab){.previous = arena->head, .owner = local.owner, .stride = stride,
+                       .bytes = bytes, .home = (uint32_t)home, .remaining = bytes - sizeof(Slab)};
+        if (holds_data || register_slab(slab)) return arena->head = slab;
+        free(slab);
+    }
+    // Callers that need data report the failure themselves.
+    if (!holds_data) sal_rt_set_trap(1);
+    return NULL;
 }
 
-static inline Block *allocate_block(Kind kind, size_t width, size_t bytes) {
-    // Inline byte buffers include one terminator. External buffers start
-    // empty so grow_buffer never copies an uninitialized payload.
-    size_t group = cell_group(bytes);
-    if (kind == BYTES && group == 1) group = 2;
-    size_t stride = sizeof(Block) + inline_bytes[group];
-    bool bump = worker_eligible(kind);
-    Block *block = take_cell(block_arena(group, bump), stride, true);
-    if (SAL_UNLIKELY(!block)) return NULL;
-    *block = (Block){.flags = bump ? SAL_FLAG_BUMP : 0, .kind = kind,
-                     .width = width, .group = group, .references = 1,
-                     .data = group ? block + 1 : NULL, .length = group ? bytes - 1 : 0};
-    return block;
+static bool drain_remote(void);
+
+static void *SAL_COLD refill_cell(Arena *arena, size_t stride) {
+    if (!arena->rewindable && drain_remote() && arena->spare) return reuse_cell(arena);
+    Slab *slab = arena->rewindable ? next_chunk(arena, stride) : new_slab(arena, stride);
+    return slab ? issue_cell(arena, slab, stride) : NULL;
 }
 
-#include "sal_rt_private.inc"
-
-static inline void recycle(Block *block) {
-    if (block->flags & SAL_FLAG_PRIVATE) sal_rt_zeroize_mem((intptr_t)block->data, block->length);
-    if (block->data && block->data != block + 1) free_data(block);
-    block->references = 0;
-    put_cell(block_arena(block->group, block->flags & SAL_FLAG_BUMP), block);
+static inline void *take_cell(Arena *arena, size_t stride) {
+    if (arena->spare) return reuse_cell(arena);
+    Slab *slab = arena->head;
+    if (SAL_UNLIKELY(!slab || unissued(slab) < stride)) return refill_cell(arena, stride);
+    return issue_cell(arena, slab, stride);
 }
 
-#include "sal_rt_free.inc"
+// Return a cell to the thread it came from. Only a foreign one costs atomics.
+static inline void give_cell(size_t home, void *cell) {
+    SalOwner *owner = slab_of(cell)->owner;
+    if (SAL_LIKELY(owner == local.owner)) put_cell(&local.arenas[home], cell);
+    else remote_free(owner, home == HANDLE_HOME ? &owner->remote_cells : &owner->remote_blocks, cell);
+}
+
+#include "sal_rt_blocks.inc"

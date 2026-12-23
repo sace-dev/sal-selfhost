@@ -19,9 +19,10 @@
 #define SAL_LIKELY(x) (x)
 #define SAL_UNLIKELY(x) (x)
 #endif
-
 typedef enum { STRING, LIST, MAP, BYTES, OWN, DECIMAL, POOL, PRIVATE_STRING } Kind;
-enum { SAL_FLAG_PRIVATE = 1, SAL_FLAG_BUMP = 2 };
+// A shared block has owners on several threads. A roaming one was shared once
+// and may still have left the thread whose arena holds it.
+enum { SAL_FLAG_PRIVATE = 1, SAL_FLAG_BUMP = 2, SAL_FLAG_SHARED = 1 << 2, SAL_FLAG_ROAMING = 8 };
 typedef struct Block {
     union { SalValueHook retain; struct Block *pending_next; };
     SalValueHook drop;
@@ -31,11 +32,11 @@ typedef struct Block {
     uint8_t kind, group, flags;
 } Block;
 _Static_assert(sizeof(Block) == 48, "slab cell header");
+#include "sal_rt_counts.h"
 
-// Buckets contain dense entry offsets plus one. The entry buffer owns the
-// index, so growth transfers it and both drop and bulk reset reclaim it.
+// Buckets hold dense entry offsets plus one. The entry buffer owns the index.
 typedef struct {
-    uint64_t epoch;
+    uint64_t epoch : 63, has_handles : 1; // Or only integers as keys.
     size_t mask;
     uint32_t buckets[];
 } MapIndex;
@@ -46,7 +47,6 @@ typedef struct Buffer {
 } Buffer;
 
 void prepare_map_index(Block *map);
-extern _Thread_local const SalSnapshot *frozen_snapshot;
 void free_data(Block *block);
 MapIndex *take_index(size_t count);
 void return_index(MapIndex *table);
@@ -90,7 +90,7 @@ static inline Block *require_block(int64_t handle, Kind kind) {
 
 #include "sal_rt_inline.h"
 
-extern _Thread_local uint64_t key_epoch;
+extern _Atomic uint64_t key_epoch;
 Block *detach_shared(int64_t handle, Block *block);
 Block *detach(int64_t handle, Kind kind);
 int64_t new_block(Kind kind, size_t width);
@@ -102,8 +102,7 @@ extern const size_t inline_bytes[];
 bool grow_buffer(Block *block, size_t count);
 
 static inline bool reserve(Block *block, size_t count) {
-    if (block->data == block + 1) {
-        // Only byte-width values use inline storage.
+    if (block->data == block + 1) { // Only byte-width values are inline.
         if (count <= inline_bytes[block->group]) return true;
     } else if (block->data && count <= ((Buffer *)block->data - 1)->capacity) {
         return true;
@@ -115,6 +114,7 @@ bool in_bounds(Block *block, int64_t index);
 bool valid_range(Block *block, int64_t start, int64_t end);
 void release_keys(Block *map);
 void visit_map_values(Block *map, SalValueHook visit);
+void visit_map_keys(Block *map, void (*visit)(int64_t key));
 bool clone_keys(Block *map);
 
 #endif

@@ -3,9 +3,9 @@
 # planted `NotYet*` witness to be violated.
 set -euo pipefail
 export PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
-SAL_BIN="${SAL_BIN:-$HOME/.local/bin/sal3}"
-if ! command -v "$SAL_BIN" >/dev/null; then
-  echo "cannot find sal3: install it at ~/.local/bin/sal3 or set SAL_BIN" >&2
+SAL3_BIN="${SAL3_BIN:-$HOME/.local/bin/sal3}"
+if ! command -v "$SAL3_BIN" >/dev/null; then
+  echo "cannot find sal3: install it at ~/.local/bin/sal3 or set SAL3_BIN" >&2
   exit 1
 fi
 TRACES=20
@@ -42,14 +42,14 @@ for k in "${kernels[@]}"; do
   work="$tmp/$k"
   mkdir "$work"
   cp "$drv" "$work/${k}_mbt.qnt"
-  "$SAL_BIN" emit quint "$src" >"$work/emitted.qnt"
+  "$SAL3_BIN" emit quint "$src" >"$work/emitted.qnt"
   driver_names "$k" <"$work/emitted.qnt" >"$work/${k}_model.qnt"
   quint typecheck "$work/${k}_model.qnt"
   quint typecheck "$work/${k}_mbt.qnt"
   quint run "$work/${k}_mbt.qnt" "${RUN[@]}" --invariant=InvAll --n-traces="$TRACES" --out-itf="$work/trace_{seq}.itf.json" >/dev/null
   count=0
   for f in "$work"/trace_*.itf.json; do
-    if ! "$SAL_BIN" test --replay "$f" "$src" >"$work/replay.log" 2>&1; then
+    if ! "$SAL3_BIN" test --replay "$f" "$src" >"$work/replay.log" 2>&1; then
       echo "FAIL quint ${k}: $(basename "$f") does not replay" >&2
       cat "$work/replay.log" >&2
       exit 1

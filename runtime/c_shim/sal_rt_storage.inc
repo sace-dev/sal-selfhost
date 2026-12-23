@@ -1,24 +1,32 @@
 Block *detach(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
-    if (!block || block->references == 1) return block;
+    if (!block || writable(block)) return block;
     return detach_shared(handle, block);
 }
 
+// A shared block with one owner left is local again. At home it can no longer
+// be anywhere else, but on another thread its cell still has to go back.
+static Block *reclaim_shared(int64_t handle, Block *block) {
+    uint8_t marks = SAL_FLAG_SHARED;
+    if (home_owner(block) == local.owner) marks |= SAL_FLAG_ROAMING;
+    remove_flags(block, marks);
+    redirect(handle, block);
+    return block;
+}
+
 Block *detach_shared(int64_t handle, Block *block) {
-    if (block->references == UINT32_MAX) {
-#ifdef SAL_RT_CHECKED_SLOTS
-        bool borrowed = match_slot(handle)->aliases == UINT32_MAX;
-#else
-        bool borrowed = handle_cell(handle)->aliases == UINT32_MAX;
-#endif
-        if (borrowed) {
-            sal_rt_set_trap(1);
-            return NULL;
-        }
+    // Neither a frozen handle nor a shared one with other owners can change.
+    SharedCount *aliases = (SharedCount *)alias_count(handle);
+    if (is_shared(block) ? atomic_load_explicit(aliases, memory_order_acquire) != 0
+                         : block->references == UINT32_MAX && load_count(alias_count(handle)) == UINT32_MAX) {
+        sal_rt_set_trap(1);
+        return NULL;
     }
+    SharedCount *references = (SharedCount *)&block->references;
+    if (is_shared(block) && atomic_load_explicit(references, memory_order_acquire) == 1)
+        return reclaim_shared(handle, block);
     Kind kind = block->kind;
-    // Even an empty box needs an address. Only strings carry a terminator.
-    size_t count = kind == OWN && !block->length ? 1 : block->length;
+    size_t count = kind == OWN && !block->length ? 1 : block->length; // An empty box has an address.
     Block *copy = allocate_block(kind, block->width, kind == OWN ? count : 0);
     if (!copy) return NULL;
     if (!reserve(copy, count)) {
@@ -26,7 +34,7 @@ Block *detach_shared(int64_t handle, Block *block) {
         return NULL;
     }
     copy->length = block->length;
-    if (block->flags & SAL_FLAG_PRIVATE) {
+    if (load_flags(block) & SAL_FLAG_PRIVATE) {
         copy->flags |= SAL_FLAG_PRIVATE;
         cells[copy->group].has_private = true;
     }
@@ -40,18 +48,17 @@ Block *detach_shared(int64_t handle, Block *block) {
         copy->drop = block->drop;
         visit_payload(copy, copy->retain);
     }
-    if (block->references != UINT32_MAX) --block->references;
     redirect(handle, copy);
+    // The other owners of a shared block may have left during the copy.
+    if (last_reference(block)) destroy_block(block);
     return copy;
 }
 
 void sal_rt_reset_runtime(void) {
     sal_rt_thaw_immortal();
     frozen_snapshot = NULL;
-    clear_storage();
-    free_arenas();
-    live = strings = pending = 0;
-    key_epoch = 0;
+    release_storage();
+    pending = 0;
 }
 
 bool in_bounds(Block *block, int64_t index) {
@@ -95,7 +102,7 @@ int64_t copy_buffer(Kind kind, const void *source, int64_t size) {
 // record size, and Own storage never needs the worker-arena dispatch.
 static Block *SAL_NOINLINE new_own_buffer(size_t size, size_t group) {
     if (SAL_UNLIKELY(!group || !cells[group].spare)) return sized_block(OWN, size, size + !size);
-    Block *block = take_cell(&cells[group], sizeof(Block) + inline_bytes[group], true);
+    Block *block = take_cell(&cells[group], sizeof(Block) + inline_bytes[group]);
     // A recycled inline cell already has storage immediately after its header.
     *block = (Block){.kind = OWN, .width = 1, .group = group, .references = 1,
                      .data = block + 1, .length = size};
