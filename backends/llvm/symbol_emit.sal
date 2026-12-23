@@ -1,0 +1,333 @@
+namespace backends.llvm.symbol_emit
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::pipeline
+
+  use ir::verify_calls
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_digest
+
+  use backends::llvm::symbol_walk
+
+  use util::text
+
+  use util::text_index
+
+  -- One LLVM module per function, so that each has an object file of its own. A unit is cut out of
+  -- the program as a small MIR module: the function, the signatures of what it calls, and the records
+  -- and choices it can reach. The key of its object is a digest of just that module, and its code is
+  -- made from nothing else, so a key can't miss a dependency: the code would not compile.
+  --   triple = what the object is for, `optimization` the level Clang gets
+  --   compiler = tells one build of this compiler from the next
+  record SymbolTarget
+    triple: String
+    optimization: Int
+    compiler: String
+  end
+
+  record SymbolProgram
+    target: SymbolTarget
+    seed: SymbolDigest
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    externs: MirNameIndex<MirExtern>
+    signatures: MirNameIndex<MirExtern>
+    declarations: String
+    lookup: LlvmIndex
+  end
+
+  --   callees = the functions and externs it calls
+  --   types   = the records ("r...") and choices ("c...") it can reach
+  record SymbolUnit
+    name: String
+    objectKey: String
+    callees: List<String>
+    types: List<String>
+  end
+
+  -- The version stands for the emitter wherever `compiler` does not tell its builds apart.
+  function targetSeed(target: SymbolTarget) returns SymbolDigest
+  do
+    var seed = newDigest()
+    absorbText(edit seed, "SAL-SYMBOL-1")
+    absorbText(edit seed, target.triple)
+    absorbWord(edit seed, target.optimization)
+    absorbText(edit seed, target.compiler)
+    return seed
+  end
+
+  function symbolProgram(module: MirModule, target: SymbolTarget) returns SymbolProgram effects [alloc]
+  do
+    let builder = freshBuilder()
+    let signatures = callableSignatures(module.functions, MirNil)
+    return SymbolProgram(
+      target: target,
+      seed: targetSeed(target),
+      records: indexRecords(module.records),
+      choices: indexChoices(module.choices),
+      externs: indexExterns(module.externs),
+      signatures: signatures,
+      declarations: builder.declarations,
+      lookup: builder.module,
+    )
+  end
+
+  private function indexedKeys(index: TextIndex) returns List<String> effects [alloc]
+  do
+    let keys: List<String> = listNew()
+    for position in 0..listLength(index.slots)
+      listPush(keys, listGet(index.slots, position).key)
+    end
+    return keys
+  end
+
+  private function typeName(key: String) returns String effects [alloc]
+  do
+    return stringSlice(key, 1, stringLength(key))
+  end
+
+  private function walkVariants(edit walk: SymbolWalk, variants: MirSeq<MirVariantDeclaration>) effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          absorbText(edit walk.digest, variant.name)
+          absorbWord(edit walk.digest, variant.tag)
+          walkFields(edit walk, variant.fields)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Layouts name further types, which join the end of `walk.types` and get their turn.
+  private function walkLayouts(edit walk: SymbolWalk, program: SymbolProgram) effects [alloc]
+  do
+    var position = 0
+    while position < listLength(walk.types.slots)
+      let key = listGet(walk.types.slots, position).key
+      absorbText(edit walk.digest, key)
+      if startsWith(key, "r")
+        match indexedName(program.records, typeName(key))
+          case Some(item)
+            absorbWord(edit walk.digest, item.size as Int << 8 | item.align as Int)
+            walkFields(edit walk, item.fields)
+          case None
+            absorbWord(edit walk.digest, -2)
+        end
+      else
+        match indexedName(program.choices, typeName(key))
+          case Some(item)
+            absorbWord(edit walk.digest, item.size as Int << 8 | item.align as Int)
+            absorbWord(edit walk.digest, item.tagBytes as Int)
+            walkVariants(edit walk, item.variants)
+          case None
+            absorbWord(edit walk.digest, -2)
+        end
+      end
+      position = position + 1
+    end
+  end
+
+  private function finishUnit(edit walk: SymbolWalk, program: SymbolProgram, name: String) returns SymbolUnit effects [alloc]
+  do
+    let callees = indexedKeys(walk.callees)
+    for position in 0..listLength(callees)
+      let callee = listGet(callees, position)
+      match indexedName(program.signatures, callee)
+        case Some(signature)
+          absorbWord(edit walk.digest, 1)
+          walkSignature(edit walk, signature)
+        case None
+          match indexedName(program.externs, callee)
+            case Some(signature)
+              absorbWord(edit walk.digest, 2)
+              walkSignature(edit walk, signature)
+            case None
+              absorbWord(edit walk.digest, 3)
+          end
+      end
+    end
+    walkLayouts(edit walk, program)
+    return SymbolUnit(name, digestText(walk.digest), callees, indexedKeys(walk.types))
+  end
+
+  -- What a function needs and the key of its object, without making any code.
+  function planSymbolUnit(program: SymbolProgram, item: MirFunction) returns SymbolUnit effects [alloc]
+  do
+    var walk = newSymbolWalk()
+    walk.digest = program.seed
+    walkFunction(edit walk, item)
+    return finishUnit(edit walk, program, item.name)
+  end
+
+  -- The unit with `main`, which calls the entry of the program. No function of SAL has its name.
+  function planEntryUnit(program: SymbolProgram, entryName: String) returns SymbolUnit effects [alloc]
+  do
+    var walk = newSymbolWalk()
+    walk.digest = program.seed
+    absorbText(edit walk.digest, "$main")
+    let _ = indexFirstText(edit walk.callees, entryName, 0)
+    return finishUnit(edit walk, program, "$main")
+  end
+
+  -- The MIR module of a unit. Every function in it but the unit's own stands for its signature.
+  private function unitModule(program: SymbolProgram, piece: SymbolUnit) returns MirModule effects [alloc]
+  do
+    var module = MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    for position in 0..listLength(piece.callees)
+      let callee = listGet(piece.callees, position)
+      match indexedName(program.signatures, callee)
+        case Some(signature)
+          let stub = MirFunction(callee, signature.parameters, signature.returnType, false, MirNil, None)
+          module.functions = MirCons(own(stub), own(module.functions))
+        case None
+          match indexedName(program.externs, callee)
+            case Some(external)
+              module.externs = MirCons(own(external), own(module.externs))
+            case None
+              let _ = 0
+          end
+      end
+    end
+    for position in 0..listLength(piece.types)
+      let key = listGet(piece.types, position)
+      if startsWith(key, "r")
+        match indexedName(program.records, typeName(key))
+          case Some(item)
+            module.records = MirCons(own(item), own(module.records))
+          case None
+            let _ = 0
+        end
+      else
+        match indexedName(program.choices, typeName(key))
+          case Some(item)
+            module.choices = MirCons(own(item), own(module.choices))
+          case None
+            let _ = 0
+        end
+      end
+    end
+    return module
+  end
+
+  private function failedUnit(piece: SymbolUnit, reason: String) returns LlvmEmitResult effects [alloc]
+  do
+    let errors: List<String> = listNew()
+    listPush(errors, piece.name + ": " + reason)
+    return LlvmEmitResult("", errors)
+  end
+
+  -- Shard 0 holds what `routines` has from `declared` on only as prototypes, and only if it is called.
+  private function unitPlan(sections: LlvmSections, routines: List<LlvmRoutine>, declared: Int) returns LlvmShardPlan
+    effects [alloc]
+  do
+    let owners: List<Int> = listNew()
+    for position in 0..listLength(routines)
+      listPush(owners, if position < declared
+        0
+      else
+        1
+      end)
+    end
+    return LlvmShardPlan(sections, routines, owners, containsText(sections.header, "-apple-"))
+  end
+
+  -- A recursive function calls itself, but it is there in full as the first routine.
+  private function addPrototypes(edit builder: LlvmBuilder, functions: MirSeq<MirFunction>, edit routines: List<LlvmRoutine>)
+    effects [alloc]
+  do
+    let defined = if listLength(routines) > 0
+      listGet(routines, 0).name
+    else
+      ""
+    end
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name != defined
+            var local = indexedBuilder(builder.module, "")
+            local.sharded = true
+            listPush(routines, llvmRoutine(edit local, item, ""))
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- The LLVM module of one function. Its calls, layouts, attributes and helpers are those that
+  -- `emitLlvmShards` gives it in a shard, so the objects of both link with each other.
+  -- @sace-calls renderedUnit
+  function emitSymbolUnit(program: SymbolProgram, piece: SymbolUnit, item: Own<MirFunction>) returns LlvmEmitResult
+    effects [alloc]
+  do
+    let module = unitModule(program, piece)
+    var builder = indexedBuilder(program.lookup, program.declarations)
+    let sections = llvmSections(edit builder, module, LlvmOutput(program.target.triple, 2))
+    let lookup = builder.module
+    var routines: List<LlvmRoutine> = listNew()
+    match verifyNativeRoutine(NativeDeclarations(lookup.routines, lookup.choices, lookup.records), item)
+      case None
+        return failedUnit(piece, "the lowered function is not valid")
+      case Some(routine)
+        var local = indexedBuilder(lookup, "")
+        local.planning = true
+        local.sharded = true
+        let definition = llvmDefinition(edit local, routine)
+        if listLength(local.errors) > 0
+          return LlvmEmitResult("", local.errors)
+        end
+        listPush(routines, llvmRoutine(edit local, routine, definition))
+    end
+    addPrototypes(edit builder, module.functions, edit routines)
+    return renderedUnit(edit builder, unitPlan(sections, routines, 1))
+  end
+
+  -- The LLVM module of `planEntryUnit`.
+  function emitEntryUnit(program: SymbolProgram, piece: SymbolUnit) returns LlvmEmitResult effects [alloc]
+  do
+    let module = unitModule(program, piece)
+    match module.functions
+      case MirNil
+        return failedUnit(piece, "unknown entry")
+      case MirCons(head, _)
+        let entry = unbox(head)
+        var builder = indexedBuilder(program.lookup, program.declarations)
+        var sections = llvmSections(edit builder, module, LlvmOutput(program.target.triple, 2))
+        sections.entryName = entry.name
+        sections.wrapper = llvmMain(edit builder, entry)
+        var routines: List<LlvmRoutine> = listNew()
+        addPrototypes(edit builder, module.functions, edit routines)
+        return renderedUnit(edit builder, unitPlan(sections, routines, 0))
+    end
+  end
+
+  private function renderedUnit(edit builder: LlvmBuilder, plan: LlvmShardPlan) returns LlvmEmitResult effects [alloc]
+  do
+    var local = indexedBuilder(builder.module, "")
+    let text = renderLlvmShard(edit local, plan, LlvmShard(0, false))
+    let errors = builder.errors
+    for position in 0..listLength(local.errors)
+      listPush(errors, listGet(local.errors, position))
+    end
+    if listLength(errors) > 0
+      return LlvmEmitResult("", errors)
+    end
+    return LlvmEmitResult(bytesToString(text), errors)
+  end
+end

@@ -127,7 +127,7 @@ load_sources() {
 }
 
 build_sal1() {
-    # Stage 0's parallel Cranelift path cannot import sinf. Use its LLVM
+    # Stage 0's parallel code generator cannot import sinf. Use its LLVM
     # backend without the long optimization passes (30s child-tool limit).
     local fast_codegen="+-O0 +-Xclang +-disable-llvm-passes"
     local system_libs=(-lpthread -lm -ldl)

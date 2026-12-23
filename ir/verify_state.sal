@@ -7,6 +7,8 @@ namespace ir.verify_state
 
   use kernels::mir_verify
 
+  use ir::slot_table
+
   choice VerifyStage
     StageLowered
     StageElided
@@ -28,6 +30,40 @@ namespace ir.verify_state
     errors: List<MirRejection>
   end
 
+  -- Which types a target has, asked of the kernel once instead of at every expression.
+  record AdmittedTypes
+    heap: Bool
+    wideInteger: Bool
+    doubleFloat: Bool
+    secret: Bool
+    checkedOperation: Bool
+  end
+
+  function admittedTypes(target: TargetCapabilities) returns AdmittedTypes
+  do
+    var query = TargetOperationQuery(false, false, false, false, target.hasHeap, target.hasInt128, target.hasFloat64, target.hasCheckedOperations)
+    query.usesHeap = true
+    let heap = verifyTargetOperation(query).isValid
+    query.usesHeap = false
+    query.usesInt128 = true
+    let wideInteger = verifyTargetOperation(query).isValid
+    query.usesInt128 = false
+    query.usesFloat64 = true
+    let doubleFloat = verifyTargetOperation(query).isValid
+    query.usesFloat64 = false
+    query.usesCheckedOperation = true
+    let checkedOperation = verifyTargetOperation(query).isValid
+    return AdmittedTypes(heap, wideInteger, doubleFloat, scrubsSecrets(target), checkedOperation)
+  end
+
+  -- No type and no operation is beyond this target.
+  function admitsEverything(admitted: AdmittedTypes) returns Bool
+  do
+    return admitted.heap and admitted.wideInteger and admitted.doubleFloat and admitted.secret and admitted.checkedOperation
+  end
+
+  -- `slots` and `declared` serve one routine after another. `declared` remembers the last names that
+  -- the declarations confirmed, records in its first half and choices in the second.
   record Verification
     stage: VerifyStage
     target: TargetCapabilities
@@ -38,9 +74,130 @@ namespace ir.verify_state
     signatures: ir::mir_util::MirNameIndex<MirExtern>
     choices: ir::mir_util::MirNameIndex<MirChoiceDeclaration>
     records: ir::mir_util::MirNameIndex<MirRecordDeclaration>
-    choiceNames: util::text_index::TextIndex
-    recordNames: util::text_index::TextIndex
     report: MirVerifyReport
+    admitted: AdmittedTypes
+    slots: SlotTable
+    declared: List<String>
+    seesSecrets: Bool
+  end
+
+  record DeclaredNames
+    signatures: ir::mir_util::MirNameIndex<MirExtern>
+    choices: ir::mir_util::MirNameIndex<MirChoiceDeclaration>
+    records: ir::mir_util::MirNameIndex<MirRecordDeclaration>
+  end
+
+  function newVerification(names: DeclaredNames, stage: VerifyStage, target: TargetCapabilities) returns Verification
+    effects [alloc]
+  do
+    let declared: List<String> = listNew()
+    for _ in 0..32
+      listPush(declared, "")
+    end
+    return Verification(
+      stage: stage,
+      target: target,
+      functionName: "",
+      span: None,
+      returnType: MirTypeUnit,
+      statementIndex: 0,
+      signatures: names.signatures,
+      choices: names.choices,
+      records: names.records,
+      report: MirVerifyReport(listNew()),
+      admitted: admittedTypes(target),
+      slots: newSlotTable(),
+      declared: declared,
+      seesSecrets: false,
+    )
+  end
+
+  -- Only raw operations look for the guards that dominate them, and only the last stage allows those.
+  function tracksGuards(checks: Verification) returns Bool
+  do
+    return checks.stage == StageChecked and not checks.target.hasCheckedOperations
+  end
+
+  -- What a loop body must leave as it found it.
+  record LoopEntry
+    floor: Int
+    dropped: DropState
+  end
+
+  -- What differs between the paths through one routine. The slots in scope are the same for all.
+  record LivePath
+    dropped: DropState
+    reachable: Bool
+    loopEntry: Option<LoopEntry>
+    excluded: MirSeq<MirExpression>
+  end
+
+  function emptyPath() returns LivePath effects [alloc]
+  do
+    return LivePath(noDrops(), true, None, MirNil)
+  end
+
+  function forkPath(path: LivePath) returns LivePath effects [alloc]
+  do
+    return LivePath(forkDrops(path.dropped), path.reachable, path.loopEntry, path.excluded)
+  end
+
+  function modeMark(mode: MirParameterMode) returns Int
+  do
+    return match mode
+      case MirModeRead
+        slotRead()
+      case MirModeEdit
+        slotEdit()
+      case MirModeTake
+        slotTake()
+    end
+  end
+
+  function storageMark(valueType: MirType) returns Int
+  do
+    if heapStorage(valueType)
+      return slotHeap()
+    end
+    if secretStorage(valueType)
+      return slotSecret()
+    end
+    return 0
+  end
+
+  -- Adds a slot to a table and marks it live on the path in hand.
+  function bindSlot(edit table: SlotTable, edit path: LivePath, slot: SlotName) effects [alloc]
+  do
+    setDropped(edit path.dropped, table.count, false)
+    pushSlot(edit table, slot.name, SlotEntry(0, 0, slot.marks, slot.valueType))
+  end
+
+  record SlotName
+    name: String
+    marks: Int
+    valueType: Int
+  end
+
+  record SlotLookup
+    index: Int
+    marks: Int
+    valueType: Int
+    dropped: Bool
+  end
+
+  function lookupSlot(table: SlotTable, path: LivePath, name: String) returns SlotLookup
+  do
+    let index = findSlot(table, name)
+    if index < 0
+      return SlotLookup(-1, slotRead(), -1, false)
+    end
+    let entry = listGet(table.entries, index)
+    return SlotLookup(index, entry.marks, entry.valueType, isDropped(path.dropped, index))
+  end
+
+  function slotMode(marks: Int) returns Int
+  do
+    return marks & 3
   end
 
   record Storage
@@ -49,203 +206,7 @@ namespace ir.verify_state
     mode: MirParameterMode
   end
 
-  -- Persistent compressed radix index. Each branch tests a later bit of the
-  -- name, independent of the number of locals. Forks share unchanged subtrees.
-  choice StorageIndex
-    NoStorage
-    StorageLeaf(index: Int, name: String, slot: Own<Storage>)
-    StorageBranch(bit: Int, left: Own<StorageIndex>, right: Own<StorageIndex>)
-  end
-
-  -- Encode a terminator distinct from every byte, including embedded zero.
-  function storageDigit(name: String, offset: Int) returns Int
-  do
-    if offset >= stringLength(name)
-      return 0
-    end
-    return stringByteAt(name, offset) + 1
-  end
-
-  function storageRight(name: String, bit: Int) returns Bool
-  do
-    return storageDigit(name, bit / 9) & 256 >> bit % 9 != 0
-  end
-
-  function storageLeaf(tree: StorageIndex, name: String) returns StorageIndex effects [alloc]
-  do
-    var cursor = tree
-    while true
-      match cursor
-        case StorageBranch(bit, left, right)
-          if storageRight(name, bit)
-            cursor = unbox(right)
-          else
-            cursor = unbox(left)
-          end
-        else
-          break
-      end
-    end
-    return cursor
-  end
-
-  function splitBit(tree: StorageIndex, name: String) returns Int effects [alloc]
-  do
-    match storageLeaf(tree, name)
-      case StorageLeaf(_, previous, _)
-        if name != previous
-          let sharedLength = min(stringLength(name), stringLength(previous))
-          var offset = 0
-          while offset < sharedLength and stringByteAt(name, offset) == stringByteAt(previous, offset)
-            offset = offset + 1
-          end
-
-          let difference = storageDigit(name, offset) ^ storageDigit(previous, offset)
-          var mask = 256
-          var bit = offset * 9
-          while difference & mask == 0
-            mask = mask >> 1
-            bit = bit + 1
-          end
-          return bit
-        end
-      else
-        return -1
-    end
-    return -1
-  end
-
-  function insertStorage(tree: StorageIndex, split: Int, leaf: StorageIndex) returns StorageIndex effects [alloc]
-  do
-    match leaf
-      case StorageLeaf(_, name, _)
-        match tree
-          case StorageBranch(bit, left, right)
-            if split < 0 or bit < split
-              if storageRight(name, bit)
-                return StorageBranch(bit, left, own(insertStorage(unbox(right), split, leaf)))
-              end
-              return StorageBranch(bit, own(insertStorage(unbox(left), split, leaf)), right)
-            end
-          else
-            if split < 0
-              return leaf
-            end
-        end
-        if storageRight(name, split)
-          return StorageBranch(split, own(tree), own(leaf))
-        end
-        return StorageBranch(split, own(leaf), own(tree))
-      else
-        return tree
-    end
-  end
-
-  record LivePath
-    slots: MirSeq<Storage>
-    bindings: StorageIndex
-    dropped: List<Bool>
-    reachable: Bool
-    loopEntry: Option<List<Bool>>
-    excluded: MirSeq<MirExpression>
-  end
-
-  function emptyPath() returns LivePath effects [alloc]
-  do
-    return LivePath(MirNil, NoStorage, listNew(), true, None, MirNil)
-  end
-
-  function bindStorage(edit path: LivePath, slot: Storage) effects [alloc]
-  do
-    let index = listLength(path.dropped)
-    let handle = own(slot)
-    if index >= shortPathLimit()
-      if index == shortPathLimit()
-        path.bindings = indexShortPath(path.slots)
-      end
-      let split = splitBit(path.bindings, slot.name)
-      path.bindings = insertStorage(path.bindings, split, StorageLeaf(index, slot.name, handle))
-    end
-    path.slots = MirCons(handle, own(path.slots))
-    listPush(path.dropped, false)
-  end
-
-  function parameterPath(parameters: MirSeq<MirParameter>) returns LivePath effects [alloc]
-  do
-    var path = emptyPath()
-    var remaining = parameters
-    while true
-      match remaining
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let parameter = unbox(head)
-          bindStorage(edit path, Storage(parameter.name, parameter.valueType, parameter.mode))
-          remaining = unbox(tail)
-      end
-    end
-    return path
-  end
-
-  function bindPattern(edit path: LivePath, pattern: MirPattern) effects [alloc]
-  do
-    match pattern
-      case MirPatternVariant(_, _, bindings)
-        var remaining = bindings
-        while true
-          match remaining
-            case MirNil
-              break
-            case MirCons(head, tail)
-              let binding = unbox(head)
-              bindStorage(edit path, Storage(binding.local, binding.valueType, MirModeTake))
-              remaining = unbox(tail)
-          end
-        end
-      else
-        return
-    end
-  end
-
-  record StorageLookup
-    index: Int
-    slotCount: Int
-    slot: Storage
-    dropped: Bool
-  end
-
-  function lookupStorage(path: LivePath, name: String) returns StorageLookup effects [alloc]
-  do
-    let count = listLength(path.dropped)
-    if count <= shortPathLimit()
-      var remaining = path.slots
-      var index = count
-      while index > 0
-        match remaining
-          case MirNil
-            break
-          case MirCons(head, tail)
-            index = index - 1
-            let slot = unbox(head)
-            if slot.name == name
-              return StorageLookup(index, count, slot, listGet(path.dropped, index))
-            end
-            remaining = unbox(tail)
-        end
-      end
-    else
-      match storageLeaf(path.bindings, name)
-        case StorageLeaf(index, key, slot)
-          if key == name
-            return StorageLookup(index, count, unbox(slot), listGet(path.dropped, index))
-          end
-        else
-          let _ = 0
-      end
-    end
-    return StorageLookup(-1, count, Storage(name, MirTypeUnit, MirModeRead), false)
-  end
-
+  -- For the backends, which name the local behind a place.
   function storageRoot(place: MirPlace) returns Storage effects [alloc]
   do
     match place
@@ -283,121 +244,12 @@ namespace ir.verify_state
         return true
       case MirTypeContainer(_, _)
         return true
+      case MirTypeString
+        return true
+      case MirTypeBytes
+        return true
       else
-        return valueType == MirTypeString or valueType == MirTypeBytes
+        return false
     end
-  end
-
-  function enforceScrub(checks: Verification) returns Bool
-  do
-    return checks.stage != StageLowered and checks.stage != StageElided and scrubsSecrets(checks.target)
-  end
-
-  function enforceOwnership(stage: VerifyStage) returns Bool
-  do
-    return stage == StageCowLowered or stage == StageOptimized or stage == StageChecked
-  end
-
-  function recordVerdict(edit checks: Verification, verdict: MirVerdict) effects [alloc]
-  do
-    if not verdict.isValid
-      listPush(checks.report.errors, MirRejection(checks.stage, checks.functionName, checks.span, checks.statementIndex, verdict.error))
-    end
-  end
-
-  function checkSite(edit checks: Verification, site: TypeSite, typesMatch: Bool) effects [alloc]
-  do
-    recordVerdict(edit checks, verifyTypeSite(TypeSiteQuery(site, 1, boolDigit(typesMatch), typesMatch)))
-  end
-
-  function checkAccess(edit checks: Verification, found: StorageLookup, access: Storage) effects [alloc]
-  do
-    let write = access.mode != MirModeRead
-    recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(found.index, found.slotCount, not found.dropped, found.dropped, write, found.slot.mode == MirModeRead)))
-    if found.index >= 0
-      checkSite(edit checks, SiteAssign, found.slot.valueType == access.valueType)
-    end
-  end
-
-  function verifyRawTrap(code: Int, liveSecret: Bool) returns MirVerdict
-  do
-    return verifyTrapSite(TrapSiteQuery(code, liveSecret, false, false))
-  end
-
-  function checkRelease(edit checks: Verification, edit path: LivePath, place: MirPlace) effects [alloc]
-  do
-    let root = storageRoot(place)
-    let found = lookupStorage(path, root.name)
-    let slot = found.slot
-    let eligible = slot.mode == MirModeTake and place == PlaceLocal(root.name, slot.valueType)
-
-    let verdict = verifyDrop(DropQuery(found.index, listLength(path.dropped), not found.dropped, found.dropped, eligible and heapStorage(slot.valueType), eligible and secretStorage(slot.valueType), eligible))
-    recordVerdict(edit checks, verdict)
-    if verdict.isValid
-      listSet(path.dropped, found.index, true)
-    end
-  end
-
-  function checkObligation(edit checks: Verification, slot: Storage, trapping: Bool) effects [alloc]
-  do
-    if slot.mode == MirModeTake
-      if enforceScrub(checks) and secretStorage(slot.valueType)
-        recordVerdict(edit checks, verifySecretExit(SecretExitQuery(true, false, not trapping)))
-      end
-      if enforceOwnership(checks.stage) and heapStorage(slot.valueType)
-        recordVerdict(edit checks, verifyDrop(DropQuery(0, 1, true, false, false, false, false)))
-      end
-    end
-  end
-
-  function checkLeaving(edit checks: Verification, path: LivePath, floor: Int) effects [alloc]
-  do
-    if not enforceScrub(checks) and not enforceOwnership(checks.stage)
-      return
-    end
-    var remaining = path.slots
-    var index = listLength(path.dropped)
-    while index > floor
-      match remaining
-        case MirNil
-          break
-        case MirCons(head, tail)
-          index = index - 1
-          if not listGet(path.dropped, index)
-            checkObligation(edit checks, unbox(head), false)
-          end
-          remaining = unbox(tail)
-      end
-    end
-  end
-
-  -- Short paths already have a newest-first slot list. Avoid building a
-  -- persistent tree for parameters and small branch-local scopes.
-  function shortPathLimit() returns Int
-  do
-    return 8
-  end
-
-  function indexShortPath(slots: MirSeq<Storage>) returns StorageIndex effects [alloc]
-  do
-    var tree = NoStorage
-    var remaining = slots
-    var index = shortPathLimit()
-    while index > 0
-      match remaining
-        case MirNil
-          break
-        case MirCons(head, tail)
-          index = index - 1
-          let name = unbox(head).name
-          let split = splitBit(tree, name)
-
-          if split >= 0 or tree == NoStorage
-            tree = insertStorage(tree, split, StorageLeaf(index, name, head))
-          end
-          remaining = unbox(tail)
-      end
-    end
-    return tree
   end
 end

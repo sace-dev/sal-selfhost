@@ -1,0 +1,211 @@
+namespace ir.secret_lower
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::slot_table
+
+  use ir::verify_state
+
+  use ir::cow_values
+
+  -- Both passes share lexical unwinding. Only the active pass may introduce
+  -- releases for its class of storage; explicit earlier drops kill the slot.
+  -- One frame serves a whole routine: `enterBlock` and `leaveBlock` set aside what a nested block has
+  -- of its own. `managed` lists the slots in scope that some pass must release, innermost first.
+  -- `splitsReturns` also gives every computed result its name, as `ScrubLocals` would have.
+  record ReleaseFrame
+    signatures: MirNameIndex<MirExtern>
+    pass: ReleasePass
+    splitsReturns: Bool
+    slots: SlotTable
+    path: LivePath
+    managed: MirSeq<ManagedSlot>
+    reverse: MirSeq<MirStatement>
+    fresh: Option<String>
+    loopFloor: Int
+    serial: Int
+    scrubSerial: Int
+  end
+
+  record ManagedSlot
+    index: Int
+    name: String
+    valueType: MirType
+  end
+
+  function newReleaseFrame(
+    signatures: MirNameIndex<MirExtern>,
+    pass: ReleasePass,
+    splitsReturns: Bool
+  ) returns ReleaseFrame
+    effects [alloc]
+  do
+    return ReleaseFrame(
+      signatures: signatures,
+      pass: pass,
+      splitsReturns: splitsReturns,
+      slots: newSlotTable(),
+      path: emptyPath(),
+      managed: MirNil,
+      reverse: MirNil,
+      fresh: None,
+      loopFloor: 0,
+      serial: 0,
+      scrubSerial: 0,
+    )
+  end
+
+  -- What an enclosing block gets back once a nested one is done.
+  record OuterBlock
+    floor: Int
+    dropped: DropState
+    managed: MirSeq<ManagedSlot>
+    reverse: MirSeq<MirStatement>
+    loopFloor: Int
+  end
+
+  function enterBlock(edit frame: ReleaseFrame) returns OuterBlock effects [alloc]
+  do
+    let outer = OuterBlock(frame.slots.count, frame.path.dropped, frame.managed, frame.reverse, frame.loopFloor)
+    frame.path.dropped = forkDrops(outer.dropped)
+    frame.path.reachable = true
+    frame.reverse = MirNil
+    frame.fresh = None
+    return outer
+  end
+
+  function leaveBlock(edit frame: ReleaseFrame, outer: OuterBlock) effects [alloc]
+  do
+    popSlots(edit frame.slots, outer.floor)
+    frame.path.dropped = outer.dropped
+    frame.managed = outer.managed
+    frame.reverse = outer.reverse
+    frame.loopFloor = outer.loopFloor
+  end
+
+  -- How a nested block ends.
+  record BlockExit
+    reachable: Bool
+    dropped: DropState
+  end
+
+  function inheritContinuation(edit frame: ReleaseFrame, branch: BlockExit) effects [alloc]
+  do
+    if branch.reachable
+      frame.path.reachable = true
+      frame.path.dropped = branch.dropped
+    end
+  end
+
+  function bindRelease(edit frame: ReleaseFrame, slot: MirParameter) effects [alloc]
+  do
+    let index = frame.slots.count
+    let marks = modeMark(slot.mode) | storageMark(slot.valueType)
+    bindSlot(edit frame.slots, edit frame.path, SlotName(slot.name, marks, 0))
+    if marks > slotTake() and slotMode(marks) == slotTake()
+      frame.managed = MirCons(own(ManagedSlot(index, slot.name, slot.valueType)), own(frame.managed))
+    end
+  end
+
+  function bindReleases(edit frame: ReleaseFrame, parameters: MirSeq<MirParameter>) effects [alloc]
+  do
+    var remaining = parameters
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          bindRelease(edit frame, unbox(head))
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function bindReleasePattern(edit frame: ReleaseFrame, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, _, bindings)
+        var remaining = bindings
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              bindRelease(edit frame, MirParameter(unbox(head).local, unbox(head).valueType, MirModeTake))
+              remaining = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  -- Whether neither `prepareValue` nor `prepareInvocation` would change a value, whatever the
+  -- signatures say.
+  function inertValue(pass: ReleasePass, value: MirExpression) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(_)
+        return not managesStorage(pass, value.valueType)
+      case MirExpressionField(_, _)
+        return not managesStorage(pass, value.valueType)
+      case MirExpressionUnbox(_, consumeBox)
+        return not (consumeBox and pass == ReleaseOwners)
+      case MirExpressionCall(_, arguments)
+        var remaining = arguments
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(operand)
+                  if not inertValue(pass, operand)
+                    return false
+                  end
+                case MirArgumentPlace(_)
+                  let _ = 0
+              end
+              remaining = unbox(tail)
+          end
+        end
+        return true
+      else
+        return true
+    end
+  end
+
+  -- An unchanged statement keeps its box.
+  function keepStep(edit frame: ReleaseFrame, statement: Own<MirStatement>) effects [alloc]
+  do
+    frame.reverse = MirCons(statement, own(frame.reverse))
+  end
+
+  function emitReleaseStep(edit frame: ReleaseFrame, statement: MirStatement) effects [alloc]
+  do
+    keepStep(edit frame, own(statement))
+  end
+
+  function releaseScope(edit frame: ReleaseFrame, floor: Int) effects [alloc]
+  do
+    let pass = frame.pass
+    var remaining = frame.managed
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let index = unbox(head).index
+          if index < floor
+            break
+          end
+          if not isDropped(frame.path.dropped, index) and managesStorage(pass, unbox(head).valueType)
+            keepStep(edit frame, own(MirDrop(PlaceLocal(unbox(head).name, unbox(head).valueType))))
+            setDropped(edit frame.path.dropped, index, true)
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+end

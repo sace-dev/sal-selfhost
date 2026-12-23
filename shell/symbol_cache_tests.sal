@@ -1,0 +1,189 @@
+namespace shell.symbol_cache_tests
+  use backends::llvm::symbol_emit
+
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use shell::symbol_cache
+
+  use shell::symbol_graph
+
+  use shell::symbol_hash
+
+  use shell::symbol_link
+
+  use util::text
+
+  private function targetAt(optimization: Int) returns SymbolTarget
+  do
+    return SymbolTarget("x86_64-pc-linux-gnu", optimization, "test")
+  end
+
+  private function fingerprintsOf(texts: List<String>) returns List<SymbolFingerprint> effects [alloc]
+  do
+    let files: List<SourceFile> = listNew()
+    for position in 0..listLength(texts)
+      listPush(files, SourceFile("file" + integerText(position) + ".sal", listGet(texts, position)))
+    end
+    var program = checkFlatSources(files, false)
+    assertEq(listLength(program.diagnostics), 0)
+    return symbolFingerprints(edit program)
+  end
+
+  private function rowsOf(texts: List<String>) returns List<SymbolRow> effects [alloc]
+  do
+    return symbolRows(fingerprintsOf(texts), targetAt(2))
+  end
+
+  -- Files are apart by `====`.
+  private function filesOf(text: String) returns List<String> effects [alloc]
+  do
+    return splitText(text, "====\n")
+  end
+
+  private function shopText() returns String effects [alloc]
+  do
+    let types = "namespace shop\n  record Price\n    cents: Int\n  end\n  record Item\n    price: Price\n    count: Int\n  end\n  choice Order\n    Single(item: Item)\n    Empty\n  end\nend\n====\n"
+    let maths = "namespace maths\n  function double(value: Int) returns Int\n    requires value < 1000\n  do\n    return value * 2\n  end\n  function first<item>(left: item, right: item) returns item\n  do\n    return left\n  end\nend\n====\n"
+    let totals = "namespace totals\n  use shop\n  use maths\n  function cost(item: Item) returns Int\n  do\n    return double(item.price.cents) * item.count\n  end\n  function total(order: Order) returns Int\n  do\n    return match order\n      case Single(item)\n        cost(item)\n      case Empty\n        0\n    end\n  end\n"
+    let entry = "  function main() returns Int\n  do\n    return total(Single(Item(Price(21), 1))) + first(0, 1)\n  end\n  test \"a price doubles\"\n  do\n    assertEq(double(2), 4)\n  end\nend\n"
+    return types + maths + totals + entry
+  end
+
+  private function edited(before: String, after: String) returns String effects [alloc]
+  do
+    let parts = splitText(shopText(), before)
+    assert(listLength(parts) > 1)
+    return joinText(parts, after)
+  end
+
+  private function dirtyNames(text: String) returns String effects [alloc]
+  do
+    let plan = planDirtySymbols(rowsOf(filesOf(text)), rowsOf(filesOf(shopText())))
+    assertEq(listLength(plan.removed), 0)
+    return joinText(plan.dirty, " ")
+  end
+
+  test "every top-level declaration has a name and its dependencies" effects [alloc]
+  do
+    let symbols = fingerprintsOf(filesOf(shopText()))
+    let lines: List<String> = listNew()
+    for position in 0..listLength(symbols)
+      let symbol = listGet(symbols, position)
+      listPush(lines, symbol.name + ": " + joinText(symbol.dependencies, " "))
+    end
+    let types = "shop::Price: \nshop::Item: shop::Price\nshop::Order: shop::Item\n"
+    let maths = "maths::double: \nmaths::first: \n"
+    let totals = "totals::cost: shop::Item maths::double shop::Price\ntotals::total: shop::Order shop::Item totals::cost\n"
+    let entry = "totals::main: totals::total shop::Order shop::Item shop::Price maths::first\ntest totals::\"a price doubles\": maths::double"
+    assertEq(joinText(lines, "\n"), types + maths + totals + entry)
+  end
+
+  test "a body edit makes one symbol dirty and none of its callers" effects [alloc]
+  do
+    assertEq(dirtyNames(edited("value * 2", "value + value")), "maths::double")
+    assertEq(dirtyNames(edited("value < 1000", "value < 1001")), "maths::double")
+    assertEq(dirtyNames(edited("    return left\n", "    return right\n")), "maths::first")
+    assertEq(dirtyNames(edited("assertEq(double(2), 4)", "assertEq(double(3), 6)")), "test totals::\"a price doubles\"")
+  end
+
+  test "blanks and comments make nothing dirty" effects [alloc]
+  do
+    assertEq(dirtyNames(shopText()), "")
+    assertEq(dirtyNames(edited("    return value * 2\n", "\n    -- Twice.\n    return   value  *  2 -- That is all.\n\n")), "")
+    assertEq(dirtyNames(edited("namespace shop\n", "-- Prices.\n\nnamespace shop\n")), "")
+  end
+
+  test "a signature edit reaches those that depend on it and no further" effects [alloc]
+  do
+    let renamed = edited("double(value: Int) returns Int\n    requires value < 1000\n  do\n    return value * 2", "double(cents: Int) returns Int\n    requires cents < 1000\n  do\n    return cents * 2")
+    assertEq(dirtyNames(renamed), "maths::double totals::cost test totals::\"a price doubles\"")
+    assertEq(dirtyNames(edited("  function first<", "  private function unused()\n  do\n  end\n  function first<")), "maths::unused")
+  end
+
+  test "a layout reaches all that hold it, even inside of another type" effects [alloc]
+  do
+    let wider = joinText(splitText(edited("    cents: Int\n", "    cents: Int\n    tax: Int\n"), "Price(21)"), "Price(21, 0)")
+    assertEq(dirtyNames(wider), "shop::Price shop::Item shop::Order totals::cost totals::total totals::main")
+    let longer = edited("    Empty\n  end\nend\n", "    Empty\n    Lost\n  end\nend\n")
+    let complete = joinText(splitText(longer, "      case Empty\n        0\n"), "      case Empty\n        0\n      case Lost\n        0\n")
+    assertEq(dirtyNames(complete), "shop::Order totals::total totals::main")
+  end
+
+  test "a name that means something else makes its user dirty" effects [alloc]
+  do
+    let before = "namespace near\n  function size() returns Int\n  do\n    return 1\n  end\nend\n====\nnamespace far\n  function size() returns Int\n  do\n    return 2\n  end\nend\n====\nnamespace app\n  use near as origin\n  function main() returns Int\n  do\n    return origin::size()\n  end\nend\n"
+    let after = joinText(splitText(before, "use near as"), "use far as")
+    let plan = planDirtySymbols(rowsOf(filesOf(after)), rowsOf(filesOf(before)))
+    assertEq(joinText(plan.dirty, " "), "app::main")
+  end
+
+  test "literals and types that only the checker sees count" effects [alloc]
+  do
+    let before = "namespace app\n  function main() returns Int effects [alloc]\n  do\n    let label = \"a\"\n    let share = 1.5\n    let wide: UInt128 = 340282366920938463463374607431768211455\n    let more = $\"{label}-b\"\n    return stringLength(label) + stringLength(more)\n  end\nend\n"
+    let edits = ["\"a\"|\"c\"", "1.5|2.5", "768211455|768211454", "-b|-c"]
+    for position in 0..4
+      let sides = splitText(arrayGet(edits, position), "|")
+      let after = joinText(splitText(before, listGet(sides, 0)), listGet(sides, 1))
+      assert(after != before)
+      let plan = planDirtySymbols(rowsOf(filesOf(after)), rowsOf(filesOf(before)))
+      assertEq(joinText(plan.dirty, " "), "app::main")
+    end
+  end
+
+  test "types that name each other have one interface each" effects [alloc]
+  do
+    let before = "namespace app\n  record Tree\n    value: Int\n    rest: Own<Branch>\n  end\n  choice Branch\n    Leaf\n    Fork(tree: Tree)\n  end\n  function depth(tree: Tree) returns Int\n  do\n    return tree.value\n  end\n  function other() returns Int\n  do\n    return 1\n  end\nend\n"
+    let after = joinText(splitText(before, "    Leaf\n"), "    Leaf\n    Bud\n")
+    let plan = planDirtySymbols(rowsOf(filesOf(after)), rowsOf(filesOf(before)))
+    assertEq(joinText(plan.dirty, " "), "app::Tree app::Branch app::depth")
+  end
+
+  test "new, removed and retargeted symbols" effects [alloc]
+  do
+    let known = rowsOf(filesOf(shopText()))
+    let fewer = joinText(splitText(shopText(), "  test \"a price doubles\"\n  do\n    assertEq(double(2), 4)\n  end\n"), "")
+    let plan = planDirtySymbols(rowsOf(filesOf(fewer)), known)
+    assertEq(listLength(plan.dirty), 0)
+    assertEq(joinText(plan.removed, " "), "test totals::\"a price doubles\"")
+    assertEq(listLength(planDirtySymbols(known, listNew()).dirty), 9)
+    let fast = symbolRows(fingerprintsOf(filesOf(shopText())), targetAt(0))
+    assertEq(listLength(planDirtySymbols(fast, known).dirty), 9)
+  end
+
+  test "a manifest comes back as it was, or not at all" effects [alloc]
+  do
+    let objects: List<SymbolObject> = listNew()
+    listPush(objects, SymbolObject("$main", "00ff"))
+    let symbols = rowsOf(filesOf(shopText()))
+    listPush(symbols, SymbolRow("edge", -9223372036854775807 - 1, 9223372036854775807, "key"))
+    let saved = encodeSymbolManifest(SymbolManifest("setup", "123", symbols, objects))
+    let loaded = decodeSymbolManifest(saved)
+    assertEq(loaded.setup + loaded.outputStamp, "setup123")
+    assertEq(encodeSymbolManifest(loaded), saved)
+    assert(sameObjects(loaded.objects, objects))
+    assert(not sameObjects(loaded.objects, listNew()))
+    let plan = planDirtySymbols(symbols, loaded.symbols)
+    assertEq(listLength(plan.dirty) + listLength(plan.removed), 0)
+    let length = stringLength(saved)
+    let damaged = [stringSlice(saved, 0, length - 1), stringSlice(saved, 0, 20), "", stringSlice(saved, 1, length), saved + "0:", stringSlice(saved, 0, length - 1) + "x"]
+    for position in 0..6
+      let nothing = decodeSymbolManifest(arrayGet(damaged, position))
+      assertEq(nothing.setup, "")
+      assertEq(listLength(nothing.symbols), 0)
+    end
+  end
+
+  test "the linker's command is kept with two words open" effects [alloc]
+  do
+    let printed = "Ubuntu clang version 18\n \"/usr/bin/ld.lld\" \"-o\" \"out/a \\\"b\\\"\" \"crt1.o\" \"rt.o\" \"-lc\"\n"
+    let template = linkTemplate(printed, LinkProbe("rt.o", "out/a \"b\""))
+    assertEq(joinText(template, " "), "/usr/bin/ld.lld -o @output crt1.o @objects -lc")
+    let objects = words("one.o two.o")
+    assertEq(joinText(linkCommand(template, objects, "app"), " "), "/usr/bin/ld.lld -o app crt1.o one.o two.o -lc")
+    assertEq(listLength(linkTemplate(printed, LinkProbe("other.o", "out/a \"b\""))), 0)
+    assertEq(listLength(linkTemplate("clang: error: no input files", LinkProbe("rt.o", "a"))), 0)
+    assertEq(responseText(words("a\\b c\"d")), "\"a\\\\b\"\n\"c\\\"d\"")
+  end
+end

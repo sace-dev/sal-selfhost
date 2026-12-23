@@ -14,7 +14,40 @@ static Mark *mark_at(int64_t list, int64_t index) {
     return (Mark *)(intptr_t)sal_rt_list_slot(list, index, sizeof(Mark));
 }
 
+// Rows from two lists go to their places in a third, which grew before.
+static void filled_elements(void) {
+    int64_t whole = sal_rt_list_new(), early = sal_rt_list_new(), late = sal_rt_list_new();
+    assert(!sal_rt_list_extend(whole, 4));
+    fault(4);
+    assert(!sal_rt_list_extend(0, 4));
+    fault(1);
+    append_mark(whole, (Mark){-1, 0, 0});
+    for (int index = 0; index < 100; ++index) {
+        append_mark(early, (Mark){index, 1, index});
+        append_mark(late, (Mark){100 + index, 2, index});
+    }
+    int64_t snapshot = sal_rt_list_clone(whole);
+    assert(sal_rt_list_extend(whole, 198) && sal_rt_list_len(whole) == 199);
+    assert(sal_rt_list_len(snapshot) == 1 && sal_rt_list_extend(whole, 0));
+    assert(sal_rt_list_fill(whole, 100, late, 1) && sal_rt_list_fill(whole, 1, early, 1));
+    assert(mark_at(whole, 0)->line == -1);
+    for (int index = 1; index < 100; ++index)
+        assert(mark_at(whole, index)->line == index && mark_at(whole, index + 99)->line == 100 + index);
+    assert(sal_rt_list_fill(whole, 199, late, 100));
+    assert(!sal_rt_list_fill(whole, 101, late, 1));
+    fault(5);
+    assert(!sal_rt_list_fill(whole, 0, late, 101));
+    fault(5);
+    assert(!sal_rt_list_extend(whole, -1));
+    fault(4);
+    release(whole);
+    release(early);
+    release(late);
+    release(snapshot);
+}
+
 static void inline_elements(void) {
+    filled_elements();
     int64_t list = sal_rt_list_new();
     for (int index = 0; index < 1000; ++index) append_mark(list, (Mark){index, index % 7, -index});
     assert(sal_rt_list_len(list) == 1000 && sal_rt_live_allocations() == 1);

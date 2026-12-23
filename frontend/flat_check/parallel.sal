@@ -1,27 +1,23 @@
 namespace frontend.flat_check.parallel
-  use frontend::flat::ast
-
-  use frontend::flat::headers
-
-  use frontend::flat::interner
-
-  use frontend::flat::merge
-
   use frontend::flat::parse_declarations
 
   use frontend::flat::parser
-
-  use frontend::flat::tags
 
   use frontend::flat_check::builtin_names
 
   use frontend::flat_check::driver
 
-  use frontend::flat_check::imports
-
   use frontend::flat_check::program
 
   use frontend::flat_check::reports
+
+  use frontend::flat_check::run_join
+
+  use frontend::flat_check::run_resolve
+
+  use frontend::flat_check::run_rows
+
+  use frontend::flat_check::run_scan
 
   use frontend::flat_check::table
 
@@ -30,47 +26,79 @@ namespace frontend.flat_check.parallel
   use frontend::flat_check::wellformed
 
   -- Checks a program with many threads that share nothing they write to:
-  --   1. each worker reads the headers of a run of files into a parser of its own;
-  --   2. one thread joins the runs in file order and indexes all signatures;
-  --   3. each worker takes a private copy of the index and checks whole files with it. Copies share
-  --      their rows until the first write, and bodies add little to them.
-  -- Every name of a program is known after the first step, since headers are cut from a full tape. So
-  -- the third step gives a name the same symbol on every thread. Workers only count errors: a program
-  -- that has any is checked again on one thread, and its reports never depend on the threads.
+  --   1. each parses a run of files and gives their declarations rows (`run_scan`);
+  --   2. one thread joins the names and entries of the runs in file order (`run_join`);
+  --   3. each moves the rows of a run to their place in the program (`run_rows`);
+  --   4. each resolves the signatures of a run, and one thread adds them in order (`run_resolve`);
+  --   5. each checks whole files with a copy of the index.
+  -- The result of a step depends on the order of the runs and never on that of the threads. Threads
+  -- only count errors: a program that has any is checked again on one thread, which reports them.
+  -- `later` are the runs of the files behind these.
   record HeaderRun
     parser: FlatParser
     sources: List<String>
+    later: List<HeaderRun>
   end
 
   function newHeaderRun() returns HeaderRun effects [alloc]
   do
-    return HeaderRun(newProgramParser(), listNew())
+    return HeaderRun(newProgramParser(), listNew(), listNew())
   end
 
   function readHeader(edit run: HeaderRun, source: String, fileId: UInt32) effects [alloc]
   do
     listPush(run.sources, source)
-    let _ = parseFileHeaders(edit run.parser, source, fileId)
+    let _ = parseFile(edit run.parser, source, fileId)
   end
 
   -- Appends the files of `later`.
   function joinRun(edit run: HeaderRun, later: HeaderRun) effects [alloc]
   do
-    mergeInto(edit run.parser, later.parser)
-    for position in 0..listLength(later.sources)
-      listPush(run.sources, listGet(later.sources, position))
-    end
+    listPush(run.later, later)
   end
 
-  -- The index that all workers start from. Without errors so far it has no reports.
+  -- The second to the fourth step on one thread. The index has reports if there may be errors.
   function indexRun(take run: HeaderRun, strictImports: Bool) returns FlatIndex effects [alloc]
   do
+    var join = newProgramJoin(strictImports)
+    let runs = run.later
     var parser = run.parser
-    return indexSignatures(take parser, listClone(run.sources), strictImports)
+    var scan = scanRun(take parser, run.sources, listLength(runs) == 0)
+    joinScan(edit join, edit scan)
+    for position in 0..listLength(runs)
+      var later = listGet(runs, position).parser
+      let isLast = position == listLength(runs) - 1
+      scan = scanRun(take later, listGet(runs, position).sources, isLast)
+      joinScan(edit join, edit scan)
+    end
+    let resolved: List<ResolvedRun> = listNew()
+    for position in 0..listLength(join.runs)
+      let rows = movedRows(join, position)
+      placeRows(edit join.index, rows)
+    end
+    if not join.isBroken
+      for position in 0..listLength(join.runs)
+        listPush(resolved, resolveRun(join, position))
+      end
+    end
+    for position in 0..listLength(resolved)
+      addResolved(edit join, position, listGet(resolved, position))
+    end
+    return finishJoin(edit join)
+  end
+
+  -- The index that all workers start from.
+  function finishJoin(edit join: ProgramJoin) returns FlatIndex effects [alloc]
+  do
+    if join.isBroken
+      listPush(join.index.reports.keys, 0)
+    else
+      settleSignatures(edit join.index)
+    end
+    return join.index
   end
 
   record FileWorker
-    parser: FlatParser
     files: FileChecker
   end
 
@@ -79,68 +107,26 @@ namespace frontend.flat_check.parallel
     let copies: List<FlatIndex> = listNew()
     listPush(copies, privateIndex(shared))
     var index = listGet(copies, 0)
-    return FileWorker(newProgramParser(), newFileChecker(edit index))
+    return FileWorker(newFileChecker(edit index))
   end
 
   -- Checks one file by its position. Gives the number of errors that this worker has seen so far.
   function checkWholeFile(edit worker: FileWorker, file: Int) returns Int effects [alloc]
   do
     var index = worker.files.checker.index
-    worker.parser.lexer.names = index.types.names
-    worker.parser.lexer.wides = index.wides
-    worker.parser.paths = index.types.paths
-    worker.parser.tree = index.tree
-    let syntax = parseFile(edit worker.parser, listGet(index.sources, file), file as UInt32)
-    index.types.names = worker.parser.lexer.names
-    index.types.paths = worker.parser.paths
-    index.tree = worker.parser.tree
-    let known = listLength(worker.parser.diagnostics)
-    if known > 0
-      return known
-    end
-    let first = listGet(index.files, file).firstDeclaration
-    let _ = bindBodies(edit index, syntax.items, first)
     checkDeclarations(edit index, file)
     worker.files.checker.index = index
+    narrowToFile(edit worker.files, file)
     checkFile(edit worker.files, file)
     return listLength(worker.files.checker.index.reports.keys)
   end
 
-  -- Points the declarations from `first` on, which have empty bodies, at the same ones of a full
-  -- tree. Gives the first declaration behind them.
-  function bindBodies(edit index: FlatIndex, items: Int, first: Int) returns Int effects [alloc]
-  do
-    var declaration = first
-    for position in 0..childListLength(index.tree, items)
-      let id = childAt(index.tree, items, position)
-      let node = nodeAt(index.tree, id)
-      let tag = nodeTag(node)
-      if tag == tagNamespace()
-        declaration = bindBodies(edit index, rightOf(node), declaration)
-      else if tag != tagUse()
-        var row = listGet(index.declarations, declaration)
-        if tag == tagFunction() or tag == tagTest()
-          row.node = id
-          let _ = listSet(index.declarations, declaration, row)
-        end
-        declaration = declaration + 1
-        if tag == tagInterface()
-          declaration = declaration + row.memberCount
-        end
-      end
-    end
-    return declaration
-  end
-
-  -- A copy with lists of its own wherever checking a body writes.
+  -- A copy with lists of its own wherever checking a file writes. The syntax and the declarations
+  -- stay shared.
   function privateIndex(shared: FlatIndex) returns FlatIndex effects [alloc]
   do
     var index = shared
     index.types = privateTypes(shared.types)
-    index.tree.nodes = listClone(shared.tree.nodes)
-    index.tree.children = listClone(shared.tree.children)
-    index.wides = listClone(shared.wides)
-    index.declarations = listClone(shared.declarations)
     index.importScopes = ImportScopes(
       rows: listClone(shared.importScopes.rows),
       aliases: listClone(shared.importScopes.aliases),
@@ -158,16 +144,11 @@ namespace frontend.flat_check.parallel
     var types = shared
     types.rows = listClone(shared.rows)
     types.slots = listClone(shared.slots)
-    types.lists = privatePairs(shared.lists)
+    types.lists = pairsOver(shared.lists)
     types.declared = listClone(shared.declared)
     types.flows = listClone(shared.flows)
-    types.names = privatePairs(shared.names)
-    types.paths = privatePairs(shared.paths)
+    types.names = pairsOver(shared.names)
+    types.paths = pairsOver(shared.paths)
     return types
-  end
-
-  function privatePairs(shared: PairTable) returns PairTable effects [alloc]
-  do
-    return PairTable(listClone(shared.slots), listClone(shared.rows), shared.slotMask)
   end
 end

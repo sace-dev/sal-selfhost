@@ -13,6 +13,10 @@ namespace shell.native_entry
 
   use prove::stages
 
+  use prove::types
+
+  use types::fir
+
   use prove::driver
 
   use prove::external
@@ -73,7 +77,9 @@ namespace shell.native_entry
   end
 
   -- Lean comes from `$SAL_LEAN`, the search path or elan's own folder.
-  private function solverHost(executablePath: String) returns SolverHost effects [alloc, ffi]
+  -- `prover` is part of the key of every kept proof. Raise its number whenever a change to `prove/` or
+  -- to the solver scripts could change a verdict: until then, later builds take over earlier proofs.
+  private function solverHost() returns SolverHost effects [alloc, ffi]
   do
     let candidates: List<String> = listNew()
     let chosen = environmentText("SAL_LEAN")
@@ -93,8 +99,8 @@ namespace shell.native_entry
         end
       end
     end
-    let compiler = "sal-selfhost " + integerText(compilerStamp(executablePath))
-    return SolverHost(program, ToolchainIdentity(compiler, programVersion("z3"), version))
+    let prover = "sal3-prover-v1"
+    return SolverHost(program, ToolchainIdentity(prover, programVersion("z3"), version))
   end
 
   -- Where proofs are kept between runs. An empty secret keeps none.
@@ -105,10 +111,10 @@ namespace shell.native_entry
 
   -- The key stays in the home folder, so nobody can forge a cache that is
   -- shared through `--cache-dir`.
-  private function proofStore(command: ShellCommand, executablePath: String) returns ProofStore effects [alloc, ffi]
+  private function proofStore(command: ShellCommand) returns ProofStore effects [alloc, ffi]
   do
     let home = environmentText("HOME")
-    if command.skipProofCache or home == "" or compilerStamp(executablePath) == 0
+    if command.skipProofCache or home == ""
       return ProofStore("", "")
     end
     let own = joinPath(home, ".cache/sal/sal3")
@@ -138,6 +144,67 @@ namespace shell.native_entry
       return newProofCache(store.secret)
     end
     return deserializeCache(nativeText(handle), store.secret)
+  end
+
+  -- Adds the entries of `learned` to those of `cache`. For a key in both, `learned` wins.
+  private function mergeProofs(edit cache: ProofCache, learned: ProofCache) effects [alloc]
+  do
+    for index in 0..listLength(learned.entries)
+      storeEntry(edit cache, listGet(learned.entries, index))
+    end
+  end
+
+  private function lockPath(store: ProofStore) returns String effects [alloc]
+  do
+    return store.path + ".lock"
+  end
+
+  -- Waits up to about five seconds for the right to replace the cache. A folder can only be made
+  -- once, so its maker holds the lock. One that is minutes old belongs to a killed process.
+  private function lockProofs(store: ProofStore) returns Bool effects [alloc, ffi]
+  do
+    let retry = "round=$((round + 1)); [ $round -lt 100 ] && [ -w \"$1\" ] || exit 1; "
+    let recover = "find \"$2\" -prune -mmin +1 -exec rmdir {} ';' 2>/dev/null; sleep 0.05; "
+    let script = "mkdir -p \"$1\" || exit 1; round=0; until mkdir \"$2\" 2>/dev/null; do " + retry + recover + "done"
+    let command = words("sh -c")
+    listPush(command, script)
+    listPush(command, "sh")
+    listPush(command, parentFolder(store.path))
+    listPush(command, lockPath(store))
+    let commands: List<HostCommand> = listNew()
+    listPush(commands, HostCommand(command, "", "", 30))
+    return listGet(runHostCommands(commands, 0), 0).exitCode == Some(0)
+  end
+
+  private function unlockProofs(store: ProofStore) effects [alloc, ffi]
+  do
+    let command = words("rmdir")
+    listPush(command, lockPath(store))
+    let commands: List<HostCommand> = listNew()
+    listPush(commands, HostCommand(command, "", "", 30))
+    let _ = runHostCommands(commands, 0)
+  end
+
+  -- Adds what this run proved to the cache on disk, which other provers may have extended since it was
+  -- read. The new file replaces the old one at once. Without the lock, a proof of another process may
+  -- get lost and is then made again, but no verdict can be wrong.
+  private function saveProofs(store: ProofStore, learned: ProofCache) effects [alloc, ffi]
+  do
+    if store.secret == "" or listLength(learned.entries) == 0
+      return
+    end
+    let handle = nativeCacheRead(asStrSlice(store.path))
+    if handle != 0 and nativeText(handle) == serializeCache(learned)
+      return
+    end
+    let isLocked = lockProofs(store)
+    var merged = loadProofCache(store)
+    mergeProofs(edit merged, learned)
+    let content = serializeCache(merged)
+    let _ = nativeCachePublish(asStrSlice(store.path), asStrSlice(content))
+    if isLocked
+      unlockProofs(store)
+    end
   end
 
   -- Runs one round of requests in `folder`. `None` when a script can't be
@@ -201,8 +268,8 @@ namespace shell.native_entry
     leanProgram: String
   end
 
-  private function proveWithSolvers(sources: List<String>, command: ShellCommand, executablePath: String) returns ShellOutcome
-    effects [alloc, ffi]
+  -- @sace-calls saveProofs
+  private function proveWithSolvers(sources: List<String>, command: ShellCommand) returns ShellOutcome effects [alloc, ffi]
   do
     let kind = match solverNamed(command.solverName)
       case Some(named)
@@ -215,8 +282,8 @@ namespace shell.native_entry
       return shellLine("cannot make a scratch folder", 1)
     end
     let folder = nativeText(scratch)
-    let host = solverHost(executablePath)
-    let store = proofStore(command, executablePath)
+    let host = solverHost()
+    let store = proofStore(command)
     let source = loadProofSources(sources)
     var options = externalOptions(source, kind, store.secret)
     options.toolchain = host.toolchain
@@ -227,10 +294,7 @@ namespace shell.native_entry
       case None
         return shellLine("cannot write to " + folder, 1)
       case Some(report)
-        if store.secret != ""
-          let content = serializeCache(report.cache)
-          let _ = nativeCachePublish(asStrSlice(store.path), asStrSlice(content))
-        end
+        saveProofs(store, report.cache)
         return proveOutcome(report, sources, command)
     end
   end
@@ -243,7 +307,26 @@ namespace shell.native_entry
       case Err(outcome)
         outcome
       case Ok(sources)
-        proveWithSolvers(sources, command, executablePath)
+        proveWithSolvers(sources, command)
+    end
+  end
+
+  test "saved proofs of two provers are merged" effects [alloc]
+  do
+    let verdicts: List<CachedVerdict> = listNew()
+    listPush(verdicts, CachedVerdict(0, VerdictProved(TrustKernel)))
+    var saved = newProofCache("secret")
+    storeEntry(edit saved, CacheEntry(ProofKey("first"), verdicts))
+    storeEntry(edit saved, CacheEntry(ProofKey("shared"), listNew()))
+    var learned = newProofCache("secret")
+    storeEntry(edit learned, CacheEntry(ProofKey("shared"), verdicts))
+    storeEntry(edit learned, CacheEntry(ProofKey("second"), verdicts))
+    mergeProofs(edit saved, learned)
+    let loaded = deserializeCache(serializeCache(saved), "secret")
+    assertEq(loaded.rejected, 0)
+    let digests = words("first second shared")
+    for index in 0..listLength(digests)
+      assertEq(listLength(unwrapOr(lookupEntry(loaded, ProofKey(listGet(digests, index))), CacheEntry(ProofKey(""), listNew())).verdicts), 1)
     end
   end
 end

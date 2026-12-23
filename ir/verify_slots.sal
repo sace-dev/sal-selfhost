@@ -1,0 +1,207 @@
+namespace ir.verify_state
+  use types::mir
+
+  use backends::caps
+
+  use kernels::mir_verify
+
+  use ir::slot_table
+
+  -- What the verifier asks of slots and the paths through them. The kernel gives every verdict.
+  function enforceScrub(checks: Verification) returns Bool
+  do
+    return checks.stage != StageLowered and checks.stage != StageElided and scrubsSecrets(checks.target)
+  end
+
+  function enforceOwnership(stage: VerifyStage) returns Bool
+  do
+    return stage == StageCowLowered or stage == StageOptimized or stage == StageChecked
+  end
+
+  function recordVerdict(edit checks: Verification, verdict: MirVerdict) effects [alloc]
+  do
+    if not verdict.isValid
+      listPush(checks.report.errors, MirRejection(checks.stage, checks.functionName, checks.span, checks.statementIndex, verdict.error))
+    end
+  end
+
+  function checkSite(edit checks: Verification, site: TypeSite, typesMatch: Bool) effects [alloc]
+  do
+    recordVerdict(edit checks, verifyTypeSite(TypeSiteQuery(site, 1, boolDigit(typesMatch), typesMatch)))
+  end
+
+  function bindStorage(edit checks: Verification, edit path: LivePath, slot: MirParameter) effects [alloc]
+  do
+    let marks = modeMark(slot.mode) | storageMark(slot.valueType)
+    let valueType = slotType(edit checks.slots, slot.valueType)
+    if marks & slotSecret() != 0
+      checks.seesSecrets = true
+    end
+    bindSlot(edit checks.slots, edit path, SlotName(slot.name, marks, valueType))
+  end
+
+  function bindParameters(edit checks: Verification, edit path: LivePath, parameters: MirSeq<MirParameter>)
+    effects [alloc]
+  do
+    var remaining = parameters
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          bindStorage(edit checks, edit path, unbox(head))
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function bindPattern(edit checks: Verification, edit path: LivePath, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, _, bindings)
+        var remaining = bindings
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              let marks = slotTake() | storageMark(binding.valueType)
+              let valueType = slotType(edit checks.slots, binding.valueType)
+              if marks & slotSecret() != 0
+                checks.seesSecrets = true
+              end
+              bindSlot(edit checks.slots, edit path, SlotName(binding.local, marks, valueType))
+              remaining = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  function recordAccess(edit checks: Verification, found: SlotLookup, write: Bool) effects [alloc]
+  do
+    let count = checks.slots.count
+    recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(found.index, count, not found.dropped, found.dropped, write, slotMode(found.marks) == slotRead())))
+  end
+
+  function checkRead(edit checks: Verification, found: SlotLookup, valueType: MirType) effects [alloc]
+  do
+    recordAccess(edit checks, found, false)
+    if found.index >= 0
+      let same = holdsType(checks.slots, found.valueType, valueType)
+      checkSite(edit checks, SiteAssign, same)
+    end
+  end
+
+  function checkWrite(edit checks: Verification, found: SlotLookup, valueType: MirType) effects [alloc]
+  do
+    recordAccess(edit checks, found, true)
+    if found.index >= 0
+      let same = holdsType(checks.slots, found.valueType, valueType)
+      checkSite(edit checks, SiteAssign, same)
+    end
+  end
+
+  -- The slot under a place, however deep the field.
+  function lookupRoot(table: SlotTable, path: LivePath, place: MirPlace) returns SlotLookup
+  do
+    match place
+      case PlaceLocal(name, _)
+        return lookupSlot(table, path, name)
+      case PlaceField(base, _, _)
+        return lookupRoot(table, path, unbox(base))
+    end
+  end
+
+  -- Reads or writes the whole slot under a place.
+  function checkRoot(edit checks: Verification, found: SlotLookup, place: MirPlace) effects [alloc]
+  do
+    match place
+      case PlaceLocal(_, valueType)
+        checkWrite(edit checks, found, valueType)
+      case PlaceField(base, _, _)
+        checkRoot(edit checks, found, unbox(base))
+    end
+  end
+
+  function checkRootRead(edit checks: Verification, found: SlotLookup, place: MirPlace) effects [alloc]
+  do
+    match place
+      case PlaceLocal(_, valueType)
+        checkRead(edit checks, found, valueType)
+      case PlaceField(base, _, _)
+        checkRootRead(edit checks, found, unbox(base))
+    end
+  end
+
+  function verifyRawTrap(code: Int, liveSecret: Bool) returns MirVerdict
+  do
+    return verifyTrapSite(TrapSiteQuery(code, liveSecret, false, false))
+  end
+
+  function checkRelease(edit checks: Verification, edit path: LivePath, place: MirPlace) effects [alloc]
+  do
+    let found = lookupRoot(checks.slots, path, place)
+    let eligible = match place
+      case PlaceLocal(_, valueType)
+        found.index >= 0 and slotMode(found.marks) == slotTake() and holdsType(checks.slots, found.valueType, valueType)
+      else
+        false
+    end
+    let verdict = verifyDrop(DropQuery(found.index, checks.slots.count, not found.dropped, found.dropped, eligible and found.marks & slotHeap() != 0, eligible and found.marks & slotSecret() != 0, eligible))
+    recordVerdict(edit checks, verdict)
+    if verdict.isValid
+      setDropped(edit path.dropped, found.index, true)
+    end
+  end
+
+  function checkObligation(edit checks: Verification, marks: Int, trapping: Bool) effects [alloc]
+  do
+    if slotMode(marks) == slotTake()
+      if marks & slotSecret() != 0 and enforceScrub(checks)
+        recordVerdict(edit checks, verifySecretExit(SecretExitQuery(true, false, not trapping)))
+      end
+      if marks & slotHeap() != 0 and enforceOwnership(checks.stage)
+        recordVerdict(edit checks, verifyDrop(DropQuery(0, 1, true, false, false, false, false)))
+      end
+    end
+  end
+
+  -- The slots from `floor` on that a path still owes a release, innermost first.
+  function owedReleases(checks: Verification, path: LivePath, floor: Int) returns MirSeq<Int> effects [alloc]
+  do
+    var owed: MirSeq<Int> = MirNil
+    if not enforceScrub(checks) and not enforceOwnership(checks.stage)
+      return owed
+    end
+    for index in floor..checks.slots.count
+      let marks = listGet(checks.slots.entries, index).marks
+      if marks > slotTake() and slotMode(marks) == slotTake() and not isDropped(path.dropped, index)
+        owed = MirCons(own(marks), own(owed))
+      end
+    end
+    return owed
+  end
+
+  function checkOwed(edit checks: Verification, owed: MirSeq<Int>) effects [alloc]
+  do
+    var remaining = owed
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checkObligation(edit checks, unbox(head), false)
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function checkLeaving(edit checks: Verification, path: LivePath, floor: Int) effects [alloc]
+  do
+    let owed = owedReleases(checks, path, floor)
+    checkOwed(edit checks, owed)
+  end
+end

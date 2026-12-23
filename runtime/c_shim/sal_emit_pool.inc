@@ -36,7 +36,7 @@ static int emit_program(EmitBatch *batch) {
     if (!batch->items) return 0;
     paths->emission = batch;
     size_t runs = (batch->count + ROUTINE_RUN - 1) / ROUTINE_RUN;
-    int success = run_phase(paths, (CheckPhase){emit_task, runs, 0, 1}) &&
+    int success = run_phase(paths, (CheckPhase){emit_task, runs, 0, 1, 0}) &&
                   !atomic_load_explicit(&paths->failed, memory_order_relaxed);
     close_pool(paths);
     return success;

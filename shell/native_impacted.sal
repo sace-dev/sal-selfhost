@@ -1,0 +1,253 @@
+namespace shell.native_entry
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::law_tests
+
+  use shell::native_laws
+
+  use shell::native_tests
+
+  use shell::outcome
+
+  use shell::symbol_cache
+
+  use shell::symbol_graph
+
+  use shell::symbol_hash
+
+  use shell::symbol_impact
+
+  use util::text
+
+  -- Runs a selection in its order, then those of its laws that only the interpreter can run.
+  private function runSelection(
+    edit session: SymbolSession,
+    edit program: CheckedFlatProgram,
+    selection: List<String>
+  ) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    let files = session.build.files
+    let catalog = testCatalog(program)
+    let skipped = otherLaws(catalog, selection)
+    var plan = NativeLawPlan(files, listNew(), listNew(), listNew())
+    if listLength(skipped) < listLength(otherLaws(catalog, listNew()))
+      let planned = planSelectedLaws(files, LawSelection("", listClone(skipped)))
+      let rewritten = checkFlatSources(planned.files, false)
+      if listLength(rewritten.diagnostics) == 0
+        program = rewritten
+        plan = planned
+      end
+    end
+    let tests = testFunctions(selectedTests(testCatalog(program), selection), plan)
+    let outcome = if listLength(tests) > 0
+      runTestFunctions(edit session, edit program, tests)
+    else
+      ShellOutcome(0, listNew(), listNew())
+    end
+    if outcome.exitCode != 0 or listLength(tests) == listLength(selection)
+      return outcome
+    end
+    let interpreted = listClone(skipped)
+    for position in 0..listLength(plan.lawNames)
+      listPush(interpreted, listGet(plan.lawNames, position))
+    end
+    let archive = loadSourceArchive(files, filePaths(files), false)
+    return combineShellOutcomes(outcome, runSelectedLaws(archive.checked, LawSelection("", interpreted), defaultLawTestOptions()))
+  end
+
+  -- `<cache>/tests.manifest` has the format of `shell::symbol_cache`. Its rows are the symbols as they
+  -- were when all tests passed, without the tests still due. Its setup is what tests depend on besides
+  -- the sources. Its objects are the files, unless a test is due: a stamp, negative where it can't be
+  -- trusted, and a digest of the text. A build has its own manifest, as it links without any test.
+  private function testManifestPath(session: SymbolSession) returns String effects [alloc]
+  do
+    return session.build.cacheFolder + "/tests.manifest"
+  end
+
+  private function saveTests(session: SymbolSession, manifest: SymbolManifest) effects [alloc, ffi]
+  do
+    let path = testManifestPath(session)
+    let text = encodeSymbolManifest(manifest)
+    let _ = nativeCachePublish(asStrSlice(path), asStrSlice(text))
+  end
+
+  -- The rows of the files as they are now, or none if one of them is not as it was. Only files whose
+  -- stamps leave room for doubt are read.
+  private function sameFiles(rows: List<SymbolObject>, paths: List<String>) returns List<SymbolObject> effects [alloc, ffi, io]
+  do
+    let current: List<SymbolObject> = listNew()
+    if listLength(rows) != listLength(paths)
+      return current
+    end
+    let stamps = fileStamps(paths)
+    for position in 0..listLength(paths)
+      let row = listGet(rows, position)
+      let stamp = listGet(stamps, position)
+      if row.name != listGet(paths, position) or stamp == 0
+        return listNew()
+      end
+      if stamp > 0 and startsWith(row.objectKey, integerText(stamp) + " ")
+        listPush(current, row)
+        continue
+      end
+      var files: List<SourceFile> = listNew()
+      if not nativeLoad(edit files, row.name)
+        return listNew()
+      end
+      let fresh = fileRow(listGet(files, 0), stamp)
+      if listGet(splitText(fresh.objectKey, " "), 1) != listGet(splitText(row.objectKey, " "), 1)
+        return listNew()
+      end
+      listPush(current, fresh)
+    end
+    return current
+  end
+
+  -- `test --impacted`. Files that are as they were need no check.
+  -- @sace-calls fileStamps
+  -- @sace-calls testSetup
+  private function runImpacted(edit session: SymbolSession, command: ShellCommand) returns ShellOutcome effects [alloc, ffi, io]
+  do
+    let setup = testSetup(session)
+    if not lockCache(edit session)
+      return shellLine(session.report.failure, 1)
+    end
+    var saved = decodeSymbolManifest(cacheText(testManifestPath(session)))
+    if saved.setup != setup
+      saved = emptySymbolManifest()
+    end
+    let known = sameFiles(saved.objects, command.inputPaths)
+    if listLength(known) > 0 and not sameObjects(known, saved.objects)
+      saved.objects = known
+      saveTests(session, saved)
+    end
+    unlockCache(edit session)
+    if listLength(known) > 0
+      return shellLine("0 impacted tests (up to date)", 0)
+    end
+    let stamps = fileStamps(command.inputPaths)
+    if not nativeLoadAll(edit session.build.files, command.inputPaths)
+      return ShellOutcome(1, listNew(), listNew())
+    end
+    match checkForSymbols(edit session)
+      case None
+        return shellDiagnostics(session.build.files, session.report.diagnostics, command.outputJson)
+      case Some(checked)
+        var program = checked
+        let symbols = symbolFingerprints(edit program)
+        let rows = symbolRows(symbols, session.target)
+        let impacted = impactedTests(symbols, planDirtySymbols(rows, saved.symbols).dirty)
+        let selection = firstTests(impacted, command.testLimit)
+        let count = listLength(selection)
+        let isWhole = listLength(saved.symbols) == 0 and count == listLength(impacted)
+        let outcome = if count == 0
+          shellLine("0 impacted tests (up to date)", 0)
+        else if isWhole
+          nativeTest(command, session.build.files, session.build.executablePath)
+        else
+          runSelection(edit session, edit program, selection)
+        end
+        if outcome.exitCode != 0
+          return outcome
+        end
+        if count > 0 and settledCount(outcome) != count
+          let problem = "only " + integerText(settledCount(outcome)) + " of " + integerText(count) + " impacted tests reported a result"
+          return combineShellOutcomes(outcome, shellLine(problem, 1))
+        end
+        let files: List<SymbolObject> = listNew()
+        if count == listLength(impacted)
+          for position in 0..listLength(stamps)
+            listPush(files, fileRow(listGet(session.build.files, position), listGet(stamps, position)))
+          end
+        end
+        if not lockCache(edit session)
+          return combineShellOutcomes(outcome, shellLine(session.report.failure, 1))
+        end
+        saveTests(session, SymbolManifest(setup, "", settledRows(rows, impacted, count), files))
+        unlockCache(edit session)
+        if count > 0
+          return combineShellOutcomes(outcome, shellLine(integerText(count) + " of " + integerText(listLength(impacted)) + " impacted tests passed", 0))
+        end
+        return outcome
+    end
+  end
+
+  -- `test --symbols` and `test --changed`, which leave no trace in the manifest.
+  private function runNamed(edit session: SymbolSession, command: ShellCommand) returns ShellOutcome effects [alloc, ffi, io]
+  do
+    if not nativeLoadAll(edit session.build.files, command.inputPaths)
+      return ShellOutcome(1, listNew(), listNew())
+    end
+    match checkForSymbols(edit session)
+      case None
+        return shellDiagnostics(session.build.files, session.report.diagnostics, command.outputJson)
+      case Some(checked)
+        var program = checked
+        match namedSelection(edit program, command)
+          case Err(message)
+            return shellLine(message, 1)
+          case Ok(selection)
+            if listLength(selection) == 0
+              return shellLine("0 impacted tests", 0)
+            end
+            return runSelection(edit session, edit program, selection)
+        end
+    end
+  end
+
+  -- `test` for a selection of symbols, with one object per function in the cache folder.
+  function nativeSelectedTest(take command: ShellCommand, take executablePath: String) returns ShellOutcome
+    effects [alloc, ffi, io]
+  do
+    if listLength(command.inputPaths) == 0
+      return shellLine("missing source path", 2)
+    end
+    if command.targetName != "" or command.targetTriple != ""
+      return shellLine("--native takes no --target or --triple", 2)
+    end
+    var session = openSession(take SymbolBuild(listNew(), command.cacheDirectory, "", 2, "", "", executablePath, false))
+    if session.target.triple == ""
+      return shellLine("cannot run clang", 1)
+    end
+    if command.impactedOnly
+      return runImpacted(edit session, command)
+    end
+    return runNamed(edit session, command)
+  end
+
+  -- `build` with a cache folder: links a program from one object per function. `detail` becomes what
+  -- `--timings` says about a build that worked.
+  function nativeSymbolBuild(take command: ShellCommand, executable: String, edit detail: String) returns ShellOutcome
+    effects [alloc, ffi, io]
+  do
+    if command.outputPath == ""
+      return shellLine("a build with a cache needs -o PATH", 2)
+    end
+    var files: List<SourceFile> = listNew()
+    if not nativeLoadAll(edit files, command.inputPaths)
+      return ShellOutcome(1, listNew(), listNew())
+    end
+    let build = SymbolBuild(listClone(files), command.cacheDirectory, command.outputPath, 2, command.entryName, command.targetTriple, executable, false)
+    let report = buildIncrementalSymbols(take build)
+    if listLength(report.diagnostics) > 0
+      return shellDiagnostics(files, report.diagnostics, command.outputJson)
+    end
+    if report.failure != ""
+      return shellFailure(report.failure, command.outputJson)
+    end
+    detail = buildDetail(report)
+    if not report.isLinked
+      return shellLine(command.outputPath + " is up to date", 0)
+    end
+    let changed = listLength(report.dirtySymbols) + listLength(report.removedSymbols)
+    let counts = integerText(listLength(report.compiled)) + " of " + integerText(report.objectCount) + " objects compiled"
+    return shellLine("built " + command.outputPath + " (changed symbols: " + integerText(changed) + ", " + counts + ")", 0)
+  end
+end

@@ -34,8 +34,8 @@
 ### D5. Verified Stack-Slot Zeroization on Native Trap Paths
 - **Temptation:** Require formal verification that every `Secret<T>` stack spill slot is zeroed along native unwind/trap exits in addition to normal exits and heap `sal_rt_*_scrub` calls.
 - **Stage 0 Behavior:** Heap `Secret<T>` buffers and normal/early-return exits are scrubbed by `secret_scrub*`; native trap-path stack-slot scrubbing is not yet verified.
-- **Why Deferred:** Requires backend register-allocator/frame-teardown cooperation best added once `backends/llvm/` and `backends/cranelift/` are owned by `sal2`.
-- **Target `sal2` Seam:** `ir/secret_lower.sal` + `backends/{llvm,cranelift}/`.
+- **Why Deferred:** Requires backend register-allocator/frame-teardown cooperation best added once `backends/llvm/` is owned by `sal2`.
+- **Target `sal2` Seam:** `ir/secret_lower.sal` + `backends/llvm/`.
 
 ### D6. Nesting `Own<T>` Inside `List`/`Map`/`Set`/`Queue` (and Vice Versa)
 - **Temptation:** Use `List<Expr>` or `List<Stmt>` directly inside recursive AST/MIR/FIR nodes (or box a `List` inside `Own<T>`).

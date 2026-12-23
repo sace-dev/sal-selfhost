@@ -1,0 +1,249 @@
+namespace shell.native_entry
+  use types::mir
+
+  use backends::caps
+
+  use backends::llvm::builder
+
+  use backends::llvm::symbol_emit
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use shell::native_tests
+
+  use shell::standard_library
+
+  use shell::symbol_cache
+
+  use util::text
+
+  -- What the steps share. `libraries` are objects and archives behind those of the program.
+  private record SymbolSession
+    build: SymbolBuild
+    target: SymbolTarget
+    libraries: List<String>
+    report: SymbolBuildReport
+    store: ObjectStore
+  end
+
+  private function stampOf(path: String) returns String effects [alloc, ffi]
+  do
+    return stampText(nativeFileStamp(asStrSlice(path)))
+  end
+
+  -- Two builds of the compiler never share objects, as each may emit other code.
+  private function openSession(take build: SymbolBuild) returns SymbolSession effects [alloc, ffi]
+  do
+    var request = build
+    if request.triple == ""
+      request.triple = hostTriple()
+    end
+    if request.entryName == ""
+      request.entryName = "main"
+    end
+    let report = SymbolBuildReport("", listNew(), 0, listNew(), listNew(), 0, listNew(), false)
+    let target = SymbolTarget(request.triple, request.optimization, stampText(compilerStamp(request.executablePath)))
+    let store = emptyStore(request.cacheFolder)
+    return SymbolSession(request, target, listNew(), report, store)
+  end
+
+  -- Runs commands side by side; false and a failure when one of them fails.
+  private function runSymbolStep(edit session: SymbolSession, commands: List<HostCommand>) returns Bool effects [alloc, ffi]
+  do
+    var step = TestBuild("", "", "", false, "")
+    if runBuildStep(edit step, commands)
+      return true
+    end
+    session.report.failure = step.failure
+    return false
+  end
+
+  -- Adds the C runtime to the libraries, as one object with a key that its sources determine. `label`
+  -- tells apart objects that are made from different `names` of files.
+  -- @sace-calls takeObject
+  -- @sace-calls storeObjects
+  private function useRuntime(edit session: SymbolSession, label: String, names: List<String>) returns Bool effects [alloc, ffi]
+  do
+    let sources: List<String> = listNew()
+    for position in 0..listLength(names)
+      let path = runtimeFile(session.build.executablePath, "c_shim/" + listGet(names, position) + ".c")
+      if path == ""
+        session.report.failure = "the build needs the runtime sources: run beside ./runtime or set SAL_RUNTIME"
+        return false
+      end
+      listPush(sources, path)
+    end
+    let folder = parentFolder(listGet(sources, 0))
+    let key = label + "-" + session.target.triple + "-" + integerText(nativeSourceHash(asStrSlice(folder)))
+    listPush(session.libraries, symbolObjectPath(session.build.cacheFolder, key))
+    if takeObject(edit session.store, key)
+      return true
+    end
+    let compiles: List<HostCommand> = listNew()
+    let join = words("clang -nostdlib -r --target=" + session.target.triple + " -o")
+    listPush(join, stagedObject(session.store, key))
+    for position in 0..listLength(sources)
+      let part = stagedObject(session.store, listGet(names, position))
+      let flags = "-std=c11 -O2 -pthread --target=" + session.target.triple
+      listPush(compiles, compileStep(CompileTask(flags, listGet(sources, position), part)))
+      listPush(join, part)
+    end
+    if not runSymbolStep(edit session, compiles) or not runSymbolStep(edit session, oneCommand(join))
+      return false
+    end
+    return storeObjects(edit session, oneText(key))
+  end
+
+  -- The runtime, and the hosted library if the sources need it.
+  -- @sace-calls useRuntime
+  private function findLibraries(edit session: SymbolSession) returns Bool effects [alloc, ffi]
+  do
+    if not useRuntime(edit session, "runtime", words("sal_rt_core sal_rt_collections sal_rt_values sal_rt_os"))
+      return false
+    end
+    if filesUseHost(session.build.files)
+      let library = hostedLibrary(session.build.executablePath)
+      if library == ""
+        session.report.failure = "hosted modules need bash runtime/stdlib_ffi/build_archive.sh first"
+        return false
+      end
+      listPush(session.libraries, library)
+    end
+    return true
+  end
+
+  -- Everything but the sources that a finished program depends on.
+  private function setupDigest(session: SymbolSession) returns String effects [alloc, ffi]
+  do
+    let parts: List<String> = listNew()
+    listPush(parts, session.target.triple)
+    listPush(parts, integerText(session.target.optimization))
+    listPush(parts, session.target.compiler)
+    listPush(parts, session.build.entryName)
+    listPush(parts, session.build.outputPath)
+    for position in 0..listLength(session.libraries)
+      let library = listGet(session.libraries, position)
+      listPush(parts, library + " " + stampOf(library))
+    end
+    return joinText(parts, "\n")
+  end
+
+  -- Compiles a module that Clang reads from its standard input.
+  private function compileText(text: String, level: Int, object: String) returns HostCommand effects [alloc]
+  do
+    let command = words("clang -x ir -O" + integerText(level) + " -Wno-override-module -c - -o")
+    listPush(command, object)
+    return HostCommand(command, "", text, 1200)
+  end
+
+  -- Compiles one batch of modules. Only once all are complete they go into the cache.
+  -- @sace-calls compileText
+  -- @sace-calls storeObjects
+  private function compileSymbols(edit session: SymbolSession, objects: List<SymbolObject>, texts: List<String>) returns Bool
+    effects [alloc, ffi]
+  do
+    let commands: List<HostCommand> = listNew()
+    let keys: List<String> = listNew()
+    for position in 0..listLength(objects)
+      let object = listGet(objects, position)
+      let staged = stagedObject(session.store, object.objectKey)
+      listPush(commands, compileText(listGet(texts, position), session.target.optimization, staged))
+      listPush(keys, object.objectKey)
+      listPush(session.report.compiled, object.name)
+    end
+    return runSymbolStep(edit session, commands) and storeObjects(edit session, keys)
+  end
+
+  -- Takes a module for the object, and compiles whenever a batch is full.
+  private record SymbolQueue
+    objects: List<SymbolObject>
+    texts: List<String>
+  end
+
+  private function flushSymbols(edit session: SymbolSession, edit queue: SymbolQueue) returns Bool effects [alloc, ffi]
+  do
+    if listLength(queue.objects) == 0
+      return true
+    end
+    let isDone = compileSymbols(edit session, queue.objects, queue.texts)
+    queue = SymbolQueue(listNew(), listNew())
+    return isDone
+  end
+
+  private function queueSymbol(edit queue: SymbolQueue, piece: SymbolUnit, emitted: LlvmEmitResult) returns String effects [alloc]
+  do
+    if listLength(emitted.errors) > 0
+      return piece.name + ": " + joinText(emitted.errors, "\n")
+    end
+    listPush(queue.objects, SymbolObject(piece.name, piece.objectKey))
+    listPush(queue.texts, emitted.llvmText)
+    return ""
+  end
+
+  -- The objects of a program in link order, all of them in the cache; none after a failure.
+  private function programObjects(edit session: SymbolSession, take module: MirModule) returns List<SymbolObject>
+    effects [alloc, ffi]
+  do
+    let program = symbolProgram(module, session.target)
+    let entry = planEntryUnit(program, session.build.entryName)
+    let objects: List<SymbolObject> = listNew()
+    listPush(objects, SymbolObject(entry.name, entry.objectKey))
+    var queue = SymbolQueue(listNew(), listNew())
+    if not takeObject(edit session.store, entry.objectKey)
+      session.report.failure = queueSymbol(edit queue, entry, emitEntryUnit(program, entry))
+    end
+    var cursor = module.functions
+    while session.report.failure == ""
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let piece = planSymbolUnit(program, unbox(head))
+          listPush(objects, SymbolObject(piece.name, piece.objectKey))
+          if not takeObject(edit session.store, piece.objectKey)
+            session.report.failure = queueSymbol(edit queue, piece, emitSymbolUnit(program, piece, head))
+          end
+          if listLength(queue.objects) >= 256
+            let _ = flushSymbols(edit session, edit queue)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if session.report.failure != "" or not flushSymbols(edit session, edit queue)
+      return listNew()
+    end
+    session.report.objectCount = listLength(objects)
+    return objects
+  end
+
+  -- Lowers what the entry reaches. An empty module comes with a failure.
+  private function lowerForSymbols(edit session: SymbolSession, edit program: CheckedFlatProgram) returns MirModule
+    effects [alloc]
+  do
+    let entries: List<String> = listNew()
+    listPush(entries, session.build.entryName)
+    let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      session.report.failure = joinText(lowered.errors, "\n")
+    else if not ir::verify::verifyNativeDeclarations(lowered.module)
+      session.report.failure = "the compiler made declarations that contradict each other"
+    end
+    return lowered.module
+  end
+
+  private function objectPaths(session: SymbolSession, objects: List<SymbolObject>) returns List<String> effects [alloc]
+  do
+    let paths: List<String> = listNew()
+    for position in 0..listLength(objects)
+      listPush(paths, symbolObjectPath(session.build.cacheFolder, listGet(objects, position).objectKey))
+    end
+    return paths
+  end
+end

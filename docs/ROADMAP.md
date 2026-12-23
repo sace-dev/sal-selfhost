@@ -126,20 +126,9 @@ bash tests/oracle/run_oracle.sh --compiler "$SAL1_VM" --diff
 
 ---
 
-## Wave 4 — Tier 1 Cranelift JIT/AOT (`backends/cranelift/`) `[Parity]`
+## Wave 4 — Removed
 
-**Goal:** Fast (`~5–15ms`) native JIT/AOT for compute-heavy math, fuzzing, `sal bench`, and fast dev builds via a tiny frozen prebuilt `libcranelift_sal` C-ABI shim (zero Cargo builds in `sal-selfhost`'s inner loop).
-
-### Parallelizable Agent Slices
-- **Slice 4A (`backends/cranelift/clif_emit.sal`) `[Parity]`:** Thin emitter translating pre-lowered `SAL-MIR` (`TargetCaps::Native`) into `libcranelift_sal` C-ABI calls.
-- **Slice 4B (Frozen Shim Verification & Bench) `[Parity]`:** Bind against `runtime/abi.sal` (`sal_rt_*`), verify ABI parity tests and `sal bench` / property fuzzing speedups.
-
-### Exit Gate Commands
-```bash
-bash tests/oracle/run_oracle.sh --compiler "$SAL1_CRANELIFT" --diff
-"$SAL1_CRANELIFT" test --prop-cases 2000 tests/passes/
-```
-**Blind Red-Team Audit Gate:** Confirm `backends/cranelift/` contains zero duplicated lowering passes (no monomorphization, CoW, or secret logic) and matches Tier 0 VM across random property tests.
+This wave added a Cranelift backend and its Rust shim. Both have since been deleted: LLVM is the only native backend.
 
 ---
 
@@ -191,4 +180,4 @@ bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal2 --diff
 bash tests/oracle/run_oracle.sh --compiler ./build/sal2 --diff
 ./build/sal2 test --stdlib stdlib/**/*.sal
 ```
-**Blind Red-Team Audit Gate:** Cross-backend differential fuzzing (VM vs LLVM vs Cranelift vs WASM vs C11/Rust/JS), verify `sal2 prove --lean` self-certifies all 14 kernels with zero `sorry`, and verify zero regressions in `sha256(sal2) == sha256(sal3)`.
+**Blind Red-Team Audit Gate:** Cross-backend differential fuzzing (VM vs LLVM vs WASM vs C11/Rust/JS), verify `sal2 prove --lean` self-certifies all 14 kernels with zero `sorry`, and verify zero regressions in `sha256(sal2) == sha256(sal3)`.

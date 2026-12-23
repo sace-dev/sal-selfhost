@@ -2,9 +2,9 @@
 
 SAL is a compiled systems language with mutable value semantics, declared effects, linear `Result`s and contracts that can be tested or proved. There is no garbage collector and there are no lifetime annotations.
 
-This repository is the SAL compiler written in SAL. The Rust compiler, [Stage 0](https://github.com/sace-dev/sal), builds it once. After that it compiles itself, and the output is byte-identical from one generation to the next.
+This repository is the SAL compiler written in SAL. The compiler is called `sal3`. It compiles itself, and the output is byte-identical from one generation to the next. The older Rust compiler, [Stage 0](https://github.com/sace-dev/sal), is only needed to build the first one from source.
 
-It is a work in progress, and Stage 0 is still the complete toolchain. [What is proved and what is tested](#what-is-proved-vs-what-is-tested) says exactly what you can rely on.
+It is a work in progress. [What is proved and what is tested](#what-is-proved-vs-what-is-tested) says exactly what you can rely on.
 
 ## A Taste of SAL
 
@@ -43,20 +43,20 @@ end
 - `edit` is exclusive in-place mutation and `take` transfers ownership. Everything else is a read.
 - Functions are pure unless they declare `effects [...]`. Printing needs `io`.
 - `Secret<T>` cannot be passed to a function with `io`, `log`, `net`, `hw` or `ffi` effects, or compared with `==`. It is zeroed on drop.
-- `requires`, `ensures` and `law` are checked at run time by `sal test`. `sal3 prove` proves those that linear integer reasoning decides, for every input. `--solver auto` hands the harder ones to Z3 and Lean 4.
+- `requires`, `ensures` and `law` are checked at run time by `sal3 test`. `sal3 prove` proves those that linear integer reasoning decides, for every input. `--solver auto` hands the harder ones to Z3 and Lean 4.
 
 ## Status
 
 | Area | State |
 |---|---|
 | Self-hosting | Fixed point on Linux x86_64 and macOS ARM64. `sal2`, `sal3` and later generations are byte-identical on the same host and toolchain. |
-| Commands | `check`, `run`, `test`, `fmt`, `prove` and `emit` work. `prove` exits with 0 only when every obligation is proved. `build` writes LLVM IR, so linking with Clang is a separate step. `build --target wasm` writes a module and a JavaScript loader. `fmt` takes files, not folders. `test` runs both `test` and `law` blocks in the VM, or as native code with `--native`. |
+| Commands | `check`, `run`, `test`, `fmt`, `prove` and `emit` work. `prove` exits with 0 only when every obligation is proved. `build` writes LLVM IR, so linking with Clang is a separate step. `build --target wasm` writes a module and a JavaScript loader. `fmt` takes files, not folders. `test` runs both `test` and `law` blocks as native code, or in the VM with `--vm`. |
 | LLVM backend | Emits textual IR, in 64 parallel shards for compiler builds. Clang optimizes and links it. |
-| Cranelift backend | Direct native objects through a small Rust shim. The object driver is exercised on Linux x86_64 only. |
 | Other targets | `emit` also writes `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean` and `quint`. A target that cannot express a program refuses it. The formal targets warn about each declaration they leave out. `wasm` writes a binary file with `-o` and hex to stdout. |
-| Bytecode VM | Runs `sal3 run` and `sal3 test`. It cannot call the host, so code that performs I/O traps there. `sal3 test --native` compiles the tests with Clang instead and runs them on all cores. |
-| Standard library | 95 modules. The 9 pure subsystems pass under `sal3 test`. The 9 hosted ones need `runtime/stdlib_ffi/`, so they pass under `sal3 test --native` only. |
-| Language coverage | Some programs pass `check` but cannot run yet, including any that use `Queue`, `Set` or `for` over a `List`. [`known_gaps.py`](./tests/parity/known_gaps.py) has the full list. |
+| Tests | `sal3 test` compiles the tests with Clang and runs them on all cores. `--filter` picks tests and laws by name. |
+| Bytecode VM | Runs `sal3 run` and `sal3 test --vm`, and needs no Clang. It cannot call the host, so code that performs I/O traps there. |
+| Standard library | 95 modules. The 9 pure subsystems pass natively and in the VM. The 9 hosted ones need `runtime/stdlib_ffi/`, so they only pass natively. |
+| Language coverage | Programs that pass `check` but run differently in the VM and as native code are listed in [`known_gaps.py`](./tests/parity/known_gaps.py). No gap is known at the moment. |
 | Incremental builds | `check`, `emit` and `build` accept `--cache-dir`. See [`docs/INCREMENTAL.md`](./docs/INCREMENTAL.md). |
 
 Waves 1 to 5 of [`docs/ROADMAP.md`](./docs/ROADMAP.md) are in place and Wave 6 is under way. Its backends and its prover run from the command line.
@@ -68,11 +68,11 @@ Waves 1 to 5 of [`docs/ROADMAP.md`](./docs/ROADMAP.md) are in place and Wave 6 i
 - `frontend/`, `diag/`, `pkg/`, `util/`: lexer, parser, checker, formatter, diagnostics and module loading
 - `prove/`: prover, proof cache and solver protocol
 - `ir/`: lowering, ownership, check insertion, optimization and MIR verification
-- `backends/`: `llvm/`, `cranelift/` and `vm/`
+- `backends/`: `llvm/`, `vm/` and the other emit targets
 - `shell/`: command line
 - `stdlib/`: standard library, described in [`docs/STDLIB.md`](./docs/STDLIB.md)
-- `runtime/`: the C11 runtime (`c_shim/`), the Cranelift shim and the hosted library (`stdlib_ffi/`)
-- `tests/`: bootstrap driver, Stage 0 oracle, parity and fuzz suite, Quint models
+- `runtime/`: the C11 runtime (`c_shim/`) and the hosted library (`stdlib_ffi/`)
+- `tests/`: bootstrap driver, oracle fixtures, parity and fuzz suite, Quint models
 - `benchmarks/`: 1M-line compiler benchmark and kernel benchmarks
 
 ## What Is Proved vs. What Is Tested
@@ -96,13 +96,13 @@ Read these limits before relying on them:
   - `mvs`: 2 bindings with up to 4 readers each, and access paths of a root plus at most 2 fields.
   - `decimal`: scales 0 to 28. Commutativity across different scales is proved for scales 2 and 5 only.
   - `scan`: line and column numbers below 2^32 - 1.
-- **The proofs are about SAL source.** They trust Stage 0's translation to Lean and the compiler that builds the kernels.
+- **The proofs are about SAL source.** They trust the translation to Lean and the compiler that builds the kernels.
 
 Quint models of `cow`, `pool` and `mvs` are also explored by simulation, and the traces are replayed against the compiled kernels. That is model-based testing, not proof.
 
 ### Tested, not proved
 
-- **Frontend, lowering, MIR verification and backends:** unit tests, spec fixtures compared with Stage 0, and a seeded generator that compares a Python model, the VM and native code. Every run also replays the known gaps.
+- **Frontend, lowering, MIR verification and backends:** unit tests, spec fixtures with expected results, and a seeded generator that compares a Python model, the VM and native code. Every run also replays the known gaps.
 - **C11 runtime:** its test program runs under ASan, UBSan, LSan and TSan, in both direct and checked-slot modes.
 - **Standard library:** SAL `test`s and `law`s, plus Rust integration tests for the hosted half.
 - **Self-hosting:** consecutive generations are compared byte for byte. This shows the build is deterministic and stable. It does not show that the compiler is correct.
@@ -113,9 +113,19 @@ Quint models of `cow`, `pool` and `mvs` are also explored by simulation, and the
 
 ## Quickstart
 
-You need Bash, Python 3.9+, Clang and Rust 1.96 or later. Linux also needs `lld` and GNU `objcopy` (`apt install clang lld binutils python3`). macOS needs the Xcode command line tools.
+To use SAL, install a release as [`docs/INSTALL.md`](./docs/INSTALL.md) describes. The rest of this section builds the compiler from source.
 
-Build Stage 0, then bootstrap. On four CPU cores this takes about two minutes for Stage 0 and six for the bootstrap:
+You need Bash, Python 3.9+ and Clang. Linux also needs `lld` and GNU `objcopy` (`apt install clang lld binutils python3`). macOS needs the Xcode command line tools.
+
+With `sal3` installed, let it compile this source tree. The result is `build/sal3`:
+
+```bash
+bash tests/bootstrap/bootstrap.sh --from-sal2 "$(command -v sal3)"
+```
+
+This builds `build/sal4` with `build/sal3`, too, and fails unless both are identical.
+
+Without a `sal3`, for example on a platform that has no release, build Stage 0 first. It needs Rust 1.96 or later. On four CPU cores this takes about two minutes for Stage 0 and six for the bootstrap:
 
 ```bash
 git clone https://github.com/sace-dev/sal.git ../sal
@@ -126,15 +136,13 @@ export SAL_BIN="$CARGO_TARGET_DIR/release/sal"
 bash tests/bootstrap/bootstrap.sh
 ```
 
-This builds `sal1` with Stage 0, `sal2` with `sal1` and `sal3` with `sal2`, fails unless `sal2` and `sal3` are identical, and compares `sal2` with Stage 0 on the oracle fixtures. To check one more generation (`sal3 == sal4`), run `bash tests/bootstrap/bootstrap.sh --from-sal2 build/sal3`.
+This builds `sal1` with Stage 0, `sal2` with `sal1` and `sal3` with `sal2`, fails unless `sal2` and `sal3` are identical, and compares `sal2` with Stage 0 on the oracle fixtures.
 
-Try the example. The VM cannot print, so the last step compiles `main` natively:
+Try the example. `sal3 test` runs its test and its law as native code. The VM behind `sal3 run` cannot print, so the last step compiles `main`:
 
 ```bash
 ./build/sal3 check examples/hello_sal.sal
 ./build/sal3 test examples/hello_sal.sal
-"$SAL_BIN" test examples/hello_sal.sal      # also runs the law
-"$SAL_BIN" run examples/hello_sal.sal main
 
 ./build/sal3 emit llvm --triple "$(clang -dumpmachine)" --entry main examples/hello_sal.sal -o build/hello.ll
 clang -std=c11 -O2 build/hello.ll runtime/c_shim/sal_rt_{core,collections,values,os}.c -lm -o build/hello
@@ -143,7 +151,7 @@ clang -std=c11 -O2 build/hello.ll runtime/c_shim/sal_rt_{core,collections,values
 
 ## Running the Tests
 
-[`ci.yml`](./.github/workflows/ci.yml) runs the style gates, runtime sanitizers, Rust shims, bootstrap, oracle, parity suite and example from a fresh clone. The Lean proofs, Quint models and SAL unit test suites are not in CI. They run as the suites in `sace.toml`.
+[`ci.yml`](./.github/workflows/ci.yml) runs the style gates, runtime sanitizers, Rust shim, bootstrap, oracle, parity suite and example from a fresh clone. The Lean proofs, Quint models and SAL unit test suites are not in CI. They run as the suites in `sace.toml`.
 
 **C11 runtime under sanitizers.** Repeat with `-fsanitize=thread`, and with `-DSAL_RT_CHECKED_SLOTS=1` added:
 
@@ -153,10 +161,9 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefine
 ./build/sal_rt_test
 ```
 
-**Rust shims:**
+**Rust shim:**
 
 ```bash
-(cd runtime/cranelift_shim && cargo clippy --all-targets -- -D warnings && cargo test)
 (cd runtime/stdlib_ffi && cargo clippy --all-targets -- -D warnings && cargo test)
 ```
 
@@ -166,17 +173,17 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefine
 python3 tests/parity/run_parity.py
 ```
 
-**Standard library.** The hosted modules need their Rust library, which `--native` finds in `$CARGO_TARGET_DIR` or `runtime/stdlib_ffi/target`:
+**Standard library.** The hosted modules need their Rust library, which `sal3 test` finds in `$CARGO_TARGET_DIR` or `runtime/stdlib_ffi/target`:
 
 ```bash
 bash runtime/stdlib_ffi/build_archive.sh
-./build/sal3 test --native --stdlib=stdlib
+./build/sal3 test --stdlib=stdlib
 ```
 
-**Oracle fixtures.** Stage 1 needs `--mode run`. The default mode also asks for Wasm and proofs:
+**Oracle fixtures.** `--mode run` checks diagnostics, values and traps. The default mode also asks for Wasm and proofs:
 
 ```bash
-bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3 --diff
+bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3
 ```
 
 **Kernel proofs.** These need a Lean 4 toolchain:

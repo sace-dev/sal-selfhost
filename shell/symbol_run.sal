@@ -1,0 +1,246 @@
+namespace shell.native_entry
+  use types::mir
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_emit
+
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use shell::law_tests
+
+  use shell::native_tests
+
+  use shell::outcome
+
+  use shell::symbol_cache
+
+  use util::text
+
+  -- What goes with the objects of the tests: the runtime with the test runner, the table of tests that
+  -- it reads, and the hosted library if there is one. Without it the linker says what is missing.
+  -- @sace-calls useRuntime
+  -- @sace-calls takeObject
+  -- @sace-calls storeObjects
+  private function testLibraries(edit session: SymbolSession, tests: List<NativeTest>) returns Bool effects [alloc, ffi]
+  do
+    let sources = words("sal_rt_core sal_rt_collections sal_rt_values sal_rt_os sal_test_runner")
+    if not useRuntime(edit session, "runtime-tests", sources)
+      return false
+    end
+    let table = nativeTestTable(tests)
+    let key = "tests-" + cacheDigest(table)
+    listPush(session.libraries, symbolObjectPath(session.build.cacheFolder, key))
+    if not takeObject(edit session.store, key)
+      let command = words("clang -x c -std=c11 -O0 -c - -o")
+      listPush(command, stagedObject(session.store, key))
+      let commands: List<HostCommand> = listNew()
+      listPush(commands, HostCommand(command, "", table, 1200))
+      if not runSymbolStep(edit session, commands) or not storeObjects(edit session, oneText(key))
+        return false
+      end
+    end
+    let library = hostedLibrary(session.build.executablePath)
+    if library != "" and filesUseHost(session.build.files)
+      listPush(session.libraries, library)
+    end
+    return true
+  end
+
+  -- The module in shards without optimization, beside the test program, as no other run can use them.
+  private function shardObjects(edit session: SymbolSession, take module: MirModule) returns List<String> effects [alloc, ffi]
+  do
+    let emitted = emitLlvmShards(module, "", LlvmOutput(session.target.triple, 64))
+    let mark = "; === SAL_LLVM_SHARD "
+    let parts = splitText(emitted.llvmText, mark)
+    let paths: List<String> = listNew()
+    let commands: List<HostCommand> = listNew()
+    for position in 1..listLength(parts)
+      let path = session.build.outputPath + "-" + integerText(position) + ".o"
+      listPush(paths, path)
+      listPush(commands, compileText(mark + listGet(parts, position), 0, path))
+    end
+    session.report.failure = joinText(emitted.errors, "\n")
+    if session.report.failure == ""
+      let _ = runSymbolStep(edit session, commands)
+    end
+    return paths
+  end
+
+  -- The objects of all functions in the module, from the cache where a build or another run left them.
+  -- More than 2000 processes take longer than all shards, as after the first edit of what most tests reach.
+  -- @sace-calls objectPaths
+  -- @sace-calls takeObject
+  private function testObjects(edit session: SymbolSession, take module: MirModule) returns List<String> effects [alloc, ffi]
+  do
+    let program = symbolProgram(module, session.target)
+    let objects: List<SymbolObject> = listNew()
+    var missing: List<SymbolUnit> = listNew()
+    var functions: MirSeq<MirFunction> = MirNil
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let piece = planSymbolUnit(program, unbox(head))
+          listPush(objects, SymbolObject(piece.name, piece.objectKey))
+          if not takeObject(edit session.store, piece.objectKey)
+            listPush(missing, piece)
+            functions = MirCons(head, own(functions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var position = listLength(missing)
+    if position > 2000
+      return shardObjects(edit session, take module)
+    end
+    var queue = SymbolQueue(listNew(), listNew())
+    while session.report.failure == ""
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          position = position - 1
+          let piece = listGet(missing, position)
+          session.report.failure = queueSymbol(edit queue, piece, emitSymbolUnit(program, piece, head))
+          if listLength(queue.objects) >= 256
+            let _ = flushSymbols(edit session, edit queue)
+          end
+          functions = unbox(tail)
+      end
+    end
+    let _ = flushSymbols(edit session, edit queue)
+    return objectPaths(session, objects)
+  end
+
+  -- Builds the test program, after a second try with new objects if need be. False after a failure.
+  -- @sace-calls testLibraries
+  -- @sace-calls testObjects
+  -- @sace-calls linkSymbols
+  -- @sace-calls forgetObjects
+  -- @sace-calls keepFailure
+  private function linkTestProgram(edit session: SymbolSession, take module: MirModule, tests: List<NativeTest>) returns Bool
+    effects [alloc, ffi]
+  do
+    let output = session.build.outputPath
+    for _ in 0..2
+      if not testLibraries(edit session, tests)
+        return false
+      end
+      let copy = module
+      let objects = testObjects(edit session, take copy)
+      if session.report.failure != ""
+        return false
+      end
+      if linkSymbols(edit session, objects, output)
+        return true
+      end
+      if not forgetObjects(edit session)
+        break
+      end
+    end
+    keepFailure(edit session)
+    return false
+  end
+
+  -- What a test program reported, or a failure unless it was a pass for each of its tests, in order.
+  function confirmedOutcome(outcome: ShellOutcome, tests: List<NativeTest>) returns ShellOutcome effects [alloc]
+  do
+    let passes: List<String> = listNew()
+    for position in 0..listLength(tests)
+      listPush(passes, "PASS " + listGet(tests, position).shownName)
+    end
+    if outcome.exitCode != 0 or joinText(outcome.outputLines, "\n") == joinText(passes, "\n")
+      return outcome
+    end
+    let count = integerText(listLength(tests))
+    return combineShellOutcomes(outcome, shellLine("the test program did not report that all " + count + " tests passed", 1))
+  end
+
+  -- How many tests and laws passed. Those that nothing can run count, too, as they never will.
+  function settledCount(outcome: ShellOutcome) returns Int
+  do
+    var count = 0
+    for position in 0..listLength(outcome.outputLines)
+      let line = listGet(outcome.outputLines, position)
+      if startsWith(line, "PASS ") or startsWith(line, "SKIP ")
+        count = count + 1
+      end
+    end
+    return count
+  end
+
+  -- Compiles what the tests reach and runs them. The program is in a folder of this process, so no other
+  -- run can put its own in the same place.
+  -- @sace-calls linkTestProgram
+  -- @sace-calls confirmedOutcome
+  private function runTestFunctions(
+    edit session: SymbolSession,
+    edit program: CheckedFlatProgram,
+    tests: List<NativeTest>
+  ) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    let entries: List<String> = listNew()
+    for position in 0..listLength(tests)
+      listPush(entries, listGet(tests, position).functionName)
+    end
+    let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return ShellOutcome(1, listNew(), lowered.errors)
+    end
+    let module = lowered.module
+    if not ir::verify::verifyNativeDeclarations(module)
+      return shellLine("the compiler made declarations that contradict each other", 1)
+    end
+    let scratch = nativeScratchOpen()
+    if scratch == 0
+      return shellLine("cannot make a scratch folder", 1)
+    end
+    session.build.outputPath = nativeText(scratch) + "/run_tests"
+    var isBuilt = false
+    if lockCache(edit session)
+      loadObjects(edit session.store)
+      isBuilt = linkTestProgram(edit session, take module, tests)
+      unlockCache(edit session)
+    end
+    let outcome = if isBuilt
+      confirmedOutcome(runTestProgram(session.build.outputPath), tests)
+    else
+      shellLine(session.report.failure, 1)
+    end
+    let _ = nativeScratchClose()
+    return outcome
+  end
+
+  test "only a pass of every test counts as one" effects [alloc]
+  do
+    let tests: List<NativeTest> = listNew()
+    listPush(tests, NativeTest("app::first", "one"))
+    listPush(tests, NativeTest("app::two\nlines", "two"))
+    let complete = splitText("PASS app::first\nPASS app::two\nlines", "\n")
+    assertEq(confirmedOutcome(ShellOutcome(0, complete, listNew()), tests).exitCode, 0)
+    let others = ["PASS app::first", "PASS app::first\nPASS app::third", "", "PASS app::first\nPASS app::two\nlines\nPASS app::third"]
+    for position in 0..4
+      let lines = splitText(arrayGet(others, position), "\n")
+      let outcome = confirmedOutcome(ShellOutcome(0, lines, listNew()), tests)
+      assertEq(outcome.exitCode, 1)
+      assertEq(joinText(outcome.errorLines, ""), "the test program did not report that all 2 tests passed")
+    end
+    assertEq(confirmedOutcome(ShellOutcome(3, complete, listNew()), tests).exitCode, 3)
+    assertEq(settledCount(ShellOutcome(0, complete, listNew())), 2)
+    assertEq(settledCount(ShellOutcome(0, words("PASS FAIL SKIP"), listNew())), 0)
+    assertEq(settledCount(ShellOutcome(0, splitText("PASS a|SKIP law b: why|FAIL c", "|"), listNew())), 2)
+  end
+end

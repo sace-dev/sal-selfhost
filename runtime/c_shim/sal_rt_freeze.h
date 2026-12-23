@@ -1,5 +1,6 @@
 #ifndef SAL_RT_FREEZE_H
 #define SAL_RT_FREEZE_H
+#include <stdint.h>
 
 // The owner makes no runtime calls until all readers join. Fresh threads
 // borrow its snapshot until their own reset. Never export worker handles.
@@ -7,6 +8,12 @@ typedef struct SalSnapshot SalSnapshot;
 const SalSnapshot *sal_rt_freeze_immortal(void);
 void sal_rt_attach_immortal(const SalSnapshot *snapshot);
 void sal_rt_thaw_immortal(void);
+
+// For tables that many threads write, each its own part. The owner extends a
+// list by elements it leaves unset. A thread that borrows the list copies those
+// of its own list from `first` on over them, from `start` on.
+int64_t sal_rt_list_extend(int64_t handle, int64_t count);
+int64_t sal_rt_list_fill(int64_t handle, int64_t start, int64_t source, int64_t first);
 
 #ifndef SAL_RT_CHECKED_SLOTS
 // Begin only on a fresh reader. Reset after copying and dropping all outputs.

@@ -18,7 +18,8 @@ static int run_phase(CheckBatch *batch, CheckPhase phase) {
 #else
     // Adopted trees may borrow the frozen inputs, so those stay pinned
     // until the coordinator resets.
-    if (phase.frozen) sal_rt_pin_immortal();
+    if (phase.thaw) sal_rt_thaw_immortal();
+    else if (phase.frozen) sal_rt_pin_immortal();
 #endif
     for (size_t index = 0; index < batch->pool->started; ++index) {
         void *result = batch->pool->results[index];

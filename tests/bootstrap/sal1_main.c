@@ -16,8 +16,7 @@ int64_t nativeWriteFile(const char *path, int64_t length, const char *data, int6
     if (requested_out_dir) return 0;
     // No -o: preserve artifact bytes rather than appending a print newline.
     if (!length) return fwrite(data, 1, size, stdout) == (size_t)size && !fflush(stdout);
-    int64_t name = text(path, length);
-    int64_t content = text(data, size);
+    int64_t name = text(path, length), content = text(data, size);
     int64_t result = sal_rt_fs_write_file(name, content);
     nativeTextDrop(content);
     nativeTextDrop(name);
@@ -33,7 +32,11 @@ void nativeErrorLine(const char *data, int64_t length) {
 
 #include "../../runtime/c_shim/sal_cache_io.inc"
 #include "../../runtime/c_shim/sal_artifact_io.inc"
-
+// From an unknown start. Zero without such a clock.
+int64_t nativeMonotonicMicroseconds(void) {
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) ? 0 : (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
 static _Thread_local int requested_jobs;
 #include "../../runtime/c_shim/sal_host_commands.inc"
 #include "../../runtime/c_shim/sal_host_scratch.inc"
@@ -44,8 +47,7 @@ static int jobs_option(int argc, char **argv) {
     if (argc < 2 || (strcmp(argv[1], "check") && strcmp(argv[1], "emit") && strcmp(argv[1], "prove") &&
                      strcmp(argv[1], "test"))) return argc;
     const char *setting = getenv("SAL_JOBS");
-    int output = 2;
-    int seen = 0, shards = 0;
+    int output = 2, seen = 0, shards = 0;
     for (int index = 2; index < argc; ++index) {
         if (!strcmp(argv[index], "--")) {
             while (index < argc) argv[output++] = argv[index++];

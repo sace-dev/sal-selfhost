@@ -1,0 +1,227 @@
+namespace shell.native_entry
+  use backends::llvm::symbol_emit
+
+  use shell::proc
+
+  use shell::symbol_cache
+
+  use util::text
+
+  use util::text_index
+
+  -- What the holder of a cache folder's lock knows about its objects.
+  --   staging = a folder of the holder's own, where files are made before they get their names in the
+  --             cache; empty without the lock
+  --   rows    = key and stamp of every finished object, `positions` where the row of a key is
+  --   isUsed  = whether this run took any object of an earlier one
+  private record ObjectStore
+    folder: String
+    staging: String
+    rows: List<SymbolObject>
+    positions: TextIndex
+    isUsed: Bool
+  end
+
+  private function emptyStore(folder: String) returns ObjectStore effects [alloc]
+  do
+    return ObjectStore(folder, "", listNew(), newTextIndex(), false)
+  end
+
+  private function oneText(text: String) returns List<String> effects [alloc]
+  do
+    let texts: List<String> = listNew()
+    listPush(texts, text)
+    return texts
+  end
+
+  -- `inputs` are `$1`, `$2` and so on in the script.
+  private function runScript(script: String, inputs: List<String>) returns HostResult effects [alloc, ffi]
+  do
+    let command = words("sh -c")
+    listPush(command, script)
+    listPush(command, "sh")
+    for position in 0..listLength(inputs)
+      listPush(command, listGet(inputs, position))
+    end
+    return listGet(runHostCommands(oneCommand(command), 0), 0)
+  end
+
+  -- Waits for the lock of folder `$1` and prints where its holder may stage files. The lock is a folder
+  -- with one entry, named after the machine and the process that holds it. So a killed process holds
+  -- nothing: others see that it is gone. An entry of another machine or container counts for an hour.
+  -- Whoever finds a second entry beside its own steps back. An empty folder locks nothing, and `rmdir`
+  -- removes only such a folder, so nobody takes the lock from its holder.
+  private function lockScript() returns String effects [alloc]
+  do
+    let begin = "exec 2>/dev/null; [ -d \"$1/obj\" ] || mkdir -p \"$1/obj\"; [ -w \"$1\" ] || exit 1; lock=$1/.lock; round=0; "
+    let machine = "space=$(readlink /proc/self/ns/pid); space=${space#*:?}; read -r host < /proc/sys/kernel/hostname || host=$(uname -n); "
+    let owner = "host=$host-${space%?}; own=$lock/$host.$PPID; [ ! -e \"$own\" ] || rm -rf \"$own\"; "
+    let enter = "while kill -0 $PPID; do if [ ! -d \"$lock\" ]; then if mkdir \"$lock\" \"$own\"; then set -- \"$lock\"/*; "
+    let hold = "[ $# = 1 ] && [ \"$1\" = \"$own\" ] && printf '%s\\n' \"$own\" && exit 0; fi; rmdir \"$own\"; fi; "
+    let check = "if [ $((round % 50)) = 0 ]; then for entry in \"$lock\"/*; do process=${entry##*.}; case $entry in "
+    let nearby = "\"$lock/$host\".*) case $(ps -o stat= -p $process || kill -0 $process && echo alive) in ''|Z*) rm -rf \"$entry\";; esac;; "
+    let remote = "*) find \"$entry\" -prune -mmin +60 -exec rm -rf {} ';';; esac; done; fi; "
+    let wait = "rmdir \"$lock\"; round=$((round + 1)); sleep 0.02; done; exit 1"
+    return begin + machine + owner + enter + hold + check + nearby + remote + wait
+  end
+
+  -- Until `unlockCache`, no other build or test run touches the folder. False and a failure without it.
+  private function lockCache(edit session: SymbolSession) returns Bool effects [alloc, ffi]
+  do
+    let folder = session.build.cacheFolder
+    session.store = emptyStore(folder)
+    let locked = runScript(lockScript(), oneText(folder))
+    if locked.exitCode != Some(0) or locked.timedOut
+      session.report.failure = if locked.timedOut
+        "another sal3 has used " + folder + " for 20 minutes; if none is running, remove " + folder + "/.lock"
+      else
+        "cannot write " + folder
+      end
+      return false
+    end
+    session.store.staging = joinText(textLines(locked.output.standardOutput), "\n")
+    let marker = folder + "/obj/CACHE"
+    let label = "Objects of functions, named by what they were made from. Safe to delete.\n"
+    if stampOf(marker) == "0" and nativeCachePublish(asStrSlice(marker), asStrSlice(label)) == 0
+      session.report.failure = "cannot write " + folder
+      unlockCache(edit session)
+      return false
+    end
+    return true
+  end
+
+  private function unlockCache(edit session: SymbolSession) effects [alloc, ffi]
+  do
+    let _ = runScript("exec 2>/dev/null; rmdir \"$1\" \"${1%/*}\" || { rm -rf \"$1\"; rmdir \"${1%/*}\"; }", oneText(session.store.staging))
+    session.store.staging = ""
+  end
+
+  -- `<cache>/objects.manifest` has the format of `shell::symbol_cache`, with the stamps as its objects.
+  private function storePath(store: ObjectStore) returns String effects [alloc]
+  do
+    return store.folder + "/objects.manifest"
+  end
+
+  private function loadObjects(edit store: ObjectStore) effects [alloc, ffi]
+  do
+    store.rows = decodeSymbolManifest(cacheText(storePath(store))).objects
+    store.positions = newTextIndex()
+    for position in 0..listLength(store.rows)
+      let _ = indexFirstText(edit store.positions, listGet(store.rows, position).name, position)
+    end
+  end
+
+  private function savedStamp(store: ObjectStore, key: String) returns String
+  do
+    let position = textPosition(store.positions, key)
+    if position < 0
+      return ""
+    end
+    return listGet(store.rows, position).objectKey
+  end
+
+  private function setStamp(edit store: ObjectStore, key: String, stamp: String) effects [alloc]
+  do
+    let position = indexFirstText(edit store.positions, key, listLength(store.rows))
+    if position < 0
+      listPush(store.rows, SymbolObject(key, stamp))
+    else
+      listSet(store.rows, position, SymbolObject(key, stamp))
+    end
+  end
+
+  private function saveStamps(store: ObjectStore) effects [alloc, ffi]
+  do
+    let path = storePath(store)
+    let text = encodeSymbolManifest(SymbolManifest("", "", listNew(), store.rows))
+    let _ = nativeCachePublish(asStrSlice(path), asStrSlice(text))
+  end
+
+  -- Whether the cache has this object just as a run left it. Any other file under its name was damaged
+  -- or never finished.
+  private function takeObject(edit store: ObjectStore, key: String) returns Bool effects [alloc, ffi]
+  do
+    let stamp = savedStamp(store, key)
+    if stamp == "" or stamp != stampOf(symbolObjectPath(store.folder, key))
+      return false
+    end
+    store.isUsed = true
+    return true
+  end
+
+  private function stagedObject(store: ObjectStore, key: String) returns String effects [alloc]
+  do
+    return store.staging + "/" + key + ".o"
+  end
+
+  -- Gives staged objects their names in the cache, each at once.
+  private function storeObjects(edit session: SymbolSession, keys: List<String>) returns Bool effects [alloc, ffi]
+  do
+    let command = words("mv -f")
+    for position in 0..listLength(keys)
+      listPush(command, stagedObject(session.store, listGet(keys, position)))
+    end
+    listPush(command, session.store.folder + "/obj/")
+    if not runSymbolStep(edit session, oneCommand(command))
+      return false
+    end
+    for position in 0..listLength(keys)
+      let key = listGet(keys, position)
+      let stamp = stampOf(symbolObjectPath(session.store.folder, key))
+      setStamp(edit session.store, key, stamp)
+    end
+    saveStamps(session.store)
+    return true
+  end
+
+  private function failureKey() returns String
+  do
+    return "link failure"
+  end
+
+  -- After a failed link: whether to make all objects anew and try again, as one from the cache may be to
+  -- blame. It isn't when the same failure came before with new objects only.
+  private function forgetObjects(edit session: SymbolSession) returns Bool effects [alloc]
+  do
+    if not session.store.isUsed or savedStamp(session.store, failureKey()) == cacheDigest(session.report.failure)
+      return false
+    end
+    let staging = session.store.staging
+    session.store = emptyStore(session.store.folder)
+    session.store.staging = staging
+    session.libraries = listNew()
+    session.report.failure = ""
+    session.report.compiled = listNew()
+    return true
+  end
+
+  -- What `forgetObjects` has to know the next time, after a link that failed for good.
+  private function keepFailure(edit session: SymbolSession) effects [alloc, ffi]
+  do
+    setStamp(edit session.store, failureKey(), cacheDigest(session.report.failure))
+    saveStamps(session.store)
+  end
+
+  test "one failed link makes all objects anew, the same one again doesn't" effects [alloc]
+  do
+    let build = SymbolBuild(listNew(), "cache", "app", 2, "main", "", "", false)
+    let report = SymbolBuildReport("undefined symbol", listNew(), 0, listNew(), listNew(), 0, words("app::main"), false)
+    var session = SymbolSession(build, SymbolTarget("", 2, ""), words("runtime.o"), report, emptyStore("cache"))
+    session.store.staging = "cache/.lock/host.7"
+    setStamp(edit session.store, "first", "12")
+    setStamp(edit session.store, "second", "34")
+    setStamp(edit session.store, "first", "56")
+    assertEq(savedStamp(session.store, "first") + savedStamp(session.store, "second") + savedStamp(session.store, "third"), "5634")
+    assertEq(listLength(session.store.rows), 2)
+    assert(not forgetObjects(edit session))
+    session.store.isUsed = true
+    assert(forgetObjects(edit session))
+    assertEq(savedStamp(session.store, "first") + session.report.failure, "")
+    assertEq(listLength(session.libraries) + listLength(session.report.compiled), 0)
+    assertEq(stagedObject(session.store, "first"), "cache/.lock/host.7/first.o")
+    session.store.isUsed = true
+    session.report.failure = "undefined symbol"
+    setStamp(edit session.store, failureKey(), cacheDigest("undefined symbol"))
+    assert(not forgetObjects(edit session))
+  end
+end

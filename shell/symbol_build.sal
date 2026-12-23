@@ -1,0 +1,327 @@
+namespace shell.native_entry
+  use types::diag
+
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use shell::fs_io
+
+  use shell::standard_library
+
+  use shell::symbol_cache
+
+  use shell::symbol_graph
+
+  use shell::symbol_hash
+
+  use shell::symbol_link
+
+  use util::text
+
+  -- A build with one object file per function. Only functions whose code can differ from the last
+  -- build in the same cache folder go through LLVM; then the program is linked from all objects.
+  --   triple = empty for this machine, `entryName` empty for `main`
+  --   executablePath = this compiler, to find the runtime and to tell its builds apart
+  record SymbolBuild
+    files: List<SourceFile>
+    cacheFolder: String
+    outputPath: String
+    optimization: Int
+    entryName: String
+    triple: String
+    executablePath: String
+    strictImports: Bool
+  end
+
+  --   failure     = why there is no program, or empty; `diagnostics` if the sources are at fault
+  --   symbolCount = all declarations, `dirtySymbols` those that changed, `removedSymbols` those that left
+  --   objectCount = functions in the program, `compiled` those that LLVM saw
+  --   isLinked    = false if the program was up to date
+  record SymbolBuildReport
+    failure: String
+    diagnostics: List<Diagnostic>
+    symbolCount: Int
+    dirtySymbols: List<String>
+    removedSymbols: List<String>
+    objectCount: Int
+    compiled: List<String>
+    isLinked: Bool
+  end
+
+  -- More threads cost the linker more time than they save on programs of this size.
+  private function driverLink(session: SymbolSession, objects: List<String>, output: String) returns List<String> effects [alloc]
+  do
+    let command = words("clang -pthread")
+    listPush(command, "--target=" + session.target.triple)
+    if not isDarwinTriple(session.target.triple)
+      listPush(command, "-fuse-ld=lld")
+      listPush(command, "-Wl,--threads=4")
+    end
+    for position in 0..listLength(objects)
+      listPush(command, listGet(objects, position))
+    end
+    listPush(command, "-lm")
+    listPush(command, "-ldl")
+    listPush(command, "-o")
+    listPush(command, output)
+    return command
+  end
+
+  private function isDarwinTriple(triple: String) returns Bool
+  do
+    return containsText(triple, "darwin") or containsText(triple, "macos")
+  end
+
+  private function linkTemplatePath(session: SymbolSession) returns String effects [alloc]
+  do
+    return session.build.cacheFolder + "/link." + session.target.triple
+  end
+
+  -- How to call the linker without Clang, from the cache or from Clang. Empty where that is unknown.
+  private function savedLinkTemplate(session: SymbolSession, output: String) returns List<String> effects [alloc, ffi]
+  do
+    if isDarwinTriple(session.target.triple)
+      return listNew()
+    end
+    let path = linkTemplatePath(session)
+    let saved = splitText(cacheText(path), "\n")
+    if listHas(saved, objectsWord()) and listHas(saved, outputWord())
+      return saved
+    end
+    let objects = oneText(listGet(session.libraries, 0))
+    let question = words("clang -###")
+    let driven = driverLink(session, objects, output)
+    for position in 1..listLength(driven)
+      listPush(question, listGet(driven, position))
+    end
+    let answer = listGet(runHostCommands(oneCommand(question), 0), 0)
+    let template = linkTemplate(answer.output.standardError, LinkProbe(listGet(objects, 0), output))
+    let text = joinText(template, "\n")
+    if listLength(template) > 0
+      let _ = nativeCachePublish(asStrSlice(path), asStrSlice(text))
+    end
+    return template
+  end
+
+  -- The arguments that name all objects. A long list goes through a file, as the system limits how
+  -- much a program can be passed.
+  private function linkInputs(session: SymbolSession, objects: List<String>) returns List<String> effects [alloc, ffi]
+  do
+    let paths = listClone(objects)
+    for position in 0..listLength(session.libraries)
+      listPush(paths, listGet(session.libraries, position))
+    end
+    if listLength(paths) <= 1000
+      return paths
+    end
+    let listing = session.store.staging + "/link.objects"
+    let text = responseText(paths)
+    let _ = nativeCachePublish(asStrSlice(listing), asStrSlice(text))
+    return oneText("@" + listing)
+  end
+
+  -- When the saved command fails, for one because Clang has moved, Clang itself has the last word,
+  -- and the next build asks it again.
+  private function linkSymbols(edit session: SymbolSession, objects: List<String>, output: String) returns Bool
+    effects [alloc, ffi]
+  do
+    let inputs = linkInputs(session, objects)
+    let template = savedLinkTemplate(session, output)
+    if listLength(template) > 0
+      let direct = linkCommand(template, inputs, output)
+      let result = listGet(runHostCommands(oneCommand(direct), 0), 0)
+      if result.exitCode == Some(0)
+        return true
+      end
+      let path = linkTemplatePath(session)
+      let nothing = ""
+      let _ = nativeCachePublish(asStrSlice(path), asStrSlice(nothing))
+    end
+    let driven = oneCommand(driverLink(session, inputs, output))
+    return runSymbolStep(edit session, driven)
+  end
+
+  private function lastText(texts: List<String>) returns String
+  do
+    return listGet(texts, listLength(texts) - 1)
+  end
+
+  -- Which file a path names now, as only the system knows it. A replaced file never comes back.
+  private function fileNumber(printed: HostResult) returns String effects [alloc]
+  do
+    let found = words(printed.output.standardOutput)
+    if printed.exitCode != Some(0) or listLength(found) == 0
+      return ""
+    end
+    return listGet(found, 0)
+  end
+
+  -- Links in a new folder beside the program, which then takes the place of the old one at once. Folders
+  -- of killed builds go first. A device is written as it is. The result is the program's stamp: `0` if
+  -- a build with another cache has replaced it since, empty after a failure.
+  -- Only when the linker fails, `isUsed` still says that an object may be to blame.
+  private function linkProgram(edit session: SymbolSession, objects: List<String>) returns String effects [alloc, ffi]
+  do
+    let output = session.build.outputPath
+    let folder = joinPath(parentFolder(output), ".sal-link-" + lastText(splitText(session.store.staging, "/")))
+    let places = oneText(folder)
+    listPush(places, folder + "/" + lastText(splitText(output, "/")))
+    listPush(places, output)
+    let sweep = "for old in \"${1%.*}\".*; do kill -0 ${old##*.} || ps -p ${old##*.} >&2 || rm -rf \"$old\"; done; "
+    let begin = "exec 2>/dev/null; [ ! -e \"$3\" ] || [ -f \"$3\" ] || exit 3; rm -rf \"$1\"; " + sweep + "mkdir \"$1\""
+    let begun = runScript(begin, places).exitCode
+    let isUsed = session.store.isUsed
+    session.store.isUsed = false
+    if begun == Some(3) and linkSymbols(edit session, objects, output)
+      return "0"
+    end
+    if begun != Some(0)
+      session.report.failure = "cannot write " + output
+      return ""
+    end
+    if not linkSymbols(edit session, objects, listGet(places, 1))
+      session.store.isUsed = isUsed
+      let _ = runScript("rm -rf \"$1\"", places)
+      return ""
+    end
+    let place = "ls -i \"$2\" && mv -f \"$2\" \"$3\"; status=$?; rm -rf \"$1\"; exit $status"
+    let placed = fileNumber(runScript(place, places))
+    if placed == ""
+      session.report.failure = "cannot write " + output
+      return ""
+    end
+    let stamp = stampOf(output)
+    if fileNumber(runScript("ls -i \"$3\"", places)) != placed
+      return "0"
+    end
+    return stamp
+  end
+
+  -- The checked program, or `None` after its diagnostics went into the report.
+  private function checkForSymbols(edit session: SymbolSession) returns Option<CheckedFlatProgram> effects [alloc]
+  do
+    let files = session.build.files
+    let program = checkFlatSources(files, session.build.strictImports)
+    if listLength(program.diagnostics) == 0 and hasCleanGraph(program.index)
+      return Some(program)
+    end
+    let paths: List<String> = listNew()
+    for position in 0..listLength(files)
+      listPush(paths, listGet(files, position).name)
+    end
+    session.report.diagnostics = archiveProblems(loadSourceArchive(listClone(files), paths, session.build.strictImports))
+    session.report.failure = "the sources have errors"
+    return None
+  end
+
+  -- Builds `outputPath`. Every object that is still good stays, whatever failed.
+  -- @sace-calls buildCheckedSymbols
+  -- @sace-calls openSession
+  -- @sace-calls lockCache
+  -- @sace-calls loadObjects
+  -- @sace-calls unlockCache
+  function buildIncrementalSymbols(take build: SymbolBuild) returns SymbolBuildReport effects [alloc, ffi]
+  do
+    var session = openSession(take build)
+    match checkForSymbols(edit session)
+      case None
+        return session.report
+      case Some(checked)
+        var program = checked
+        if lockCache(edit session)
+          loadObjects(edit session.store)
+          buildCheckedSymbols(edit session, edit program)
+          unlockCache(edit session)
+        end
+        return session.report
+    end
+  end
+
+  -- The objects of the program; none after a failure.
+  -- @sace-calls lowerForSymbols
+  -- @sace-calls programObjects
+  private function makeObjects(edit session: SymbolSession, edit program: CheckedFlatProgram) returns List<SymbolObject>
+    effects [alloc, ffi]
+  do
+    let module = lowerForSymbols(edit session, edit program)
+    if session.report.failure != ""
+      return listNew()
+    end
+    return programObjects(edit session, take module)
+  end
+
+  -- Links the program and returns its stamp, after a second try with new objects if need be.
+  -- @sace-calls findLibraries
+  -- @sace-calls makeObjects
+  -- @sace-calls linkProgram
+  -- @sace-calls forgetObjects
+  -- @sace-calls keepFailure
+  -- @sace-calls objectPaths
+  private function linkOrRepair(
+    edit session: SymbolSession,
+    edit program: CheckedFlatProgram,
+    objects: List<SymbolObject>
+  ) returns String
+    effects [alloc, ffi]
+  do
+    let paths = objectPaths(session, objects)
+    var stamp = linkProgram(edit session, paths)
+    if stamp == "" and forgetObjects(edit session)
+      if not findLibraries(edit session)
+        return ""
+      end
+      let fresh = makeObjects(edit session, edit program)
+      if session.report.failure != ""
+        return ""
+      end
+      let freshPaths = objectPaths(session, fresh)
+      stamp = linkProgram(edit session, freshPaths)
+    end
+    if stamp == ""
+      keepFailure(edit session)
+    end
+    return stamp
+  end
+
+  -- @sace-calls setupDigest
+  -- @sace-calls makeObjects
+  -- @sace-calls linkOrRepair
+  private function buildCheckedSymbols(edit session: SymbolSession, edit program: CheckedFlatProgram) effects [alloc, ffi]
+  do
+    if session.target.triple == "" or not findLibraries(edit session)
+      if session.report.failure == ""
+        session.report.failure = "cannot run clang"
+      end
+      return
+    end
+    let manifestPath = symbolManifestPath(session.build.cacheFolder)
+    let saved = decodeSymbolManifest(cacheText(manifestPath))
+    let symbols = symbolRows(symbolFingerprints(edit program), session.target)
+    let plan = planDirtySymbols(symbols, saved.symbols)
+    session.report.symbolCount = listLength(symbols)
+    session.report.dirtySymbols = plan.dirty
+    session.report.removedSymbols = plan.removed
+    session.report.objectCount = listLength(saved.objects)
+    var stamp = stampOf(session.build.outputPath)
+    let isCurrent = setupDigest(session) == saved.setup and stamp == saved.outputStamp and saved.outputStamp != "0"
+    if isCurrent and listLength(plan.dirty) == 0 and listLength(plan.removed) == 0
+      return
+    end
+    let objects = makeObjects(edit session, edit program)
+    if session.report.failure != ""
+      return
+    end
+    if not isCurrent or not sameObjects(objects, saved.objects)
+      stamp = linkOrRepair(edit session, edit program, objects)
+      if stamp == ""
+        return
+      end
+      session.report.isLinked = true
+    end
+    let manifest = encodeSymbolManifest(SymbolManifest(setupDigest(session), stamp, symbols, objects))
+    let _ = nativeCachePublish(asStrSlice(manifestPath), asStrSlice(manifest))
+  end
+end

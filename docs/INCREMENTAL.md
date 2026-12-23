@@ -48,7 +48,76 @@ cold check. The verification command compares cold and cached diagnostics,
 exercises invalidation and recovery, and checks that failures preserve the
 last successful manifest.
 
+## Builds by symbol
+
+```sh
+sal3 build --incremental -o build/app lib.sal app.sal
+sal3 build --cache-dir build/symbols -o build/app lib.sal app.sal
+```
+
+`build` with a cache keeps one object per function and sends only functions
+whose code can have changed through LLVM. Then it links the program from all
+objects. When nothing changed it leaves the program alone and says so.
+`--incremental` is short for `--cache-dir .sal-cache` and needs the native
+target. With a cache, a native build also needs `-o`. The folder holds
+objects and digests, and is safe to delete.
+
+## Tests by symbol
+
+```sh
+sal3 test --impacted lib.sal app.sal
+sal3 test --impacted --max-tests 20 lib.sal app.sal
+sal3 test --changed app::parseHeader,app::Header lib.sal app.sal
+sal3 test --symbols "app::tests::reads a header,app::sumIsOrdered" lib.sal app.sal
+```
+
+| Option | Tests and laws that run |
+| --- | --- |
+| `--impacted` | those that a change since the last passing run can reach (also `--impacted-only`) |
+| `--changed <csv>` | those that reach a named symbol through any chain of references |
+| `--symbols <csv>` | exactly the named ones |
+| `--max-tests <n>` | at most the first `n` of `--impacted` or `--changed`, the closest to the change first |
+
+A test goes by its name in reports, a law with or without `law ` in front.
+An unknown name is an error. The first three options exclude each other and
+`--filter`, `--replay` and `--entry`.
+
+The first `--impacted` run has nothing to compare with and runs everything.
+Only passing runs are recorded, and tests that `--max-tests` left out stay due.
+`--changed` and `--symbols` neither read nor change that record. All three share
+`.sal-cache` with `build --incremental` unless `--cache-dir` names another
+folder. `--impacted` always runs natively. The other two also take `--vm`.
+
+## Timings
+
+`check`, `fmt`, `test`, `build` and `prove` take `--timings` and then end with
+one line on stderr. Stdout, the exit status and all other messages stay as
+they are, and a command that fails prints the line too.
+
+```text
+timings: check 30ms (files=782)
+timings: fmt 145ms (files=810)
+timings: build 41ms (dirty=2/3 compiled=1)
+```
+
+The time is wall time on a monotonic clock, from the start of the command.
+`files` counts the inputs, with those of `--stdlib`. After a build with a cache,
+`dirty` counts the changed symbols of all symbols, and `compiled` the
+functions that went through LLVM. Tools that read `--json` diagnostics from
+stderr should leave the option out.
+
+`tests/oracle/check_perf_budget.py` fails when the installed compiler takes too
+long to check or format this repository. Set `SAL_BIN` to time another one.
+
+| Command | Budget |
+| --- | ---: |
+| `SAL_JOBS=1 sal3 check` | 400 ms |
+| `sal3 check` | 150 ms |
+| `sal3 fmt --check` | 400 ms |
+
 ## Incremental tests
+
+This script predates `sal3 test --impacted` and selects whole suites.
 
 ```sh
 bash tests/bootstrap/incremental_test.sh ./build/sal3 .sal-cache lib.sal app.sal

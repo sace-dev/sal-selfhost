@@ -6,8 +6,7 @@
 |---|---|---|
 | **Phase 0** | Locked contracts & spec pack | Land `types/`, `backends/caps.sal`, `runtime/abi.sal`, `docs/spec/`, `docs/patterns/`, and `tests/oracle/` first so parallel agents build against frozen SAL types. |
 | **Stage 1A** | **Tier 0 Execution: Pure-SAL Bytecode VM** (`backends/vm/`, ~1.5k lines) | Build **FIRST** right after `frontend/` + `ir/`. Compiles `SAL-MIR` to compact bytecode in <1 ms with zero external tools—handles **95% of `sal test` / `sal run` / ITF replay** and serves as an instant second oracle. |
-| **Stage 1B** | **Tier 1 Execution: Cranelift JIT/AOT** (`backends/cranelift/` → prebuilt C-ABI `libcranelift_sal` shim) | Build **SECOND** for the 5% compute-heavy math / fuzzing / `sal bench` / fast dev AOT (~5–15 ms compile, full native speed) without reinventing native instruction selection or register allocation. `libcranelift_sal` is a tiny frozen prebuilt static lib (like `clang`/`z3`), so `sal-selfhost` still runs zero Cargo compiles in its inner loop. |
-| **Stage 1C** | **Tier 2 / Bootstrap: Pure-SAL LLVM IR `.ll`** (`backends/llvm/`, ~3.5k lines) + `runtime/c_shim/` (~400–600 lines C11) | Build **THIRD** for `--release` / `-O2`/`-O3` peak native speed and **fixed-point self-hosting (`sha256(sal2) == sha256(sal3)`)**. |
+| **Stage 1C** | **Tier 2 / Bootstrap: Pure-SAL LLVM IR `.ll`** (`backends/llvm/`, ~3.5k lines) + `runtime/c_shim/` (~400–600 lines C11) | Build **SECOND** for `--release` / `-O2`/`-O3` peak native speed and **fixed-point self-hosting (`sha256(sal2) == sha256(sal3)`)**. |
 | **Stage 1D** | **Parallel Fan-Out: Remaining 8 Backends + Full `stdlib/`** | Once `sal1` self-hosts over locked `ir/` + `TargetCaps`, fan out parallel agents for `wasm`, `c11`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `formal/` (`lean`, `quint`, `smt`), and the full 95-file `stdlib/`. |
 
 ---
@@ -93,7 +92,6 @@ sal-selfhost/
   backends/                 # Thin emitters consuming pre-lowered SAL-MIR + TargetCaps
     caps.sal                # TargetCaps struct + per-target presets
     vm/                     # Tier 0 execution: compile_bc.sal, interp.sal, value.sal
-    cranelift/              # Tier 1 execution: clif_emit.sal -> prebuilt libcranelift_sal C-ABI shim
     llvm/                   # Tier 2 / release & bootstrap: ir_emit.sal, abi.sal, runtime_decls.sal
     wasm/                   # Direct WASM binary encoder (Stage 1C)
     text/                   # Shared indent/mangle/precedence + c11, rust, swift, kotlin, js, st, wgsl, glsl

@@ -1,4 +1,5 @@
 """Run one generated case through `check`, the VM and natively compiled LLVM IR."""
+import functools
 import re
 import subprocess
 from pathlib import Path
@@ -84,6 +85,7 @@ def build_runtime(directory, sanitize):
     return objects
 
 
+@functools.lru_cache(maxsize=1)
 def host_triple():
     probe = subprocess.run(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
                            input=b"", capture_output=True, check=False).stdout.decode()

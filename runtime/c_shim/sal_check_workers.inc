@@ -27,10 +27,12 @@ typedef struct CheckPool CheckPool;
 
 // Tasks of one phase run in any order. A phase either hands its handles to the
 // coordinator or drops everything a task allocated before the next one starts.
+// Frozen inputs stay so, unless the phase thaws them for the coordinator. Then
+// nothing that it hands over may refer to them.
 typedef struct {
     void (*run)(CheckBatch *batch, size_t index);
     size_t count;
-    _Bool adopt, frozen;
+    _Bool adopt, frozen, thaw;
 } CheckPhase;
 
 struct CheckBatch {
@@ -38,6 +40,7 @@ struct CheckBatch {
     int64_t entry, triple, shared;
     int64_t *runs;
     void *emission;
+    struct RunPlan *plan;
     size_t count, workers, queued;
     atomic_size_t next, taken;
     atomic_int failed;
@@ -51,4 +54,5 @@ struct CheckBatch {
 #include "sal_check_pool.inc"
 #include "sal_check_phases.inc"
 #include "sal_check_flat.inc"
+#include "sal_check_runs.inc"
 #include "sal_check_batch.inc"

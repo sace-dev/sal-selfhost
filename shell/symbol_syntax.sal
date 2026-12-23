@@ -1,0 +1,291 @@
+namespace shell.symbol_syntax
+  use frontend::flat::ast
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use backends::llvm::symbol_digest
+
+  use util::text
+
+  -- Digests of syntax and types that say what was written, never where: no offset, no node id, no
+  -- row number gets in. On the way, `found` collects the declarations that the names stand for.
+  --   forms = how to read the left and the right link of each tag, see `linkForms`
+  --   seen, seenTypes = the last `turn` in which a declaration or a type came up
+  --   owner = the declaration that is walked, which does not depend on itself
+  record SyntaxWalk
+    index: FlatIndex
+    bodies: BodyCheckOutput
+    forms: List<String>
+    source: String
+    digest: SymbolDigest
+    seen: List<Int>
+    seenTypes: List<Int>
+    turn: Int
+    owner: Int
+    found: List<Int>
+  end
+
+  -- What to do with one link of a node.
+  record LinkSite
+    node: AstNode
+    value: Int
+  end
+
+  -- `left/right` for each tag of `frontend::flat::tags`, in order. Several letters are a fixed run.
+  --   s = symbol, q = path, m = name of either sort, y = list of symbols, n = node, l = list of nodes
+  --   v = plain value, w = integer, t = literal as written, p = piece of an interpolated string
+  private function linkForms() returns List<String> effects [alloc]
+  do
+    let declarations = "-/- q/l q/s s/n s/nn s/yl s/yl s/l s/nyllll s/llsq -/l s/n s/l s/n n/- n/- s/l "
+    let types = "l/m n/n l/n n/- "
+    let statements = "s/n n/n s/n n/n n/n n/ll n/lnl s/nnll n/l n/l n/- -/- -/- n/- "
+    let values = "w/- t/- t/- l/- p/- v/v -/m n/- n/n n/- n/- n/n n/m n/n n/s n/l n/s l/- n/n nnn/s nll/- "
+    let pairs = words(declarations + types + statements + values + "-/- -/s l/m l/m s/n n/-")
+    let forms: List<String> = listNew()
+    for pair in 0..listLength(pairs)
+      let links = splitText(listGet(pairs, pair), "/")
+      listPush(forms, listGet(links, 0))
+      listPush(forms, listGet(links, 1))
+    end
+    return forms
+  end
+
+  private function zeroes(count: Int) returns List<Int> effects [alloc]
+  do
+    let marks: List<Int> = listNew()
+    for _ in 0..count
+      listPush(marks, 0)
+    end
+    return marks
+  end
+
+  function newSyntaxWalk(edit program: CheckedFlatProgram) returns SyntaxWalk effects [alloc]
+  do
+    let index = program.index
+    return SyntaxWalk(
+      index: index,
+      bodies: program.bodies,
+      forms: linkForms(),
+      source: "",
+      digest: newDigest(),
+      seen: zeroes(listLength(index.declarations)),
+      seenTypes: zeroes(listLength(index.types.rows)),
+      turn: 0,
+      owner: 0,
+      found: listNew(),
+    )
+  end
+
+  -- Starts on the next declaration, with no names found.
+  function enterSymbol(edit walk: SyntaxWalk, declaration: Int, source: String) effects [alloc]
+  do
+    walk.owner = declaration
+    walk.source = source
+    walk.turn = walk.turn + 1
+    walk.found = listNew()
+    walk.digest = newDigest()
+  end
+
+  -- Rows hold the bytes of a name; a negative first word is the row of the bytes before them, whose
+  -- number is no part of the name.
+  function absorbSymbol(edit walk: SyntaxWalk, symbol: Int)
+  do
+    var row = listGet(walk.index.types.names.rows, symbol)
+    while row.first < 0
+      absorbWord(edit walk.digest, row.second)
+      row = listGet(walk.index.types.names.rows, -row.first)
+    end
+    absorbWord(edit walk.digest, row.second)
+    absorbWord(edit walk.digest, row.first)
+  end
+
+  function absorbPath(edit walk: SyntaxWalk, path: Int)
+  do
+    var rest = path
+    while rest != 0
+      let row = listGet(walk.index.types.paths.rows, rest)
+      absorbSymbol(edit walk, row.second)
+      rest = row.first
+    end
+    absorbWord(edit walk.digest, -1)
+  end
+
+  -- Builtins and methods are no symbols of their own; the owner of a method is one.
+  private function noteDeclaration(edit walk: SyntaxWalk, declaration: Int) effects [alloc]
+  do
+    let isKnown = declaration == walk.owner or listGet(walk.seen, declaration) == walk.turn
+    let isBuiltin = declaration >= walk.index.builtins.firstDeclaration
+    if isKnown or isBuiltin or declarationHas(listGet(walk.index.declarations, declaration), declarationMethod())
+      return
+    end
+    let _ = listSet(walk.seen, declaration, walk.turn)
+    listPush(walk.found, declaration)
+  end
+
+  private function absorbTypes(edit walk: SyntaxWalk, items: TypeItems) effects [alloc]
+  do
+    var rest = items.list
+    while rest != 0
+      let item = listItem(walk.index.types, rest)
+      absorbWord(edit walk.digest, item & (1 << (items.shift & 63)) - 1)
+      absorbType(edit walk, item >> (items.shift & 63))
+      rest = listRest(walk.index.types, rest)
+    end
+    absorbWord(edit walk.digest, -1)
+  end
+
+  function absorbType(edit walk: SyntaxWalk, id: Int) effects [alloc]
+  do
+    let row = typeAt(walk.index.types, id)
+    let kind = rowKind(row)
+    absorbWord(edit walk.digest, row.head & identityMask())
+    if kind == kindScalarType()
+      absorbWord(edit walk.digest, row.first)
+    else if kind == kindParameterType()
+      absorbSymbol(edit walk, row.first)
+    else if kind == kindNamedType()
+      if row.first > 0
+        let declared = listGet(walk.index.types.declared, row.first)
+        noteDeclaration(edit walk, declared.declaration)
+        absorbPath(edit walk, declared.path)
+      else
+        absorbPath(edit walk, -row.first)
+      end
+      absorbTypes(edit walk, TypeItems(row.second, 0))
+    else if kind == kindFunctionType()
+      absorbTypes(edit walk, TypeItems(row.first, 2))
+      absorbType(edit walk, row.second)
+    else
+      absorbType(edit walk, row.first)
+      if kind == kindResultType() or kind == kindMapType()
+        absorbType(edit walk, row.second)
+      else
+        absorbWord(edit walk.digest, row.second)
+      end
+    end
+  end
+
+  -- Types that the checker worked out belong to the digest like those that are written: a body with
+  -- the same words may well compile to something else. Each distinct one counts once.
+  private function absorbInferred(edit walk: SyntaxWalk, id: Int) effects [alloc]
+  do
+    if id > 0 and listGet(walk.seenTypes, id) != walk.turn
+      let _ = listSet(walk.seenTypes, id, walk.turn)
+      absorbType(edit walk, id)
+    end
+  end
+
+  -- Only the target of a name is a declaration. That of a field is a row of `fields`, and variants
+  -- are negative.
+  private function absorbTarget(edit walk: SyntaxWalk, node: AstNode, target: Int) effects [alloc]
+  do
+    let tag = nodeTag(node)
+    let isName = tag == tagName() or tag == tagCall() or tag == tagUnitWrap() or tag == tagTypeName()
+    if target < 0
+      let owner = listGet(walk.index.variants, -target).owner
+      noteDeclaration(edit walk, owner)
+      let path = listGet(walk.index.declarations, owner).path
+      absorbPath(edit walk, path)
+    else if target > 0 and (isName or tag == tagPatternRecord())
+      noteDeclaration(edit walk, target)
+      let path = listGet(walk.index.declarations, target).path
+      absorbPath(edit walk, path)
+    end
+  end
+
+  function absorbNode(edit walk: SyntaxWalk, id: Int) effects [alloc]
+  do
+    if id == 0
+      absorbWord(edit walk.digest, 0)
+      return
+    end
+    let node = nodeAt(walk.index.tree, id)
+    absorbWord(edit walk.digest, node.head & 4294967295)
+    let target = listGet(walk.bodies.nodeTargets, id) as Int
+    absorbTarget(edit walk, node, target)
+    let valueType = listGet(walk.bodies.nodeTypes, id) as Int
+    absorbInferred(edit walk, valueType)
+    let leftForm = listGet(walk.forms, nodeTag(node) * 2)
+    absorbLinks(edit walk, LinkSite(node, leftOf(node)), leftForm)
+    let rightForm = listGet(walk.forms, nodeTag(node) * 2 + 1)
+    absorbLinks(edit walk, LinkSite(node, rightOf(node)), rightForm)
+  end
+
+  -- @sace-calls absorbLink
+  function absorbLinks(edit walk: SyntaxWalk, site: LinkSite, form: String) effects [alloc]
+  do
+    let count = stringLength(form)
+    if count == 1
+      absorbLink(edit walk, site, stringByteAt(form, 0))
+      return
+    end
+    for position in 0..count
+      let part = partOf(walk.index.tree, site.value, position)
+      absorbLink(edit walk, LinkSite(site.node, part), stringByteAt(form, position))
+    end
+  end
+
+  -- @sace-calls absorbInteger
+  private function absorbLink(edit walk: SyntaxWalk, site: LinkSite, form: Int) effects [alloc]
+  do
+    let start = nodeOffset(site.node)
+    if form == 110
+      absorbNode(edit walk, site.value)
+    else if form == 108 or form == 121
+      absorbList(edit walk, site.value, form == 121)
+    else if form == 113 or form == 109 and hasFlag(site.node, flagQualified())
+      absorbPath(edit walk, site.value)
+    else if form == 115 or form == 109
+      absorbSymbol(edit walk, site.value)
+    else if form == 118
+      absorbWord(edit walk.digest, site.value)
+    else if form == 119
+      absorbInteger(edit walk, site.node)
+    else if form == 116
+      absorbText(edit walk.digest, stringSlice(walk.source, start, tokenEndAt(walk.source, start)))
+    else if form == 112
+      absorbText(edit walk.digest, stringSlice(walk.source, start, site.value))
+    end
+  end
+
+  function absorbList(edit walk: SyntaxWalk, list: Int, isSymbols: Bool) effects [alloc]
+  do
+    let count = childListLength(walk.index.tree, list)
+    absorbWord(edit walk.digest, count)
+    for position in 0..count
+      let child = childAt(walk.index.tree, list, position)
+      if isSymbols
+        absorbSymbol(edit walk, child)
+      else
+        absorbNode(edit walk, child)
+      end
+    end
+  end
+
+  private function absorbInteger(edit walk: SyntaxWalk, node: AstNode)
+  do
+    if not hasFlag(node, flagWide())
+      absorbWord(edit walk.digest, node.links)
+      return
+    end
+    var rest = listGet(walk.index.wides, node.links)
+    for _ in 0..4
+      absorbWord(edit walk.digest, (rest & 4294967295) as Int)
+      rest = rest >> 32
+    end
+  end
+end

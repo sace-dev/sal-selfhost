@@ -1,57 +1,74 @@
 #!/usr/bin/env bash
+# Model-check each Quint kernel driver, replay its traces on the kernel, and require every
+# planted `NotYet*` witness to be violated.
 set -euo pipefail
-SAL_BIN="${SAL_BIN:-$(command -v sal || true)}"
-if [[ -z $SAL_BIN && -x ${HOME:-}/.local/bin/sal ]]; then
-  SAL_BIN="$HOME/.local/bin/sal"
-fi
+export PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+SAL_BIN="${SAL_BIN:-$HOME/.local/bin/sal3}"
 if ! command -v "$SAL_BIN" >/dev/null; then
-  echo "cannot find Stage 0 sal: put it on PATH or set SAL_BIN" >&2
+  echo "cannot find sal3: install it at ~/.local/bin/sal3 or set SAL_BIN" >&2
   exit 1
 fi
+TRACES=20
+RUN=(--mbt --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1)
+
+# The kernel's own module, without the goal modules after it, under the names that drivers import.
+driver_names() {
+  awk '{ print } /^}/ { exit }' | sed -E \
+    -e "s/^module sal \{/module $1Model {/" \
+    -e 's/\bT_kernels__([A-Za-z0-9]+)__[A-Za-z0-9]+__([A-Za-z0-9]+)\b/Kernels__\1__\2/g' \
+    -e 's/\bT_kernels__/Kernels__/g' \
+    -e 's/\bfn_kernels__/kernels__/g' \
+    -e 's/\bf_([A-Za-z0-9]+)\b/\1/g'
+}
+
 if [ "$#" -gt 0 ]; then
   kernels=("$@")
 else
   kernels=()
   for drv in tests/kernels/*_mbt.qnt; do
-    [ -e "$drv" ] || continue
-    base=$(basename "$drv" _mbt.qnt)
-    kernels+=("$base")
+    [ -e "$drv" ] && kernels+=("$(basename "$drv" _mbt.qnt)")
   done
 fi
 if [ "${#kernels[@]}" -eq 0 ]; then
-  echo "no Quint kernel drivers yet"
-  exit 0
+  echo "FAIL quint: no kernel drivers in tests/kernels" >&2
+  exit 1
 fi
+
+tmp=$(mktemp -d /tmp/sal_quint_XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
 for k in "${kernels[@]}"; do
   src="kernels/${k}.sal"
   drv="tests/kernels/${k}_mbt.qnt"
-  if [ ! -e "$src" ] || [ ! -e "$drv" ]; then
-    echo "SKIP quint ${k}: missing ${src} or ${drv}"
-    continue
-  fi
-  tmp=$(mktemp -d "/tmp/sal_quint_${k}_XXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
-  cp "$drv" "$tmp/${k}_mbt.qnt"
-  "$SAL_BIN" emit quint --module "${k}Model" "$src" -o "$tmp/${k}_model.qnt"
-  quint typecheck "$tmp/${k}_model.qnt"
-  quint typecheck "$tmp/${k}_mbt.qnt"
-  quint run "$tmp/${k}_mbt.qnt" --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf="$tmp/trace_{seq}.itf.json" >/dev/null
+  work="$tmp/$k"
+  mkdir "$work"
+  cp "$drv" "$work/${k}_mbt.qnt"
+  "$SAL_BIN" emit quint "$src" >"$work/emitted.qnt"
+  driver_names "$k" <"$work/emitted.qnt" >"$work/${k}_model.qnt"
+  quint typecheck "$work/${k}_model.qnt"
+  quint typecheck "$work/${k}_mbt.qnt"
+  quint run "$work/${k}_mbt.qnt" "${RUN[@]}" --invariant=InvAll --n-traces="$TRACES" --out-itf="$work/trace_{seq}.itf.json" >/dev/null
   count=0
-  for f in "$tmp"/trace_*.itf.json; do
-    "$SAL_BIN" test --replay "$f" "$src" >/dev/null
+  for f in "$work"/trace_*.itf.json; do
+    if ! "$SAL_BIN" test --replay "$f" "$src" >"$work/replay.log" 2>&1; then
+      echo "FAIL quint ${k}: $(basename "$f") does not replay" >&2
+      cat "$work/replay.log" >&2
+      exit 1
+    fi
     count=$((count + 1))
   done
-  witnesses=$(grep -oE 'val[[:space:]]+NotYet[A-Za-z0-9_]*' "$drv" | awk '{print $2}' || true)
+  if [ "$count" -ne "$TRACES" ]; then
+    echo "FAIL quint ${k}: ${count} traces, want ${TRACES}" >&2
+    exit 1
+  fi
   wcount=0
-  for w in $witnesses; do
-    if quint run "$tmp/${k}_mbt.qnt" --mbt --invariant="$w" --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 >/dev/null 2>&1; then
-      echo "FAIL ${k}: planted witness ${w} was NOT violated!" >&2
-      rm -rf "$tmp"
+  for w in $(grep -oE 'val[[:space:]]+NotYet[A-Za-z0-9_]*' "$drv" | awk '{print $2}'); do
+    # A run that fails for another reason, such as a broken model, is no witness.
+    if quint run "$work/${k}_mbt.qnt" "${RUN[@]}" --invariant="$w" >"$work/witness.log" 2>&1 || ! grep -q '\[violation\]' "$work/witness.log"; then
+      echo "FAIL quint ${k}: planted witness ${w} was NOT violated!" >&2
+      cat "$work/witness.log" >&2
       exit 1
     fi
     wcount=$((wcount + 1))
   done
-  rm -rf "$tmp"
-  trap - EXIT
-  echo "PASS quint ${k}: InvAll ok, ${count}/${count} ITF traces replayed, ${wcount}/${wcount} witnesses violated"
+  echo "PASS quint ${k}: InvAll ok, ${count}/${TRACES} ITF traces replayed, ${wcount}/${wcount} witnesses violated"
 done

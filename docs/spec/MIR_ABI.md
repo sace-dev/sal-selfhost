@@ -6,7 +6,7 @@ Grounded 100% in Stage 0 `crates/sal-mir/src/{mir.rs,trap.rs,mir/sites.rs,rt_man
 
 ## 1. Canonical `SAL-MIR` Operations
 
-`SAL-MIR` preserves structured control flow so both SSA backends (LLVM, Cranelift) and structured backends (VM, WASM, C11/Rust/Swift/Kotlin/JS/ST/WGSL) consume the exact same pre-lowered IR.
+`SAL-MIR` preserves structured control flow so the SSA backend (LLVM) and structured backends (VM, WASM, C11/Rust/Swift/Kotlin/JS/ST/WGSL) consume the exact same pre-lowered IR.
 
 ### `MirStmt` (13 forms)
 | Group | Variants |
@@ -71,7 +71,6 @@ Locked Phase 0 shape (`backends/caps.sal`):
 | Backend (`TargetId`) | Heap & `Own` | `Int128` | `Float64` | Struct CF? | `TrapStyle` | Secret Scrub | Notes (Stage 0 `TargetProfile`) |
 |---|---|---|---|---|---|---|---|
 | **VM** (Tier 0) | Full | Yes | Yes | No (BC) | `ReturnFault` | Full | Pure-SAL bytecode VM (`<1ms` tests) |
-| **Cranelift** (Tier 1) | Full | Yes | Yes | No (SSA) | `HardwareTrap` | Full | Frozen `libcranelift_sal` C-ABI shim |
 | **LLVM** (Tier 2) | Full | Yes | Yes | No (SSA) | `HardwareTrap` | Full | `.ll` emitter + C11 shim; self-hosting |
 | **WASM** | Full (linear) | Yes | Yes | **Yes** | `HardwareTrap` | Full | Matches Native row for row |
 | **C11** | No | Yes | Yes | **Yes** | `OutFlag` / abort | StackOnly | Zero-heap C11; `Secret` stack-scrubbed |
@@ -117,5 +116,4 @@ Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 gr
 ## 6. Tiered Execution Boundaries
 
 1. **Tier 0 — Pure-SAL Bytecode VM (`backends/vm/`):** Compiles pre-lowered `SAL-MIR` to compact stack/register bytecode in `<1ms`, zero external tools; traps return `Fault(TrapCode)` directly (`TrapStyle::ReturnFault`).
-2. **Tier 1 — Cranelift JIT/AOT (`backends/cranelift/`):** Emits IR calls across a narrow frozen C-ABI (`libcranelift_sal` static lib) linking `runtime/abi.sal`; zero Cargo invokes during `sal-selfhost` iteration.
-3. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/c_shim/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the ~400–600 line C11 runtime shim to produce standalone `sal1`/`sal2`/`sal3` binaries.
+2. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/c_shim/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the ~400–600 line C11 runtime shim to produce standalone `sal1`/`sal2`/`sal3` binaries.

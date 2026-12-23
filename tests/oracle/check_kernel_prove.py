@@ -21,7 +21,7 @@ def main() -> int:
     if not args:
         print("usage: check_kernel_prove.py [--no-cache] <file.sal> [more.sal...]", file=sys.stderr)
         return 2
-    compiler = resolve_compiler("sal0")
+    compiler = resolve_compiler("sal3")
     env = os.environ.copy()
     env.setdefault("SAL_CACHE_DIR", os.path.expanduser("~/.cache/sal"))
     for path in args:

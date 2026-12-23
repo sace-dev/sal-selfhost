@@ -1,0 +1,231 @@
+namespace frontend.flat_check.run_resolve
+  use frontend::flat::interner
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::imports
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::run_join
+
+  use frontend::flat_check::signatures
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- Fourth step, one run per thread: resolves the signatures of a run. All declarations and entries
+  -- are in place and stay as they are; what a thread finds goes to lists of its own. Then one thread
+  -- adds those in the order of the runs, so ids never depend on which thread was first.
+  --   types, lists = the types that the run writes, as in a `TypeTable`
+  --   declarations, variants = the rows of the run, now complete
+  -- Ids of types, scopes and members count from the start of these lists.
+  record ResolvedRun
+    types: List<TypeRow>
+    lists: List<PairRow>
+    fields: List<FieldRow>
+    parameters: List<ParameterRow>
+    scopes: ImportScopes
+    declarations: List<DeclarationRow>
+    variants: List<VariantRow>
+    isBroken: Bool
+  end
+
+  function resolveRun(join: ProgramJoin, position: Int) returns ResolvedRun effects [alloc]
+  do
+    let run = listGet(join.runs, position)
+    let copies: List<FlatIndex> = listNew()
+    listPush(copies, runIndex(join.index, run))
+    var index = listGet(copies, 0)
+    let firstFile = run.offsets.files
+    for file in firstFile..firstFile + listLength(run.scan.files)
+      index.site = CheckSite(file, 0, 0, 0, 0)
+      let rows = listGet(index.files, file)
+      for alias in rows.firstImport..rows.endImport
+        checkAlias(edit index, alias)
+      end
+      resolveDeclarations(edit index, file)
+    end
+    return ResolvedRun(
+      types: index.types.rows,
+      lists: index.types.lists.rows,
+      fields: index.fields,
+      parameters: index.parameters,
+      scopes: index.importScopes,
+      declarations: index.signatures.declarations,
+      variants: index.signatures.variants,
+      isBroken: listLength(index.reports.keys) > 0 or hasUndeclared(index.types.rows),
+    )
+  end
+
+  -- The shared index with empty lists of its own for all that a run writes.
+  function runIndex(shared: FlatIndex, run: JoinedRun) returns FlatIndex effects [alloc]
+  do
+    let copies: List<FlatIndex> = listNew()
+    listPush(copies, shared)
+    var index = listGet(copies, 0)
+    index.types = scalarTypes()
+    index.types.names = shared.types.names
+    index.types.paths = pairsOver(shared.types.paths)
+    index.types.declared = shared.types.declared
+    index.types.flows = shared.types.flows
+    let fields: List<FieldRow> = listNew()
+    listPush(fields, FieldRow(0, 0, 0))
+    index.fields = fields
+    let parameters: List<ParameterRow> = listNew()
+    listPush(parameters, ParameterRow(0, 0, 0, 0))
+    index.parameters = parameters
+    let scopes: List<ScopeRow> = listNew()
+    listPush(scopes, ScopeRow(0, 0, 0, 0, 0, 0))
+    index.importScopes = ImportScopes(scopes, listNew(), listNew(), listNew())
+    index.reports = newReportLog()
+    index.signatures = signaturesOf(run, shared)
+    return index
+  end
+
+  -- The path of an undeclared type may be one that only this run knows.
+  function hasUndeclared(types: List<TypeRow>) returns Bool
+  do
+    for id in 0..listLength(types)
+      let row = listGet(types, id)
+      if rowKind(row) == kindNamedType() and row.first < 0
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Copies of the rows of a run.
+  function signaturesOf(run: JoinedRun, index: FlatIndex) returns SignatureRows effects [alloc]
+  do
+    let firstDeclaration = run.offsets.declarations + 1
+    let declarations: List<DeclarationRow> = listNew()
+    for row in 0..listLength(run.scan.index.declarations) - 1
+      listPush(declarations, listGet(index.declarations, firstDeclaration + row))
+    end
+    let firstVariant = run.offsets.variants + 1
+    let variants: List<VariantRow> = listNew()
+    for row in 0..listLength(run.scan.index.variants) - 1
+      listPush(variants, listGet(index.variants, firstVariant + row))
+    end
+    return SignatureRows(declarations, firstDeclaration, variants, firstVariant)
+  end
+
+  -- A copy that keeps its rows to itself once it adds one.
+  function pairsOver(shared: PairTable) returns PairTable effects [alloc]
+  do
+    return PairTable(listClone(shared.slots), listClone(shared.rows), shared.slotMask)
+  end
+
+  -- Adds the next run in file order.
+  function addResolved(edit join: ProgramJoin, position: Int, resolved: ResolvedRun) effects [alloc]
+  do
+    if resolved.isBroken or join.isBroken
+      join.isBroken = true
+      return
+    end
+    let types = joinTypes(edit join.index.types, resolved)
+    let firstField = listLength(join.index.fields) - 1
+    for row in 1..listLength(resolved.fields)
+      var field = listGet(resolved.fields, row)
+      field.valueType = listGet(types, field.valueType) as Int
+      listPush(join.index.fields, field)
+    end
+    let firstParameter = listLength(join.index.parameters) - 1
+    for row in 1..listLength(resolved.parameters)
+      var parameter = listGet(resolved.parameters, row)
+      parameter.valueType = listGet(types, parameter.valueType) as Int
+      listPush(join.index.parameters, parameter)
+    end
+    let firstScope = addScopes(edit join.index.importScopes, resolved.scopes)
+    let offsets = listGet(join.runs, position).offsets
+    for row in 0..listLength(resolved.declarations)
+      var declaration = listGet(resolved.declarations, row)
+      let kind = declarationKind(declaration)
+      if declaration.scope != 0
+        declaration.scope = declaration.scope + firstScope
+      end
+      declaration.valueType = listGet(types, declaration.valueType) as Int
+      if kind == declaredRecord()
+        declaration.firstMember = declaration.firstMember + firstField
+      else if kind == declaredFunction() or kind == declaredLaw()
+        declaration.firstMember = declaration.firstMember + firstParameter
+      end
+      let _ = listSet(join.index.declarations, offsets.declarations + 1 + row, declaration)
+    end
+    for row in 0..listLength(resolved.variants)
+      var variant = listGet(resolved.variants, row)
+      variant.firstField = variant.firstField + firstField
+      let _ = listSet(join.index.variants, offsets.variants + 1 + row, variant)
+    end
+  end
+
+  -- Gives the distance of the new scopes.
+  function addScopes(edit scopes: ImportScopes, added: ImportScopes) returns Int effects [alloc]
+  do
+    let firstScope = listLength(scopes.rows) - 1
+    let firstAlias = listLength(scopes.aliases)
+    let firstOpen = listLength(scopes.opens)
+    for row in 1..listLength(added.rows)
+      var scope = listGet(added.rows, row)
+      scope.firstAlias = scope.firstAlias + firstAlias
+      scope.firstOpen = scope.firstOpen + firstOpen
+      listPush(scopes.rows, scope)
+    end
+    for row in 0..listLength(added.aliases)
+      listPush(scopes.aliases, listGet(added.aliases, row))
+    end
+    for row in 0..listLength(added.opens)
+      listPush(scopes.opens, listGet(added.opens, row))
+    end
+    return firstScope
+  end
+
+  -- The ids of the run's types among those of the program. The parts of a type come before it.
+  function joinTypes(edit types: TypeTable, resolved: ResolvedRun) returns List<Int32> effects [alloc]
+  do
+    let moved: List<Int32> = listNew()
+    for id in 0..listLength(resolved.types)
+      let row = listGet(resolved.types, id)
+      let kind = rowKind(row)
+      var first = row.first
+      var second = row.second
+      if kind == kindNamedType()
+        second = joinTypeList(edit types, TypeSource(resolved.lists, moved, 0), second)
+      else if kind == kindFunctionType()
+        first = joinTypeList(edit types, TypeSource(resolved.lists, moved, 2), first)
+        second = listGet(moved, second) as Int
+      else if kind != kindScalarType() and kind != kindParameterType()
+        first = listGet(moved, first) as Int
+        if kind == kindResultType() or kind == kindMapType()
+          second = listGet(moved, second) as Int
+        end
+      end
+      listPush(moved, internType(edit types, TypeRow(row.head & identityMask(), first, second)) as Int32)
+    end
+    return moved
+  end
+
+  -- The type lists of a run and where its types went. `shift` is the width of the mode in each item.
+  record TypeSource
+    lists: List<PairRow>
+    moved: List<Int32>
+    shift: Int
+  end
+
+  function joinTypeList(edit types: TypeTable, source: TypeSource, list: Int) returns Int effects [alloc]
+  do
+    if list == 0
+      return 0
+    end
+    let row = listGet(source.lists, list)
+    let rest = joinTypeList(edit types, source, row.second)
+    let shift = source.shift & 63
+    let valueType = row.first >> shift
+    let moved = listGet(source.moved, valueType) as Int
+    return consType(edit types, row.first + (moved - valueType << shift), rest)
+  end
+end

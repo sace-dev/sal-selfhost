@@ -42,3 +42,26 @@ int64_t SAL_HOT sal_rt_list_append_slot(int64_t handle, int64_t width) {
     if (!reserve(block, block->length + 1)) return 0;
     return (intptr_t)((char *)block->data + block->length++ * (size_t)width);
 }
+
+// An empty list has no width yet, so it can't grow this way.
+int64_t sal_rt_list_extend(int64_t handle, int64_t count) {
+    Block *block = require_block(handle, LIST);
+    if (!block) return 0;
+    if (!block->length || count < 0) return sal_rt_set_trap(4);
+    if (block->references != 1) block = detach_shared(handle, block);
+    if (!block || !reserve(block, block->length + (size_t)count)) return 0;
+    block->length += (size_t)count;
+    return 1;
+}
+
+int64_t sal_rt_list_fill(int64_t handle, int64_t start, int64_t source, int64_t first) {
+    Block *target = require_block(handle, LIST), *part = require_block(source, LIST);
+    if (!target || !part) return 0;
+    if (target->width != part->width) return sal_rt_set_trap(4);
+    if (first < 0 || (uint64_t)first > part->length || start < 0 || (uint64_t)start > target->length ||
+        part->length - (size_t)first > target->length - (size_t)start) return sal_rt_set_trap(5);
+    size_t width = part->width, count = part->length - (size_t)first;
+    if (count) memcpy((char *)target->data + (size_t)start * width,
+                      (const char *)part->data + (size_t)first * width, count * width);
+    return 1;
+}

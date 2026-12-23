@@ -1,0 +1,259 @@
+namespace ir.opt
+  use types::mir
+
+  use kernels::arith
+
+  use ir::opt_constants
+
+  use ir::opt_ranges
+
+  -- Whether the optimizer would leave a routine as it is. This walks a routine in the order of
+  -- `rewriteStatements`, learns and forgets the same facts, and stops at the first expression that
+  -- could fold or lose its overflow check. It builds nothing, so an untouched routine keeps its tree.
+  function inertRoutine(routine: MirFunction) returns Bool effects [alloc]
+  do
+    var facts: MirSeq<LocalRange> = MirNil
+    return inertBlock(edit facts, routine.body)
+  end
+
+  function inertBlock(edit facts: MirSeq<LocalRange>, body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not inertStatement(edit facts, unbox(head))
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function inertStatement(edit facts: MirSeq<LocalRange>, statement: MirStatement) returns Bool effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        if not inertExpression(edit facts, value)
+          return false
+        end
+        match valueType
+          case MirTypeInteger(_)
+            let bounds = expressionRange(facts, value)
+            rememberRange(edit facts, name, bounds)
+          else
+            let _ = 0
+        end
+      case MirAssign(_, value)
+        let inert = inertExpression(edit facts, value)
+        facts = MirNil
+        return inert
+      case MirArraySet(_, index, value)
+        let inert = inertExpression(edit facts, index) and inertExpression(edit facts, value)
+        facts = MirNil
+        return inert
+      case MirIf(condition, thenBody, elseBody)
+        if not inertExpression(edit facts, condition) or literalOperand(condition)
+          return false
+        end
+        let incoming = facts
+        narrowComparison(edit facts, condition, true)
+        if not inertBlock(edit facts, thenBody)
+          return false
+        end
+        facts = incoming
+        narrowComparison(edit facts, condition, false)
+        let inert = inertBlock(edit facts, elseBody)
+        facts = MirNil
+        return inert
+      case MirWhile(condition, body)
+        facts = MirNil
+        if not inertExpression(edit facts, condition)
+          return false
+        end
+        narrowComparison(edit facts, condition, true)
+        let inert = inertBlock(edit facts, body)
+        facts = MirNil
+        return inert
+      case MirForRange(_, _, start, finish, body)
+        if not inertExpression(edit facts, start) or not inertExpression(edit facts, finish)
+          return false
+        end
+        facts = MirNil
+        let inert = inertBlock(edit facts, body)
+        facts = MirNil
+        return inert
+      case MirMatch(scrutinee, arms)
+        let inert = inertExpression(edit facts, scrutinee) and inertArms(edit facts, arms)
+        facts = MirNil
+        return inert
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            return inertExpression(edit facts, value)
+          case None
+            return true
+        end
+      case MirExpressionStatement(value)
+        return inertExpression(edit facts, value)
+      case MirTrapIf(condition, _)
+        if not inertExpression(edit facts, condition) or literalOperand(condition)
+          return false
+        end
+        narrowComparison(edit facts, condition, false)
+      case MirDrop(_)
+        facts = MirNil
+      else
+        return true
+    end
+    return true
+  end
+
+  function inertArms(edit facts: MirSeq<LocalRange>, arms: MirSeq<MirArm>) returns Bool effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          facts = MirNil
+          if not inertBlock(edit facts, unbox(head).body)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  -- `foldLiteral` starts from literals only.
+  function literalOperand(value: MirExpression) returns Bool
+  do
+    match value.kind
+      case MirExpressionBool(_)
+        return true
+      case MirExpressionInteger(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  -- Operands first: a call among them forgets the facts, as it does in `rewriteChildren`.
+  function inertExpression(edit facts: MirSeq<LocalRange>, value: MirExpression) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionField(base, _)
+        return inertExpression(edit facts, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        return inertValues(edit facts, elements)
+      case MirExpressionUnary(_, operand)
+        return not literalOperand(unbox(operand)) and inertExpression(edit facts, unbox(operand))
+      case MirExpressionCast(operand)
+        return not literalOperand(unbox(operand)) and inertExpression(edit facts, unbox(operand))
+      case MirExpressionBitCount(_, operand)
+        return not literalOperand(unbox(operand)) and inertExpression(edit facts, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        return inertPair(edit facts, unbox(left), unbox(right)) and not marksSafe(facts, value)
+      case MirExpressionWrapping(_, left, right)
+        return inertPair(edit facts, unbox(left), unbox(right))
+      case MirExpressionRotate(_, left, right)
+        return inertPair(edit facts, unbox(left), unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        return inertValues(edit facts, arguments)
+      case MirExpressionRecord(_, fields)
+        return inertFields(edit facts, fields)
+      case MirExpressionVariant(_, _, fields)
+        return inertFields(edit facts, fields)
+      case MirExpressionArrayGet(array, index)
+        return inertExpression(edit facts, unbox(array)) and inertExpression(edit facts, unbox(index))
+      case MirExpressionView(_, arguments)
+        return inertValues(edit facts, arguments)
+      case MirExpressionCall(_, arguments)
+        let inert = inertArguments(edit facts, arguments)
+        facts = MirNil
+        return inert
+      case MirExpressionRuntime(_, arguments, _)
+        let inert = inertValues(edit facts, arguments)
+        facts = MirNil
+        return inert
+      case MirExpressionOwnNew(operand)
+        return inertExpression(edit facts, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        return inertExpression(edit facts, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        return inertExpression(edit facts, unbox(operand))
+      else
+        return true
+    end
+  end
+
+  function inertPair(edit facts: MirSeq<LocalRange>, left: MirExpression, right: MirExpression) returns Bool
+    effects [alloc]
+  do
+    if literalOperand(left) and literalOperand(right)
+      return false
+    end
+    return inertExpression(edit facts, left) and inertExpression(edit facts, right)
+  end
+
+  function inertValues(edit facts: MirSeq<LocalRange>, values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not inertExpression(edit facts, unbox(head))
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function inertFields(edit facts: MirSeq<LocalRange>, fields: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not inertExpression(edit facts, unbox(head).value)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function inertArguments(edit facts: MirSeq<LocalRange>, arguments: MirSeq<MirArgument>) returns Bool effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              if not inertExpression(edit facts, value)
+                return false
+              end
+            case MirArgumentPlace(_)
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+end

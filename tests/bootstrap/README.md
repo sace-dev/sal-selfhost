@@ -18,14 +18,12 @@ source_file=tests/oracle/01_arith_and_overflow.sal
 ./build/sal1 emit llvm --entry wrapMax -o build/01.ll "$source_file"
 clang -std=c11 -O2 build/01.ll runtime/c_shim/sal_rt_{core,collections,values,os}.c -o build/01_bin
 ./build/01_bin
-./build/sal1 emit cranelift --entry wrapMax "$source_file"
 ```
 
 `build --target native` and `build --target llvm` write LLVM text like
 `emit llvm`. Use `--triple TARGET` to set an explicit LLVM target, and
 `-o PATH` or `--output PATH` instead of stdout. Without `--entry`, LLVM
-emits a library module; Cranelift defaults to `main`. The arithmetic fixture
-exports `wrapMax` (exit 0), not `arithDemo`.
+emits a library module. The arithmetic fixture exports `wrapMax` (exit 0), not `arithDemo`.
 
 Stage 0 emits a namespaced entry and `libsal_rt.a` alongside its object.
 The bridge keeps C shim symbols local: only UTF-8 bytes cross between the
