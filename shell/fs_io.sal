@@ -3,40 +3,35 @@ namespace shell.fs_io
 
   use types::diag
 
-  use types::ty
-
-  use types::ast_stmt
-
   use util::text
 
   use pkg::manifest
 
   use pkg::resolve
 
-  use frontend::lexer::driver
+  use frontend::flat_check::driver
 
-  use frontend::parser::decl
-
-  use frontend::check::table
-
-  use frontend::check::driver
+  use frontend::flat_check::graph
 
   use diag::render
 
   use diag::json
 
-  record LoadedSource
-    fileId: UInt32
-    path: String
-    content: String
-  end
-
-  -- File IDs index the original virtual file table, never the graph permutation.
+  -- The files of a command, and those it asks for as one checked program. `span.file` is a position
+  -- in `files`, whatever the order of the program.
   record SourceArchive
     files: List<SourceFile>
-    ordered: List<LoadedSource>
-    modules: ModuleSeq
-    diagnostics: List<Diagnostic>
+    checked: OrderedProgram
+  end
+
+  function archiveProblems(archive: SourceArchive) returns List<Diagnostic> effects [alloc]
+  do
+    return archive.checked.program.diagnostics
+  end
+
+  function rejectedArchive(files: List<SourceFile>, diagnostics: List<Diagnostic>) returns SourceArchive effects [alloc]
+  do
+    return SourceArchive(files, OrderedProgram(listNew(), rejectedProgram(diagnostics)))
   end
 
   function sourceIndex(files: List<SourceFile>, path: String) returns Int
@@ -49,39 +44,25 @@ namespace shell.fs_io
     return -1
   end
 
-  -- Each virtual file is a compilation unit. Use its first namespace for ordering;
-  -- unnamespaced programs have a synthetic root. Collect uses from the AST, not text.
-  function sourceModuleNode(parsed: Module, path: String) returns ModuleNode effects [alloc]
+  function loadSourceArchive(files: List<SourceFile>, paths: List<String>, strictImports: Bool) returns SourceArchive
+    effects [alloc]
   do
-    var current = parsed.items
-    var name = ""
-    let imports: List<String> = listNew()
-    while true
-      match current
-        case ItemNil
-          break
-        case ItemCons(namespacePath, head, tail)
-          if name == ""
-            name = nameSeqJoin(namespacePath, "::")
-          end
-          match head
-            case ItemUse(declaration)
-              listPush(imports, nameSeqJoin(declaration.path, "::"))
-            else
-              let _ = 0
-          end
-          current = unbox(tail)
+    let indexByPath = archiveFileIndex(files)
+    let missing: List<Diagnostic> = listNew()
+    let sources: List<HeaderSource> = listNew()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let identifier = textPosition(indexByPath, path)
+      if identifier < 0
+        listPush(missing, makeError(4101, dummySpan(), "source not found: " + path))
+      else
+        listPush(sources, HeaderSource(path, listGet(files, identifier).text, identifier as UInt32))
       end
     end
-    if name == ""
-      name = "root"
+    if listLength(missing) > 0
+      return rejectedArchive(files, missing)
     end
-    return newModuleNode(ModuleNode(parsed.fileId as Int, name, path, imports, false))
-  end
-
-  function loadSourceArchive(files: List<SourceFile>, paths: List<String>) returns SourceArchive effects [alloc]
-  do
-    return loadIndexedArchive(files, paths, archiveFileIndex(files))
+    return SourceArchive(files, checkFileGraph(sources, strictImports))
   end
 
   -- Resolve manifest-relative files or directory trees in the supplied virtual package.
@@ -93,7 +74,7 @@ namespace shell.fs_io
     if identifier < 0
       let diagnostics: List<Diagnostic> = listNew()
       listPush(diagnostics, makeError(4101, dummySpan(), "manifest not found: " + manifestPath))
-      return SourceArchive(files, listNew(), ModuleSeqNil, diagnostics)
+      return rejectedArchive(files, diagnostics)
     end
     let parsed = parseManifestJson(listGet(files, identifier).text, identifier as UInt32)
     var start = stringLength(manifestPath)
@@ -103,7 +84,7 @@ namespace shell.fs_io
     let base = stringSlice(manifestPath, 0, start)
     match parsed.manifest
       case None
-        return SourceArchive(files, listNew(), ModuleSeqNil, parsed.diagnostics)
+        return rejectedArchive(files, parsed.diagnostics)
       case Some(manifest)
         var selected = newTextIndex()
         var names: List<String> = listNew()
@@ -148,16 +129,16 @@ namespace shell.fs_io
         end
     end
     sortArchivePaths(edit paths)
-    return loadIndexedArchive(files, paths, indexByPath)
+    return loadSourceArchive(files, paths, false)
   end
 
-  function renderArchiveDiagnostic(archive: SourceArchive, diagnostic: Diagnostic, outputJson: Bool) returns String
+  function renderArchiveDiagnostic(files: List<SourceFile>, diagnostic: Diagnostic, outputJson: Bool) returns String
     effects [alloc]
   do
     let identifier = diagnostic.span.file as Int
     var file = SourceFile("", "")
-    if identifier < listLength(archive.files)
-      file = listGet(archive.files, identifier)
+    if identifier < listLength(files)
+      file = listGet(files, identifier)
     end
     return renderSourceDiagnostic(file, diagnostic, outputJson)
   end
@@ -177,61 +158,6 @@ namespace shell.fs_io
       let _ = indexFirstText(edit index, listGet(files, position).name, position)
     end
     return index
-  end
-
-  -- Module contains Own nodes and cannot be placed in a list. Build a balanced tree in
-  -- reverse parse order and use the saved parse positions to select modules by file ID.
-  choice ParsedTree
-    ParsedEmpty
-    ParsedBranch(left: Own<ParsedTree>, item: Module, right: Own<ParsedTree>)
-  end
-
-  record ParsedPartition
-    tree: ParsedTree
-    remaining: ModuleSeq
-  end
-
-  function parsedTree(pending: ModuleSeq, count: Int) returns ParsedPartition effects [alloc]
-  do
-    if count == 0
-      return ParsedPartition(ParsedEmpty, pending)
-    end
-    let middle = count / 2
-    let left = parsedTree(pending, middle)
-    return match left.remaining
-      case ModuleSeqNil
-        ParsedPartition(ParsedEmpty, ModuleSeqNil)
-      case ModuleSeqCons(head, tail)
-        let right = parsedTree(unbox(tail), count - middle - 1)
-        ParsedPartition(ParsedBranch(own(left.tree), head, own(right.tree)), right.remaining)
-    end
-  end
-
-  function parsedModule(tree: ParsedTree, count: Int, position: Int) returns Option<Module> effects [alloc]
-  do
-    var current = tree
-    var width = count
-    var slot = position
-    while width > 0
-      match current
-        case ParsedEmpty
-          return None
-        case ParsedBranch(left, item, right)
-          let middle = width / 2
-          if slot == middle
-            return Some(item)
-          end
-          if slot < middle
-            current = unbox(left)
-            width = middle
-          else
-            current = unbox(right)
-            slot = slot - middle - 1
-            width = width - middle - 1
-          end
-      end
-    end
-    return None
   end
 
   -- Sort once for prefix queries and once for the final deduplicated manifest paths.
@@ -283,53 +209,6 @@ namespace shell.fs_io
     return start
   end
 
-  function loadIndexedArchive(files: List<SourceFile>, paths: List<String>, indexByPath: TextIndex) returns SourceArchive
-    effects [alloc]
-  do
-    var diagnostics: List<Diagnostic> = listNew()
-    let nodes: List<ModuleNode> = listNew()
-    let slots: List<Int> = listNew()
-    for position in 0..listLength(files)
-      listPush(slots, -1)
-    end
-    var parsedFiles: ModuleSeq = ModuleSeqNil
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      let identifier = textPosition(indexByPath, path)
-      if identifier < 0
-        listPush(diagnostics, makeError(4101, dummySpan(), "source not found: " + path))
-        continue
-      end
-      let lexed = lexSource(listGet(files, identifier).text, identifier as UInt32)
-      let parsed = parseModule(lexed.tokens, identifier as UInt32)
-      appendDiagnostics(edit diagnostics, lexed.diagnostics)
-      appendDiagnostics(edit diagnostics, parsed.diagnostics)
-      listSet(slots, identifier, listLength(nodes))
-      listPush(nodes, sourceModuleNode(parsed.module, path))
-      parsedFiles = ModuleSeqCons(parsed.module, own(parsedFiles))
-    end
-    let resolved = resolveModuleGraph(nodes)
-    appendDiagnostics(edit diagnostics, resolved.diagnostics)
-    let ordered: List<LoadedSource> = listNew()
-    var modules: ModuleSeq = ModuleSeqNil
-    let count = listLength(resolved.order)
-    let tree = parsedTree(parsedFiles, count).tree
-    for index in 0..count
-      let identifier = listGet(resolved.order, index)
-      let file = listGet(files, identifier)
-      listPush(ordered, LoadedSource(identifier as UInt32, file.name, file.text))
-      let reverseId = listGet(resolved.order, count - index - 1)
-      let position = count - listGet(slots, reverseId) - 1
-      match parsedModule(tree, count, position)
-        case Some(parsed)
-          modules = ModuleSeqCons(parsed, own(modules))
-        case None
-          continue
-      end
-    end
-    return SourceArchive(files, ordered, modules, diagnostics)
-  end
-
   function renderSourceDiagnostic(file: SourceFile, diagnostic: Diagnostic, outputJson: Bool) returns String
     effects [alloc]
   do
@@ -339,26 +218,5 @@ namespace shell.fs_io
     return renderDiagnosticText(diagnostic, file)
   end
 
-  -- Headers arrive in reverse input order. Virtual archives can also have
-  -- file IDs that differ from input positions.
-  function orderCheckModules(parsedFiles: ModuleSeq, order: List<Int>, slots: List<Int>) returns ModuleSeq effects [alloc]
-  do
-    let count = listLength(order)
-    let tree = parsedTree(parsedFiles, count).tree
-    var modules = ModuleSeqNil
-    for index in 0..count
-      let identifier = listGet(order, count - index - 1)
-      var position = identifier
-      if listLength(slots) > 0
-        position = listGet(slots, identifier)
-      end
-      match parsedModule(tree, count, count - position - 1)
-        case Some(parsed)
-          modules = ModuleSeqCons(parsed, own(modules))
-        case None
-          continue
-      end
-    end
-    return modules
-  end
+  use util::text_index
 end

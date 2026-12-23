@@ -1,21 +1,37 @@
 namespace shell.native_tests
   use kernels::scan
 
-  use types::ty
-
-  use types::ast_stmt
-
   use diag::render
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::literals
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use backends::formal::laws
+
+  use ir::flat_emit
 
   use util::text
 
-  use frontend::parser::decl
-
-  use frontend::check::table
-
   use backends::llvm::abi
-
-  use shell::replay_plan
 
   -- `functionName` is what the test is called in the rewritten source.
   record NativeTest
@@ -28,24 +44,6 @@ namespace shell.native_tests
   record NativeTestPlan
     files: List<SourceFile>
     tests: List<NativeTest>
-  end
-
-  -- Just past the string literal that names the test starting at `start`.
-  private function testHeadEnd(source: String, start: Int) returns Int
-  do
-    let length = stringLength(source)
-    var cursor = start
-    while cursor < length and stringByteAt(source, cursor) != 34
-      cursor = cursor + 1
-    end
-    cursor = cursor + 1
-    while cursor < length and stringByteAt(source, cursor) != 34
-      if stringByteAt(source, cursor) == 92
-        cursor = cursor + 1
-      end
-      cursor = cursor + 1
-    end
-    return min(cursor + 1, length)
   end
 
   -- False when no test in `source` can match, which is much cheaper to see than
@@ -69,56 +67,108 @@ namespace shell.native_tests
     return true
   end
 
-  -- Only `test "name"` changes, which is always on one line, so every position
-  -- after it keeps its line. A file that doesn't parse is left alone: compiling it
-  -- reports why.
-  private function planFile(edit plan: NativeTestPlan, file: SourceFile, filterPattern: String) effects [alloc]
+  -- What a `test` node is called, as reports show it. `space` is its namespace.
+  private function writtenTestName(source: String, node: AstNode, space: String) returns String effects [alloc]
   do
-    if not mayHoldMatch(file.text, filterPattern)
-      listPush(plan.files, file)
-      return
-    end
-    let parsed = parseOwnedSource(file.text, 0, false)
-    let parts: List<String> = listNew()
-    var copied = 0
-    var cursor = if listLength(parsed.diagnostics) == 0
-      parsed.module.items
-    else
-      ItemNil
-    end
-    while true
-      match cursor
-        case ItemNil
-          break
-        case ItemCons(path, item, rest)
-          match item
-            case ItemTest(declaration)
-              let space = nameSeqJoin(path, "::")
-              let shown = shownTestName(qualifyName(space, testFunctionName(declaration.testName)))
-              if filterPattern == "" or containsText(shown, filterPattern)
-                let name = "salNativeTest" + integerText(listLength(plan.tests))
-                let start = declaration.span.startOffset as Int
-                listPush(parts, stringSlice(file.text, copied, start) + "function " + name + "()")
-                copied = testHeadEnd(file.text, start)
-                listPush(plan.tests, NativeTest(shown, qualifyName(space, name)))
-              end
-            else
-              let _ = 0
-          end
-          cursor = unbox(rest)
+    let quote = leftOf(node)
+    let name = unescapedText(source, ByteRange(quote + 1, tokenEndAt(source, quote) - 1))
+    return nameWithin(space, name)
+  end
+
+  -- The tests of a checked program that match, under the names that lowering gives them.
+  function programTests(index: FlatIndex, filterPattern: String) returns List<NativeTest> effects [alloc]
+  do
+    let tests: List<NativeTest> = listNew()
+    for file in 0..index.programFiles
+      let rows = listGet(index.files, file)
+      for declaration in rows.firstDeclaration..rows.endDeclaration
+        let row = listGet(index.declarations, declaration)
+        if declarationKind(row) != declaredTest()
+          continue
+        end
+        let space = pathName(index.types, declarationNamespace(index, row), "::")
+        let shown = writtenTestName(listGet(index.sources, file), nodeAt(index.tree, row.node), space)
+        if filterPattern == "" or containsText(shown, filterPattern)
+          listPush(tests, NativeTest(shown, flatTestName(index, declaration)))
+        end
       end
     end
-    listPush(parts, stringSlice(file.text, copied, stringLength(file.text)))
-    listPush(plan.files, SourceFile(file.name, joinText(parts, "")))
+    return tests
+  end
+
+  -- The file that is rewritten at the moment: its text up to `copied` is in `parts`.
+  private record TestWriter
+    parser: FlatParser
+    plan: NativeTestPlan
+    filterPattern: String
+    source: String
+    parts: List<String>
+    copied: Int
+  end
+
+  -- `prefix` and the names of a path, joined like the qualified name of a declaration.
+  function joinedName(parser: FlatParser, prefix: String, path: Int) returns String effects [alloc]
+  do
+    let row = listGet(parser.paths.rows, path)
+    let outer = if row.first == 0
+      prefix
+    else
+      joinedName(parser, prefix, row.first)
+    end
+    return nameWithin(outer, symbolText(parser.lexer.names, row.second))
+  end
+
+  -- Only `test "name"` changes, which is always on one line, so every position
+  -- after it keeps its line.
+  private function rewriteTests(edit writer: TestWriter, items: Int, space: String) effects [alloc]
+  do
+    for position in 0..childListLength(writer.parser.tree, items)
+      let node = nodeAt(writer.parser.tree, childAt(writer.parser.tree, items, position))
+      if nodeTag(node) == tagNamespace()
+        let inner = joinedName(writer.parser, space, leftOf(node))
+        rewriteTests(edit writer, rightOf(node), inner)
+      else if nodeTag(node) == tagTest()
+        let shown = writtenTestName(writer.source, node, space)
+        if writer.filterPattern == "" or containsText(shown, writer.filterPattern)
+          let name = "salNativeTest" + integerText(listLength(writer.plan.tests))
+          let start = nodeOffset(node)
+          listPush(writer.parts, stringSlice(writer.source, writer.copied, start) + "function " + name + "()")
+          writer.copied = tokenEndAt(writer.source, leftOf(node))
+          listPush(writer.plan.tests, NativeTest(shown, nameWithin(space, name)))
+        end
+      end
+    end
+  end
+
+  -- A file that doesn't parse is left alone: compiling it reports why.
+  private function planFile(edit writer: TestWriter, file: SourceFile) effects [alloc]
+  do
+    if not mayHoldMatch(file.text, writer.filterPattern)
+      listPush(writer.plan.files, file)
+      return
+    end
+    let problems = listLength(writer.parser.diagnostics)
+    let parsed = parseFile(edit writer.parser, file.text, 0 as UInt32)
+    if listLength(writer.parser.diagnostics) > problems
+      listPush(writer.plan.files, file)
+      return
+    end
+    writer.source = file.text
+    writer.parts = listNew()
+    writer.copied = 0
+    rewriteTests(edit writer, parsed.items, "")
+    listPush(writer.parts, stringSlice(file.text, writer.copied, stringLength(file.text)))
+    listPush(writer.plan.files, SourceFile(file.name, joinText(writer.parts, "")))
   end
 
   function planNativeTests(files: List<SourceFile>, filterPattern: String) returns NativeTestPlan effects [alloc]
   do
-    var plan = NativeTestPlan(listNew(), listNew())
+    let plan = NativeTestPlan(listNew(), listNew())
+    var writer = TestWriter(newProgramParser(), plan, filterPattern, "", listNew(), 0)
     for index in 0..listLength(files)
-      planFile(edit plan, listGet(files, index), filterPattern)
+      planFile(edit writer, listGet(files, index))
     end
-    return plan
+    return writer.plan
   end
 
   -- Few enough that small suites don't wait for Clang to start, and enough that

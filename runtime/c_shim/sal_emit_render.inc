@@ -26,9 +26,9 @@ static int stream_shard(FILE *output, EmitBatch *batch, const Shard *shard, int6
         int64_t part = sal_rt_list_get(parts, index);
         if (!part || part > (int64_t)batch->count || part < -(int64_t)batch->count) return 0;
         if (part > 0) {
-            if (!copy_definition(output, fileno(batch->spool), batch->sorted[part - 1])) return 0;
+            if (!copy_definition(output, fileno(batch->spool), &batch->items[part - 1])) return 0;
         } else {
-            EmitText prototype = batch->sorted[-part - 1]->prototype;
+            EmitText prototype = batch->items[-part - 1].prototype;
             if (prototype.size && fwrite(prototype.bytes, 1, prototype.size, output) != (size_t)prototype.size)
                 return 0;
         }

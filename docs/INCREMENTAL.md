@@ -21,30 +21,20 @@ and compiler version. It holds source text. No daemon or checkout metadata
 is required. The checksums detect accidental damage. Clear the directory
 when changing compilers and bump the index version for incompatible changes.
 
-1. A clean check writes a framed, checksummed `check.manifest`, the resolved
-   signatures in `check.sali`, and individual copies in `sources/`. The
-   manifest binds file IDs to paths, stamps, FNV-1a content and header
-   digests, interface checksum, namespaces, imports and test boundaries.
-   Each write uses a unique temporary sibling and rename. The manifest
-   is published last. Use one writer per cache.
+1. A clean check writes a framed, checksummed `check.manifest` and individual
+   copies of the inputs in `sources/`. The manifest binds file IDs to paths,
+   stamps and FNV-1a content digests. Each write uses a unique temporary
+   sibling and rename. The manifest is published last. Use one writer per cache.
 2. Unchanged paths normally need only metadata. The stamp mixes device,
    inode, size and nanosecond modification and change times. For timestamps
    in the last two seconds or in the future, the checker also compares the
    source byte for byte with its clean copy. This catches same-width writes
    in one clock tick. Missing files and unstable reads bypass reuse.
-3. On an edit, verify the interface checksum and restore resolved signatures
-   directly into the lookup indexes. Parse only the changed files and their
-   clean copies. The parser locates function and test bodies, including
-   closures and target sections. Compare exact framed header bytes, then
-   compare body bytes and symbol hashes. Check changed declarations with
-   their original lexical imports.
-4. In default mode a change to any header triggers a full check. This
-   includes imports, types, visibility, contracts, effects, law clauses and
-   header trivia. Unimported qualified references can cross modules. Unsupported
-   interface shapes (units, aliases, interfaces and function-valued types)
-   also take the cold path on edits. Corrupt or incompatible snapshots lose
-   reuse. On diagnostics the ordinary checker supplies the original spans
-   and error order. Failed checks never publish.
+3. Any edit checks the whole program again, on all cores. The checker has no
+   partial mode: a full check of the compiler takes tens of milliseconds, less
+   than restoring and verifying an older state did.
+4. A corrupt or incompatible manifest counts as an absent one. Failed checks
+   never publish, so the last successful manifest stays.
 
 ## Strict imports
 
@@ -53,19 +43,10 @@ when changing compilers and bump the index version for incompatible changes.
 bash tests/bootstrap/incremental_test.sh --verify-cache ./build/sal3
 ```
 
-Strict checks use a distinct manifest version. Switching modes forces a
-cold check. On a body edit, the checker also validates explicit imports
-against the changed file's original syntax. A signature edit rebuilds
-the global declaration table from current headers and verified copies.
-Only edited files, files sharing a changed namespace and transitive
-importers need body checks. The work list follows alias-expanded imports,
-including symbol and variant uses, and visits cycles once. Concurrent
-body-only edits join the selection without propagating to their callers.
-
-Namespace moves and top-level declaration changes take the full path
-because they can change global name lookup. The verification command
-compares cold and cached diagnostics, exercises invalidation and recovery,
-and checks that failures preserve the last successful manifest.
+Strict checks use a distinct manifest version, so switching modes forces a
+cold check. The verification command compares cold and cached diagnostics,
+exercises invalidation and recovery, and checks that failures preserve the
+last successful manifest.
 
 ## Incremental tests
 
@@ -86,11 +67,9 @@ or invalid index, changed header, changed compiler or reordered inputs
 selects all suites. A failed test runs again until fixed.
 
 With no files, run from the repository root to select all compiler sources.
-The full compiler suite includes native ABI calls and property laws outside
-the bootstrap VM. For this suite the script looks for Stage 0 via `SAL_BIN`,
-`sal` on PATH, then `~/.local/bin/sal`. Other projects use the supplied
-compiler for both commands. Set `SAL_TEST_BIN` to select the test executable
-explicitly. The runner requires Python 3 and POSIX file locking.
+The supplied compiler checks the inputs and runs the tests. Set `SAL_TEST_BIN`
+to select another test executable. The runner requires Python 3 and POSIX
+file locking.
 
 ## Native objects
 

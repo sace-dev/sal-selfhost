@@ -1,0 +1,192 @@
+namespace ir.flat_choices
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use ir::flat_builtins
+
+  use ir::flat_constructors
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_layouts
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- What `try` and the methods of options and results share: which variant is good, and what the
+  -- other one holds. `failure` is 0 for an option; `success` is `Unit` if `Ok` holds nothing.
+  record ChoiceParts
+    owner: String
+    isResult: Bool
+    success: Int
+    failure: Int
+  end
+
+  private function choiceParts(edit state: FlatState, valueType: Int) returns ChoiceParts effects [alloc]
+  do
+    let plain = shapeOf(state.index, valueType)
+    let owner = layoutName(edit state, plain)
+    let row = typeAt(state.index.types, plain)
+    if rowKind(row) == kindResultType()
+      return ChoiceParts(owner, true, row.first, row.second)
+    end
+    return ChoiceParts(owner, false, row.first, 0)
+  end
+
+  -- The pattern of the good variant, with its value in `local`, or of the other one.
+  private function partPattern(edit state: FlatState, parts: ChoiceParts, local: String) returns MirPattern effects [alloc]
+  do
+    let name = if parts.isResult
+      "Ok"
+    else
+      "Some"
+    end
+    let tag = if parts.isResult
+      0
+    else
+      1
+    end
+    if local == "" or parts.isResult and shapeOf(state.index, parts.success) == typeUnit()
+      return MirPatternVariant(variantLabel(parts.owner, name), tag, MirNil)
+    end
+    let binding = MirBinding(local, "value", mirType(edit state, parts.success))
+    return MirPatternVariant(variantLabel(parts.owner, name), tag, MirCons(own(binding), own(MirNil)))
+  end
+
+  private function failurePattern(parts: ChoiceParts, bindings: MirSeq<MirBinding>) returns MirPattern effects [alloc]
+  do
+    if parts.isResult
+      return MirPatternVariant(variantLabel(parts.owner, "Err"), 1, bindings)
+    end
+    return MirPatternVariant(variantLabel(parts.owner, "None"), 0, bindings)
+  end
+
+  private function singleField(name: String, value: MirExpression) returns MirSeq<MirFieldInitializer> effects [alloc]
+  do
+    return MirCons(own(MirFieldInitializer(name, value)), own(MirNil))
+  end
+
+  private function twoArms(first: MirArm, second: MirArm) returns MirSeq<MirArm> effects [alloc]
+  do
+    return MirCons(own(first), own(MirCons(own(second), own(MirNil))))
+  end
+
+  -- `try value`: the value inside, or the function returns with the failure.
+  function lowerTry(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let operand = leftOf(flatNode(state, id))
+    let value = lowerValue(edit state, operand)
+    let checked = nodeType(edit state, operand)
+    let parts = choiceParts(edit state, checked)
+    let output = nodeMirType(edit state, id)
+    let slot = freshName(edit state, "try")
+    var body: MirSeq<MirStatement> = MirNil
+    var payload = ""
+    if not parts.isResult or output != MirTypeUnit
+      payload = freshName(edit state, "payload")
+      emitFlat(edit state, MirLet(slot, output, zeroValue(output)))
+      body = MirCons(own(MirAssign(PlaceLocal(slot, output), localValue(payload, output))), own(MirNil))
+    end
+    let accepted = MirArm(partPattern(edit state, parts, payload), body)
+    var bindings: MirSeq<MirBinding> = MirNil
+    var fields: MirSeq<MirFieldInitializer> = MirNil
+    if parts.isResult
+      let local = freshName(edit state, "failure")
+      let stored = mirType(edit state, parts.failure)
+      bindings = MirCons(own(MirBinding(local, "error", stored)), own(MirNil))
+      fields = singleField("error", localValue(local, stored))
+    end
+    let builtin = if parts.isResult
+      builtinFailure()
+    else
+      builtinNone()
+    end
+    let block = state.reverse
+    state.reverse = MirNil
+    let shape = Construction(state.returnType, state.index.builtins.firstDeclaration + builtin - 1)
+    let failed = constructed(edit state, shape, fields)
+    emitLeave(edit state, Some(failed))
+    let rejected = MirArm(failurePattern(parts, bindings), orderedMir(state.reverse))
+    state.reverse = block
+    emitFlat(edit state, MirMatch(value, twoArms(accepted, rejected)))
+    if payload == ""
+      return zeroValue(output)
+    end
+    return localValue(slot, output)
+  end
+
+  -- `isSome`, `unwrapOr`, `okOr` and the like.
+  function lowerChoiceMethod(edit state: FlatState, use: BuiltinUse, output: MirType) returns MirExpression
+    effects [alloc]
+  do
+    let source = argumentAt(use.operands, 0)
+    let fallback = argumentAt(use.operands, 1)
+    let checked = receiverType(edit state, use.node)
+    let parts = choiceParts(edit state, checked)
+    let payload = freshName(edit state, "payload")
+    let accepted = partPattern(edit state, parts, payload)
+    let rejected = failurePattern(parts, MirNil)
+    var positive = localValue(payload, mirType(edit state, parts.success))
+    if positive.valueType == MirTypeUnit
+      positive = zeroValue(MirTypeUnit)
+    end
+    var negative = fallback
+    if use.builtin <= builtinIsFailure() and use.builtin != builtinUnwrapOrResult()
+      let isGood = use.builtin == builtinIsSome() or use.builtin == builtinIsSuccess()
+      positive = MirExpression(MirExpressionBool(isGood), output)
+      negative = MirExpression(MirExpressionBool(not isGood), output)
+    else if use.builtin == builtinSomeOrFailure() or use.builtin == builtinWithContext()
+      match output
+        case MirTypeChoice(owner)
+          var fields: MirSeq<MirFieldInitializer> = MirNil
+          if positive.valueType != MirTypeUnit
+            fields = singleField("value", positive)
+          end
+          positive = MirExpression(MirExpressionVariant(owner, 0, fields), output)
+          negative = MirExpression(MirExpressionVariant(owner, 1, singleField("error", fallback)), output)
+        else
+          return flatFailure(edit state, "invalid result conversion")
+      end
+    end
+    let slot = freshName(edit state, "choice")
+    let place = PlaceLocal(slot, output)
+    emitFlat(edit state, MirLet(slot, output, zeroValue(output)))
+    let first = MirArm(accepted, MirCons(own(MirAssign(place, positive)), own(MirNil)))
+    let second = MirArm(rejected, MirCons(own(MirAssign(place, negative)), own(MirNil)))
+    emitFlat(edit state, MirMatch(source, twoArms(first, second)))
+    return localValue(slot, output)
+  end
+
+  -- The type of the first argument, which is the receiver of a method.
+  private function receiverType(edit state: FlatState, id: Int) returns Int effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let callee = flatNode(state, leftOf(node))
+    if nodeTag(callee) == frontend::flat::tags::tagFieldAccess()
+      return nodeType(edit state, leftOf(callee))
+    end
+    let first = childAt(state.index.tree, rightOf(node), nodeExtra(node))
+    let value = argumentNode(state, first)
+    return nodeType(edit state, value)
+  end
+end

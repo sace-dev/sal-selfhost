@@ -11,14 +11,12 @@ struct CheckPool {
 };
 
 static int run_tasks(CheckBatch *batch) {
-    int64_t layout = 0;
     while (!sal_rt_has_arith_error()) {
         size_t index = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);
         if (index >= batch->phase.count) break;
-        batch->phase.run(batch, index, &layout);
+        batch->phase.run(batch, index);
         if (!batch->phase.adopt) sal_rt_worker_arena_reset();
     }
-    nativeTextDrop(layout);
     return !sal_rt_has_arith_error();
 }
 

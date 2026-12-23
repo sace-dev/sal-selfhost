@@ -10,8 +10,8 @@ extern int64_t CHECK_ENTRY(nativeFlatIndex)(int64_t *session, _Bool strict);
 extern int64_t CHECK_ENTRY(nativeFlatWorker)(int64_t shared);
 extern _Bool CHECK_ENTRY(nativeFlatFile)(int64_t *worker, int64_t position);
 
-// One pass on the thread of the command: no pool, no merge, no copies.
-static int check_serial(CheckBatch *batch) {
+// A session with all files in full, or 0 if one can't be read.
+static int64_t parse_files(CheckBatch *batch) {
     int64_t session = CHECK_ENTRY(nativeFlatSession)();
     for (size_t index = 0; index < batch->count; ++index) {
         CheckFile *file = &batch->files[index];
@@ -19,12 +19,17 @@ static int check_serial(CheckBatch *batch) {
         if (!source) return 0;
         CHECK_ENTRY(nativeFlatParse)(&session, source, file->identifier);
     }
-    return CHECK_ENTRY(nativeFlatCheck)(&session, batch->strict) && !sal_rt_has_arith_error();
+    return session;
+}
+
+// One pass on the thread of the command: no pool, no merge, no copies.
+static int check_serial(CheckBatch *batch) {
+    int64_t session = parse_files(batch);
+    return session && CHECK_ENTRY(nativeFlatCheck)(&session, batch->strict) && !sal_rt_has_arith_error();
 }
 
 // Run `index` holds the files whose bytes begin in its share of all bytes.
-static void run_task(CheckBatch *batch, size_t index, int64_t *layout) {
-    (void)layout;
+static void run_task(CheckBatch *batch, size_t index) {
     int64_t session = CHECK_ENTRY(nativeFlatSession)();
     uint64_t total = 0, before = 0;
     for (size_t position = 0; position < batch->count; ++position)
@@ -46,9 +51,8 @@ static void run_task(CheckBatch *batch, size_t index, int64_t *layout) {
 
 // One task per worker, whose copy of the index lasts for all files that it
 // takes. The first error ends the phase, since nobody reads the others.
-static void files_task(CheckBatch *batch, size_t index, int64_t *layout) {
+static void files_task(CheckBatch *batch, size_t index) {
     (void)index;
-    (void)layout;
     int64_t worker = CHECK_ENTRY(nativeFlatWorker)(batch->shared);
     while (!atomic_load_explicit(&batch->failed, memory_order_relaxed) && !sal_rt_has_arith_error()) {
         size_t next = atomic_fetch_add_explicit(&batch->taken, 1, memory_order_relaxed);

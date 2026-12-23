@@ -1,0 +1,176 @@
+namespace ir.flat_branches
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::stmt_core
+
+  use frontend::flat_check::table
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_patterns
+
+  use ir::flat_state
+
+  use ir::flat_statements
+
+  use ir::flat_types
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  -- `if` and `match`, as statements and as values. As a value, each branch stores what its last
+  -- expression gives in one local; `place` is that local, or `None` for a statement.
+  function lowerBranches(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let valueType = nodeType(edit state, id)
+    if valueType == typeNever()
+      lowerBranch(edit state, id, None)
+      return zeroValue(MirTypeUnit)
+    end
+    let output = mirType(edit state, valueType)
+    let slot = freshName(edit state, "branch")
+    emitFlat(edit state, MirLet(slot, output, zeroValue(output)))
+    lowerBranch(edit state, id, Some(PlaceLocal(slot, output)))
+    return localValue(slot, output)
+  end
+
+  function lowerBranch(edit state: FlatState, id: Int, place: Option<MirPlace>) effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let value = lowerValue(edit state, leftOf(node))
+    if nodeTag(node) == tagIf()
+      let thenList = partOf(state.index.tree, rightOf(node), 0)
+      let elseList = partOf(state.index.tree, rightOf(node), 1)
+      let thenBody = branchBody(edit state, thenList, place)
+      let elseBody = branchBody(edit state, elseList, place)
+      emitFlat(edit state, MirIf(value, thenBody, elseBody))
+      return
+    end
+    let subject = nodeType(edit state, leftOf(node))
+    var reverse: MirSeq<MirArm> = MirNil
+    for position in 0..childListLength(state.index.tree, rightOf(node))
+      let arm = flatNode(state, childAt(state.index.tree, rightOf(node), position))
+      let outer = state.scope
+      let pattern = lowerPattern(edit state, leftOf(arm), subject)
+      let body = branchBody(edit state, rightOf(arm), place)
+      state.scope = outer
+      reverse = MirCons(own(MirArm(pattern, body)), own(reverse))
+    end
+    emitFlat(edit state, MirMatch(value, orderedMir(reverse)))
+  end
+
+  -- The expression that ends a list of statements, or 0.
+  private function lastValue(state: FlatState, list: Int) returns Int
+  do
+    let count = childListLength(state.index.tree, list)
+    if count == 0
+      return 0
+    end
+    let id = childAt(state.index.tree, list, count - 1)
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    if tag == tagGroup()
+      return leftOf(node)
+    end
+    if tag == tagIf() or tag == tagMatch() or not isStatementTag(tag)
+      return id
+    end
+    return 0
+  end
+
+  -- The statements of one branch, in a scope of their own.
+  function branchBody(edit state: FlatState, list: Int, place: Option<MirPlace>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    let outer = state.scope
+    let block = state.reverse
+    state.reverse = MirNil
+    state.scope.depth = outer.depth + 1
+    match place
+      case None
+        lowerStatements(edit state, list)
+        if not endsBlock(state.reverse)
+          emitCleanups(edit state, outer.depth + 1)
+        end
+      case Some(target)
+        let last = lastValue(state, list)
+        let count = childListLength(state.index.tree, list)
+        if last == 0
+          lowerStatements(edit state, list)
+        else
+          lowerFirst(edit state, list, count - 1)
+        end
+        if last != 0 and not endsBlock(state.reverse)
+          storeLast(edit state, last, target)
+        else if not endsBlock(state.reverse)
+          emitCleanups(edit state, outer.depth + 1)
+        end
+    end
+    let body = orderedMir(state.reverse)
+    state.reverse = block
+    state.scope = outer
+    return body
+  end
+
+  -- The value is kept before `defer` runs. A branch that never gets to its end has none.
+  private function storeLast(edit state: FlatState, id: Int, place: MirPlace) effects [alloc]
+  do
+    let value = lowerValue(edit state, id)
+    if nodeType(edit state, id) == typeNever()
+      return
+    end
+    let saved = savedValue(edit state, value)
+    let depth = state.scope.depth
+    emitCleanups(edit state, depth)
+    emitFlat(edit state, MirAssign(place, saved))
+  end
+
+  -- The statements that evaluate one expression and store it.
+  function assignedValue(edit state: FlatState, id: Int, place: MirPlace) returns MirSeq<MirStatement> effects [alloc]
+  do
+    let block = state.reverse
+    state.reverse = MirNil
+    let value = lowerValue(edit state, id)
+    if not endsBlock(state.reverse)
+      emitFlat(edit state, MirAssign(place, value))
+    end
+    let body = orderedMir(state.reverse)
+    state.reverse = block
+    return body
+  end
+
+  -- `old(value)` is computed where the function starts. A proof has another local for what an `edit`
+  -- parameter was then.
+  function lowerOld(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let block = state.reverse
+    let slots = state.scope.slots
+    state.reverse = state.captures
+    if state.request.mode == ProofMir and state.instance.lambda == 0
+      let row = listGet(state.index.declarations, state.instance.declaration)
+      for position in row.firstMember..row.firstMember + row.memberCount
+        let parameter = listGet(state.index.parameters, position)
+        if parameter.mode == 1
+          let current = findSlot(slots, parameter.symbol)
+          let before = FlatSlot(current.symbol, "old$" + current.name, current.valueType)
+          state.scope.slots = MirCons(own(before), own(state.scope.slots))
+        end
+      end
+    end
+    let value = lowerValue(edit state, id)
+    state.scope.slots = slots
+    let saved = savedValue(edit state, value)
+    state.captures = state.reverse
+    state.reverse = block
+    return saved
+  end
+end

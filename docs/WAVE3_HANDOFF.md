@@ -1,69 +1,30 @@
-# Wave 3 handoff: checked source to shared MIR
+# From checked source to shared MIR
 
-## Entry points in `frontend::check::driver`
+## Entry points
 
-Call `checkProgramFull(modules, nativeWords)` once for the entire package.
-The caller supplies an ordered `ModuleSeq` with stable file identifiers and
-retains any package, lexer and parser diagnostics from preparing that sequence.
-For a single source string, `checkSourceFull(source, nativeWords)` lexes and
-parses with file identifier zero and prepends those diagnostics in that order.
-Both entry points return `CheckedProgram` and have only `effects [alloc]`.
+- `frontend::flat_check::driver::checkFlatSources(files, strictImports)` checks
+  ordered files as one program. `checkFlatSource(source)` does so for one text.
+  `frontend::flat_check::graph::checkFileGraph` orders the files by imports first.
+- The result is a `CheckedFlatProgram`: `index` holds syntax, symbols and types
+  as integer tables, `bodies` the type of each expression and the target of each
+  call, and `diagnostics` the reports in order. After a syntax error `index` and
+  `bodies` belong to a program without files. Stop before lowering if there are
+  diagnostics.
+- `ir::flat_pipeline::lowerFlatMir` gives final, verified MIR for the entries of
+  a `PipelineRequest`. `lowerFlatFir` gives what the provers read.
 
 The shell owns file access, diagnostic rendering, entry selection and target
-configuration. Keep the same native-word policy throughout a compilation.
-Stop before lowering if input preparation or checking produced errors.
-An erroneous program still has a snapshot for reporting, not permission to run.
-`checkProgram`, `checkModule` and `checkSource` remain summary APIs for callers
-that only need a `CheckResult`; do not call them first and then check again.
+configuration. The checker and the lowering have only `effects [alloc]`.
 
-## One snapshot, two views
+## From checked tables to concrete bodies
 
-- `resolvedModules: ModuleSeq` is the tree checked by the driver. It comes from
-  `expandProgramUses` followed by `resolveProgramTypes`, not the parser or the
-  intermediate expanded tree. Preserve namespace paths, spans and declaration
-  order when collecting bodies, contracts, laws and tests.
-- `table: SymbolTable` is refreshed from that resolved sequence. Its
-  `symbolIndex` serves qualified lookups such as `lookupFunction`, `lookupType`
-  and `lookupVariant`. Use the returned declaration signatures, not a new
-  short-name index or the provisional table used during resolution.
-- The must cache consists of `mustCacheReady` (true) and `mustCacheNames`.
-  These are program facts, not the temporary names used inside a function.
-  Ask `lookupTypeIsMust(table, concreteType)` after substitution: membership
-  alone cannot decide linearity for generic payloads.
-- `diagnostics: List<Diagnostic>` preserves reporting order, including hints.
-  `symbolCount: Int` counts visited type, function, law and test declarations.
-  It excludes uses and is neither the index size nor the number of instances.
-
-Treat the pair of modules and table as immutable. The snapshot does not store
-per-expression types, local slots, call substitutions or a target-specific
-call graph. These belong to the lowering run, not the global symbol table.
-
-## From resolved names to concrete bodies
-
-Stage 0's `crates/sal-mir/src/mir/lower.rs:200` (`lower_module`) calls
-`resolve_module` then `monomorphize_resolved`. In Stage 1 the first boundary
-is already behind us. Neither IR pass should expand uses, rerun resolution,
-rebuild the declaration table or invoke the checker on generated source.
-
-The first two stages in [MIR_ABI](spec/MIR_ABI.md) share the snapshot:
-
-1. `ir/lower_ast.sal` walks resolved declarations and bodies, tracks local
-   types and unique slots, and records typed calls and their type arguments.
-   Preserve evaluation order, including branch-only preambles and short
-   circuiting. For executable MIR, capture `old` at entry and lower requires
-   and ensures to contract traps with source locations.
-2. `ir/mono.sal` owns reachability from requested entries, concrete type
-   bindings, instance identity and derived equality, ordering and hashing.
-   Select overrides using `backends::caps::TargetCapabilities.targetOverrideKey`
-   with the default body as fallback. Pass bindings into body lowering for
-   concrete instances; do not compile every target or specialize in the VM.
-
-Reuse `frontend::check::type_ops` for `typeUnify`, `typeSubstitute`,
-`typeEquals` and table-aware secret queries. Use `builtins` for signatures,
-UFCS and receiver modes, and `const_eval` for constant expressions and counts.
-Keep a nonconstant result distinct from a constant error. Reuse `kernels::*`
-for scalar, effect, alias, arithmetic and layout decisions rather than
-encoding a second set of rules in the backend.
+`ir/flat_lower.sal` starts from the requested entries, or from every function
+without type parameters. `ir/flat_mono.sal` names instances and queues them.
+Lowering reads the types and call targets the checker wrote down. It does not
+resolve names or infer types again. It selects target overrides using
+`backends::caps::TargetCapabilities.targetOverrideKey` with the default body as
+fallback, keeps the evaluation order, captures `old` at entry and lowers
+contracts to traps with source locations.
 
 ## Verification fork and executable stages
 

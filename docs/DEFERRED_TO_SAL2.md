@@ -74,6 +74,7 @@
 - **Target `sal2` Seam:** `frontend/parser/` (field punning) + `frontend/check/` (optional arity/style lints).
 
 ### D12. Post-Bootstrap Compiler Throughput (500k–1M+ lines/sec Parity with Stage 0 Rust)
+- **Status (2026-12-22):** Items 2–4 are done. `frontend/flat` and `frontend/flat_check` hold tokens, syntax, symbols and types as integer tables, and the boxed `frontend/{lexer,parser,check}`, `types/ast_*.sal` and `types/ty.sal` are gone. Paths below name the old files.
 - **Temptation:** Redesign `Token`, the AST (`types/ast_expr.sal`, `types/ast_stmt.sal`), and Stage 0's `libsal_rt.a` codegen right now so the self-hosted frontend matches Stage 0 Rust's warm 500k–2.5M lines/sec throughput before Stage 1 compiles itself.
 - **Measured Stage 1 Baseline (`x86_64`, compiled by Stage 0 `sal0`, 2026-12-19):**
   - Before hot-loop cleanup: combined `lex + parse` **24.9k lines/s** (Cranelift dev) / **27.6k lines/s** (LLVM `-O3`, `0.64 MB/s`); `lex_only` **47.2k lines/s** (`1.60 MB/s`); `parse_only` **38.7k lines/s** (`1.31 MB/s`).
@@ -92,6 +93,7 @@
 - **Target `sal2` Seam:** `backends/llvm/` (inlined buffer ops / ThinLTO), `types/{token,ast_expr,ast_stmt}.sal` + `kernels/intern.sal` (span-only tokens & arena AST), `frontend/{lexer,parser,check}/`, and `benchmarks/`.
 
 ### D13. Post-Bootstrap Structural Refactors, Graph Scaling & Kernel Integration (Wave 3 Bloat Audit Backlog)
+- **Status (2026-12-22):** Items 1–3 that concern `frontend/{lexer,check}` fell away with the boxed frontend.
 - **Temptation:** Immediately perform deeper cross-layer refactors identified during the 4-way Wave 3 bloat audit (2026-12-20) that carry higher parity risk or depend on post-bootstrap language features (`sal2`).
 - **Deferred Items (Parked Until Post-Bootstrap `sal2`):**
   1. **Unified use-expansion & name-resolution traversal (`frontend/check/{uses,uses_rewrite,resolve,resolve_walk}.sal`, ~120–220 lines):** Parallel AST sequence walkers share structure but carry distinct scope transitions, visibility rules, and diagnostic ownership; revisit once `sal2` supports lightweight zero-allocation visitor callbacks or arena ASTs (`D12`).

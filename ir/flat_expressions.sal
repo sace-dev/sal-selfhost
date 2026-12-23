@@ -1,0 +1,321 @@
+namespace ir.flat_expressions
+  use util::text
+
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat::interpolation
+
+  use frontend::flat::literals
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use ir::flat_branches
+
+  use ir::flat_calls
+
+  use ir::flat_choices
+
+  use ir::flat_closures
+
+  use ir::flat_constructors
+
+  use ir::flat_emit
+
+  use ir::flat_operators
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::lower_float
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- The value of an expression. What it does on the way is appended to the current block, in the
+  -- order of the source.
+  function lowerValue(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    if tag == tagName()
+      return nameValue(edit state, id)
+    end
+    if tag == tagCall()
+      return lowerCall(edit state, id)
+    end
+    if tag == tagFieldAccess()
+      let base = lowerValue(edit state, leftOf(node))
+      let field = flatSymbol(edit state, rightOf(node))
+      return MirExpression(MirExpressionField(own(base), field), nodeMirType(edit state, id))
+    end
+    if tag == tagBinary()
+      return lowerOperator(edit state, id)
+    end
+    if tag == tagInteger() or tag == tagFloat()
+      let output = nodeMirType(edit state, id)
+      return lowerNumber(edit state, id, output)
+    end
+    if tag == tagText()
+      return MirExpression(MirExpressionString(textValue(state, node)), MirTypeString)
+    end
+    if tag == tagBool()
+      return MirExpression(MirExpressionBool(node.links != 0), MirTypeBool)
+    end
+    if tag == tagIf() or tag == tagMatch()
+      return lowerBranches(edit state, id)
+    end
+    return lowerRare(edit state, id)
+  end
+
+  private function lowerRare(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    if tag == tagUnary()
+      let value = lowerValue(edit state, leftOf(node))
+      return unaryResult(nodeOperator(node), value, nodeMirType(edit state, id))
+    end
+    if tag == tagCast()
+      return lowerCast(edit state, id)
+    end
+    if tag == tagIndex()
+      return lowerIndex(edit state, id)
+    end
+    if tag == tagInterpolated()
+      return lowerInterpolated(edit state, id)
+    end
+    if tag == tagTry()
+      return lowerTry(edit state, id)
+    end
+    if tag == tagGroup() or tag == tagUnitWrap()
+      return lowerValue(edit state, leftOf(node))
+    end
+    if tag == tagArray() or tag == tagArrayRepeat()
+      return lowerArray(edit state, id)
+    end
+    if tag == tagLambda()
+      let hint = freshName(edit state, "lambda")
+      let closure = liftClosure(edit state, id, hint)
+      return boxedClosure(edit state, closure)
+    end
+    if tag == tagOld()
+      return lowerOld(edit state, leftOf(node))
+    end
+    return flatFailure(edit state, "unsupported expression")
+  end
+
+  function nodeMirType(edit state: FlatState, id: Int) returns MirType effects [alloc]
+  do
+    let valueType = nodeType(edit state, id)
+    return mirType(edit state, valueType)
+  end
+
+  -- A name: a variant without fields, a function, a local, a bound of a wide integer type or `Unit`.
+  private function nameValue(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let target = flatTarget(state, id)
+    if isVariantTarget(state, target)
+      let valueType = nodeType(edit state, id)
+      return constructed(edit state, Construction(valueType, target), MirNil)
+    end
+    if target > 0 and builtinTarget(state, target) == 0
+      return functionValue(edit state, id, target)
+    end
+    if not hasFlag(node, flagQualified())
+      let slot = findSlot(state.scope.slots, rightOf(node))
+      if slot.name != ""
+        return localRead(edit state, slot)
+      end
+    else if isSome(literalAt(state.index, node))
+      let output = nodeMirType(edit state, id)
+      return lowerNumber(edit state, id, output)
+    end
+    if nodeType(edit state, id) == typeUnit()
+      return zeroValue(MirTypeUnit)
+    end
+    let name = flatSymbol(edit state, rightOf(node))
+    return flatFailure(edit state, "unknown name " + name)
+  end
+
+  private function textValue(state: FlatState, node: AstNode) returns String effects [alloc]
+  do
+    let source = flatSource(state)
+    let start = nodeOffset(node)
+    return unescapedText(source, ByteRange(start + 1, tokenEndAt(source, start) - 1))
+  end
+
+  -- A number as a value of type `output`.
+  private function lowerNumber(edit state: FlatState, id: Int, output: MirType) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    if nodeTag(node) == tagFloat()
+      let source = flatSource(state)
+      let start = nodeOffset(node)
+      let digits = numberText(source, ByteRange(start, tokenEndAt(source, start)))
+      if output == MirTypeDecimal
+        return MirExpression(MirExpressionDecimalLiteral(digits), output)
+      end
+      return MirExpression(MirExpressionFloat(nearestFloat(digits)), output)
+    end
+    match literalAt(state.index, node)
+      case Some(literal)
+        return lowerIntegerLiteral(literal.magnitude, literal.isNegative, output)
+      case None
+        return flatFailure(edit state, "invalid number")
+    end
+  end
+
+  -- The number that an expression is, maybe behind a `-`, or 0.
+  private function bareNumber(state: FlatState, id: Int) returns Int
+  do
+    let node = flatNode(state, id)
+    if nodeTag(node) == tagInteger() or nodeTag(node) == tagFloat()
+      return id
+    end
+    if nodeTag(node) != tagUnary() or nodeOperator(node) != kindMinus()
+      return 0
+    end
+    let inner = nodeTag(flatNode(state, leftOf(node)))
+    if inner == tagInteger() or inner == tagFloat()
+      return leftOf(node)
+    end
+    return 0
+  end
+
+  -- An integer literal takes its width from the cast. Any other number has its own type first, so
+  -- `0.1 as Decimal` rounds like a `Float` does.
+  private function lowerCast(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let operand = leftOf(flatNode(state, id))
+    let output = nodeMirType(edit state, id)
+    let number = bareNumber(state, operand)
+    if number == 0
+      let value = lowerValue(edit state, operand)
+      return MirExpression(MirExpressionCast(own(value)), output)
+    end
+    let isInteger = nodeTag(flatNode(state, number)) == tagInteger()
+    let isWidth = match output
+      case MirTypeInteger(_)
+        isInteger
+      else
+        false
+    end
+    let natural = if isWidth
+      output
+    else if isInteger
+      nodeMirType(edit state, number)
+    else
+      MirTypeFloat64
+    end
+    var value = lowerNumber(edit state, number, natural)
+    if number != operand
+      value = unaryResult(kindMinus(), value, natural)
+    end
+    if isWidth
+      return value
+    end
+    return MirExpression(MirExpressionCast(own(value)), output)
+  end
+
+  private function lowerIndex(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let base = lowerValue(edit state, leftOf(node))
+    let saved = savedValue(edit state, base)
+    let position = lowerValue(edit state, rightOf(node))
+    return MirExpression(MirExpressionArrayGet(own(saved), own(position)), nodeMirType(edit state, id))
+  end
+
+  -- `$"a{x}b"` is `"a" + x + "b"`. One part alone is that part, but a value becomes `"" + x`.
+  private function lowerInterpolated(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let list = leftOf(flatNode(state, id))
+    let count = childListLength(state.index.tree, list)
+    let empty = MirExpression(MirExpressionString(""), MirTypeString)
+    if count == 0
+      return empty
+    end
+    let first = childAt(state.index.tree, list, 0)
+    let node = flatNode(state, first)
+    let isSum = nodeTag(node) == tagBinary() and nodeOperator(node) == kindPlus()
+    if count == 1 and isSum
+      return lowerValue(edit state, first)
+    end
+    var joined = lowerPart(edit state, first)
+    if count == 1 and nodeTag(node) != tagTextPart()
+      let start = savedValue(edit state, empty)
+      return MirExpression(MirExpressionBinary(MirOperatorAdd, own(start), own(joined)), MirTypeString)
+    end
+    for position in 1..count
+      let saved = savedValue(edit state, joined)
+      let part = childAt(state.index.tree, list, position)
+      let added = lowerPart(edit state, part)
+      joined = MirExpression(MirExpressionBinary(MirOperatorAdd, own(saved), own(added)), MirTypeString)
+    end
+    return joined
+  end
+
+  private function lowerPart(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    if nodeTag(node) != tagTextPart()
+      return lowerValue(edit state, id)
+    end
+    let text = textPartValue(flatSource(state), ByteRange(nodeOffset(node), leftOf(node)))
+    return MirExpression(MirExpressionString(text), MirTypeString)
+  end
+
+  -- Whether reading the expression later gives the same, so an array needs no copy of it.
+  private function isLiteral(state: FlatState, id: Int) returns Bool
+  do
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    if tag == tagInteger() or tag == tagFloat() or tag == tagBool() or tag == tagText()
+      return true
+    end
+    if tag == tagInterpolated()
+      return not hasFlag(node, flagSecond())
+    end
+    return tag == tagName() and not hasFlag(node, flagQualified()) and scalarOfWord(rightOf(node)) == typeUnit()
+  end
+
+  private function lowerArray(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    var reverse: MirSeq<MirExpression> = MirNil
+    if nodeTag(node) == tagArrayRepeat()
+      let item = lowerValue(edit state, leftOf(node))
+      let saved = savedValue(edit state, item)
+      for _ in 0..rightOf(node)
+        reverse = MirCons(own(saved), own(reverse))
+      end
+    else
+      for position in 0..childListLength(state.index.tree, leftOf(node))
+        let child = childAt(state.index.tree, leftOf(node), position)
+        let item = lowerValue(edit state, child)
+        let saved = if isLiteral(state, child)
+          item
+        else
+          savedValue(edit state, item)
+        end
+        reverse = MirCons(own(saved), own(reverse))
+      end
+    end
+    return MirExpression(MirExpressionArrayLiteral(orderedMir(reverse)), nodeMirType(edit state, id))
+  end
+end

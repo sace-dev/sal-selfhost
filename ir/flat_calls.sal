@@ -1,0 +1,298 @@
+namespace ir.flat_calls
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::resolve_types
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::flat_builtins
+
+  use ir::flat_closures
+
+  use ir::flat_constructors
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  -- Calls. Arguments run from left to right and each value is kept in a local, so a later argument
+  -- cannot change it. An `edit` argument is passed as a place.
+  --   values  = the argument expressions, a receiver first
+  --   modes   = the mode of each: 0 `read`, 1 `edit`, 2 `take`
+  --   builtin = its `BuiltinId`, or 0 for a function or a closure
+  record FlatCall
+    node: Int
+    values: List<Int>
+    modes: List<Int>
+    builtin: Int
+  end
+
+  -- `arguments` and `operands` have the last one first. `stores` put changed slices back.
+  record PassedArguments
+    arguments: MirSeq<MirArgument>
+    operands: MirSeq<MirExpression>
+    stores: MirSeq<MirStatement>
+  end
+
+  function lowerCall(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let target = flatTarget(state, id)
+    if isVariantTarget(state, target)
+      return lowerConstruction(edit state, id)
+    end
+    if target == 0
+      return callClosure(edit state, id)
+    end
+    let row = listGet(state.index.declarations, target)
+    if declarationKind(row) == declaredRecord()
+      return lowerConstruction(edit state, id)
+    end
+    let builtin = builtinTarget(state, target)
+    var call = FlatCall(id, listNew(), listNew(), builtin)
+    addReceiver(state, edit call)
+    addArguments(state, edit call)
+    if builtin > 0
+      return callBuiltin(edit state, call)
+    end
+    if declarationHas(row, declarationMethod())
+      let name = flatDeclaration(edit state, target)
+      return flatFailure(edit state, "call of interface method " + name)
+    end
+    for position in 0..min(row.memberCount, listLength(call.values))
+      let _ = listSet(call.modes, position, listGet(state.index.parameters, row.firstMember + position).mode)
+    end
+    let bindings = callBindings(edit state, id, call.values)
+    let name = requestFunction(edit state, target, bindings)
+    let passed = passArguments(edit state, call)
+    let output = nodeMirType(edit state, id)
+    let invocation = MirExpression(MirExpressionCall(name, orderedMir(passed.arguments)), output)
+    return finishCall(edit state, invocation, passed.stores)
+  end
+
+  private function addReceiver(state: FlatState, edit call: FlatCall) effects [alloc]
+  do
+    let callee = flatNode(state, leftOf(flatNode(state, call.node)))
+    if nodeTag(callee) != tagFieldAccess()
+      return
+    end
+    listPush(call.values, leftOf(callee))
+    let isEdited = call.builtin > 0 and builtinHas(state.index.builtins, call.builtin, traitEditsReceiver())
+    listPush(call.modes, if isEdited
+      1
+    else
+      0
+    end)
+  end
+
+  private function addArguments(state: FlatState, edit call: FlatCall) effects [alloc]
+  do
+    let node = flatNode(state, call.node)
+    for position in nodeExtra(node)..childListLength(state.index.tree, rightOf(node))
+      let argument = childAt(state.index.tree, rightOf(node), position)
+      let row = flatNode(state, argument)
+      if nodeTag(row) == tagArgument()
+        listPush(call.values, leftOf(row))
+        listPush(call.modes, modeOfNode(row))
+      else
+        listPush(call.values, argument)
+        listPush(call.modes, 0)
+      end
+    end
+  end
+
+  private function passArguments(edit state: FlatState, call: FlatCall) returns PassedArguments effects [alloc]
+  do
+    var passed = PassedArguments(MirNil, MirNil, MirNil)
+    let catalog = state.index.builtins
+    let isChange = call.builtin > 0 and (builtinHas(catalog, call.builtin, traitEditsReceiver()) or builtinHas(catalog, call.builtin, traitMutatesHandle()))
+    let isStore = call.builtin == builtinArraySet() or call.builtin == builtinSliceSet()
+    let isView = call.builtin == builtinAsEditSlice() or call.builtin == builtinPartOfEditSlice()
+    for position in 0..listLength(call.values)
+      let value = lowerValue(edit state, listGet(call.values, position))
+      let isFirst = position == 0
+      if isFirst and isView
+        passValue(edit passed, value)
+      else if listGet(call.modes, position) == 1 or isFirst and isStore
+        let place = editedArgument(edit state, value, edit passed.stores)
+        passed.arguments = MirCons(own(MirArgumentPlace(concretePlace(place))), own(passed.arguments))
+        passed.operands = MirCons(own(place), own(passed.operands))
+      else if isFirst and isChange
+        passValue(edit passed, value)
+      else
+        let saved = savedValue(edit state, value)
+        passValue(edit passed, saved)
+      end
+    end
+    return passed
+  end
+
+  private function passValue(edit passed: PassedArguments, value: MirExpression) effects [alloc]
+  do
+    passed.arguments = MirCons(own(MirArgumentValue(value)), own(passed.arguments))
+    passed.operands = MirCons(own(value), own(passed.operands))
+  end
+
+  -- An `edit` argument. A view is not a place: the callee gets the view in a local, and a loop puts
+  -- its items back where they came from. Where the view starts is known by now.
+  private function editedArgument(
+    edit state: FlatState,
+    value: MirExpression,
+    edit stores: MirSeq<MirStatement>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let zero = MirExpression(MirExpressionInteger(0), word)
+    var root = value
+    var offset = zero
+    var isView = false
+    while true
+      match root.kind
+        case MirExpressionView(operation, arguments)
+          if operation == MirViewSubslice
+            let start = argumentAt(arguments, 1)
+            offset = MirExpression(MirExpressionBinary(MirOperatorAdd, own(offset), own(start)), word)
+          else if operation != MirViewAsSlice
+            break
+          end
+          isView = true
+          root = argumentAt(arguments, 0)
+        else
+          break
+      end
+    end
+    if not isView
+      return value
+    end
+    let element = match value.valueType
+      case MirTypeSlice(inner)
+        unbox(inner)
+      else
+        MirTypeUnit
+    end
+    let saved = savedValue(edit state, value)
+    let name = freshName(edit state, "writeback")
+    let position = localValue(name, word)
+    let operands: MirSeq<MirExpression> = MirCons(own(saved), own(MirCons(own(position), own(MirNil))))
+    let item = MirExpression(MirExpressionView(MirViewSliceGet, operands), element)
+    let destination = MirExpression(MirExpressionBinary(MirOperatorAdd, own(offset), own(position)), word)
+    let store = MirArraySet(concretePlace(root), destination, item)
+    let length = MirExpression(MirExpressionView(MirViewSliceLength, MirCons(own(saved), own(MirNil))), word)
+    let loop = MirForRange(name, word, zero, length, MirCons(own(store), own(MirNil)))
+    stores = MirCons(own(loop), own(stores))
+    return saved
+  end
+
+  private function finishCall(
+    edit state: FlatState,
+    invocation: MirExpression,
+    stores: MirSeq<MirStatement>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    if not hasItems(stores)
+      return invocation
+    end
+    if invocation.valueType == MirTypeUnit
+      emitFlat(edit state, MirExpressionStatement(invocation))
+      appendFlat(edit state, orderedMir(stores))
+      return zeroValue(MirTypeUnit)
+    end
+    let saved = savedValue(edit state, invocation)
+    appendFlat(edit state, orderedMir(stores))
+    return saved
+  end
+
+  private function callBuiltin(edit state: FlatState, call: FlatCall) returns MirExpression effects [alloc]
+  do
+    let passed = passArguments(edit state, call)
+    let isTaken = listLength(call.modes) > 0 and listGet(call.modes, 0) == 2
+    let use = BuiltinUse(call.node, call.builtin, orderedMir(passed.operands), isTaken)
+    let output = nodeMirType(edit state, call.node)
+    let invocation = builtinValue(edit state, use, output)
+    return finishCall(edit state, invocation, passed.stores)
+  end
+
+  -- Calls a value. The function of a closure that is known here is called directly.
+  private function callClosure(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let callee = leftOf(flatNode(state, id))
+    let node = flatNode(state, callee)
+    let checked = nodeType(edit state, callee)
+    let signature = shapeOf(state.index, checked)
+    var leading: MirSeq<MirArgument> = MirNil
+    var name = environmentOf(edit state, signature) + "_apply"
+    if nodeTag(node) == tagLambda()
+      let hint = freshName(edit state, "lambda")
+      let closure = liftClosure(edit state, callee, hint)
+      name = closure.target
+      leading = orderedMir(closure.arguments)
+    else
+      let slot = if nodeTag(node) == tagName()
+        findSlot(state.scope.slots, rightOf(node))
+      else
+        keptCallee(edit state, callee)
+      end
+      match findFlatClosure(state.scope.closures, slot.name)
+        case Some(closure)
+          name = closure.target
+          leading = orderedMir(closure.arguments)
+        case None
+          let receiver = localValue(slot.name, mirType(edit state, signature))
+          leading = MirCons(own(MirArgumentValue(receiver)), own(MirNil))
+      end
+    end
+    var call = FlatCall(id, listNew(), listNew(), 0)
+    addArguments(state, edit call)
+    var rest = typeAt(state.index.types, signature).first
+    for position in 0..listLength(call.modes)
+      if rest == 0
+        break
+      end
+      let _ = listSet(call.modes, position, listItem(state.index.types, rest) & 3)
+      rest = listRest(state.index.types, rest)
+    end
+    let passed = passArguments(edit state, call)
+    let output = nodeMirType(edit state, id)
+    let arguments = orderedMir(reverseOnto(orderedMir(passed.arguments), leading))
+    let invocation = MirExpression(MirExpressionCall(name, arguments), output)
+    return finishCall(edit state, invocation, passed.stores)
+  end
+
+  -- A callee that is no name goes into a local first.
+  private function keptCallee(edit state: FlatState, callee: Int) returns FlatSlot effects [alloc]
+  do
+    let valueType = nodeType(edit state, callee)
+    let value = lowerValue(edit state, callee)
+    let hint = freshName(edit state, "callback")
+    let name = freshName(edit state, hint)
+    emitFlat(edit state, MirLet(name, value.valueType, value))
+    return FlatSlot(0, name, valueType)
+  end
+end

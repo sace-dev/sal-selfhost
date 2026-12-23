@@ -1,0 +1,198 @@
+namespace ir.flat_loops
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_state
+
+  use ir::flat_statements
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  -- Loops. Only a proof sees what a loop promises: its invariants hold where the condition is
+  -- evaluated, on entry and after every iteration, and its measure gets smaller.
+  private function loopBody(edit state: FlatState, list: Int) returns MirSeq<MirStatement> effects [alloc]
+  do
+    let outer = state.scope
+    let block = state.reverse
+    state.reverse = MirNil
+    state.scope.depth = outer.depth + 1
+    state.scope.loopDepth = state.scope.depth
+    lowerStatements(edit state, list)
+    if not endsBlock(state.reverse)
+      emitCleanups(edit state, outer.depth + 1)
+      checkIteration(edit state)
+    end
+    let body = orderedMir(state.reverse)
+    state.reverse = block
+    state.scope = outer
+    return body
+  end
+
+  function lowerWhile(edit state: FlatState, node: AstNode) effects [alloc]
+  do
+    let invariants = partOf(state.index.tree, rightOf(node), 0)
+    let measure = partOf(state.index.tree, rightOf(node), 1)
+    let list = partOf(state.index.tree, rightOf(node), 2)
+    let enclosing = state.scope.promise
+    let isProof = state.request.mode == ProofMir
+    if isProof
+      lowerInvariants(edit state, invariants)
+    end
+    let outer = state.reverse
+    state.reverse = MirNil
+    let holds = lowerValue(edit state, leftOf(node))
+    let guard = state.reverse
+    state.reverse = MirNil
+    if isProof
+      beginIterations(edit state, invariants, measure)
+    end
+    let statements = loopBody(edit state, list)
+    appendFlat(edit state, statements)
+    let body = orderedMir(state.reverse)
+    state.scope.promise = enclosing
+    if not hasItems(guard)
+      state.reverse = outer
+      emitFlat(edit state, MirWhile(holds, body))
+      return
+    end
+    state.reverse = guard
+    emitFlat(edit state, MirIf(negativeCondition(holds), MirCons(own(MirBreak), own(MirNil)), MirNil))
+    appendFlat(edit state, body)
+    let repeated = orderedMir(state.reverse)
+    state.reverse = outer
+    emitFlat(edit state, MirWhile(MirExpression(MirExpressionBool(true), MirTypeBool), repeated))
+  end
+
+  function lowerFor(edit state: FlatState, id: Int) effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let source = partOf(state.index.tree, rightOf(node), 0)
+    let limit = partOf(state.index.tree, rightOf(node), 1)
+    let list = partOf(state.index.tree, rightOf(node), 3)
+    let itemType = nodeType(edit state, id)
+    let initial = lowerValue(edit state, source)
+    let start = savedValue(edit state, initial)
+    let outer = state.scope
+    if limit != 0
+      let bound = lowerValue(edit state, limit)
+      let finish = savedValue(edit state, bound)
+      let local = bindLocal(edit state, leftOf(node), itemType)
+      let body = loopBody(edit state, list)
+      state.scope = outer
+      emitFlat(edit state, MirForRange(local, start.valueType, start, finish, body))
+      return
+    end
+    let checked = nodeType(edit state, source)
+    let word = MirTypeInteger(MirInt64)
+    let counter = freshName(edit state, "index")
+    let reads = iterationReads(edit state, checked, IterationPair(start, localValue(counter, word)))
+    let length = savedValue(edit state, reads.length)
+    let local = bindLocal(edit state, leftOf(node), itemType)
+    let body = loopBody(edit state, list)
+    state.scope = outer
+    let binding = MirLet(local, reads.item.valueType, reads.item)
+    let first = MirExpression(MirExpressionInteger(0), word)
+    emitFlat(edit state, MirForRange(counter, word, first, length, MirCons(own(binding), own(body))))
+  end
+
+  -- One pass over a collection. The checker rejects changes to it inside the body, so its length
+  -- holds for every iteration.
+  private record IterationPair
+    collection: MirExpression
+    counter: MirExpression
+  end
+
+  private record IterationReads
+    length: MirExpression
+    item: MirExpression
+  end
+
+  private function iterationReads(edit state: FlatState, collection: Int, pair: IterationPair) returns IterationReads
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let row = typeAt(state.index.types, shapeOf(state.index, collection))
+    let kind = rowKind(row)
+    let one: MirSeq<MirExpression> = MirCons(own(pair.collection), own(MirNil))
+    let both: MirSeq<MirExpression> = MirCons(own(pair.collection), own(MirCons(own(pair.counter), own(MirNil))))
+    let output = mirType(edit state, row.first)
+    if kind == kindArrayType()
+      let item = MirExpressionArrayGet(own(pair.collection), own(pair.counter))
+      return IterationReads(MirExpression(MirExpressionInteger(row.second as Int128), word), MirExpression(item, output))
+    end
+    if kind == kindSliceType()
+      let length = MirExpression(MirExpressionView(MirViewSliceLength, one), word)
+      return IterationReads(length, MirExpression(MirExpressionView(MirViewSliceGet, both), output))
+    end
+    if kind != kindListType()
+      let _ = flatFailure(edit state, "unsupported iterable loop")
+    end
+    let length = MirExpression(MirExpressionRuntime("sal_rt_list_len", one, false), word)
+    return IterationReads(length, MirExpression(MirExpressionRuntime("sal_rt_list_get", both, true), output))
+  end
+
+  private function lowerInvariants(edit state: FlatState, invariants: Int) effects [alloc]
+  do
+    for position in 0..childListLength(state.index.tree, invariants)
+      let clause = childAt(state.index.tree, invariants, position)
+      let holds = lowerValue(edit state, clause)
+      emitFlat(edit state, MirTrapIf(negativeCondition(holds), Contract))
+    end
+  end
+
+  -- Starts the body of a loop, one level deeper, and saves its measure.
+  private function beginIterations(edit state: FlatState, invariants: Int, measure: Int) effects [alloc]
+  do
+    var saved: Option<MirExpression> = None
+    if measure != 0
+      let value = lowerValue(edit state, measure)
+      saved = Some(savedValue(edit state, value))
+    end
+    let slots = state.scope.slots
+    state.scope.promise = Some(FlatPromise(invariants, measure, saved, slots, state.scope.depth + 1))
+  end
+
+  -- The end of an iteration of the innermost loop, as its head sees it.
+  function checkIteration(edit state: FlatState) effects [alloc]
+  do
+    match state.scope.promise
+      case Some(promise)
+        if promise.depth == state.scope.loopDepth
+          let inner = state.scope
+          state.scope.slots = promise.slots
+          lowerInvariants(edit state, promise.invariants)
+          match promise.saved
+            case Some(saved)
+              let value = lowerValue(edit state, promise.measure)
+              emitFlat(edit state, measureTrap(value, saved))
+            case None
+              let _ = 0
+          end
+          state.scope = inner
+        end
+      case None
+        let _ = 0
+    end
+  end
+end

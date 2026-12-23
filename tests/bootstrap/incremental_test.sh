@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The native checker owns the parser, graph extraction and header boundary.
+# Only the given compiler runs, unless SAL_TEST_BIN names another one for the tests.
 set -euo pipefail
 verify_check_cache() {
 python3 -B - "$1" <<'PYTHON'
@@ -14,7 +15,6 @@ with tempfile.TemporaryDirectory() as directory:
     os.chdir(directory)
     cache = Path("cache")
     manifest = cache / "check.manifest"
-    interface = cache / "check.sali"
     leaf, middle, client, other = paths = [Path(name + ".sal") for name in ("leaf", "middle", "client", "other")]
     integer = "namespace leaf\nfunction value() returns Int do return 7 end\nend"
     boolean = "namespace leaf\nfunction value() returns Bool do return true end\nend"
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert cached.returncode == 1 and failure in cached.stderr, (label, cached)
             assert manifest.read_bytes() == prior, label
         else:
-            assert cached.returncode == 0 and manifest.is_file() and interface.stat().st_size, (label, cached)
+            assert cached.returncode == 0 and manifest.is_file(), (label, cached)
         print("PASS", label)
 
     probe("cold")
@@ -54,9 +54,9 @@ with tempfile.TemporaryDirectory() as directory:
     probe("repeated failure", b"leaf.sal")
     leaf.write_text(integer)
     probe("repair")
-    interface.write_bytes(b"corrupt")
-    probe("interface corruption")
-    assert interface.read_bytes() != b"corrupt"
+    (cache / "sources/1.source").write_bytes(b"corrupt")
+    probe("copy corruption")
+    assert (cache / "sources/1.source").read_bytes() == middle.read_bytes()
     manifest.write_bytes(manifest.read_bytes()[:-1])
     probe("truncated manifest")
     (cache / "sources/0.source").unlink()
@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
     probe("strict rejects non-strict snapshot", b"3015", True)
     middle.write_text(caller)
     probe("strict cold", strict=True)
-    assert b"SAL-STRICT-1" in manifest.read_bytes()
+    assert b"SAL-STRICT-2" in manifest.read_bytes()
     probe("strict warm", strict=True)
     leaf.write_text(boolean)
     probe("strict leaf breaks middle", b"middle.sal", True)
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as directory:
     leaf.write_text(boolean.replace("true", "false"))
     probe("strict body edit", strict=True)
     probe("default after strict")
-    assert b"SAL-INDEX-1" in manifest.read_bytes()
+    assert b"SAL-INDEX-2" in manifest.read_bytes()
 PYTHON
 }
 
@@ -111,17 +111,7 @@ from incremental_units import source_paths
 compiler = sys.argv[2]
 cache = Path(sys.argv[3])
 paths = sys.argv[4:] or source_paths()
-runner = os.environ.get("SAL_TEST_BIN")
-if not runner and (not sys.argv[4:] or ("runtime/abi.sal" in paths and set(paths) == set(source_paths()))):
-    # The compiler suite includes law enumeration and native ABI tests
-    # outside the bootstrap VM. Choose its normal Stage 0 test harness.
-    installed = Path.home() / ".local/bin/sal"
-    runner = os.environ.get("SAL_BIN") or shutil.which("sal")
-    if not runner and installed.is_file():
-        runner = str(installed)
-    if runner:
-        print("Compiler suite uses Stage 0 for tests and laws", flush=True)
-runner = runner or compiler
+runner = os.environ.get("SAL_TEST_BIN") or compiler
 if not paths or len(set(paths)) != len(paths):
     sys.exit("expected a nonempty list of distinct input files")
 cache.mkdir(parents=True, exist_ok=True)
@@ -160,11 +150,10 @@ def verified_rows():
     checksum = 14695981039346656037
     for byte in data[cursor:]:
         checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
-    version = b"SAL-INDEX-1\n"
+    version = b"SAL-INDEX-2\n"
     if seal != str(checksum) or not data.startswith(version, cursor):
         raise ValueError("invalid check manifest")
     cursor += len(version)
-    generation = [frame(), frame()]
     rows = {}
     for position, path in enumerate(paths):
         name, stamp, content, header, copy_stamp, summary = (frame() for _ in range(6))
@@ -183,7 +172,7 @@ def verified_rows():
                           imports=imports.split(), references=references.split(), tests=tests)
     if cursor != len(data):
         raise ValueError("extra rows")
-    return generation, rows
+    return rows
 
 
 def read_index():
@@ -191,7 +180,7 @@ def read_index():
         checksum, body = index.read_bytes().split(b"\n", 1)
         if checksum == digest(body).encode():
             state = json.loads(body)
-            if state["identity"] == identity and state["generation"] == generation:
+            if state["identity"] == identity:
                 return state["files"]
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -250,8 +239,7 @@ def test_selection(previous, rows, graph):
 
 
 def run_selected(rows, graph, affected):
-    suites = {p for p in affected if any(kind == "T" or runner != compiler
-                                        for kind, start, finish in rows[p]["tests"])}
+    suites = {p for p in affected if rows[p]["tests"]}
     if not suites:
         print("No affected test suites")
         return
@@ -287,19 +275,19 @@ def snapshot():
 sources = snapshot()
 command(compiler, "check", "--cache-dir", cache, *paths)
 try:
-    generation, rows = verified_rows()
+    rows = verified_rows()
 except (OSError, ValueError):
     print("No usable graph, running all tests", flush=True)
     command(runner, "test", *paths)
     sys.exit(0)
 executables = {name: digest(Path(shutil.which(name) or name).read_bytes()) for name in {compiler, runner}}
-identity = [1, executables, compiler, runner, paths]
+identity = [2, executables, compiler, runner, paths]
 graph = dependency_graph(rows)
 affected = test_selection(read_index(), rows, graph)
 run_selected(rows, graph, affected)
 if sources != snapshot() or (len(sys.argv) == 4 and source_paths() != paths):
     sys.exit("inputs changed during tests")
-state = dict(identity=identity, generation=generation, files=rows)
+state = dict(identity=identity, files=rows)
 body = json.dumps(state, separators=(",", ":"), sort_keys=True).encode()
 with tempfile.TemporaryDirectory(dir=cache) as work:
     staged = Path(work) / "index"

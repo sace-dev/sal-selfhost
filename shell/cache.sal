@@ -1,15 +1,7 @@
 namespace shell.native_entry
-  use diag::render
+  use shell::cache_outline
 
-  use shell::fs_io
-
-  use frontend::parser::decl
-
-  use frontend::check::driver
-
-  use frontend::check::table
-
-  use pkg::resolve
+  use shell::cli_args
 
   use util::text
 
@@ -17,294 +9,120 @@ namespace shell.native_entry
 
   extern function nativeCachePublish(path: StrSlice, content: StrSlice) returns Int effects [ffi]
 
-  record VerifiedFile
-    source: SourceFile
-    contentHash: UInt64
-    headerDigest: String
-    symbolDigests: String
-  end
-
-  record CacheOutcome
-    result: CheckResult
-    replacement: String
-  end
-
-  -- A frame length is bounded before arithmetic and before any UTF-8 slice.
-  -- A negative cursor invalidates the whole snapshot, including earlier rows.
-  private function readCacheFrame(text: String, edit cursor: Int) returns String effects [alloc]
-  do
-    let start = cursor
-    var length = 0
-    while cursor >= 0 and cursor < stringLength(text)
-      let byte = stringByteAt(text, cursor)
-      cursor = cursor + 1
-      if byte == 58 and cursor > start + 1 and length <= stringLength(text) - cursor
-        let finish = cursor + length
-        let nextByte = byteAt(text, finish)
-        if nextByte >= 128 and nextByte < 192
-          break
-        end
-        cursor = finish
-        return stringSlice(text, finish - length, finish)
-      end
-      if byte < 48 or byte > 57 or length > 922337203685477579
-        break
-      end
-      length = length * 10 + (byte - 48)
-    end
-    cursor = -1
-    return ""
-  end
-
-  private function cacheDigest(text: String) returns String effects [alloc]
-  do
-    return unsignedText(fileContentHash(text) as UInt128)
-  end
-
-  function signatureDigest(files: List<VerifiedFile>) returns String effects [alloc]
-  do
-    let buffer = bytesNew()
-    for index in 0..listLength(files)
-      let item = listGet(files, index)
-      let _ = bytesAppend(buffer, bytesFromString(cacheFrame(item.source.name) + cacheFrame(item.headerDigest)))
-    end
-    return cacheDigest(bytesToString(buffer))
-  end
-
-  -- Keep the original bytes to disambiguate hash collisions. The ordered
-  -- path vector binds file IDs and dependency resolution to this invocation.
-  private function encodeCache(files: List<VerifiedFile>) returns String effects [alloc]
-  do
-    let buffer = bytesFromString("SAL-CHECK-1\n" + cacheFrame(signatureDigest(files)))
-    for index in 0..listLength(files)
-      let item = listGet(files, index)
-      let metadata = cacheFrame(unsignedText(item.contentHash as UInt128)) + cacheFrame(item.headerDigest) + cacheFrame(item.symbolDigests)
-      let _ = bytesAppend(buffer, bytesFromString(cacheFrame(item.source.name) + metadata))
-      let _ = bytesAppend(buffer, bytesFromString(cacheFrame(item.source.text)))
-    end
-    let payload = bytesToString(buffer)
-    return cacheFrame(cacheDigest(payload)) + payload
-  end
-
-  function decodeCache(text: String, files: List<SourceFile>) returns List<VerifiedFile> effects [alloc]
-  do
-    var cursor = 0
-    let seal = readCacheFrame(text, edit cursor)
-    if cursor < 0 or not matchAt(text, cursor, "SAL-CHECK-1\n")
-      return listNew()
-    end
-    if seal != cacheDigest(stringSlice(text, cursor, stringLength(text)))
-      return listNew()
-    end
-    cursor = cursor + stringLength("SAL-CHECK-1\n")
-    let signature = readCacheFrame(text, edit cursor)
-    let previous: List<VerifiedFile> = listNew()
-    for index in 0..listLength(files)
-      let path = readCacheFrame(text, edit cursor)
-      let digest = readCacheFrame(text, edit cursor)
-      let header = readCacheFrame(text, edit cursor)
-      let symbols = readCacheFrame(text, edit cursor)
-      let source = readCacheFrame(text, edit cursor)
-      if cursor < 0 or path != listGet(files, index).name
-        return listNew()
-      end
-      let content = fileContentHash(source)
-      if digest != unsignedText(content as UInt128)
-        return listNew()
-      end
-      listPush(previous, VerifiedFile(SourceFile(path, source), content, header, symbols))
-    end
-    if cursor != stringLength(text) or signature != signatureDigest(previous)
-      return listNew()
-    end
-    return previous
-  end
-
-  private function verifiedSource(file: SourceFile, image: FileFingerprint) returns VerifiedFile effects [alloc]
-  do
-    let buffer = bytesNew()
-    for index in 0..listLength(image.symbols)
-      let digest = listGet(image.symbols, index).digest
-      let _ = bytesAppend(buffer, bytesFromString(cacheFrame(unsignedText(digest as UInt128))))
-    end
-    return VerifiedFile(file, fileContentHash(file.text), fileHeaderDigest(image), bytesToString(buffer))
-  end
-
-  private function unchangedSource(file: SourceFile, prior: VerifiedFile) returns Bool
-  do
-    return fileContentHash(file.text) == prior.contentHash and file.text == prior.source.text
-  end
-
-  private function cachedHeaders(files: List<SourceFile>, edit plan: SnapshotPlan) returns StreamingCheck effects [alloc]
-  do
-    if plan.interfaces != ""
-      let empty = ModuleSeqNil
-      var restored = startStreamingCheck(take empty, true)
-      if not decodeInterfaces(plan.interfaces, edit restored)
-        plan.order = listNew()
-      end
-      return restored
-    end
-    var headers = ModuleSeqNil
-    var layout = types::ast_stmt::FieldDeclarationNil
-    let nodes: List<ModuleNode> = listNew()
-    var paths = newTextIndex()
-    for index in 0..listLength(files)
-      let file = listGet(files, index)
-      if indexFirstText(edit paths, file.name, index) >= 0
-        let empty = ModuleSeqNil
-        return startStreamingCheck(take empty, true)
-      end
-      let parsed = parseOwnedSource(file.text, index as UInt32, true)
-      if listLength(parsed.diagnostics) != 0
-        let empty = ModuleSeqNil
-        return startStreamingCheck(take empty, true)
-      end
-      var node = sourceModuleNode(parsed.module, file.name)
-      if plan.strictImports
-        node.imports = extractModuleImports(parsed.module)
-      end
-      listPush(nodes, node)
-      let header = shell::header_layout::compactHeaders(parsed.module, edit layout)
-      headers = ModuleSeqCons(header, own(headers))
-    end
-    let graph = if plan.strictImports
-      frontend::check::strict_imports::strictModuleGraph(nodes, indexCheckSignatures(headers, true).table, headers)
-    else
-      resolveModuleGraph(nodes)
-    end
-    if listLength(graph.diagnostics) != 0
-      let empty = ModuleSeqNil
-      return startStreamingCheck(take empty, true)
-    end
-    plan.order = graph.order
-    var ordered = orderCheckModules(headers, graph.order, listNew())
-    var stream = prepareStreamingCheck(edit ordered, true)
-    frontend::check::wellformed::checkDeclarationsWellFormed(ordered, edit stream.context)
-    stream.declarations = stream.context.diagnostics
-    stream.context.diagnostics = listNew()
-    plan.interfaces = encodeInterfaces(ordered)
-    return stream
-  end
-
-  private function checkSnapshot(
-    files: List<SourceFile>,
-    previous: List<VerifiedFile>,
-    edit plan: SnapshotPlan
-  ) returns Option<CheckResult>
-    effects [alloc]
-  do
-    let incremental = listLength(previous) > 0
-    let restored = plan.interfaces != ""
-    var stream = cachedHeaders(listClone(files), edit plan)
-    let order = plan.order
-    if listLength(order) == 0 and listLength(files) > 0
-      return None
-    end
-    let next = listClone(previous)
-    if not incremental
-      for index in 0..listLength(files)
-        listPush(next, VerifiedFile(listGet(files, index), 0, "", ""))
-      end
-    end
-    for position in 0..listLength(order)
-      let index = listGet(order, position)
-      if listLength(plan.affected) > 0 and not listGet(plan.affected, index)
-        continue
-      end
-      let file = listGet(files, index)
-      if not restored and incremental and unchangedSource(file, listGet(previous, index))
-        continue
-      end
-      let parsed = parseOwnedSource(file.text, index as UInt32, false)
-      if listLength(parsed.diagnostics) != 0
-        return None
-      end
-      if plan.strictImports
-        let imports = frontend::check::strict_imports::StrictImportIndex(stream.context.table, stream.imports)
-        let diagnostics = frontend::check::strict_imports::strictImportDiagnostics(parsed.module, file.text, imports)
-        if listLength(diagnostics) > 0
-          return None
-        end
-      end
-      let image = fingerprintFile(file, parsed.module)
-      let entry = verifiedSource(file, image)
-      listSet(next, index, entry)
-      if plan.onDisk
-        listSet(plan.graph, index, moduleSummary(parsed.module, image.tests))
-      end
-      if incremental
-        let prior = listGet(previous, index)
-        if prior.headerDigest != entry.headerDigest
-          return None
-        end
-        let original = parseOwnedSource(prior.source.text, index as UInt32, false)
-        if listLength(original.diagnostics) != 0
-          return None
-        end
-        let before = fingerprintFile(prior.source, original.module)
-        if not restored and prior.symbolDigests != verifiedSource(prior.source, before).symbolDigests or before.header != image.header or listLength(before.symbols) != listLength(image.symbols)
-          return None
-        end
-        let delta = changedModule(parsed.module, before, image)
-        checkStreamModule(edit stream, delta)
-      else
-        checkStreamModule(edit stream, parsed.module)
-      end
-    end
-    let checked = finishStreamingCheck(take stream)
-    plan.entries = next
-    return Some(checked)
-  end
-
-  function checkCachedSources(files: List<SourceFile>, manifest: String) returns Option<CacheOutcome> effects [alloc]
-  do
-    var previous = decodeCache(manifest, files)
-    if listLength(previous) > 0
-      var clean = true
-      for index in 0..listLength(files)
-        if not unchangedSource(listGet(files, index), listGet(previous, index))
-          clean = false
-          break
-        end
-      end
-      if clean
-        return Some(CacheOutcome(CheckResult(listNew(), 0), ""))
-      end
-    end
-    for attempt in 0..2
-      var plan = SnapshotPlan("", listNew(), listNew(), listNew(), false, false, listNew())
-      match checkSnapshot(files, previous, edit plan)
-        case None
-          if listLength(previous) == 0
-            return None
-          end
-          previous = listNew()
-        case Some(checked)
-          if listLength(checked.diagnostics) != 0
-            return Some(CacheOutcome(checked, ""))
-          end
-          return Some(CacheOutcome(checked, encodeCache(plan.entries)))
-      end
-    end
-    return None
-  end
-
-  function checkCachedPaths(command: shell::cli_args::ShellCommand) returns Option<CheckResult> effects [alloc, ffi]
-  do
-    let saved = cacheText(command.cacheDirectory + "/check.manifest")
-    if saved != ""
-      match trySnapshot(command, command.cacheDirectory, saved)
-        case Some(result)
-          return Some(result)
-        case None
-          let _ = 0
-      end
-    end
-    return trySnapshot(command, command.cacheDirectory, "")
-  end
-
   extern function nativeFileStamp(path: StrSlice) returns Int effects [ffi]
 
   extern function nativeCacheEqual(path: StrSlice, saved: StrSlice) returns Int effects [ffi]
+
+  -- What a cache directory knows of the files of a command. A program whose files are all as they
+  -- were needs no check. After any edit the whole program is checked, which takes no longer than to
+  -- find out what the edit can reach, and only rows of `stale` files are made anew.
+  --   stale = positions of files that are new or not as they were, `texts` what they had in them
+  --           before the check
+  record CacheSnapshot
+    directory: String
+    rows: List<CacheRow>
+    stale: List<Int>
+    texts: List<String>
+  end
+
+  function cacheText(path: String) returns String effects [alloc, ffi]
+  do
+    let handle = nativeCacheRead(asStrSlice(path))
+    if handle == 0
+      return ""
+    end
+    return nativeText(handle)
+  end
+
+  -- The sign of a stamp only says that the file is too young to trust it.
+  private function stampText(stamp: Int) returns String effects [alloc]
+  do
+    if stamp < 0
+      return integerText(0 - stamp)
+    end
+    return integerText(stamp)
+  end
+
+  private function copyPath(directory: String, index: Int) returns String effects [alloc]
+  do
+    return directory + "/sources/" + integerText(index) + ".source"
+  end
+
+  private function isUnchanged(row: CacheRow, path: String, copy: String) returns Bool effects [alloc, ffi]
+  do
+    let saved = nativeFileStamp(asStrSlice(copy))
+    if saved == 0 or stampText(saved) != row.copyStamp
+      return false
+    end
+    let stamp = nativeFileStamp(asStrSlice(path))
+    if stampText(stamp) != row.stamp
+      return false
+    end
+    return stamp > 0 or nativeCacheEqual(asStrSlice(path), asStrSlice(copy)) == 1
+  end
+
+  -- None if a file can't be read.
+  function openSnapshot(command: ShellCommand) returns Option<CacheSnapshot> effects [alloc, ffi]
+  do
+    let directory = command.cacheDirectory
+    let paths = command.inputPaths
+    let saved = cacheText(directory + "/check.manifest")
+    let known = decodeManifest(saved, paths, command.strictImports)
+    let rows: List<CacheRow> = listNew()
+    let stale: List<Int> = listNew()
+    let texts: List<String> = listNew()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      if index < listLength(known)
+        let row = listGet(known, index)
+        let copy = copyPath(directory, index)
+        if isUnchanged(row, path, copy)
+          listPush(rows, row)
+          continue
+        end
+      end
+      let stamp = stampText(nativeFileStamp(asStrSlice(path)))
+      let handle = nativeReadFile(asStrSlice(path))
+      if stamp == "0" or handle == 0
+        return None
+      end
+      listPush(rows, CacheRow(stamp, "", "", "", ""))
+      listPush(stale, index)
+      listPush(texts, nativeText(handle))
+    end
+    return Some(CacheSnapshot(directory, rows, stale, texts))
+  end
+
+  -- Saves a program that was just accepted. A file that changed since `openSnapshot` read it may not
+  -- be the one that was checked; then the cache stays as it is.
+  function publishSnapshot(snapshot: CacheSnapshot, command: ShellCommand) effects [alloc, ffi]
+  do
+    let rows = listClone(snapshot.rows)
+    for position in 0..listLength(snapshot.stale)
+      let index = listGet(snapshot.stale, position)
+      let path = listGet(command.inputPaths, index)
+      let text = listGet(snapshot.texts, position)
+      let copy = copyPath(snapshot.directory, index)
+      var row = listGet(rows, index)
+      match fileOutline(text)
+        case None
+          return
+        case Some(outline)
+          row.header = cacheDigest(headerText(outline))
+          row.summary = moduleSummary(outline)
+      end
+      if nativeCachePublish(asStrSlice(copy), asStrSlice(text)) == 0
+        return
+      end
+      if stampText(nativeFileStamp(asStrSlice(path))) != row.stamp or nativeCacheEqual(asStrSlice(path), asStrSlice(copy)) == 0
+        return
+      end
+      row.copyStamp = stampText(nativeFileStamp(asStrSlice(copy)))
+      row.digest = cacheDigest(text)
+      let _ = listSet(rows, index, row)
+    end
+    let destination = snapshot.directory + "/check.manifest"
+    let sealed = encodeManifest(rows, command.inputPaths, command.strictImports)
+    let _ = nativeCachePublish(asStrSlice(destination), asStrSlice(sealed))
+  end
 end

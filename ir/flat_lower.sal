@@ -1,0 +1,282 @@
+namespace ir.flat_lower
+  use ir::mir_sort
+
+  use ir::mono_layout
+
+  use util::text_index
+
+  use types::diag
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::resolve_types
+
+  use frontend::flat_check::safety_driver
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::types
+
+  use ir::flat_closures
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  use ir::flat_statements
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  -- Lowers what the entries of a request need, or every function without type parameters if it names
+  -- none. An entry is the full name of a function, or `flat_emit::flatTestName` of a test.
+  function lowerFlatCheckedProgram(edit program: CheckedFlatProgram, take request: LowerRequest) returns LoweredProgram
+    effects [alloc]
+  do
+    for position in 0..listLength(program.diagnostics)
+      if isErrorDiagnostic(listGet(program.diagnostics, position))
+        let failed = emptyLowered()
+        listPush(failed.errors, "cannot lower a program with checker errors")
+        return failed
+      end
+    end
+    var state = newFlatState(edit program, take request)
+    if listLength(state.request.entries) > 0
+      seedNamed(edit state)
+    else
+      seedAll(edit state)
+    end
+    while true
+      match state.pending
+        case MirNil
+          break
+        case MirCons(head, tail)
+          state.pending = unbox(tail)
+          let instance = unbox(head)
+          lowerFlatInstance(edit state, take instance)
+      end
+    end
+    emitFamilies(edit state)
+    program.index = state.index
+    var module = state.output.module
+    module.records = sortMirRecordDeclaration(state.layouts.records)
+    module.choices = sortMirChoiceDeclaration(state.layouts.choices)
+    module.externs = sortMirExtern(module.externs)
+    module.functions = sortMirFunction(module.functions)
+    return LoweredProgram(module, state.output.contracts, state.output.errors)
+  end
+
+  private function newFlatState(edit program: CheckedFlatProgram, take request: LowerRequest) returns FlatState effects [alloc]
+  do
+    let _ = resultSymbol(edit program.index)
+    let index = program.index
+    let layouts = FlatLayouts(listNew(), listNew(), listNew(), listNew(), false, LayoutIndex(MirNameEmpty, MirNameEmpty), MirNil, MirNil)
+    return FlatState(
+      index: index,
+      facts: program.bodies,
+      request: request,
+      output: emptyLowered(),
+      layouts: layouts,
+      texts: FlatTexts(listNew(), listNew(), listNew(), listNew()),
+      requested: zeroSlots(listLength(index.declarations)),
+      seen: emptyLowerNames(),
+      pending: MirNil,
+      families: listNew(),
+      scanner: newWalk(index, program.bodies.nodeTypes, program.bodies.nodeTargets),
+      ignored: findPair(index.types.names, 95, 0),
+      instance: FlatInstance("", 0, 0, listNew(), emptyBindings()),
+      file: 0,
+      scope: FlatScope(MirNil, MirNil, MirNil, 0, 0, None),
+      serial: 0,
+      closureCount: 0,
+      reverse: MirNil,
+      captures: MirNil,
+      postconditions: MirNil,
+      returnType: 0,
+    )
+  end
+
+  private function seedNamed(edit state: FlatState) effects [alloc]
+  do
+    let entries = state.request.entries
+    let named = namedDeclarations(edit state)
+    for position in 0..listLength(entries)
+      let name = listGet(entries, position)
+      let declaration = textPosition(named, name)
+      if declaration < 0
+        listPush(state.output.errors, "unknown entry " + name)
+      else if childListLength(state.index.tree, listGet(state.index.declarations, declaration).typeParameters) > 0
+        listPush(state.output.errors, "unbound generic entry " + name)
+      else
+        let _ = requestFunction(edit state, declaration, emptyBindings())
+      end
+    end
+  end
+
+  -- Whether a row has a body of its own or stands for a function outside.
+  private function isCallable(row: DeclarationRow) returns Bool
+  do
+    let kind = declarationKind(row)
+    if kind == declaredTest()
+      return true
+    end
+    return kind == declaredFunction() and not declarationHas(row, declarationMethod())
+  end
+
+  -- What each name that an entry can have stands for.
+  private function namedDeclarations(edit state: FlatState) returns TextIndex effects [alloc]
+  do
+    var named = newTextIndex()
+    for declaration in 1..state.index.builtins.firstDeclaration
+      if isCallable(listGet(state.index.declarations, declaration))
+        let name = flatDeclaration(edit state, declaration)
+        let _ = indexFirstText(edit named, name, declaration)
+      end
+    end
+    return named
+  end
+
+  private function seedAll(edit state: FlatState) effects [alloc]
+  do
+    for declaration in 1..state.index.builtins.firstDeclaration
+      let row = listGet(state.index.declarations, declaration)
+      let isFunction = isCallable(row) and declarationKind(row) == declaredFunction()
+      if isFunction and childListLength(state.index.tree, row.typeParameters) == 0
+        let _ = requestFunction(edit state, declaration, emptyBindings())
+      end
+    end
+  end
+
+  -- Lowers one instance from the start: nothing of the one before it stays.
+  function lowerFlatInstance(edit state: FlatState, take instance: FlatInstance) effects [alloc]
+  do
+    let row = listGet(state.index.declarations, instance.declaration)
+    state.instance = instance
+    state.file = listGet(state.index.importScopes.rows, row.scope).file
+    state.scope = FlatScope(MirNil, MirNil, MirNil, 0, 0, None)
+    state.serial = 0
+    state.closureCount = 0
+    state.reverse = MirNil
+    state.captures = MirNil
+    state.postconditions = MirNil
+    if instance.lambda != 0
+      lowerClosureBody(edit state)
+    else if declarationKind(row) == declaredTest()
+      let node = flatNode(state, row.node)
+      state.returnType = typeUnit()
+      lowerStatements(edit state, rightOf(node))
+      finishFunction(edit state, MirNil, nodeExtra(node))
+    else
+      lowerDeclared(edit state, row)
+    end
+  end
+
+  private function lowerDeclared(edit state: FlatState, row: DeclarationRow) effects [alloc]
+  do
+    let returned = concreteType(edit state, row.valueType)
+    state.returnType = returned
+    var reverse: MirSeq<MirParameter> = MirNil
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(state.index.parameters, position)
+      let valueType = concreteType(edit state, parameter.valueType)
+      let added = boundParameter(edit state, CapturedLocal(parameter.symbol, valueType, parameter.mode))
+      reverse = MirCons(own(added), own(reverse))
+    end
+    let parameters = orderedMir(reverse)
+    if declarationHas(row, declarationExtern())
+      let output = mirType(edit state, returned)
+      let external = MirExtern(state.instance.name, parameters, output)
+      state.output.module.externs = MirCons(own(external), own(state.output.module.externs))
+      return
+    end
+    ir::flat_contracts::lowerContracts(edit state, row)
+    let body = targetBody(state, state.instance.declaration)
+    lowerStatements(edit state, body)
+    let node = flatNode(state, row.node)
+    finishFunction(edit state, parameters, nodeExtra(node))
+  end
+
+  private function boundParameter(edit state: FlatState, parameter: CapturedLocal) returns MirParameter effects [alloc]
+  do
+    let name = bindLocal(edit state, parameter.symbol, parameter.valueType)
+    return MirParameter(name, mirType(edit state, parameter.valueType), mirMode(parameter.mode))
+  end
+
+  -- A closure has what it captured in front of its own parameters.
+  private function lowerClosureBody(edit state: FlatState) effects [alloc]
+  do
+    let node = flatNode(state, state.instance.lambda)
+    let captures = state.instance.captures
+    var reverse: MirSeq<MirParameter> = MirNil
+    for position in 0..listLength(captures)
+      let added = boundParameter(edit state, listGet(captures, position))
+      reverse = MirCons(own(added), own(reverse))
+    end
+    let list = partOf(state.index.tree, leftOf(node), 1)
+    for position in 0..childListLength(state.index.tree, list)
+      let child = childAt(state.index.tree, list, position)
+      let parameter = flatNode(state, child)
+      let valueType = nodeType(edit state, child)
+      let added = boundParameter(edit state, CapturedLocal(leftOf(parameter), valueType, modeOfNode(parameter)))
+      reverse = MirCons(own(added), own(reverse))
+    end
+    let lambda = state.instance.lambda
+    let signature = nodeType(edit state, lambda)
+    state.returnType = typeAt(state.index.types, signature).second
+    let body = partOf(state.index.tree, leftOf(node), 2)
+    lowerStatements(edit state, body)
+    finishFunction(edit state, orderedMir(reverse), nodeExtra(node))
+  end
+
+  -- Ends the body and adds the function. One without effects is pure; a proof lets it allocate.
+  private function finishFunction(edit state: FlatState, parameters: MirSeq<MirParameter>, effectBits: Int) effects [alloc]
+  do
+    let returned = state.returnType
+    let output = mirType(edit state, returned)
+    if output == MirTypeUnit and not endsBlock(state.reverse)
+      emitLeave(edit state, None)
+    end
+    let isPure = if state.request.mode == ProofMir
+      effectBits & 62 == 0
+    else
+      effectBits & 63 == 0
+    end
+    let place = if state.instance.lambda == 0
+      listGet(state.index.declarations, state.instance.declaration).node
+    else
+      state.instance.lambda
+    end
+    let span = flatSpan(edit state, place)
+    let lowered = MirFunction(state.instance.name, parameters, output, isPure, orderedMir(state.reverse), Some(span))
+    state.output.module.functions = MirCons(own(lowered), own(state.output.module.functions))
+  end
+end

@@ -3,19 +3,23 @@ namespace shell.replay_plan
 
   use shell::itf_match
 
-  use types::ty
-
-  use types::ast_stmt
-
   use util::text
 
-  use frontend::check::table
+  use util::text_index
 
-  use frontend::check::resolve
+  use frontend::flat::interner
 
-  use frontend::check::type_ops
+  use frontend::flat_check::builtin_names
 
-  use frontend::parser::decl
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
 
   use pkg::json_scan
 
@@ -35,91 +39,80 @@ namespace shell.replay_plan
     return ReplayPlan(prepared.stateFields, prepared.actions, prepared.invariants, RecordSchema(module.records))
   end
 
-  private function stateFieldNames(table: SymbolTable, stateType: TypeExpression) returns List<String> effects [alloc]
+  private function stateFieldNames(index: FlatIndex, stateType: Int) returns List<String> effects [alloc]
   do
     let names: List<String> = listNew()
-    match stateType
-      case TypeNamed(path, _, _)
-        match lookupType(table, path)
-          case Some(entry)
-            match entry.declaration
-              case DeclarationRecord(_, _, _, _, fields, _)
-                var remaining = fields
-                while true
-                  match remaining
-                    case FieldDeclarationNil
-                      return names
-                    case FieldDeclarationCons(field, tail)
-                      listPush(names, field.name)
-                      remaining = unbox(tail)
-                  end
-                end
-              else
-                return names
-            end
-          case None
-            return names
-        end
-      else
-        return names
+    let declaration = declaredOf(index.types, stateType).declaration
+    let row = listGet(index.declarations, declaration)
+    if declarationKind(row) == declaredRecord()
+      for position in row.firstMember..row.firstMember + row.memberCount
+        listPush(names, symbolText(index.types.names, listGet(index.fields, position).symbol))
+      end
     end
     return names
   end
 
-  private function isStateInvariant(declaration: FunctionDeclaration, stateType: TypeExpression) returns Bool effects [alloc]
+  -- `inv...(state) returns Bool`: what has to hold in every state of the trace.
+  private function isStateInvariant(index: FlatIndex, row: DeclarationRow, stateType: Int) returns Bool effects [alloc]
   do
-    if not startsWith(declaration.name, "inv") or not typeEquals(declaration.returnType, TypeBool)
+    if row.memberCount != 1 or not sameType(index.types, row.valueType, typeBool())
       return false
     end
-    match declaration.parameters
-      case ParameterNil
-        return false
-      case ParameterCons(parameter, tail)
-        return parameterSeqLength(unbox(tail)) == 0 and typeEquals(parameter.valueType, stateType)
+    if not sameType(index.types, listGet(index.parameters, row.firstMember).valueType, stateType)
+      return false
     end
+    return startsWith(symbolText(index.types.names, pathSymbol(index, row.path)), "inv")
   end
 
-  private function stateInvariants(table: SymbolTable, stateType: TypeExpression) returns List<String> effects [alloc]
+  private function isReplayable(row: DeclarationRow) returns Bool
+  do
+    let hidden = declarationHas(row, declarationMethod()) or declarationHas(row, declarationDuplicate())
+    return declarationKind(row) == declaredFunction() and not hidden
+  end
+
+  private function stateInvariants(index: FlatIndex, stateType: Int) returns List<String> effects [alloc]
   do
     let names: List<String> = listNew()
-    var remaining = table.functions
-    while true
-      match remaining
-        case FunctionEntryNil
-          break
-        case FunctionEntryCons(entry, tail)
-          if isStateInvariant(entry.declaration, stateType)
-            listPush(names, entry.qualifiedName)
-          end
-          remaining = unbox(tail)
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if isReplayable(row) and isStateInvariant(index, row, stateType)
+        listPush(names, pathName(index.types, row.path, "::"))
       end
     end
     return names
   end
 
-  private function actionPicks(parameters: ParameterSeq, initial: Bool) returns List<String> effects [alloc]
+  -- Every action but the first takes the state before it as its first parameter.
+  private function actionPicks(index: FlatIndex, row: DeclarationRow, initial: Bool) returns List<String> effects [alloc]
   do
     let names: List<String> = listNew()
-    var remaining = parameters
-    var previousState = not initial
-    while true
-      match remaining
-        case ParameterNil
-          break
-        case ParameterCons(parameter, tail)
-          if not previousState
-            listPush(names, parameter.name)
-          end
-          previousState = false
-          remaining = unbox(tail)
-      end
+    let first = if initial
+      row.firstMember
+    else
+      row.firstMember + 1
+    end
+    for position in first..row.firstMember + row.memberCount
+      listPush(names, symbolText(index.types.names, listGet(index.parameters, position).symbol))
     end
     return names
+  end
+
+  -- The declaration of each function by its full name.
+  private function namedFunctions(index: FlatIndex) returns TextIndex effects [alloc]
+  do
+    var named = newTextIndex()
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if isReplayable(row)
+        let _ = indexFirstText(edit named, pathName(index.types, row.path, "::"), declaration)
+      end
+    end
+    return named
   end
 
   -- Resolve trace actions before lowering so the pipeline retains their invariant roots.
   function prepareReplay(
-    table: SymbolTable,
+    index: FlatIndex,
     source: String,
     edit entries: List<String>
   ) returns Result<PreparedReplay, String>
@@ -141,90 +134,35 @@ namespace shell.replay_plan
     if listLength(steps) == 0
       return Err("empty trace")
     end
-    var stateType: TypeExpression = TypeUnit
+    let named = namedFunctions(index)
+    var stateType = typeUnit()
     let actions: List<ActionBinding> = listNew()
-    for index in 0..listLength(steps)
-      let action = memberOf(nodes, listGet(steps, index), "mbt::actionTaken")
+    for step in 0..listLength(steps)
+      let action = memberOf(nodes, listGet(steps, step), "mbt::actionTaken")
       if action < 0 or listGet(nodes, action).kind != JsonString
-        return Err("step " + integerText(index) + ": invalid action")
+        return Err("step " + integerText(step) + ": invalid action")
       end
       let name = listGet(nodes, action).text
       if listHas(entries, name)
         continue
       end
-      match lookupFunction(table, name)
-        case None
-          return Err("unknown replay action: " + name)
-        case Some(entry)
-          let declaration = entry.declaration
-          if index == 0
-            stateType = declaration.returnType
-          else if not typeEquals(stateType, declaration.returnType)
-            return Err("unexpected state type: " + name)
-          end
-          listPush(entries, name)
-          listPush(actions, ActionBinding(name, actionPicks(declaration.parameters, index == 0)))
+      let declaration = textPosition(named, name)
+      if declaration < 0
+        return Err("unknown replay action: " + name)
       end
-    end
-    let invariants = stateInvariants(table, stateType)
-    for index in 0..listLength(invariants)
-      listPush(entries, listGet(invariants, index))
-    end
-    return Ok(PreparedReplay(document, stateFieldNames(table, stateType), actions, invariants))
-  end
-
-  -- A function name with `::` in it would lose its namespace, so a test such as
-  -- "accepts Int::MAX" needs a stand-in until its name is shown.
-  function testFunctionName(testName: String) returns String effects [alloc]
-  do
-    return "$test:" + joinText(splitText(testName, "::"), ":$:")
-  end
-
-  function shownTestName(functionName: String) returns String effects [alloc]
-  do
-    return joinText(splitText(joinText(splitText(functionName, "$test:"), ""), ":$:"), "::")
-  end
-
-  -- MIR seeds functions, not test items. Keep the original body, effects,
-  -- namespace and spans; use an unspellable prefix to avoid user collisions.
-  function testModules(modules: ModuleSeq, filterPattern: String, edit entries: List<String>) returns ModuleSeq
-    effects [alloc]
-  do
-    var remaining = modules
-    var reversed: ModuleSeq = ModuleSeqNil
-    while true
-      match remaining
-        case ModuleSeqNil
-          break
-        case ModuleSeqCons(source, tail)
-          var cursor = source.items
-          var items: ItemSeq = ItemNil
-          while true
-            match cursor
-              case ItemNil
-                break
-              case ItemCons(path, item, rest)
-                var selected = item
-                match item
-                  case ItemTest(declaration)
-                    let namespaceText = nameSeqJoin(path, "::")
-                    let name = testFunctionName(declaration.testName)
-                    let entry = qualifyName(namespaceText, name)
-                    if filterPattern == "" or containsText(shownTestName(entry), filterPattern)
-                      listPush(entries, entry)
-                      selected = ItemFunction(FunctionDeclaration(name, VisibilityPrivate, NameNil, ParameterNil, TypeUnit, declaration.effectMask, ContractNil, declaration.body, OverrideNil, false, declaration.span))
-                    end
-                  else
-                    let _ = 0
-                end
-                items = ItemCons(path, selected, own(items))
-                cursor = unbox(rest)
-            end
-          end
-          reversed = ModuleSeqCons(Module(source.fileId, reverseItemSeq(items, ItemNil)), own(reversed))
-          remaining = unbox(tail)
+      let row = listGet(index.declarations, declaration)
+      if step == 0
+        stateType = row.valueType
+      else if not sameType(index.types, stateType, row.valueType)
+        return Err("unexpected state type: " + name)
       end
+      listPush(entries, name)
+      listPush(actions, ActionBinding(name, actionPicks(index, row, step == 0)))
     end
-    return reverseModuleSeq(reversed)
+    let invariants = stateInvariants(index, stateType)
+    for position in 0..listLength(invariants)
+      listPush(entries, listGet(invariants, position))
+    end
+    return Ok(PreparedReplay(document, stateFieldNames(index, stateType), actions, invariants))
   end
 end

@@ -16,7 +16,7 @@ Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandat
 
 ### Parallelizable Agent Slices
 1. **Docs & Oracle Slice (this slice):** `docs/ROADMAP.md`, `docs/spec/{GRAMMAR,SEMANTICS,MIR_ABI,PROVER_GUIDE}.md`, `docs/patterns/01..05*.sal` + `05_quint_cow_slot.qnt`, `tests/oracle/{README.md,run_oracle.sh,KNOWN_STAGE0_BUGS.toml}` + starter golden corpus.
-2. **Core Types Slice:** phase-scoped `types/{span,diag,token,ast_expr,ast_stmt,ty,mir,fir,bc}.sal` (no monolithic `types.sal`).
+2. **Core Types Slice:** phase-scoped `types/{span,diag,token,mir,fir,bc}.sal` (no monolithic `types.sal`).
 3. **Seam Contracts Slice:** `backends/caps.sal` (`TargetCaps`, `TrapStyle`, 10-backend presets) and `runtime/abi.sal` (`TrapCode`, `sal_rt_*` manifest signatures).
 
 ### Exit Gate Commands (Docs, Patterns & Oracle — Live Now)
@@ -88,6 +88,8 @@ done
 **Goal:** Complete lexer, parser, semantic checker, first-class hint diagnostics, and workspace/stdlib loader in SAL (`effects [alloc]` core; thin `shell/` I/O).
 
 ### Parallelizable Agent Slices
+Slices 2A–2D landed as boxed trees and were replaced by `frontend/flat` and `frontend/flat_check`.
+
 - **Slice 2A (`frontend/lexer/` + `diag/`) `[Bootstrap]`:** `driver.sal`, `keywords.sal`, `literals.sal` (delegating to `kernels/scan.sal`, `kernels/utf8.sal`), plus `diag/` structured text/JSON renderer & beginner hints.
 - **Slice 2B (`frontend/parser/`) `[Bootstrap]`:** `expr.sal`, `stmt.sal`, `decl.sal`, `ty.sal`, `contracts.sal` matching `docs/spec/GRAMMAR.md` exactly.
 - **Slice 2C (`frontend/check/` core) `[Bootstrap]`:** `resolve.sal`, `expr.sal`, `stmt.sal`, `contracts.sal` delegating to `kernels/{types,intern,arith}.sal`.

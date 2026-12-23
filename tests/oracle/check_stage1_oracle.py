@@ -1,4 +1,4 @@
-"""Check the same fixture contract with sal0 and the live Stage 1 driver."""
+"""Check the same fixture contract with the installed compiler and the live checker and VM."""
 import json
 import re
 import tempfile
@@ -6,10 +6,10 @@ from pathlib import Path
 
 from oracle_eval import evaluate_expect, evaluate_fixture
 from oracle_parse import parse_directives, resolve_compiler, run_cmd
-SAL0 = resolve_compiler("sal0")
+INSTALLED = resolve_compiler("sal3")
 
 HEADER = """namespace stageOneOracle
-  use frontend::check::driver
+  use frontend::flat_check::driver
   use types::diag
   use util::text
   use types::bc
@@ -60,12 +60,12 @@ def fixture_test(path: Path) -> str:
         raise SystemExit(f"{path}: negative fixtures accept only EXPECT: error(...) directives")
     if negative != bool(errors) or negative == ("ok" in expects) or "" in errors:
         raise SystemExit(f"{path}: missing or inconsistent check expectation")
-    if failures := evaluate_fixture(SAL0, str(path), directives, "check"):
-        raise SystemExit(f"Stage 0 failed {path}: {failures}")
+    if failures := evaluate_fixture(INSTALLED, str(path), directives, "check"):
+        raise SystemExit(f"installed compiler failed {path}: {failures}")
 
     source = json.dumps(path.read_text(encoding="utf-8"), ensure_ascii=False)
     lines = [f'  test "{path.name}" effects [alloc]', "  do",
-             f"    let source = {source}", "    let checked = checkSource(source, false)"]
+             f"    let source = {source}", "    let checked = checkFlatSource(source)"]
     if negative:
         lines.append("    assert(listLength(checked.diagnostics) > 0)")
         for needle in errors:
@@ -75,9 +75,9 @@ def fixture_test(path: Path) -> str:
         runs, traps = [], []
         for number, expression in directives["expects"]:
             if expression != "ok":
-                _, failures = evaluate_expect(SAL0, str(path), number, expression, "run", runs, traps)
+                _, failures = evaluate_expect(INSTALLED, str(path), number, expression, "run", runs, traps)
                 if failures:
-                    raise SystemExit(f"Stage 0 failed {path}: {failures}")
+                    raise SystemExit(f"installed compiler failed {path}: {failures}")
         if not runs:
             raise SystemExit(f"{path}: missing VM run")
         for index, (entry, arguments, expected) in enumerate(runs + traps):
@@ -100,21 +100,21 @@ def main() -> None:
             raise SystemExit(f"Missing or duplicated oracle fixture: {prefix}")
 
     tests = [fixture_test(path) for path in fixtures]
-    print(f"Stage 0: verified all {len(tests)} fixtures via sal check", flush=True)
+    print(f"Installed compiler: verified all {len(tests)} fixtures via sal check", flush=True)
     sources = sorted(str(path) for folder in ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
                      for path in Path(folder).rglob("*.sal"))
     with tempfile.TemporaryDirectory(prefix="sal_stage1_", dir="/tmp") as directory:
         harness = Path(directory) / "oracle.sal"
         harness.write_text("\n".join([HEADER, *tests, "end\n"]), encoding="utf-8")
-        command = [SAL0, "test", "--filter", "stageOneOracle::", *sources, str(harness)]
+        command = [INSTALLED, "test", "--filter", "stageOneOracle::", *sources, str(harness)]
         status, output, errors = run_cmd(command)
 
     report = output + "\n" + errors
-    passed = re.findall(r"^PASS test\s+stageOneOracle::(\S+)$", report, re.MULTILINE)
+    passed = re.findall(r"^PASS (?:test\s+)?stageOneOracle::(\S+)$", report, re.MULTILINE)
     if status or sorted(passed) != [path.name for path in fixtures]:
-        raise SystemExit(f"Stage 1 differential failed (exit {status}):\n{report}")
-    print(f"Stage 1: verified all {len(tests)} fixtures via checkSource (Stage 0 parity)")
-    print("Stage 1: verified all 7 positive fixtures via runSourceOnVm (Stage 0 value and trap parity)")
+        raise SystemExit(f"Live differential failed (exit {status}):\n{report}")
+    print(f"Live tree: verified all {len(tests)} fixtures via checkFlatSource")
+    print("Live tree: verified all 7 positive fixtures via runSourceOnVm")
 
 if __name__ == "__main__":
     main()

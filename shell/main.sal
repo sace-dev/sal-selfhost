@@ -11,11 +11,11 @@ namespace shell.main
 
   use diag::render
 
-  use frontend::check::driver
-
   use ir::elide_apply
 
   use ir::pipeline
+
+  use ir::flat_pipeline
 
   use ir::verify_state
 
@@ -43,6 +43,8 @@ namespace shell.main
 
   use shell::law_tests
 
+  use shell::native_tests
+
   use shell::prove_cli
 
   use shell::format_cli
@@ -57,7 +59,26 @@ namespace shell.main
 
   use shell::replay_plan
 
-  private function shellTrap(message: String, location: Option<TrapSite>) returns ShellOutcome effects [alloc]
+  -- What to run, and what reports call it. `shownNames` is empty when they use the names themselves.
+  private record ShellRun
+    entries: List<String>
+    shownNames: List<String>
+    command: ShellCommand
+  end
+
+  -- The shown name of an entry or of a function that lowering made out of one.
+  private function shownFunction(run: ShellRun, name: String) returns String effects [alloc]
+  do
+    for index in 0..listLength(run.shownNames)
+      let entry = listGet(run.entries, index)
+      if name == entry or startsWith(name, entry + "$")
+        return listGet(run.shownNames, index) + stringSlice(name, stringLength(entry), stringLength(name))
+      end
+    end
+    return name
+  end
+
+  private function shellTrap(run: ShellRun, message: String, location: Option<TrapSite>) returns ShellOutcome effects [alloc]
   do
     match location
       case None
@@ -66,13 +87,13 @@ namespace shell.main
         let span = site.span
         let position = integerText(span.file as Int) + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int)
         let offsets = integerText(span.startOffset as Int) + ".." + integerText(span.endOffset as Int)
-        return shellLine(message + " at " + shownTestName(site.functionName) + " " + position + " [" + offsets + "] " + site.detail, 1)
+        return shellLine(message + " at " + shownFunction(run, site.functionName) + " " + position + " [" + offsets + "] " + site.detail, 1)
     end
   end
 
-  private function shellExecute(source: MirModule, entries: List<String>, command: ShellCommand) returns ShellOutcome
-    effects [alloc]
+  private function shellExecute(source: MirModule, run: ShellRun) returns ShellOutcome effects [alloc]
   do
+    let command = run.command
     let testing = command.kind == CommandTest
     var values: List<VmValue> = listNew()
     if command.positionalRun
@@ -83,10 +104,10 @@ namespace shell.main
           values = arguments
       end
     end
-    let module = compileMirToBytecode(source, listGet(entries, 0))
+    let module = compileMirToBytecode(source, listGet(run.entries, 0))
     let lines: List<String> = listNew()
-    for index in 0..listLength(entries)
-      let name = listGet(entries, index)
+    for index in 0..listLength(run.entries)
+      let name = listGet(run.entries, index)
       let outcome = if testing
         executeFunction(module, name, listNew())
       else
@@ -100,10 +121,10 @@ namespace shell.main
           if not testing
             return shellLine(shellValue(value), 0)
           end
-          listPush(lines, "PASS " + shownTestName(name))
+          listPush(lines, "PASS " + shownFunction(run, name))
         case VmTrapped(fault)
           let code = integerText(trapCodeNumber(fault.code) as Int)
-          return shellTrap(shownTestName(name) + ": trap " + code + ": " + fault.message, fault.site)
+          return shellTrap(run, shownFunction(run, name) + ": trap " + code + ": " + fault.message, fault.site)
       end
     end
     return ShellOutcome(0, lines, listNew())
@@ -135,89 +156,118 @@ namespace shell.main
     end
   end
 
-  -- @sace-calls shellEmission
-  private function checkedCommand(take command: ShellCommand, take archive: SourceArchive, target: TargetId) returns ShellOutcome
-    effects [alloc]
+  -- The entries of a command that names its own: `run`, `--entry` and code for the whole program.
+  private function commandEntries(command: ShellCommand) returns List<String> effects [alloc]
   do
-    var entries: List<String> = listNew()
-    let originalModules = archive.modules
-    var modules = originalModules
-    let testing = command.kind == CommandTest
-    let checkLaws = testing and command.replayPath == "" and command.entryName == "" and hasMatchingLaws(originalModules, command.filterPattern)
-    if testing and command.replayPath == "" and command.entryName == ""
-      modules = testModules(modules, command.filterPattern, edit entries)
-    else if command.entryName != ""
+    let entries: List<String> = listNew()
+    if command.entryName != ""
       listPush(entries, command.entryName)
     else if command.kind == CommandRun
       listPush(entries, "main")
     end
-    var program = checkProgramFull(modules, true)
-    if listLength(program.diagnostics) > 0
-      return shellDiagnostics(archive, program.diagnostics, command.outputJson)
+    return entries
+  end
+
+  -- `test`: the matching unit tests, then the matching laws.
+  private function testCommand(take command: ShellCommand, take archive: SourceArchive) returns ShellOutcome effects [alloc]
+  do
+    let filterPattern = command.filterPattern
+    let checksLaws = hasMatchingLaws(archive.checked, filterPattern)
+    let tests = programTests(archive.checked.program.index, filterPattern)
+    let run = ShellRun(listNew(), listNew(), command)
+    for index in 0..listLength(tests)
+      listPush(run.entries, listGet(tests, index).functionName)
+      listPush(run.shownNames, listGet(tests, index).shownName)
     end
-    if testing and command.replayPath == "" and listLength(entries) == 0
-      if checkLaws
-        return runModuleLaws(originalModules, command.filterPattern, defaultLawTestOptions())
+    var outcome = ShellOutcome(0, listNew(), listNew())
+    if listLength(tests) > 0
+      let request = PipelineRequest(listClone(run.entries), emitCapabilities(TargetVm), noProvedFacts())
+      match lowerFlatMir(edit archive.checked.program, take request)
+        case MirFailed(stage, errors)
+          return pipelineFailure(stage, errors)
+        case MirReady(module)
+          outcome = shellExecute(module, run)
       end
+    else if not checksLaws
       return shellLine("no matching tests", 1)
     end
-    var replay: Option<PreparedReplay> = None
-    if command.replayPath != ""
-      let position = sourceIndex(archive.files, command.replayPath)
-      if position < 0
-        return shellLine("trace not found: " + command.replayPath, 1)
-      end
-      match prepareReplay(program.table, listGet(archive.files, position).text, edit entries)
-        case Err(message)
-          return shellLine(message, 1)
-        case Ok(prepared)
-          replay = Some(prepared)
-      end
+    if checksLaws and outcome.exitCode == 0
+      return combineShellOutcomes(outcome, runModuleLaws(archive.checked, filterPattern, defaultLawTestOptions()))
     end
-    if command.kind == CommandEmit and isFormalTarget(command.targetName)
-      return shellEmission(emitFormalTarget(modules, command.targetName), command.outputJson)
-    end
-    let request = PipelineRequest(entries, emitCapabilities(target), noProvedFacts())
-    match compileCheckedToMir(edit program, take request)
-      case MirFailed(stage, errors)
-        return pipelineFailure(stage, errors)
-      case MirReady(module)
-        if command.kind == CommandEmit or command.kind == CommandBuild
-          if target == TargetLlvm
-            let emitted = emitLlvmShards(module, command.entryName, LlvmOutput(command.targetTriple, command.shardCount))
-            if listLength(emitted.errors) > 0
-              return ShellOutcome(1, listNew(), emitted.errors)
-            end
-            return shellLine(emitted.llvmText, 0)
-          end
-          if target != TargetCranelift
-            let artifact = shellEmission(emitMirTarget(module, target), command.outputJson)
+    return outcome
+  end
 
-            if command.kind == CommandBuild and artifact.exitCode == 0
-              listPush(artifact.outputLines, wasmLoaderSource(module))
-            end
-            return artifact
-          end
-          match emitMirToCranelift(module, command.entryName)
-            case CraneliftFailed(message)
-              return shellLine(message, 1)
-            case CraneliftReady(commands)
-              return shellLine(renderCraneliftCommands(commands), 0)
-          end
-        end
-        match replay
-          case None
-            let executed = shellExecute(module, entries, command)
-            if checkLaws and executed.exitCode == 0
-              return combineShellOutcomes(executed, runModuleLaws(originalModules, command.filterPattern, defaultLawTestOptions()))
-            end
-            return executed
-          case Some(prepared)
+  -- `test --replay`: runs the actions of a trace and compares the states.
+  private function replayCommand(take command: ShellCommand, take archive: SourceArchive) returns ShellOutcome effects [alloc]
+  do
+    let position = sourceIndex(archive.files, command.replayPath)
+    if position < 0
+      return shellLine("trace not found: " + command.replayPath, 1)
+    end
+    let trace = listGet(archive.files, position).text
+    var entries = commandEntries(command)
+    let run = ShellRun(listNew(), listNew(), command)
+    match prepareReplay(archive.checked.program.index, trace, edit entries)
+      case Err(message)
+        return shellLine(message, 1)
+      case Ok(prepared)
+        let request = PipelineRequest(entries, emitCapabilities(TargetVm), noProvedFacts())
+        match lowerFlatMir(edit archive.checked.program, take request)
+          case MirFailed(stage, errors)
+            return pipelineFailure(stage, errors)
+          case MirReady(module)
             let report = replayDocument(compileMirToBytecode(module, ""), prepared.document, compiledReplayPlan(prepared, module))
             if not report.passed
-              return shellTrap(report.mismatchDetail, report.trappedSite)
+              return shellTrap(run, report.mismatchDetail, report.trappedSite)
             end
             return shellLine("replayed " + integerText(report.stepsExecuted) + " steps", 0)
+        end
+    end
+  end
+
+  -- @sace-calls shellEmission
+  private function emitModule(module: MirModule, take command: ShellCommand, target: TargetId) returns ShellOutcome
+    effects [alloc]
+  do
+    if target == TargetLlvm
+      let emitted = emitLlvmShards(module, command.entryName, LlvmOutput(command.targetTriple, command.shardCount))
+      if listLength(emitted.errors) > 0
+        return ShellOutcome(1, listNew(), emitted.errors)
+      end
+      return shellLine(emitted.llvmText, 0)
+    end
+    if target != TargetCranelift
+      let artifact = shellEmission(emitMirTarget(module, target), command.outputJson)
+      if command.kind == CommandBuild and artifact.exitCode == 0
+        return combineShellOutcomes(artifact, shellLine(wasmLoaderSource(module), 0))
+      end
+      return artifact
+    end
+    return match emitMirToCranelift(module, command.entryName)
+      case CraneliftFailed(message)
+        shellLine(message, 1)
+      case CraneliftReady(commands)
+        shellLine(renderCraneliftCommands(commands), 0)
+    end
+  end
+
+  -- `run`, `build` and `emit`, and `test` with an entry.
+  private function checkedCommand(take command: ShellCommand, take archive: SourceArchive, target: TargetId) returns ShellOutcome
+    effects [alloc]
+  do
+    if command.kind == CommandEmit and isFormalTarget(command.targetName)
+      return shellEmission(emitFormalTarget(archive.checked.sources, command.targetName), command.outputJson)
+    end
+    let run = ShellRun(commandEntries(command), listNew(), command)
+    let request = PipelineRequest(listClone(run.entries), emitCapabilities(target), noProvedFacts())
+    return match lowerFlatMir(edit archive.checked.program, take request)
+      case MirFailed(stage, errors)
+        pipelineFailure(stage, errors)
+      case MirReady(module)
+        if command.kind == CommandEmit or command.kind == CommandBuild
+          emitModule(module, take command, target)
+        else
+          shellExecute(module, run)
         end
     end
   end
@@ -273,19 +323,22 @@ namespace shell.main
         if emitting and target == TargetVm and not formal
           return shellFailure("the vm target runs in process and emits nothing", command.outputJson)
         end
+        let archive = loadSourceArchive(listClone(files), command.inputPaths, command.strictImports)
+        let diagnostics = archiveProblems(archive)
+        if listLength(diagnostics) > 0
+          return shellDiagnostics(files, diagnostics, command.outputJson)
+        end
         if command.kind == CommandCheck
-          let diagnostics = checkCommandSources(files, command)
-          if listLength(diagnostics) > 0
-            return shellDiagnostics(SourceArchive(files, listNew(), ModuleSeqNil, diagnostics), diagnostics, command.outputJson)
-          end
           if command.outputJson
             return shellLine("[]", 0)
           end
           return shellLine("OK", 0)
         end
-        let archive = loadSourceArchive(listClone(files), command.inputPaths)
-        if listLength(archive.diagnostics) > 0
-          return shellDiagnostics(archive, archive.diagnostics, command.outputJson)
+        if command.kind == CommandTest and command.replayPath != ""
+          return replayCommand(take command, take archive)
+        end
+        if command.kind == CommandTest and command.entryName == ""
+          return testCommand(take command, take archive)
         end
         return checkedCommand(take command, take archive, target)
     end
@@ -311,33 +364,5 @@ namespace shell.main
     emitOutputLines(outcome.outputLines)
     emitOutputLines(outcome.errorLines)
     return outcome.exitCode
-  end
-
-  use frontend::check::table
-
-  use pkg::resolve
-
-  use frontend::flat_check::graph
-
-  -- The diagnostics of `check`. Spans have the positions of `files`, which can hold more than the
-  -- command asks for.
-  function checkCommandSources(files: List<SourceFile>, command: ShellCommand) returns List<Diagnostic> effects [alloc]
-  do
-    let indexByPath = archiveFileIndex(files)
-    let missing: List<Diagnostic> = listNew()
-    let sources: List<HeaderSource> = listNew()
-    for index in 0..listLength(command.inputPaths)
-      let path = listGet(command.inputPaths, index)
-      let identifier = textPosition(indexByPath, path)
-      if identifier < 0
-        listPush(missing, makeError(4101, dummySpan(), "source not found: " + path))
-      else
-        listPush(sources, HeaderSource(path, listGet(files, identifier).text, identifier as UInt32))
-      end
-    end
-    if listLength(missing) > 0
-      return missing
-    end
-    return diagnoseFiles(sources, command.strictImports)
   end
 end

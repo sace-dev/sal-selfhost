@@ -3,16 +3,19 @@ import re
 import shutil
 import subprocess
 
-INSTALLED_SAL = os.path.expanduser("~/.local/bin/sal")
-DEFAULT_SAL0 = os.environ.get("SAL_BIN") or shutil.which("sal") or (INSTALLED_SAL if os.path.isfile(INSTALLED_SAL) else None)
+HOME_BIN = os.path.expanduser("~/.local/bin")
 
 
 def resolve_compiler(arg: str) -> str:
-    if arg != "sal0":
+    """A path as it is, or `sal3` (the installed compiler) and `sal0` (Stage 0) by name."""
+    if arg not in ("sal3", "sal0"):
         return arg
-    if not DEFAULT_SAL0:
-        raise SystemExit("cannot find Stage 0 sal: put it on PATH or set SAL_BIN")
-    return DEFAULT_SAL0
+    name = "sal3" if arg == "sal3" else "sal"
+    installed = os.path.join(HOME_BIN, name)
+    found = os.environ.get("SAL_BIN") or shutil.which(name) or (installed if os.path.isfile(installed) else None)
+    if not found:
+        raise SystemExit(f"cannot find {name}: put it on PATH or set SAL_BIN")
+    return found
 
 
 def load_known_bugs(toml_path: str) -> dict:

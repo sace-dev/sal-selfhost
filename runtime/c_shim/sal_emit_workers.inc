@@ -1,20 +1,16 @@
-// SAL ABI. Only the owner stores runtime handles between waves.
+// SAL ABI. Only the compilation thread stores runtime handles between phases.
 typedef struct { int64_t entry, triple, shards; } EmitOptions;
 typedef struct {
-    NativeStream stream;
     EmitOptions options;
-    int64_t declarations, lookup, layouts, heads, entries;
+    int64_t module, lookup;
 } EmitProgram;
-typedef struct { int64_t source, identifier, requests; } EmitTask;
-typedef struct { int64_t routines, requests, layouts, wrapper; _Bool whole; } EmitResult;
-typedef struct { int64_t file, name, target, arguments; } InstanceRequest;
+typedef struct { int64_t first, count; } EmitRun;
+typedef struct { int64_t routines, wrapper; } EmitResult;
 typedef struct { int64_t definition, prototype, name, demands; } Routine;
 
-extern _Bool CHECK_ENTRY(nativeEmitWhole)(EmitProgram *, NativeHeaders *, EmitResult *);
-extern _Bool CHECK_ENTRY(nativeEmitIndex)(EmitProgram *);
-extern _Bool CHECK_ENTRY(nativeEmitFile)(EmitProgram *, const EmitTask *, EmitResult *);
-extern int64_t CHECK_ENTRY(nativeEmitQueue)(EmitProgram *, int64_t);
-extern int64_t CHECK_ENTRY(nativeEmitAssemble)(EmitProgram *, int64_t, int64_t);
+extern int64_t CHECK_ENTRY(nativeEmitLower)(int64_t *session, EmitProgram *program);
+extern _Bool CHECK_ENTRY(nativeEmitRoutines)(EmitProgram *, const EmitRun *, EmitResult *);
+extern int64_t CHECK_ENTRY(nativeEmitAssemble)(EmitProgram *, int64_t routines);
 
 typedef struct { char *bytes; int64_t size; } EmitText;
 typedef struct { int64_t dimension; EmitText name; } EmitDemand;
@@ -24,27 +20,11 @@ typedef struct {
     EmitText prototype, name;
 } EmitItem;
 typedef struct {
-    int64_t file;
-    EmitText name, target, arguments;
-} EmitNeed;
-typedef struct EmitFile {
-    struct EmitFile *previous;
-    size_t count, needs;
-    EmitNeed *requests;
+    CheckBatch *paths;
+    EmitProgram program;
     EmitItem *items;
     EmitText wrapper;
-} EmitFile;
-typedef struct {
-    CheckBatch *paths;
-    const SalSnapshot *snapshot;
-    EmitProgram program;
-    EmitFile **files;
-    int64_t *requests;
-    EmitItem **sorted;
-    EmitText wrapper;
     size_t count;
-    atomic_size_t next;
-    atomic_int whole;
     FILE *spool;
     atomic_int_least64_t end;
 } EmitBatch;
@@ -86,5 +66,5 @@ static int save_routine(EmitBatch *batch, EmitItem *item, Routine routine) {
     return 1;
 }
 
-#include "sal_emit_sources.inc"
 #include "sal_emit_pool.inc"
+#include "sal_emit_assembly.inc"

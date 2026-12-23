@@ -1,0 +1,195 @@
+namespace ir.flat_layouts
+  use ir::mono_layout
+
+  use util::text
+
+  use types::mir
+
+  use kernels::layout
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_util
+
+  -- Declarations of records and choices in MIR, with offsets and sizes. A type that stands in another
+  -- one by value needs its layout first. One behind a box or a handle waits, since it may hold the
+  -- type around it.
+  function makeLayouts(edit state: FlatState) effects [alloc]
+  do
+    state.layouts.isBusy = true
+    var position = 0
+    while position < listLength(state.layouts.waiting)
+      let id = listGet(state.layouts.waiting, position)
+      settleLayout(edit state, id)
+      position = position + 1
+    end
+    state.layouts.waiting = listNew()
+    state.layouts.isBusy = false
+  end
+
+  private function settleLayout(edit state: FlatState, valueType: Int) effects [alloc]
+  do
+    let id = canonicalOf(state.index.types, shapeOf(state.index, valueType))
+    let row = typeAt(state.index.types, id)
+    let kind = rowKind(row)
+    if kind == kindArrayType() or kind == kindSecretType()
+      settleLayout(edit state, row.first)
+      return
+    end
+    let declared = declaredOf(state.index.types, id).kind
+    let isPayload = kind == kindOptionType() or kind == kindResultType()
+    if not isPayload and declared != declaredRecord() and declared != declaredChoice()
+      return
+    end
+    growNumbers(edit state.layouts.made, id)
+    if listGet(state.layouts.made, id) == 0
+      let _ = listSet(state.layouts.made, id, 1)
+      let name = layoutName(edit state, id)
+      makeLayout(edit state, id, name)
+    end
+  end
+
+  private function growNumbers(edit numbers: List<Int>, last: Int) effects [alloc]
+  do
+    for _ in listLength(numbers)..last + 1
+      listPush(numbers, 0)
+    end
+  end
+
+  record FlatMember
+    name: String
+    valueType: Int
+  end
+
+  record FlatVariant
+    name: String
+    members: List<FlatMember>
+  end
+
+  record PlacedMembers
+    fields: MirSeq<MirField>
+    layout: Layout
+  end
+
+  private function placeMembers(edit state: FlatState, members: List<FlatMember>) returns PlacedMembers effects [alloc]
+  do
+    var reverse: MirSeq<MirField> = MirNil
+    var prefix = Layout(0, 1)
+    for position in 0..listLength(members)
+      let member = listGet(members, position)
+      let stored = mirType(edit state, member.valueType)
+      settleLayout(edit state, member.valueType)
+      let step = recordFieldStep(prefix, mirLayout(state.layouts.known, stored))
+      reverse = MirCons(own(MirField(member.name, stored, step.offset as UInt32)), own(reverse))
+      prefix = Layout(step.nextSize, step.nextAlign)
+    end
+    return PlacedMembers(orderedMir(reverse), recordFinalize(prefix.size, prefix.align))
+  end
+
+  -- The name of a variant in MIR: with that of its choice, unless the choice is one that the program
+  -- declares without type parameters.
+  function variantLabel(owner: String, name: String) returns String effects [alloc]
+  do
+    if startsWith(owner, "__sal_")
+      return owner + "__" + encodedName(name)
+    end
+    return name
+  end
+
+  function makeChoice(edit state: FlatState, owner: String, variants: List<FlatVariant>) effects [alloc]
+  do
+    var reverse: MirSeq<MirVariantDeclaration> = MirNil
+    var largest = Layout(0, 1)
+    for tag in 0..listLength(variants)
+      let variant = listGet(variants, tag)
+      let payload = placeMembers(edit state, variant.members)
+      largest.size = max(largest.size, payload.layout.size)
+      largest.align = maximumAlign(largest.align, payload.layout.align)
+      let member = MirVariantDeclaration(variantLabel(owner, variant.name), tag, payload.fields)
+      reverse = MirCons(own(member), own(reverse))
+    end
+    let tagShape = tagLayout(choiceTagWidth(listLength(variants)))
+    let layout = choiceLayout(tagShape, largest)
+    let handle = own(MirChoiceDeclaration(owner, orderedMir(reverse), layout.size as UInt32, layout.align as UInt32, tagShape.size as UInt32))
+    indexName(edit state.layouts.known.choices, owner, handle)
+    state.layouts.choices = MirCons(handle, own(state.layouts.choices))
+  end
+
+  -- A variant of an option or a result; without a payload if it has none or holds `Unit`.
+  private function payloadMembers(field: String, valueType: Int) returns List<FlatMember> effects [alloc]
+  do
+    let members: List<FlatMember> = listNew()
+    if valueType != 0
+      listPush(members, FlatMember(field, valueType))
+    end
+    return members
+  end
+
+  private function declaredMembers(edit state: FlatState, owner: Int, fields: MemberRun) returns List<FlatMember> effects [alloc]
+  do
+    let members: List<FlatMember> = listNew()
+    for field in fields.first..fields.first + fields.count
+      let symbol = listGet(state.index.fields, field).symbol
+      let name = flatSymbol(edit state, symbol)
+      let valueType = memberType(edit state, owner, field)
+      listPush(members, FlatMember(name, valueType))
+    end
+    return members
+  end
+
+  private function makeLayout(edit state: FlatState, id: Int, name: String) effects [alloc]
+  do
+    let row = typeAt(state.index.types, id)
+    let kind = rowKind(row)
+    let variants: List<FlatVariant> = listNew()
+    if kind == kindOptionType()
+      listPush(variants, FlatVariant("None", listNew()))
+      listPush(variants, FlatVariant("Some", payloadMembers("value", row.first)))
+      makeChoice(edit state, name, variants)
+      return
+    end
+    if kind == kindResultType()
+      let success = if row.first == typeUnit()
+        0
+      else
+        row.first
+      end
+      listPush(variants, FlatVariant("Ok", payloadMembers("value", success)))
+      listPush(variants, FlatVariant("Err", payloadMembers("error", row.second)))
+      makeChoice(edit state, name, variants)
+      return
+    end
+    let declaration = listGet(state.index.declarations, declaredOf(state.index.types, id).declaration)
+    if declarationKind(declaration) == declaredRecord()
+      let members = declaredMembers(edit state, id, MemberRun(declaration.firstMember, declaration.memberCount))
+      let placed = placeMembers(edit state, members)
+      let handle = own(MirRecordDeclaration(name, placed.fields, placed.layout.size as UInt32, placed.layout.align as UInt32))
+      indexName(edit state.layouts.known.records, name, handle)
+      state.layouts.records = MirCons(handle, own(state.layouts.records))
+      return
+    end
+    for position in declaration.firstMember..declaration.firstMember + declaration.memberCount
+      let variant = listGet(state.index.variants, position)
+      let variantName = flatSymbol(edit state, variant.symbol)
+      let members = declaredMembers(edit state, id, variantFields(variant))
+      listPush(variants, FlatVariant(variantName, members))
+    end
+    makeChoice(edit state, name, variants)
+  end
+end

@@ -4,7 +4,11 @@
 
 #if SAL_RUNG == 1
 extern int64_t sal_fn_kernels_3a_3aarith_3a_3acheckedAddI64(int64_t left, int64_t right);
+#elif SAL_RUNG == 2
+#define probe sal_fn_probe_3a_3aparseProbe
+extern int64_t probe(int64_t source);
 #else
+#define probe sal_fn_probe_3a_3acheckProbe
 extern int64_t probe(int64_t source);
 #endif
 

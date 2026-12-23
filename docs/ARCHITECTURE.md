@@ -39,9 +39,6 @@ sal-selfhost/
     span.sal                # FileId, Span, TrapSiteInfo
     diag.sal                # Severity, DiagCode, Diag
     token.sal               # TokenKind, Token
-    ast_expr.sal            # Expr, BinOp, UnOp, Pattern, Literal
-    ast_stmt.sal            # Stmt, ContractClause, FnDecl, TypeDecl, LawDecl, Module
-    ty.sal                  # IntWidth, Mode, EffectMask (kernels::effect), RefinedBound, SalType, FnSig
     mir.sal                 # TrapCode, MirOp, MirStmt, MirBlock, MirFn, MirModule
     fir.sal                 # SiteId, SiteKind, SitePart, ObligationSite, FirExpr, FirModule
     bc.sal                  # BcOp, BcChunk, BcModule (Tier 0 Bytecode VM)
@@ -71,13 +68,14 @@ sal-selfhost/
     render.sal              # Source carets, clause excerpts, NDJSON output
 
   frontend/                 # Shared compiler frontend (effects [alloc])
-    lexer/                  # driver.sal, keywords.sal, literals.sal
-    parser/                 # expr.sal, stmt.sal, decl.sal, ty.sal, contracts.sal
-    check/                  # resolve.sal, expr.sal, stmt.sal, mvs_pass.sal, effects_pass.sal, contracts.sal
+    flat/                   # Token tape, parser and syntax tree as integer tables
+    flat_check/             # Symbols, types and bodies as integer tables; safety walk; diagnostics
+    fmt/                    # Formatter on the flat tree
 
   ir/                       # ONE shared SAL-MIR pipeline before ANY backend
-    lower_ast.sal           # Typed AST -> SAL-MIR (with optional diagnostic spans)
-    mono.sal                # Generics & target(...) overrides (ONCE)
+    flat_lower.sal          # Checked flat program -> SAL-MIR (with optional diagnostic spans)
+    flat_mono.sal           # Generics & target(...) overrides (ONCE)
+    flat_pipeline.sal       # Entry points: lowerFlatMir, lowerFlatFir
     elide_apply.sal         # Applies kernels/elide.sal + f$proved clones (ONCE)
     secret_lower.sal        # Explicit scrub-on-exit & scrub-on-trap (ONCE)
     cow_lower.sal           # Explicit CoW retain/detach/drop (ONCE)

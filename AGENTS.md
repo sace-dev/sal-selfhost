@@ -19,7 +19,7 @@
   - Whenever a function needs **more than 3 inputs**, bundle related arguments into a **typed `record` with named fields** (zero-cost under LLVM `-O3` SROA, eliminates parameter-swap bugs and 6-line wrapped signatures).
   - **Even at 3 parameters**, use a typed `record` or `choice` whenever parameter types repeat or could be swapped ambiguously (e.g., two `String`s like `(fileName, src)`, two `Bool` flags like `(stopElse, stopCase)`, `(start, end)` byte ranges → `util::text::ByteRange`, or parallel `List`s → one `List` of a record such as `pkg::resolve::GraphEdge`, so lengths can never desync).
   - Verified mechanically by `python3 tests/oracle/check_style.py` (`sal_style` suite in `sace.toml`).
-- **Use `util/text.sal` First:** Never re-implement `byteAt`, `integerText`, `unsignedText`, `hexDigitChar`, `hexText`, `repeatText`, `startsWith`, `endsWith`, `containsText`, `hasByte`, `asciiLower`, `splitText`, `joinText`, `words`, `listIndexOf`, `listHas`, `insertSortedUnique`, `sortIndicesByText`, `bomWidth`, `utf8Width`, `utf8Step`, `codePointAt`, or `codePointCountIn` locally; use `types::ty::nameSeqJoin` for `NameSeq` paths and `kernels::effect` (`EffectMask`) for effect sets.
+- **Use `util/text.sal` First:** Never re-implement `byteAt`, `integerText`, `unsignedText`, `hexDigitChar`, `hexText`, `repeatText`, `startsWith`, `endsWith`, `containsText`, `hasByte`, `asciiLower`, `splitText`, `joinText`, `words`, `listIndexOf`, `listHas`, `insertSortedUnique`, `sortIndicesByText`, `bomWidth`, `utf8Width`, `utf8Step`, `codePointAt`, or `codePointCountIn` locally; use `frontend::flat_check::type_text::pathName` for paths and `kernels::effect` (`EffectMask`) for effect sets.
 - **Idiomatic SAL (Zero Bloat):**
   - Use `+` on strings (never nested `stringConcat`); use built-in `<` on `String` (never hand-rolled `textLess`).
   - Use `break` and `continue` to exit loops (never `going` flag loops or `x = x` filler statements).
@@ -27,10 +27,10 @@
   - Write string→enum / escape tables as compact parallel arrays or `listIndexOf(words(...), name)`, not 30-line `if`-chains.
   - Keep hint & diagnostic text in a single source of truth (`diag/hints.sal` or one rules module per domain).
   - Never recurse on `*Seq` cons-list tails (build reversed in a `while` loop + reverse iteratively so large inputs run in O(1) stack).
-  - Put test helpers in `*_test.sal` (never import test modules from production files, and never write fake toy tokenizers — reuse `frontend::lexer::driver::lexSource`).
+  - Put test helpers in `*_test.sal` (never import test modules from production files, and never write fake toy tokenizers — reuse `frontend::flat::lexer::lexFile`).
 
 ## Architecture Layers (What to Prove vs. Test)
-1. **`types/`** — Phase-scoped pure data shapes (`span`, `diag`, `token`, `ast_expr`, `ast_stmt`, `ty`, `mir`, `fir`, `bc`). Never create a single giant `types.sal` hub.
+1. **`types/`** — Phase-scoped pure data shapes (`span`, `diag`, `token`, `mir`, `fir`, `bc`). The syntax tree and types are flat tables in `frontend/flat` and `frontend/flat_check`. Never create a single giant `types.sal` hub.
 2. **`kernels/` (`effects none`)** — ~14 small (~100–300 line) pure mathematical microkernels (`arith`, `decimal`, `utf8`, `layout`, `cow`, `pool`, `mvs`, `effects`, `seq`, `intern`, `scan`, `types`, `elide`, `mir_verify`). **Must be 100% proved by `sal prove --lean`**; stateful lifecycles (`cow`, `pool`, `mvs`) are also extracted via `sal emit quint` + `quint typecheck` and model-checked via a companion `--mbt` `.qnt` driver + multi-trace `sal test --replay`.
 3. **`util/` (`effects none` or `[alloc]`)** — Compact shared text, UTF-8, and sorted-list helpers wrapping `kernels/`.
 4. **`frontend/`, `ir/`, `diag/`, `prove/`, `backends/`, `pkg/`, `stdlib/` (`effects [alloc]` or pure)** — Delegate all soundness/safety decisions to `kernels/`. Verify safety/bounds with `sal prove` and behavior against the Stage 0 differential oracle.

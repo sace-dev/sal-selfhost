@@ -5,13 +5,13 @@ import os
 import sys
 
 from oracle_eval import evaluate_fixture
-from oracle_parse import DEFAULT_SAL0, load_known_bugs, parse_directives, resolve_compiler
+from oracle_parse import load_known_bugs, parse_directives, resolve_compiler
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="SAL Anti-Poisoned-Oracle Runner")
-    ap.add_argument("--compiler", default="sal0", help="Compiler binary or 'sal0' (default: sal0)")
-    ap.add_argument("--baseline", default="sal0", help="Baseline compiler for --diff (default: sal0)")
+    ap.add_argument("--compiler", default="sal3", help="Compiler binary, 'sal3' or 'sal0' (default: sal3)")
+    ap.add_argument("--baseline", default="sal3", help="Baseline compiler for --diff (default: sal3)")
     ap.add_argument("--diff", action="store_true", help="Compare --compiler against --baseline")
     ap.add_argument(
         "--mode", choices=["all", "full", "run", "check"], default="all",
@@ -22,7 +22,7 @@ def main() -> int:
 
     compiler = resolve_compiler(args.compiler)
     baseline = resolve_compiler(args.baseline) if args.diff else compiler
-    is_stage0_primary = bool(DEFAULT_SAL0) and os.path.realpath(compiler) == os.path.realpath(DEFAULT_SAL0)
+    is_stage0_primary = args.compiler == "sal0"
     bugs = load_known_bugs("tests/oracle/KNOWN_STAGE0_BUGS.toml")
     fixtures = sorted(glob.glob("tests/oracle/*.sal") + glob.glob("tests/oracle/*.sal.fixture"))
     if args.filter:
@@ -57,12 +57,12 @@ def main() -> int:
                     failed += 1
                     continue
                 if base_errs and not bug:
-                    print(f"FAIL  {fx} (sal1 passed spec, but unlisted Stage 0 mismatch — audit & quarantine!)")
+                    print(f"FAIL  {fx} (passed the spec, but the baseline does not — audit & quarantine!)")
                     for e in base_errs:
-                        print(f"  [sal0] {e}")
+                        print(f"  [baseline] {e}")
                     failed += 1
                     continue
-                extra = " [diff: ok]" if not base_errs else f" [diff: sal0 xfail {bug.get('id', '?')}]"
+                extra = " [diff: ok]" if not base_errs else f" [diff: baseline xfail {bug.get('id', '?')}]"
             print(f"PASS  {fx}{extra}")
             passed += 1
 

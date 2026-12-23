@@ -46,8 +46,8 @@ fi
 # just like tests/oracle/check_stage1_oracle.py; exclude standalone fixtures.
 sources_for() {
     local roots=(kernels) folder listing
-    if (($1 >= 2)); then roots+=(types util diag frontend/lexer frontend/parser); fi
-    if (($1 >= 3)); then roots+=(frontend/check frontend/flat frontend/flat_check frontend/fmt pkg); fi
+    if (($1 >= 2)); then roots+=(types util diag frontend/flat); fi
+    if (($1 >= 3)); then roots+=(frontend/flat_check frontend/fmt pkg); fi
     if (($1 >= 4)); then roots+=(ir prove backends runtime shell); fi
     for folder in "${roots[@]}"; do
         [[ -d $folder ]] || die "missing $folder/"
@@ -55,6 +55,10 @@ sources_for() {
         [[ -n $listing ]] || die "no SAL sources under $folder/"
         printf '%s\n' "$listing"
     done | sort
+    case $1 in
+        2) echo tests/bootstrap/probe_parse.sal ;;
+        3) echo tests/bootstrap/probe_check.sal ;;
+    esac
 }
 
 if $standalone; then ladder=(4); fi
@@ -103,7 +107,7 @@ if [[ -n $seed ]]; then
     old_shards=(build/sal{3,4}_shards)
 elif ! $standalone; then
     old_shards=(build/sal{2,3}_shards)
-    rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{,.o,.ll} build/probe{2,3}.o
+    rm -f build/sal{1,2,3}{,.o,.ll} build/rung{1,2,3}{,.o,.ll}
 fi
 # Bash 3.2 (macOS) rejects a plain expansion of an empty array under set -u.
 for folder in ${old_shards[@]+"${old_shards[@]}"}; do
@@ -315,5 +319,5 @@ SAL
     clang -std=c11 -Wall -Wextra -Werror -O2 "$work/list_match.ll" "${runtime[@]}" -lm -o "$work/list_match"
     "$work/list_match" || die "LLVM match result lost its list or trapped"
     echo "LLVM -O2 list match probe passed"
-    bash tests/oracle/run_oracle.sh --mode run --compiler "$SAL2" --diff
+    bash tests/oracle/run_oracle.sh --mode run --compiler "$SAL2" --baseline sal0 --diff
 fi

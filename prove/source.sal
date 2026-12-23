@@ -1,48 +1,32 @@
 namespace prove.source
-  use types::diag
-
-  use types::span
-
-  use types::ty
-
-  use types::ast_expr
-
-  use types::ast_stmt
+  use ir::mir_sort
 
   use types::fir
 
-  use kernels::effect
+  use types::mir
 
-  use frontend::check::table
+  use util::text
 
-  use frontend::check::driver
-
-  use backends::caps
-
-  use ir::lower_ast
-
-  use ir::lower_state
+  use backends::formal::laws
 
   use ir::fir_lower
 
   use ir::fir_types
 
-  use util::text
+  use ir::lower_request
+
+  use ir::mir_util
 
   use prove::source_verify
 
-  -- `lowerFir` skips laws. Each law becomes a pure `name$law` function whose
-  -- contracts are the law's clauses, goes through the normal checker and
-  -- lowering, and is turned back into a `FirLaw`. `$` can't occur in source.
+  -- The shared lowering knows no laws, so each clause of a law is lowered as a carrier function
+  -- (`backends::formal::laws`). Here the carriers of a law become the contract of one pure
+  -- `name$law` function. That gives all clauses of a law one numbering of variables and sites. The
+  -- function is then turned back into a `FirLaw`.
   record ProofSource
     module: FirModule
     errors: List<String>
     skipped: List<String>
-  end
-
-  record LawMode
-    name: String
-    mode: FirProofMode
   end
 
   private function lawSuffix() returns String
@@ -50,165 +34,97 @@ namespace prove.source
     return "$law"
   end
 
-  private function proofModeOf(hint: ProofHint) returns FirProofMode
+  private function isPromised(part: SitePart) returns Bool
   do
-    return match hint
-      case ProofAuto
-        FirProofAuto
-      case ProofTested
-        FirProofTested
-      case ProofLean(theorem)
-        FirProofLean(theorem)
+    return match part
+      case PartEnsures(_)
+        true
+      else
+        false
     end
   end
 
-  -- Clauses see only the `let`s written before them.
-  private function underLets(condition: Expression, lets: StatementBlock) returns Expression effects [alloc]
-  do
-    var cursor = lets
-    var statements: StatementBlock = BlockNil
-    while true
-      match cursor
-        case BlockNil
-          break
-        case BlockCons(head, tail)
-          statements = BlockCons(head, own(statements))
-          cursor = unbox(tail)
-      end
-    end
-    if statements == BlockNil
-      return condition
-    end
-    return ExpressionBlock(statements, Some(own(condition)), expressionSpan(condition))
+  -- The host of a law and its contract.
+  private record LawHost
+    host: MirFunction
+    input: ProofInput
   end
 
-  private function lawContracts(clauses: LawClauseSeq) returns ContractSeq effects [alloc]
+  -- None if a carrier is missing: a law without one of its clauses would prove something else.
+  private function lawHost(carriers: MirNameIndex<MirFunction>, outline: LawOutline) returns Option<LawHost> effects [alloc]
   do
-    var cursor = clauses
-    var lets: StatementBlock = BlockNil
-    var reverse: ContractSeq = ContractNil
-    while true
-      match cursor
-        case LawClauseNil
-          break
-        case LawClauseCons(clause, tail)
-          match clause
-            case LawRequires(condition, span)
-              reverse = ContractCons(ContractClause(ClauseRequires, underLets(condition, lets), span), own(reverse))
-            case LawEnsures(condition, span)
-              reverse = ContractCons(ContractClause(ClauseEnsures, underLets(condition, lets), span), own(reverse))
-            case LawLet(name, declaredType, value, span)
-              lets = BlockCons(own(StatementLet(PatternBind(name), declaredType, value, span)), own(lets))
-          end
-          cursor = unbox(tail)
+    var parameters: MirSeq<MirParameter> = MirNil
+    var isPure = true
+    var predicates: MirSeq<PredicateBody> = MirNil
+    var position = listLength(outline.clauses)
+    while position > 0
+      position = position - 1
+      let clause = listGet(outline.clauses, position)
+      match indexedName(carriers, clause.carrier)
+        case None
+          return None
+        case Some(carrier)
+          parameters = carrier.parameters
+          isPure = isPure and carrier.isPure
+          predicates = MirCons(own(PredicateBody(isPromised(clause.part), carrier.body, clause.span)), own(predicates))
       end
     end
-    var ordered: ContractSeq = ContractNil
-    while true
-      match reverse
-        case ContractNil
-          break
-        case ContractCons(head, tail)
-          ordered = ContractCons(head, own(ordered))
-          reverse = unbox(tail)
-      end
-    end
-    return ordered
-  end
-
-  private function lawFunction(statement: LawDeclaration) returns FunctionDeclaration effects [alloc]
-  do
-    let answer = StatementReturn(Some(ExpressionBool(true, statement.span)), statement.span)
-    return FunctionDeclaration(
-      name: statement.name + lawSuffix(),
-      visibility: VisibilityPrivate,
-      typeParameters: NameNil,
-      parameters: statement.parameters,
-      returnType: TypeBool,
-      effectMask: effectWith(effectNone(), EffectAllocate),
-      contracts: lawContracts(statement.clauses),
-      body: BlockCons(own(answer), own(BlockNil)),
-      overrides: OverrideNil,
-      isExtern: false,
-      span: statement.span,
+    let name = outline.name + lawSuffix()
+    let answer = MirReturn(Some(MirExpression(MirExpressionBool(true), MirTypeBool)))
+    let host = MirFunction(
+      name: name,
+      parameters: parameters,
+      returnType: MirTypeBool,
+      isPure: isPure,
+      body: MirCons(own(answer), own(MirNil)),
+      span: None,
     )
+    return Some(LawHost(host, ProofInput(name, predicates, false)))
   end
 
-  -- An `ensures` binds `result`, which would capture a law parameter.
-  private function bindsResult(parameters: ParameterSeq) returns Bool effects [alloc]
+  -- Replaces the carriers in `lowered` with one host per law. Laws that no host can stand for are
+  -- named in `skipped`. One is a law with a parameter `result`: an `ensures` binds that name and
+  -- would capture the parameter.
+  private function withLawHosts(
+    lowered: LoweredProgram,
+    outlines: List<LawOutline>,
+    edit skipped: List<String>
+  ) returns LoweredProgram
+    effects [alloc]
   do
-    var cursor = parameters
+    var carriers: MirNameIndex<MirFunction> = MirNameEmpty
+    var functions: MirSeq<MirFunction> = MirNil
+    var cursor = lowered.module.functions
     while true
       match cursor
-        case ParameterNil
+        case MirNil
           break
-        case ParameterCons(head, tail)
-          if head.name == "result"
-            return true
+        case MirCons(head, tail)
+          if isCarrierName(unbox(head).name)
+            indexName(edit carriers, unbox(head).name, head)
+          else
+            functions = MirCons(head, own(functions))
           end
           cursor = unbox(tail)
       end
     end
-    return false
-  end
-
-  private function rewriteLaws(items: ItemSeq, edit modes: List<LawMode>, edit skipped: List<String>) returns ItemSeq
-    effects [alloc]
-  do
-    var cursor = items
-    var reverse: ItemSeq = ItemNil
-    while true
-      match cursor
-        case ItemNil
-          break
-        case ItemCons(path, head, tail)
-          match head
-            case ItemLaw(statement)
-              let name = qualifyName(nameSeqJoin(path, "::"), statement.name)
-              if bindsResult(statement.parameters)
-                listPush(skipped, "law " + name + " has a parameter named result")
-              else
-                listPush(modes, LawMode(name, proofModeOf(statement.proofHint)))
-                reverse = ItemCons(path, ItemFunction(lawFunction(statement)), own(reverse))
-              end
-            case ItemTest(_)
-              let _ = 0
-            else
-              reverse = ItemCons(path, head, own(reverse))
-          end
-          cursor = unbox(tail)
+    var program = lowered
+    for index in 0..listLength(outlines)
+      let outline = listGet(outlines, index)
+      if outline.bindsResult
+        listPush(skipped, "law " + outline.name + " has a parameter named result")
+        continue
+      end
+      match lawHost(carriers, outline)
+        case Some(found)
+          functions = MirCons(own(found.host), own(functions))
+          program.contracts = MirCons(own(found.input), own(program.contracts))
+        case None
+          listPush(skipped, "law " + outline.name + " was not lowered")
       end
     end
-    var ordered: ItemSeq = ItemNil
-    while true
-      match reverse
-        case ItemNil
-          break
-        case ItemCons(path, head, tail)
-          ordered = ItemCons(path, head, own(ordered))
-          reverse = unbox(tail)
-      end
-    end
-    return ordered
-  end
-
-  -- A program can have more modules than the stack has room for calls.
-  private function rewriteModules(modules: ModuleSeq, edit modes: List<LawMode>, edit skipped: List<String>) returns ModuleSeq
-    effects [alloc]
-  do
-    var cursor = modules
-    var reverse = ModuleSeqNil
-    while true
-      match cursor
-        case ModuleSeqNil
-          break
-        case ModuleSeqCons(head, tail)
-          let changed = Module(head.fileId, rewriteLaws(head.items, edit modes, edit skipped))
-          reverse = ModuleSeqCons(changed, own(reverse))
-          cursor = unbox(tail)
-      end
-    end
-    return frontend::check::resolve::reverseModuleSeq(reverse)
+    program.module.functions = sortMirFunction(functions)
+    return program
   end
 
   -- `result` is always true here, and no law clause can name it. Branches still
@@ -264,7 +180,7 @@ namespace prove.source
     return orderedFir(reverse)
   end
 
-  private function restoreLaws(source: FirModule, modes: List<LawMode>) returns FirModule effects [alloc]
+  private function restoreLaws(source: FirModule, outlines: List<LawOutline>) returns FirModule effects [alloc]
   do
     var cursor = source.functions
     var functions: FirSeq<FirFunction> = FirNil
@@ -278,10 +194,10 @@ namespace prove.source
           if endsWith(concrete.name, lawSuffix())
             let name = stringSlice(concrete.name, 0, stringLength(concrete.name) - stringLength(lawSuffix()))
             var mode = FirProofAuto
-            for index in 0..listLength(modes)
-              let entry = listGet(modes, index)
-              if entry.name == name
-                mode = entry.mode
+            for index in 0..listLength(outlines)
+              let outline = listGet(outlines, index)
+              if outline.name == name
+                mode = outline.proofMode
               end
             end
             let statement = FirLaw(
@@ -303,18 +219,9 @@ namespace prove.source
     return FirModule(source.records, source.choices, orderedFir(functions), orderedFir(laws))
   end
 
-  private function emptyModule() returns FirModule
+  function unloaded(errors: List<String>) returns ProofSource effects [alloc]
   do
-    return FirModule(FirNil, FirNil, FirNil, FirNil)
-  end
-
-  private function diagnosticTexts(diagnostics: List<Diagnostic>) returns List<String> effects [alloc]
-  do
-    let texts: List<String> = listNew()
-    for index in 0..listLength(diagnostics)
-      listPush(texts, listGet(diagnostics, index).message)
-    end
-    return texts
+    return ProofSource(FirModule(FirNil, FirNil, FirNil, FirNil), errors, listNew())
   end
 
   private function prefixed(prefix: String, names: List<String>) returns List<String> effects [alloc]
@@ -326,62 +233,39 @@ namespace prove.source
     return texts
   end
 
-  -- The checker only allows single-value branches in contracts, and a `let`
-  -- turned into a block trips that style rule. The original law was accepted
-  -- with the same `let`, so only this one message is dropped.
-  private function rewriteErrors(diagnostics: List<Diagnostic>) returns List<String> effects [alloc]
-  do
-    let texts: List<String> = listNew()
-    for index in 0..listLength(diagnostics)
-      let message = listGet(diagnostics, index).message
-      if not containsText(message, "inside contracts must be a single value expression")
-        listPush(texts, message)
-      end
-    end
-    return texts
-  end
-
-  -- `errors` means nothing was loaded. `skipped` names what has no FIR: the
-  -- rest of the module is still usable and calls into it stay unknown.
+  -- What the prover needs of a program whose laws were lowered as carriers. `errors` means nothing
+  -- was loaded. `skipped` names what has no FIR: the rest of the module is still usable and calls
+  -- into it stay unknown.
   -- @sace-calls prefixed
-  function loadProofModules(modules: ModuleSeq) returns ProofSource effects [alloc]
+  function proofSourceOf(lowered: LoweredProgram, outlines: List<LawOutline>) returns ProofSource effects [alloc]
   do
-    let original = checkProgramFull(modules, true)
-    if listLength(original.diagnostics) > 0
-      return ProofSource(emptyModule(), diagnosticTexts(original.diagnostics), listNew())
-    end
-    var modes: List<LawMode> = listNew()
-    var skipped: List<String> = listNew()
-    let rewritten = rewriteModules(modules, edit modes, edit skipped)
-    var program = checkProgramFull(rewritten, true)
-    let problems = rewriteErrors(program.diagnostics)
-    if listLength(problems) > 0
-      return ProofSource(emptyModule(), problems, skipped)
-    end
-    program.diagnostics = listNew()
-    let request = LowerRequest(listNew(), capabilitiesFor(TargetVm), ProofMir)
-    let lowered = lowerProgram(edit program, take request)
     if listLength(lowered.errors) > 0
-      return ProofSource(emptyModule(), lowered.errors, skipped)
+      return unloaded(lowered.errors)
     end
-    let rejected = rejectedFunctions(lowered)
+    var skipped: List<String> = listNew()
+    let program = withLawHosts(lowered, outlines, edit skipped)
+    let rejected = rejectedFunctions(program)
     if listLength(rejected) > 0
-      return ProofSource(emptyModule(), prefixed("MIR verification failed: ", rejected), skipped)
+      return unloaded(prefixed("MIR verification failed: ", rejected))
     end
-    let result = lowerFir(lowered)
+    let result = lowerFir(program)
     for index in 0..listLength(result.errors)
       listPush(skipped, listGet(result.errors, index))
     end
-    return ProofSource(restoreLaws(result.module, modes), listNew(), skipped)
+    return ProofSource(restoreLaws(result.module, outlines), listNew(), skipped)
+  end
+
+  -- `sources` are the texts of all files of a program.
+  function loadProofSources(sources: List<String>) returns ProofSource effects [alloc]
+  do
+    let program = lowerCarrierProgram(sources)
+    return proofSourceOf(program.lowered, program.laws)
   end
 
   function loadProofModule(source: String) returns ProofSource effects [alloc]
   do
-    var diagnostics: List<Diagnostic> = listNew()
-    let parsed = parseSourceFile(source, 0 as UInt32, edit diagnostics)
-    if listLength(diagnostics) > 0
-      return ProofSource(emptyModule(), diagnosticTexts(diagnostics), listNew())
-    end
-    return loadProofModules(ModuleSeqCons(parsed, own(ModuleSeqNil)))
+    let sources: List<String> = listNew()
+    listPush(sources, source)
+    return loadProofSources(sources)
   end
 end

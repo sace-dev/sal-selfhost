@@ -1,0 +1,315 @@
+namespace ir.flat_closures
+  use ir::mono_layout
+
+  use util::text
+
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_layouts
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- A closure becomes a function with its captures as leading parameters. A call through the local
+  -- that holds the closure reaches that function directly. A closure that goes anywhere else is a
+  -- boxed choice of all closures of its type, and `<choice>_apply` calls the one inside.
+  -- The locals that the closure at `node` uses, in the order of their first use and each in the
+  -- strongest way. A linear local moves into the closure.
+  function capturedLocals(edit state: FlatState, node: Int) returns List<CapturedLocal> effects [alloc]
+  do
+    let visible: List<FlatSlot> = listNew()
+    var cursor = state.scope.slots
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let slot = unbox(head)
+          if slot.symbol != 0 and listGet(state.scanner.innermost, slot.symbol) == 0
+            listPush(visible, slot)
+            let _ = listSet(state.scanner.innermost, slot.symbol, listLength(visible))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    state.scanner.useCount = 0
+    scanLambda(edit state.scanner, node)
+    let captures: List<CapturedLocal> = listNew()
+    let places: List<Int> = listNew()
+    for position in 0..listLength(visible)
+      let _ = listSet(state.scanner.innermost, listGet(visible, position).symbol, 0)
+      listPush(places, -1)
+    end
+    for position in 0..state.scanner.useCount
+      let use = listGet(state.scanner.uses, position)
+      let slot = listGet(visible, use.root - 1)
+      let mode = if hasFact(state.index.types, slot.valueType, factMust())
+        2
+      else
+        use.mode
+      end
+      let place = listGet(places, use.root - 1)
+      if place < 0
+        let _ = listSet(places, use.root - 1, listLength(captures))
+        listPush(captures, CapturedLocal(slot.symbol, slot.valueType, mode))
+      else if mode > listGet(captures, place).mode
+        let _ = listSet(captures, place, CapturedLocal(slot.symbol, slot.valueType, mode))
+      end
+    end
+    return captures
+  end
+
+  -- Asks for the function of the closure at `node` and gives the closure for the slot `slot`.
+  function liftClosure(edit state: FlatState, node: Int, hint: String) returns FlatClosure effects [alloc]
+  do
+    let signature = nodeType(edit state, node)
+    let captures = capturedLocals(edit state, node)
+    var arguments: MirSeq<MirArgument> = MirNil
+    var position = listLength(captures)
+    while position > 0
+      position = position - 1
+      let captured = listGet(captures, position)
+      let source = findSlot(state.scope.slots, captured.symbol)
+      let value = localRead(edit state, source)
+      let argument = if captured.mode == 1
+        MirArgumentPlace(concretePlace(value))
+      else
+        MirArgumentValue(savedValue(edit state, value))
+      end
+      arguments = MirCons(own(argument), own(arguments))
+    end
+    let name = "__sal_closure_" + encodedName(state.instance.name) + "$" + integerText(state.closureCount)
+    state.closureCount = state.closureCount + 1
+    let instance = FlatInstance(name, state.instance.declaration, node, captures, state.instance.bindings)
+    queueInstance(edit state, instance)
+    let slot = freshName(edit state, hint)
+    return FlatClosure(slot, name, signature, captures, arguments)
+  end
+
+  -- `let name = function(...)`: a local that is known to be this closure.
+  function bindClosure(edit state: FlatState, node: Int, symbol: Int) effects [alloc]
+  do
+    let hint = flatSymbol(edit state, symbol)
+    let closure = liftClosure(edit state, node, hint)
+    state.scope.slots = MirCons(own(FlatSlot(symbol, closure.slot, closure.signature)), own(state.scope.slots))
+    state.scope.closures = MirCons(own(closure), own(state.scope.closures))
+  end
+
+  function findFlatClosure(closures: MirSeq<FlatClosure>, slot: String) returns Option<FlatClosure> effects [alloc]
+  do
+    var cursor = closures
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let closure = unbox(head)
+          if closure.slot == slot
+            return Some(closure)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- The value of a local. One that names a closure is boxed here.
+  function localRead(edit state: FlatState, slot: FlatSlot) returns MirExpression effects [alloc]
+  do
+    match findFlatClosure(state.scope.closures, slot.name)
+      case Some(closure)
+        return boxedClosure(edit state, closure)
+      case None
+        return localValue(slot.name, mirType(edit state, slot.valueType))
+    end
+  end
+
+  -- The tag of a closure among those of its type. A closure gets the next one on first use.
+  private function closureTag(edit state: FlatState, closure: FlatClosure) returns Int effects [alloc]
+  do
+    let signature = canonicalOf(state.index.types, closure.signature)
+    for position in 0..listLength(state.families)
+      let family = listGet(state.families, position)
+      if family.signature == signature
+        for tag in 0..listLength(family.targets)
+          if listGet(family.targets, tag) == closure.target
+            return tag
+          end
+        end
+        let next = listLength(family.targets)
+        let targets = listClone(family.targets)
+        let captures = listClone(family.captures)
+        listPush(targets, closure.target)
+        listPush(captures, CaptureList(closure.captures))
+        let _ = listSet(state.families, position, FlatFamily(signature, targets, captures))
+        return next
+      end
+    end
+    let targets: List<String> = listNew()
+    let captures: List<CaptureList> = listNew()
+    listPush(targets, closure.target)
+    listPush(captures, CaptureList(closure.captures))
+    listPush(state.families, FlatFamily(signature, targets, captures))
+    return 0
+  end
+
+  function boxedClosure(edit state: FlatState, closure: FlatClosure) returns MirExpression effects [alloc]
+  do
+    let owner = environmentOf(edit state, closure.signature)
+    let tag = closureTag(edit state, closure)
+    var cursor = closure.arguments
+    var position = 0
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let name = flatSymbol(edit state, listGet(closure.captures, position).symbol)
+          match unbox(head)
+            case MirArgumentValue(value)
+              reverse = MirCons(own(MirFieldInitializer(name, value)), own(reverse))
+            case MirArgumentPlace(_)
+              return flatFailure(edit state, "escaping edit capture")
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    let payload = MirExpression(MirExpressionVariant(owner, tag, orderedMir(reverse)), MirTypeChoice(owner))
+    return MirExpression(MirExpressionOwnNew(own(payload)), mirType(edit state, closure.signature))
+  end
+
+  -- A declared function as a value: a closure without captures.
+  function functionValue(edit state: FlatState, id: Int, declaration: Int) returns MirExpression effects [alloc]
+  do
+    let row = listGet(state.index.declarations, declaration)
+    if childListLength(state.index.tree, row.typeParameters) > 0
+      return flatFailure(edit state, "generic function as a value")
+    end
+    let target = requestFunction(edit state, declaration, emptyBindings())
+    let signature = nodeType(edit state, id)
+    return boxedClosure(edit state, FlatClosure("", target, signature, listNew(), MirNil))
+  end
+
+  -- What `<choice>_apply` and its arms share.
+  record ApplyShape
+    owner: String
+    parameters: MirSeq<MirParameter>
+    arguments: MirSeq<MirArgument>
+    output: MirType
+  end
+
+  private function applyShape(edit state: FlatState, signature: TypeRow, owner: String) returns ApplyShape effects [alloc]
+  do
+    let receiver = MirParameter("environment", MirTypeOwn(own(MirTypeChoice(owner))), MirModeRead)
+    var parameters: MirSeq<MirParameter> = MirCons(own(receiver), own(MirNil))
+    var arguments: MirSeq<MirArgument> = MirNil
+    var rest = signature.first
+    var position = 0
+    while rest != 0
+      let item = listItem(state.index.types, rest)
+      let name = "argument" + integerText(position)
+      let concrete = mirType(edit state, item >> 2)
+      let argument = if item & 3 == 1
+        MirArgumentPlace(PlaceLocal(name, concrete))
+      else
+        MirArgumentValue(localValue(name, concrete))
+      end
+      parameters = MirCons(own(MirParameter(name, concrete, mirMode(item & 3))), own(parameters))
+      arguments = MirCons(own(argument), own(arguments))
+      position = position + 1
+      rest = listRest(state.index.types, rest)
+    end
+    let output = mirType(edit state, signature.second)
+    return ApplyShape(owner, orderedMir(parameters), orderedMir(arguments), output)
+  end
+
+  function mirMode(mode: Int) returns MirParameterMode
+  do
+    return match mode
+      case 1
+        MirModeEdit
+      case 2
+        MirModeTake
+      else
+        MirModeRead
+    end
+  end
+
+  private function applyArm(edit state: FlatState, family: FlatFamily, shape: ApplyShape) returns MirSeq<MirArm> effects [alloc]
+  do
+    var arms: MirSeq<MirArm> = MirNil
+    for tag in 0..listLength(family.targets)
+      let target = listGet(family.targets, tag)
+      let captures = listGet(family.captures, tag).items
+      var bindings: MirSeq<MirBinding> = MirNil
+      var reverse: MirSeq<MirArgument> = MirNil
+      for position in 0..listLength(captures)
+        let captured = listGet(captures, position)
+        let field = flatSymbol(edit state, captured.symbol)
+        let concrete = mirType(edit state, captured.valueType)
+        let local = "capture_" + integerText(tag) + "_" + field
+        bindings = MirCons(own(MirBinding(local, field, concrete)), own(bindings))
+        reverse = MirCons(own(MirArgumentValue(localValue(local, concrete))), own(reverse))
+      end
+      let pattern = MirPatternVariant(variantLabel(shape.owner, target), tag, orderedMir(bindings))
+      let call = MirExpression(MirExpressionCall(target, reverseOnto(reverse, shape.arguments)), shape.output)
+      arms = MirCons(own(MirArm(pattern, MirCons(own(MirReturn(Some(call))), own(MirNil)))), own(arms))
+    end
+    return orderedMir(arms)
+  end
+
+  -- Makes the choice and the `_apply` function of every type whose closures are used as values.
+  function emitFamilies(edit state: FlatState) effects [alloc]
+  do
+    for position in 0..listLength(state.families)
+      let family = listGet(state.families, position)
+      let owner = environmentOf(edit state, family.signature)
+      let signature = typeAt(state.index.types, family.signature)
+      let shape = applyShape(edit state, signature, owner)
+      let variants: List<FlatVariant> = listNew()
+      for tag in 0..listLength(family.targets)
+        let captures = listGet(family.captures, tag).items
+        let members: List<FlatMember> = listNew()
+        for member in 0..listLength(captures)
+          let captured = listGet(captures, member)
+          let name = flatSymbol(edit state, captured.symbol)
+          listPush(members, FlatMember(name, captured.valueType))
+        end
+        listPush(variants, FlatVariant(listGet(family.targets, tag), members))
+      end
+      makeChoice(edit state, owner, variants)
+      let arms = applyArm(edit state, family, shape)
+      let payload = MirTypeChoice(owner)
+      let boxed = localValue("environment", MirTypeOwn(own(payload)))
+      let subject = MirExpression(MirExpressionUnbox(own(boxed), false), payload)
+      let body: MirSeq<MirStatement> = MirCons(own(MirMatch(subject, arms)), own(MirNil))
+      let helper = MirFunction(owner + "_apply", shape.parameters, shape.output, rowEffects(signature) == 0, body, None)
+      state.output.module.functions = MirCons(own(helper), own(state.output.module.functions))
+    end
+  end
+end

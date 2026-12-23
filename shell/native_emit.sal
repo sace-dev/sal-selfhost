@@ -1,16 +1,6 @@
 namespace shell.native_entry
   use shell::cli_args
 
-  use shell::fs_io
-
-  use pkg::resolve
-
-  use frontend::check::driver
-
-  use frontend::check::table
-
-  use frontend::check::table_index
-
   use types::mir
 
   use backends::caps
@@ -21,16 +11,26 @@ namespace shell.native_entry
 
   use backends::llvm::abi
 
-  use ir::lower_state
+  use frontend::flat_check::driver
 
-  use ir::pipeline
+  use frontend::flat_check::graph
 
-  use ir::lower_ast
+  use frontend::flat_check::parallel
+
+  use frontend::flat_check::program
+
+  use ir::flat_lower
+
+  use ir::lower_request
 
   use ir::mir_util
 
-  use ir::mono
+  use ir::pipeline
 
+  -- What `runtime/c_shim/sal_emit.inc` calls to write LLVM. One thread checks and lowers the program.
+  -- Then many verify, optimize and render its functions, whose order is that of their names, and each
+  -- shard is put together on its own. A failure anywhere only sends the command to `shell::main`,
+  -- which says what is wrong.
   record EmitOptions
     entryName: String
     triple: String
@@ -38,256 +38,124 @@ namespace shell.native_entry
   end
 
   record EmitProgram
-    stream: NativeStream
     options: EmitOptions
-    declarations: Own<StreamDeclarations>
+    module: Own<MirModule>
     lookup: Own<LlvmIndex>
-    layouts: List<String>
-    seen: LowerNames
   end
 
-  record EmitTask
-    source: String
-    identifier: Int
-    requests: List<InstanceRequest>
+  record EmitRun
+    first: Int
+    count: Int
   end
 
   record EmitResult
     routines: List<LlvmRoutine>
-    requests: List<InstanceRequest>
-    layouts: List<String>
     wrapper: String
-    whole: Bool
   end
 
-  function emitSymbolTable(shared: NativeStream) returns SymbolTable effects [alloc]
+  -- How many functions the parsed files of a session come down to, or -1 if they have errors.
+  function nativeEmitLower(edit session: List<HeaderRun>, edit shared: EmitProgram) returns Int effects [alloc]
   do
-    let trees = unbox(shared.trees)
-    let indexes = listGet(shared.indexes, 0)
-    let index = SymbolIndex(
-      functionHashes: indexes.functionHashes,
-      typeHashes: indexes.typeHashes,
-      variantHashes: indexes.variantHashes,
-      shortValueHashes: indexes.shortValueHashes,
-      shortTypeHashes: indexes.shortTypeHashes,
-      functionTrie: trees.functionTrie,
-      typeTrie: trees.typeTrie,
-      variantTrie: trees.variantTrie,
-      mustNames: indexes.mustIndex,
-      hasRefinedAliases: indexes.refined,
-      heldFunctions: newTextIndex(),
-      possibleFunctions: newTextIndex(),
-    )
-    return SymbolTable(trees.functions, trees.types, trees.variants, indexes.lawNames, indexes.testNames, indexes.owners, indexes.mustNames, true, index)
-  end
-
-  function nativeEmitIndex(edit shared: EmitProgram) returns Bool effects [alloc]
-  do
-    var table = emitSymbolTable(shared.stream)
-    let base = streamDeclarations(edit table)
-    let module = MirModule(base.records, base.choices, base.externs, base.functions, listNew())
-    var builder = freshBuilder()
-    let _ = setLayouts(edit builder, module)
-    shared.declarations = own(base)
-    shared.lookup = own(builder.module)
-    shared.layouts = listNew()
-    shared.seen = emptyLowerNames()
-    return listLength(builder.errors) == 0
-  end
-
-  -- Run on the owner after a barrier. Only first occurrences schedule work,
-  -- including recursive calls and demands discovered in later rounds.
-  function nativeEmitQueue(edit shared: EmitProgram, requests: List<InstanceRequest>) returns List<InstanceRequest>
-    effects [alloc]
-  do
-    let pending: List<InstanceRequest> = listNew()
-    for index in 0..listLength(requests)
-      let request = listGet(requests, index)
-      let key = if request.file < 0
-        ":" + request.arguments
-      else
-        request.name
-      end
-      if rememberLowerName(edit shared.seen, key)
-        if request.file < 0
-          listPush(shared.layouts, request.arguments)
-        else
-          listPush(pending, request)
-        end
-      end
+    let run = listGet(session, 0)
+    if listLength(run.parser.diagnostics) > 0
+      return -1
     end
-    return pending
-  end
-
-  function emitStreamRoutines(
-    edit result: EmitResult,
-    functions: MirSeq<MirFunction>,
-    edit shared: EmitProgram
-  ) returns Bool
-    effects [alloc]
-  do
-    let lookup = unbox(shared.lookup)
-    let declarations = NativeDeclarations(lookup.routines, lookup.choices, lookup.records)
-    var cursor = functions
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          match verifyNativeRoutine(declarations, head)
-            case None
-              return false
-            case Some(item)
-              var builder = indexedBuilder(lookup, "")
-              builder.sharded = shared.options.shardCount > 1
-              builder.planning = true
-              let definition = llvmDefinition(edit builder, item)
-              listPush(result.routines, llvmRoutine(edit builder, item, definition))
-              if shared.options.entryName != "" and item.name == shared.options.entryName
-                result.wrapper = llvmMain(edit builder, item)
-              end
-              if listLength(builder.errors) > 0
-                return false
-              end
-          end
-          cursor = unbox(tail)
-      end
+    var parser = run.parser
+    var index = indexProgram(take parser, listClone(run.sources), false)
+    if listLength(index.reports.keys) > 0 or not hasCleanGraph(index)
+      return -1
     end
-    return true
-  end
-
-  function nativeEmitFile(edit shared: EmitProgram, task: EmitTask, edit result: EmitResult) returns Bool effects [alloc]
-  do
-    let parsed = frontend::parser::decl::parseOwnedSource(task.source, task.identifier as UInt32, false)
-    if listLength(parsed.diagnostics) > 0
-      return false
+    let bodies = checkBodies(edit index)
+    if listLength(index.reports.keys) > 0
+      return -1
     end
-    var context = newCheckContext(emitSymbolTable(shared.stream), true)
-    let imports = listGet(shared.stream.indexes, 0).imports
-    let expanded = frontend::check::uses::expandModuleUses(parsed.module, imports, edit context.diagnostics)
-    let resolved = frontend::check::resolve::resolveModuleTypes(expanded, edit context)
-    if listLength(task.requests) == 0
-      frontend::check::wellformed::checkDeclarationsWellFormed(ModuleSeqCons(resolved, own(ModuleSeqNil)), edit context)
-      let _ = checkModuleItems(edit context, resolved.items)
-    end
-    if listLength(context.diagnostics) != 0
-      return false
-    end
-    var run = streamRun(context.table)
-    var lookup = unbox(shared.lookup)
-    run.types.named = unbox(shared.declarations).named
-    run.types.recordIndex = lookup.records
-    run.types.choiceIndex = lookup.choices
-    run.types.collectLayouts = true
-    result = EmitResult(listNew(), listNew(), listNew(), "", false)
-    var position = 0
-    while true
-      let selected: List<InstanceRequest> = listNew()
-      if listLength(task.requests) > 0
-        listPush(selected, listGet(task.requests, position))
-      end
-      if not streamBodies(edit run, resolved.items, selected)
-        return false
-      end
-      var calls = streamCalls(edit run, edit result.requests)
-      if hasItems(run.environments)
-        result.whole = true
-        return false
-      end
-      if listLength(run.output.errors) > 0
-        return false
-      end
-      extendLlvmIndex(edit lookup, edit run, edit calls)
-      shared.lookup = own(lookup)
-      if not emitStreamRoutines(edit result, run.output.module.functions, edit shared)
-        return false
-      end
-      run.output.module.functions = MirNil
-      run.types.choices = MirNil
-      position = position + 1
-      if position >= listLength(task.requests)
-        break
-      end
-    end
-    result.layouts = run.types.additionalLayouts
-    return true
-  end
-
-  -- Entry-rooted reachability and escaping closure families require the
-  -- canonical whole-program worklist and its global capture tag order.
-  function nativeEmitWhole(edit shared: EmitProgram, edit headers: NativeHeaders, edit result: EmitResult) returns Bool
-    effects [alloc]
-  do
-    let graph = resolveModuleGraph(headers.nodes)
-    if headers.parseOnly or listLength(graph.diagnostics) > 0
-      return false
-    end
-    let ordered = orderCheckModules(unbox(headers.modules), graph.order, listNew())
-    var program = checkProgramFull(ordered, true)
+    var program = CheckedFlatProgram(index, bodies, listNew())
     let entries: List<String> = listNew()
     if shared.options.entryName != ""
       listPush(entries, shared.options.entryName)
     end
     let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
-    let lowered = lowerProgram(edit program, take request)
-    if listLength(lowered.errors) > 0
-      return false
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0 or not ir::verify::verifyNativeDeclarations(lowered.module)
+      return -1
     end
-    var module = lowered.module
     var builder = freshBuilder()
-    let _ = setLayouts(edit builder, module)
+    let _ = setLayouts(edit builder, lowered.module)
+    if listLength(builder.errors) > 0
+      return -1
+    end
+    shared.module = own(lowered.module)
     shared.lookup = own(builder.module)
-    shared.declarations = own(StreamDeclarations(MirNameEmpty, module.records, module.choices, module.externs, module.functions))
-    shared.layouts = listNew()
-    result = EmitResult(listNew(), listNew(), listNew(), "", false)
-    return emitStreamRoutines(edit result, module.functions, edit shared)
+    return countFunctions(lowered.module.functions)
   end
 
-  function nativeEmitParse(source: String, identifier: UInt32) returns Own<NativeHeader> effects [alloc]
+  private function countFunctions(functions: MirSeq<MirFunction>) returns Int effects [alloc]
   do
-    let parsed = frontend::parser::decl::parseOwnedSource(source, identifier, false)
-    return own(NativeHeader(parsed.module, listLength(parsed.diagnostics) > 0))
+    var cursor = functions
+    var count = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(_, tail)
+          cursor = unbox(tail)
+          count = count + 1
+      end
+    end
+    return count
   end
 
-  function nativeEmitAssemble(
-    edit shared: EmitProgram,
-    routines: List<LlvmRoutine>,
-    wrapper: String
-  ) returns List<LlvmShardPlan>
+  -- Renders the functions of one run. The caller owns the copy of `shared` that it passes.
+  function nativeEmitRoutines(edit shared: EmitProgram, run: EmitRun, edit result: EmitResult) returns Bool
+    effects [alloc]
+  do
+    result = EmitResult(listNew(), "")
+    var cursor = unbox(shared.module).functions
+    var position = 0
+    while position < run.first + run.count
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if position >= run.first and not emitRoutine(edit shared, head, edit result)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+      position = position + 1
+    end
+    return true
+  end
+
+  private function emitRoutine(edit shared: EmitProgram, head: Own<MirFunction>, edit result: EmitResult) returns Bool
+    effects [alloc]
+  do
+    let lookup = unbox(shared.lookup)
+    let declarations = NativeDeclarations(lookup.routines, lookup.choices, lookup.records)
+    match verifyNativeRoutine(declarations, head)
+      case None
+        return false
+      case Some(item)
+        var builder = indexedBuilder(lookup, "")
+        builder.sharded = shared.options.shardCount > 1
+        builder.planning = true
+        let definition = llvmDefinition(edit builder, item)
+        listPush(result.routines, llvmRoutine(edit builder, item, definition))
+        if shared.options.entryName != "" and item.name == shared.options.entryName
+          result.wrapper = llvmMain(edit builder, item)
+        end
+        return listLength(builder.errors) == 0
+    end
+  end
+
+  -- The plan of all shards, from routines whose definitions stay behind in a file.
+  function nativeEmitAssemble(edit shared: EmitProgram, routines: List<LlvmRoutine>) returns List<LlvmShardPlan>
     effects [alloc]
   do
     let plans: List<LlvmShardPlan> = listNew()
-    let base = unbox(shared.declarations)
-    let lookup = unbox(shared.lookup)
-    var run = streamRun(emitSymbolTable(shared.stream))
-    run.types.named = base.named
-    run.types.recordIndex = lookup.records
-    run.types.choiceIndex = lookup.choices
-    run.types.records = base.records
-    run.types.choices = base.choices
-    run.types.collectLayouts = true
-    for index in 0..listLength(shared.layouts)
-      match parseConcreteTypes(listGet(shared.layouts, index))
-        case None
-          return plans
-        case Some(arguments)
-          match arguments
-            case types::ty::TypeSeqNil
-              return plans
-            case types::ty::TypeSeqCons(first, _)
-              let _ = ir::lower_types::lowerType(edit run.types, unbox(first))
-          end
-      end
-    end
-    let records = sortMirRecordDeclaration(run.types.records)
-    let choices = sortMirChoiceDeclaration(run.types.choices)
-    let module = MirModule(records, choices, sortMirExtern(base.externs), base.functions, listNew())
-    if not ir::verify::verifyNativeDeclarations(module)
-      return plans
-    end
     var builder = freshBuilder()
-    var sections = llvmSections(edit builder, module, LlvmOutput(shared.options.triple, shared.options.shardCount))
-    sections.wrapper = wrapper
+    let output = LlvmOutput(shared.options.triple, shared.options.shardCount)
+    var sections = llvmSections(edit builder, unbox(shared.module), output)
     sections.entryName = shared.options.entryName
     if listLength(builder.errors) == 0
       shared.lookup = own(builder.module)

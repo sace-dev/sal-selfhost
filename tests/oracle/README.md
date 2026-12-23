@@ -32,15 +32,15 @@ SAL line comments begin with `--` (never `//`). Every fixture **must** declare a
 ## Running the Harness
 
 ```bash
-# Default: verify every fixture against Stage 0 (SAL_BIN, then sal on PATH,
-# then ~/.local/bin/sal)
+# Default: verify every fixture with the installed compiler (SAL_BIN, then
+# sal3 on PATH, then ~/.local/bin/sal3)
 bash tests/oracle/run_oracle.sh
 
-# Wave 2 frontend-only gate (check expectations only)
-bash tests/oracle/run_oracle.sh --mode check --compiler ./build/sal1 --diff
+# Check expectations only, new compiler against the installed one
+bash tests/oracle/run_oracle.sh --mode check --compiler ./build/sal3 --diff
 
-# Wave 3+ full differential mode (sal1 vs Stage 0 + spec EXPECT headers)
-bash tests/oracle/run_oracle.sh --compiler ./build/sal1 --diff
+# Full differential mode; `--baseline sal0` compares with Stage 0 instead
+bash tests/oracle/run_oracle.sh --compiler ./build/sal3 --diff
 
 # Filter to a subset of fixtures
 bash tests/oracle/run_oracle.sh --filter secret

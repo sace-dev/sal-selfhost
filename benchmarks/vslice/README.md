@@ -52,7 +52,7 @@ effects, exhaustiveness, and Secret branches and sinks.
 Not as `Slice` fields: Stage 0 and `sal3` both reject a `Slice` or `StrSlice` in a record, in a list
 or as a result. A record of `List` handles or fixed `Array` columns passed as one `edit` parameter
 does the same job, stays within three parameters, and compiles to direct memory access. The slice
-uses that shape everywhere. `frontend/check/slice_view_tests.sal` pins the accepted view forms.
+uses that shape everywhere. `frontend/flat_check/corpus_good_tests.sal` pins the accepted view forms.
 
 ## How correctness was checked
 

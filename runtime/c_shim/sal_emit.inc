@@ -1,6 +1,5 @@
 #ifdef SAL_SELFHOST
 #include "sal_emit_workers.inc"
-#include "sal_emit_dispatch.inc"
 
 int64_t nativeBeginEmit(int64_t count) {
     if (count < 1 || (!requested_out_dir && requested_jobs <= 1 && count < 16)) return 0;
@@ -34,7 +33,7 @@ static void *compile_emit(void *argument) {
     EmitBatch batch = {.paths = paths, .program.options = options, .spool = tmpfile()};
     atomic_init(&batch.end, 0);
     int64_t plans = 0;
-    if (batch.spool && stream_files(&batch)) plans = assemble_emit(&batch);
+    if (batch.spool && emit_program(&batch)) plans = assemble_emit(&batch);
     if (plans && sal_rt_list_len(plans) == 1 && !sal_rt_has_arith_error())
         request->status = !output_shards(request, &batch, plans);
     clear_items(&batch);
