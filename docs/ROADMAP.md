@@ -55,7 +55,7 @@ sal check types/*.sal backends/caps.sal runtime/abi.sal docs/patterns/*.sal
 | 5 | `kernels/cow.sal` | CoW refcount state machine (`MutateInPlace`/`DetachAndClone`/free/scrub) | `Lean 4`, `Quint + --replay` | `[Bootstrap]` |
 | 6 | `kernels/pool.sal` | Generational `Handle { slot, gen }` + `Free`/`Live`/`Tombstone` | `Lean 4`, `Quint + --replay` | `[Parity]` |
 | 7 | `kernels/mvs.sal` | Field-path prefix aliasing, `read`/`edit`/`take`, linear `must` | `Lean 4`, `Quint + --replay` | `[Bootstrap]` |
-| 8 | `kernels/effects.sal` | Effect lattice (`alloc,io,log,net,hw,ffi`), sinks, capability tiers | `Lean 4`, `Tier 0` | `[Bootstrap]` |
+| 8 | `kernels/effects.sal` | Effect lattice (`alloc,io,log,net,hw,ffi,concurrent`), sinks, capability tiers | `Lean 4`, `Tier 0` | `[Bootstrap]` |
 | 9 | `kernels/seq.sal` | Sequence/slice bounds & sub-slice composition | `Lean 4`, `SMT` | `[Bootstrap]` |
 | 10 | `kernels/intern.sal` | Deterministic canonical string/symbol interner bijection | `Lean 4`, `Tier 0` | `[Bootstrap]` |
 | 11 | `kernels/scan.sal` | Line-break/radix scan transitions & span monotonicity | `Lean 4`, `Tier 0` | `[Bootstrap]` |

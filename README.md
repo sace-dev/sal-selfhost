@@ -66,7 +66,7 @@ end
 | Other targets | `emit` also writes `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean` and `quint`. A target that cannot express a program refuses it. The formal targets warn about each declaration they leave out. `wasm` writes a binary file with `-o` and hex to stdout. |
 | Tests | `sal3 test` compiles the tests with Clang and runs them on all cores. `--filter` picks tests and laws by name. |
 | Bytecode VM | Runs `sal3 run` and `sal3 test --vm`, and needs no Clang. It cannot call the host, so code that performs I/O traps there. |
-| Standard library | 95 modules. The 9 pure subsystems pass natively and in the VM. The 9 hosted ones need `runtime/stdlib_ffi/`, so they only pass natively. |
+| Standard library | 106 modules. The 9 pure subsystems pass natively and in the VM. The 9 hosted ones need `runtime/stdlib_ffi/`, so they only pass natively, as do `concurrent` and `net`, which need the fibers of the runtime. |
 | Language coverage | Programs that pass `check` but run differently in the VM and as native code are listed in [`known_gaps.py`](./tests/parity/known_gaps.py). No gap is known at the moment. |
 | Incremental builds | `check`, `emit` and `build` accept `--cache-dir`. See [`docs/INCREMENTAL.md`](./docs/INCREMENTAL.md). |
 

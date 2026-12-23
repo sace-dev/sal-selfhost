@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE // For anonymous mappings and the number of cores.
 #define _DARWIN_C_SOURCE
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // For sockets that are accepted as they should be.
+#endif
 #include "sal_rt_internal.h"
 #include <errno.h>
 #include <fcntl.h>

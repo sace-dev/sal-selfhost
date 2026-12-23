@@ -1,7 +1,7 @@
 # SAL Standard Library (`stdlib/`)
 
-The `stdlib/` tree contains **95 `.sal` modules** across **18 subsystems** plus the shared
-FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into two tiers:
+The `stdlib/` tree contains **106 `.sal` modules** across **20 subsystems** plus the shared
+FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into three tiers:
 
 - **Pure SAL (9 subsystems, 59 files):** Implemented entirely in SAL with zero `sal_std_*`
   host externs; runs across every backend (JIT, native AOT, LLVM, WASM, and source emitters)
@@ -10,6 +10,8 @@ FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into two tier
 - **Hosted FFI-backed (9 subsystems, 35 files):** Wraps audited `sal_std_*` C-ABI exports
   provided by the host runtime (`sal-stdlib-ffi`) for OS syscalls, time, durable I/O, IPC,
   subprocesses, post-quantum cryptography, TLS 1.3 / HTTP, and bundled SQLite.
+- **Fibers and sockets (2 subsystems, 11 files):** Wraps `sal_rt_*` calls of the runtime itself, so
+  a native program needs no host library. The VM has neither fibers nor sockets.
 - **Shared FFI status codes (1 file):** `stdlib/ffi_codes.sal` defines `errOk()` through
   `errLimit()` and domain-specific status constants in `namespace stdlib`.
 
@@ -41,7 +43,34 @@ FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into two tier
 | `sqlite` | `stdlib.sqlite` | 5 | 29 | 9 + 0 | Bundled SQLite access via linear `Connection` and `Transaction` with typed `SqlValue` binding |
 | `time` | `stdlib.time` | 3 | 3 | 11 + 4 | Monotonic `Instant` / `Duration`, wall-clock Unix timestamps, sleep, and RFC 3339 UTC formatting |
 
-Totals: **95 files**, **584 public functions**, **189 `sal_std_*` externs**, **231 `test`s**, **99 `law`s**.
+## Fibers and Sockets (11 files)
+
+| Subsystem | Namespace | Files | Public Fns | `sal_rt_*` Externs | Tests + Laws | Summary |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `concurrent` | `stdlib.concurrent` | 6 | 26 | 16 | 15 + 0 | Bounded channels of `Int`, `String`, and `Bytes`, `scopeCancel` for `scope` blocks, `ManualScope`, and scheduler control |
+| `net` | `stdlib.net` | 5 | 18 | 14 | 9 + 0 | TCP and UDP over linear `TcpListener`, `TcpStream`, and `UdpSocket` with timeouts, and `sleepMs` |
+
+A call that waits stops only its own fiber. Timeouts are in milliseconds: zero never waits, and a
+negative one waits forever. Once a scope is cancelled, calls in it that would wait return `NetCancelled`.
+Sockets are used through `edit` and closed with `take`:
+
+```sal
+var listener = stdlib::concurrent::moved(take given)
+scope connections do
+  for _ in 0..clients
+    let stream = acceptStream(edit listener)
+    spawn(edit connections, take stream) do
+      echo(take stream)
+    end
+  end
+end
+stdlib::net::tcpCloseListener(take listener)
+```
+
+Here `acceptStream` unwraps the result of `tcpAccept`, as [`net/tests.sal`](../stdlib/net/tests.sal)
+does.
+
+Totals: **106 files**, **628 public functions**, **189 `sal_std_*` externs**, **33 `sal_rt_*` externs**, **255 `test`s**, **99 `law`s**.
 
 ## Host FFI & Security Boundaries
 

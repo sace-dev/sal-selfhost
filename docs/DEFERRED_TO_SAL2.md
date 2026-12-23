@@ -119,6 +119,22 @@
 - **Why Deferred:** None of these are required for Wave 4/5 correctness or `sal1 -> sal2 -> sal3` fixed-point determinism; tackling them prematurely risks subtle Stage 0 diagnostic/ordering churn or depends on `D1`/`D12` post-bootstrap representation upgrades.
 - **Target `sal2` Seam:** `frontend/check/`, `frontend/lexer/`, `pkg/`, `diag/`, `util/`, `ir/`, `backends/vm/`, `shell/`, and `kernels/{intern,pool}.sal`.
 
+### D14. Fiber Externs and `effects [concurrent]` in the Compiler's Own Source
+- **Temptation:** Declare the 37 fiber and socket calls as `extern function` in `runtime/abi.sal`, and use `concurrent` in modules that the compiler is built from.
+- **Now:** `runtime/abi.sal` lists them as rows of the group `Concurrency`. `frontend/flat_check/extern_functions.sal` holds their SAL signatures and `backends/llvm/runtime_fibers.sal` their C ones. A test calls each through its row.
+- **Why Deferred:** An older `sal3` rejects the effect and the names, so the installed compiler and the CI seed could no longer build this tree. Test sources in strings are fine.
+- **Target Seam:** `runtime/abi.sal`, once both are built from a tree that has this entry.
+
+### D15. Callbacks With More Effects Than Their Parameter
+- **Now:** `sal check` accepts a closure with `effects [io]` for a parameter of type `Fn() returns Int` if the caller has `io` itself. Lowering gives the two function types different closure choices, so `sal build` stops with `MIR verification failed: lowered`.
+- **Bootstrap Rule:** Whoever fixes this must also add the effects of such a callback to every function that may call it, in `MirFunction.effectMask`. The LLVM backend reads there whether a function may wait, and keeps its calls out of line only then.
+- **Target Seam:** `clampEffects` in `frontend/flat_check/calls_matching.sal`, and `ir/flat_closures.sal`.
+
+### D16. `stdlib/concurrent` on Top of `select`
+- **Now:** `scopeCancel(edit s)` takes the `s` of `scope s do`. The record for scopes that a program enters and exits itself is called `ManualScope`, so it no longer hides the `Scope` of the language. The module still sends and receives through the address of a word. The VM has no addresses, so there these calls trap with `Contract`.
+- **Why Deferred:** The channels of the standard library are only used natively so far. Programs for both engines write `select` themselves, as `tests/fibers/` does.
+- **Target Seam:** `stdlib/concurrent/channel.sal`: write each receive as a `select` with `recv`, `closed` and `cancelled`. Channels of both kinds already work with `select`.
+
 ---
 
 ## How to Add a New Entry

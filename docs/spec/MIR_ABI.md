@@ -96,7 +96,7 @@ Locked Phase 0 shape (`backends/caps.sal`):
 
 ## 5. `runtime/abi.sal` C11 Runtime Shim Contract (`RT_MANIFEST`)
 
-All `sal_rt_*` names are reserved except 6 exact signatures whitelisted in Stage 0 `crates/sal-core/src/checker/ffi.rs` (any other user `extern function sal_rt_*` is rejected):
+All `sal_rt_*` names are reserved except the fiber runtime below and 6 exact signatures whitelisted in Stage 0 `crates/sal-core/src/checker/ffi.rs` (any other user `extern function sal_rt_*` is rejected):
 ```sal
 extern function sal_rt_live_allocations() returns Int
 extern function sal_rt_pool_drop(handle: Int) returns Int effects [alloc]
@@ -106,7 +106,19 @@ extern function sal_rt_hash_mix(acc: UInt64, word: Int) returns UInt64
 extern function sal_rt_dec_hash(acc: UInt64, word: Decimal) returns UInt64
 ```
 
-Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 groups (`crates/sal-mir/src/rt_manifest.rs`):
+The 37 calls of the group `Concurrency` may be declared as well. Each needs `effects [concurrent]`, and each C pointer is an `Int`. Calls for sockets also need `net`. They take a host as `String` and data as `Bytes`. Those that receive return `Bytes` and need `alloc`. Some examples:
+```sal
+extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]
+extern function sal_rt_chan_send(channel: Int, value: Int) returns Int effects [concurrent]
+extern function sal_rt_chan_recv(channel: Int, edit output: Int) returns Int effects [concurrent]
+extern function sal_rt_chan_drop(channel: Int) effects [concurrent]
+extern function sal_rt_tcp_connect(host: String, port: Int, timeout: Int) returns Int effects [concurrent, net]
+extern function sal_rt_tcp_read(stream: Int, most: Int, timeout: Int) returns Bytes effects [alloc, concurrent, net]
+```
+
+**Lowering of `scope`, `spawn` and `select`:** A scope is an `Int64` from `sal_rt_scope_enter`, and `sal_rt_scope_exit` stands on every way out. A `spawn` puts all that the fiber uses in a record in an `Own` box, calls `sal_rt_share_promote` on it and then calls a function whose name starts with `__sal_fiber_`. Backends start a fiber for such a call. Its parameters are the scope and the box. A `select` with N arms fills an array of 8 × N words, laid out like `SalSelectArm`, and calls the extern `sal_rt_select$N`. With an `after` arm, the operation `$select.clock` reads a monotonic clock in microseconds before the first wait, and again after a channel closed, so that the next wait only gets the time that is left. The operation `$handle.word` gives the table one more owner of a message to send, and `sal_rt_share_promote` turns a word back into a value. LLVM keeps every scope in a slot, so a trap leaves it as well.
+
+Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 groups (`crates/sal-mir/src/rt_manifest.rs`) and `Concurrency`:
 
 | Group | Representative Symbols | Fault Protocol |
 |---|---|---|
@@ -121,6 +133,7 @@ Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 gr
 | `MultiWord` | `sal_rt_{words,list,map,set,queue,pool}_*_words` | Multi-word aggregate container slots |
 | `Secret` | `sal_rt_secret_scrub_{str,bytes}`, `sal_rt_own_scrub` | `Void`; volatile zeroize before free |
 | `Ffi` | `sal_rt_{str,bytes}_data`, `sal_rt_bytes_from_slice`, `sal_rt_str_from_utf8_owned` | Borrowed views & fresh handles for `sal_std_*` |
+| `Concurrency` | `sal_rt_sched_{init,shutdown}`, `sal_rt_scope_{enter,exit,cancel}`, `sal_rt_fiber_{spawn,is_cancelled,yield,current,park,wake,sleep_ms}`, `sal_rt_chan_{new,new_plain,clone_sender,close_sender,close_receiver,drop,send,recv}`, `sal_rt_select`, `sal_rt_share_promote`, `sal_rt_worker_{register,drain_remote}`, `sal_rt_tcp_{listen,accept,connect,read,write,local_port}`, `sal_rt_udp_{bind,send_to,recv,local_port}`, `sal_rt_net_{close,last_error}`, `sal_rt_reactor_shutdown` | Sticky trap flag. `scope_exit` returns the first trap of its fibers and sets it again. A socket that fails gives a negative number, or `Bytes` without a value, and `sal_rt_net_last_error` says why. The VM has no sockets |
 
 ---
 

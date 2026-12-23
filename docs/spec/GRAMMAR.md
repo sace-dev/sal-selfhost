@@ -21,7 +21,7 @@ Grounded 100% in Stage 0 `crates/sal-core/src/{lexer.rs,lexer/scan.rs,parser.rs,
 | Modes & Operators | `read`, `edit`, `take`, `true`, `false`, `and`, `or`, `not`, `as` |
 
 ### Contextual Words (parsed as identifiers outside their grammar position)
-`namespace`, `use`, `public`, `private`, `type`, `where`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `var`, `in`, `defer`, `implies`, `invariant`, `decreases`, `default`, `target`, `forall`, `exists`.
+`namespace`, `use`, `public`, `private`, `type`, `where`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `var`, `in`, `defer`, `implies`, `invariant`, `decreases`, `default`, `target`, `forall`, `exists`, `scope`, `spawn`, `select`; in the arms of a `select` also `recv`, `send`, `after`, `cancelled`, `closed`.
 
 ### Punctuation & Operator Tokens
 - **Two-char:** `=>`, `==`, `!=`, `<=`, `>=`, `..`, `::`, `<<`, `>>`
@@ -157,6 +157,27 @@ Valid target names (`VALID_TARGETS`): `native`, `wasm`, `c`, `rust`, `swift`, `k
   - `for i in start..end` followed by optional `invariant <BoolExpr>*`, body, `end` (`decreases` is rejected on `for` loops).
   - `for x in iter` followed by optional `invariant <BoolExpr>*`, body, `end`.
   - `break`, `continue`, `return [expr]`, `defer <stmt>`.
+- **Fibers** (statements only, see `SEMANTICS.md` section 8):
+  ```text
+  scope s do
+    spawn(edit s, take job) do
+      ...
+    end
+    select
+      case recv(edit receiver) => message   -- the name is optional
+        ...
+      case send(edit sender, take reply)    -- or a plain value
+        ...
+      case after(5000)
+        ...
+      case cancelled
+        ...
+      case closed
+        ...
+    end
+  end
+  ```
+  `after`, `cancelled` and `closed` stand at most once in a `select`.
 
 ---
 

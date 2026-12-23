@@ -7,6 +7,8 @@ namespace backends.llvm.llvm_tests
 
   use frontend::flat_check::driver
 
+  use frontend::flat_check::extern_functions
+
   use ir::flat_pipeline
 
   use ir::elide_apply
@@ -14,6 +16,8 @@ namespace backends.llvm.llvm_tests
   use ir::pipeline
 
   use backends::llvm::ir_emit
+
+  use runtime::abi
 
   function emitSourceToLlvm(source: String, shards: Int) returns String effects [alloc]
   do
@@ -55,6 +59,254 @@ namespace backends.llvm.llvm_tests
     let logIr = emitSourceToLlvm(logSource, 1)
     assert(containsText(logIr, "declare i64 @sal_std_log_write(i64, ptr, i64)"))
     assert(containsText(logIr, "call i64 @sal_std_log_write(i64 %"))
+  end
+
+  -- Which calls of the function `name` have to stay out of line: `all`, `some` or `none` of them.
+  function keptCalls(llvmText: String, name: String) returns String effects [alloc]
+  do
+    let start = splitText(llvmText, " @sal_fn_" + name + "(")
+    var made = 0
+    var kept = 0
+    for index in 1..listLength(start)
+      let part = listGet(start, index)
+      let lines = splitText(listGet(splitText(part, "\n}\n"), 0), "\n")
+      if not containsText(listGet(lines, 0), " #0 {")
+        continue
+      end
+      for position in 1..listLength(lines)
+        let line = listGet(lines, position)
+        if containsText(line, " call ")
+          made = made + 1
+          if endsWith(line, ") noinline")
+            kept = kept + 1
+          end
+        end
+      end
+    end
+    assert(made > 0)
+    return if kept == made
+      "all"
+    else if kept == 0
+      "none"
+    else
+      "some"
+    end
+  end
+
+  test "LLVM keeps every call of a function that may wait out of line and no other" effects [alloc]
+  do
+    let body = "do\n  let items: List<Int> = listNew()\n  listPush(items, number)\n  return listLength(items) + plain(number)\nend\n"
+    let plain = "function plain(number: Int) returns Int\ndo\n  return number + 1\nend\n"
+    let pure = "function pure(number: Int) returns Int\ndo\n  return plain(number) + plain(number)\nend\n"
+    var source = plain + pure
+    let names = words("alloc log hw ffi concurrent io net")
+    for index in 0..7
+      let name = listGet(names, index)
+      source = source + "function with_" + name + "(number: Int) returns Int effects [alloc, " + name + "]\n" + body
+    end
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      assertEq(keptCalls(text, "pure"), "none")
+      for index in 0..7
+        let name = listGet(names, index)
+        let expected = if index < 4
+          "none"
+        else
+          "all"
+        end
+        assertEq(keptCalls(text, "with_5f" + name), expected)
+      end
+    end
+  end
+
+  -- The types in the last line for `name` among the declarations that the checker allows: those of the
+  -- parameters, then the result.
+  function runtimeTypes(name: String) returns List<String> effects [alloc]
+  do
+    let parts = splitText(fiberExterns() + reactorExterns(), "\n" + name + "(")
+    let line = listGet(splitText(listGet(parts, listLength(parts) - 1), "\n"), 0)
+    let halves = splitText(line, ") returns ")
+    let types: List<String> = listNew()
+    if listGet(halves, 0) != ""
+      let parameters = splitText(listGet(halves, 0), ", ")
+      for index in 0..listLength(parameters)
+        listPush(types, listGet(splitText(listGet(parameters, index), "read "), 1))
+      end
+    end
+    listPush(types, listGet(halves, 1))
+    return types
+  end
+
+  -- The answer to an extern that `entry` declares and calls with small numbers and empty values.
+  function runtimeProbe(entry: RuntimeFunction) returns String effects [alloc]
+  do
+    let types = runtimeTypes(entry.name)
+    assertEq(listLength(types), entry.argumentCount as Int + 1)
+    let parameters: List<String> = listNew()
+    let arguments: List<String> = listNew()
+    for index in 0..entry.argumentCount as Int
+      let valueType = listGet(types, index)
+      listPush(parameters, "argument" + integerText(index) + ": " + valueType)
+      listPush(arguments, if valueType == "String"
+        "\"\""
+      else if valueType == "Bytes"
+        "bytesNew()"
+      else
+        integerText(index)
+      end)
+    end
+    let result = listGet(types, entry.argumentCount as Int)
+    let call = entry.name + "(" + joinText(arguments, ", ") + ")"
+    let body = if result == "Unit"
+      "  " + call + "\n  return 0\n"
+    else if result == "Bytes"
+      "  return bytesLength(" + call + ")\n"
+    else
+      "  return " + call + "\n"
+    end
+    let needed = " effects [alloc, concurrent, net]\n"
+    let declared = "extern function " + entry.name + "(" + joinText(parameters, ", ") + ") returns " + result + needed
+    return emitSourceToLlvm(declared + "function run() returns Int" + needed + "do\n" + body + "end\n", 1)
+  end
+
+  test "LLVM declares and calls every fiber runtime function as its row in the ABI says" effects [alloc]
+  do
+    let entries = runtimeBootstrapSymbols()
+    var seen = 0
+    for index in 0..listLength(entries)
+      let entry = listGet(entries, index)
+      if entry.group == RuntimeConcurrency
+        seen = seen + 1
+        let spelling = match entry.returnType
+          case RuntimePointer
+            "ptr"
+          case RuntimeVoid
+            "void"
+          else
+            "i64"
+        end
+        let text = runtimeProbe(entry)
+        assert(containsText(text, "\ndeclare " + spelling + " @" + entry.name + "("))
+        assert(containsText(text, "call " + spelling + " @" + entry.name + "("))
+        assertEq(containsText(text, "ptrtoint ptr %"), entry.returnType == RuntimePointer)
+        assertEq(keptCalls(text, "run"), "all")
+      end
+    end
+    assertEq(seen, 37)
+    let plain = emitSourceToLlvm("function run() returns Int effects [concurrent]\ndo\n  return 1\nend\n", 1)
+    assert(not containsText(plain, "@sal_rt_scope_enter"))
+  end
+
+  test "LLVM hands the pointers of a channel to the runtime" effects [alloc]
+  do
+    let externs = "extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]\nextern function sal_rt_chan_recv(channel: Int, output: Int) returns Int effects [concurrent]\nextern function sal_rt_chan_drop(channel: Int) effects [concurrent]\n"
+    let source = externs + "function run(output: Int) returns Int effects [concurrent]\ndo\n  let channel = sal_rt_chan_new(8)\n  let answer = sal_rt_chan_recv(channel, output)\n  sal_rt_chan_drop(channel)\n  return answer\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      assert(containsText(text, "declare i64 @sal_rt_chan_recv(ptr, ptr)\n"))
+      assert(containsText(text, "call ptr @sal_rt_chan_new(i64 "))
+      assert(containsText(text, "call i64 @sal_rt_chan_recv(ptr %"))
+      assert(containsText(text, "call void @sal_rt_chan_drop(ptr %"))
+      assert(containsText(text, "inttoptr i64 %"))
+    end
+  end
+
+  test "LLVM hands text and bytes to the network by their handles and owns what it receives" effects [alloc]
+  do
+    let externs = "extern function sal_rt_tcp_connect(host: String, port: Int, timeout: Int) returns Int effects [concurrent, net]\nextern function sal_rt_tcp_write(stream: Int, data: Bytes, timeout: Int) returns Int effects [concurrent, net]\nextern function sal_rt_tcp_read(stream: Int, most: Int, timeout: Int) returns Bytes effects [alloc, concurrent, net]\n"
+    let source = externs + "function run(host: String, data: Bytes) returns Int effects [alloc, concurrent, net]\ndo\n  let stream = sal_rt_tcp_connect(host, 80, 5)\n  let sent = sal_rt_tcp_write(stream, data, 5)\n  let answer = sal_rt_tcp_read(stream, 10, 5)\n  return sent + bytesLength(answer)\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      assert(containsText(text, "declare i64 @sal_rt_tcp_connect(i64, i64, i64)\n"))
+      assert(containsText(text, "call i64 @sal_rt_tcp_write(i64 %"))
+      assert(containsText(text, "call i64 @sal_rt_tcp_read(i64 %"))
+      let body = listGet(splitText(listGet(splitText(text, " @sal_fn_run("), 1), "\n}\n"), 0)
+      assertEq(listLength(splitText(body, "call i64 @sal_rt_handle_release(i64 %")), 2)
+      assertEq(keptCalls(text, "run"), "all")
+    end
+  end
+
+  -- A program in which one fiber sends a list and the parent waits for it, sleeps or sees the end.
+  private function fiberProgram() returns String effects [alloc]
+  do
+    let ends = "must record ChannelSender<t>\n handle: Int\nend\nmust record ChannelReceiver<t>\n handle: Int\nend\nfunction dropSender<t>(take tx: ChannelSender<t>) do\n let ChannelSender(handle: _) = take tx\nend\n"
+    let work = "function gather(edit rx: ChannelReceiver<List<Int>>, take tx: ChannelSender<List<Int>>, items: List<Int>) returns Int effects [alloc, concurrent] do\n var total = 0\n scope s do\n  spawn(edit s, take tx) do\n   select\n    case send(edit tx, items)\n   end\n   dropSender(take tx)\n  end\n  select\n   case recv(edit rx) => part\n    total = listLength(part)\n   case after(50)\n    return 0 - 1\n   case closed\n    total = 1\n  end\n end\n return total\nend\n"
+    return ends + work + "function plain(number: Int) returns Int do\n return number + 1\nend\n"
+  end
+
+  test "LLVM starts each fiber through one pointer and leaves a scope on every way out" effects [alloc]
+  do
+    let source = fiberProgram()
+    for shards in 1..4
+      let text = emitSourceToLlvm(source, shards)
+      assert(containsText(text, "call ptr @sal_rt_scope_enter() noinline"))
+      assert(containsText(text, "define internal void @sal_leave_scope(ptr %slot) #0 {"))
+      assert(containsText(text, "%trap = call i64 @sal_rt_scope_exit(ptr %scope) noinline"))
+      let starts = splitText(text, "define internal void @sal_start_")
+      assertEq(listLength(starts), 2)
+      let start = listGet(splitText(listGet(starts, 1), "\n}\n"), 0)
+      assert(containsText(start, "(ptr %environment) #0 {\n  %word = ptrtoint ptr %environment to i64\n  call void @sal_fn_"))
+      assert(endsWith(start, "(i64 0, i64 %word) noinline\n  ret void"))
+      assert(containsText(text, "call i64 @sal_rt_fiber_spawn(ptr %"))
+      assert(containsText(text, ", ptr @sal_start_"))
+      assert(containsText(text, "call i64 @sal_rt_share_promote(i64 %"))
+      assertEq(keptCalls(text, "gather"), "all")
+      assertEq(keptCalls(text, "_5f_5fsal_5ffiber_5fgather_240"), "all")
+    end
+  end
+
+  test "LLVM lets a select wait on a table of its own frame" effects [alloc]
+  do
+    let text = emitSourceToLlvm(fiberProgram(), 1)
+    let gather = listGet(splitText(listGet(splitText(text, "@sal_fn_gather("), 1), "\n}\n"), 0)
+    assert(containsText(gather, " = alloca [16 x i64]"))
+    assert(containsText(gather, "call i64 @sal_rt_select(ptr %"))
+    assert(containsText(gather, ", i64 2) noinline"))
+    assert(not containsText(text, "sal_rt_select$"))
+  end
+
+  test "LLVM calls a captured closure without a result inside of a fiber" effects [alloc]
+  do
+    let source = "function run(base: Int) effects [alloc, concurrent] do\n let work = function() returns Unit effects [alloc] do\n  assertEq(base, 4)\n end\n scope s do\n  spawn(edit s) do\n   work()\n  end\n end\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      let apply = listGet(splitText(text, "_5fapply(i64 %sal1) #0 {"), 1)
+      assert(containsText(listGet(splitText(apply, "\n}\n"), 0), "call void @sal_fn__5f_5fsal_5fclosure_5frun_240("))
+      assertEq(keptCalls(text, "_5f_5fsal_5ffiber_5frun_241"), "all")
+    end
+  end
+
+  test "LLVM releases the message of a send arm when a later arm traps" effects [alloc]
+  do
+    let source = "must record ChannelSender<t>\n handle: Int\nend\n" + "function offer(edit tx: ChannelSender<List<Int>>, items: List<Int>) returns Int effects [alloc, concurrent] do\n select\n  case send(edit tx, items)\n   return 1\n  case after(listGet(items, 9))\n   return 2\n  case closed\n   return 3\n end\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      let offer = listGet(splitText(listGet(splitText(text, " @sal_fn_offer("), 1), "\n}\n"), 0)
+      let owned = listGet(splitText(listGet(splitText(offer, " = call i64 @sal_rt_list_clone(i64 %"), 1), "ptr %"), 1)
+      let slot = "ptr %" + listGet(splitText(owned, "\n"), 0)
+      let cleanup = listGet(splitText(offer, "\ncleanup:\n"), 1)
+      assert(containsText(cleanup, "call void @__sal_drop_value(" + slot + ") noinline\n"))
+      assertEq(listLength(splitText(offer, "\n  store i64 0, " + slot + "\n")), 4)
+    end
+  end
+
+  test "LLVM reads one clock for the timeout of a select" effects [alloc]
+  do
+    let source = "must record ChannelReceiver<t>\n handle: Int\nend\nfunction wait(edit receiver: ChannelReceiver<Int>) returns Int effects [concurrent] do\n select\n  case recv(edit receiver) => value\n   return value\n  case after(50)\n   return 0\n end\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      assertEq(listLength(splitText(text, "call i64 @sal_start__24select_2eclock() noinline\n")), 3)
+      assertEq(listLength(splitText(text, "declare i32 @clock_gettime(i32, ptr)\n")), 2)
+    end
+  end
+
+  test "LLVM lets a plain receive write to an edit word" effects [alloc]
+  do
+    let text = emitSourceToLlvm("extern function sal_rt_chan_recv(channel: Int, edit output: Int) returns Int effects [concurrent]\nfunction run(channel: Int) returns Int effects [concurrent] do\n var word = 7\n let status = sal_rt_chan_recv(channel, edit word)\n return status + word\nend\n", 1)
+    assert(containsText(text, "declare i64 @sal_rt_chan_recv(ptr, ptr)\n"))
+    let body = listGet(splitText(listGet(splitText(text, " @sal_fn_run("), 1), "\n}\n"), 0)
+    let address = listGet(splitText(listGet(splitText(body, "  store i64 7, ptr %"), 1), "\n"), 0)
+    assert(containsText(body, ", ptr %" + address + ") noinline"))
   end
 
   test "LLVM emits secret scrub hooks for record fields and handles must records" effects [alloc]

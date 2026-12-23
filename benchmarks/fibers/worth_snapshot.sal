@@ -1,0 +1,218 @@
+namespace benchmarks.fibers.worth_snapshot
+  use benchmarks::fibers
+
+  -- One assembly of a CAD model that nobody changes any more. Fibers on all cores ask questions
+  -- about different features of it at once and read the one snapshot in place, without locks or
+  -- copies. Each sends what it found, and the parent settles that in a fixed order.
+  record Snapshot
+    boxes: List<Int>
+    mates: List<Int>
+    densities: Map<Int, Int>
+  end
+
+  -- Every round grows each box by one more before it looks for overlaps.
+  record Workload
+    features: Int
+    rounds: Int
+    fibers: Int
+  end
+
+  -- What one cell of the ledger is worth. Cells arrive in any order.
+  record Contribution
+    cell: Int
+    amount: Int
+  end
+
+  -- The ledger has these cells for any number of fibers, so its checksum is always the same.
+  private function cellCount() returns Int
+  do
+    return 256
+  end
+
+  private function partCount() returns Int
+  do
+    return 65536
+  end
+
+  -- A fixed stream of numbers below 2^31, so that every run builds the same assembly.
+  private function nextNumber(state: Int) returns Int
+  do
+    return (state * 1103515245 + 12345) % 2147483648
+  end
+
+  -- A box has 13 bits for each axis: a corner below 128 and a size below 64.
+  function buildSnapshot(features: Int) returns Snapshot effects [alloc]
+  do
+    let boxes: List<Int> = listNew()
+    let mates: List<Int> = listNew()
+    let densities: Map<Int, Int> = mapNew()
+    var state = 20261223
+    for index in 0..features
+      state = nextNumber(state)
+      let upper = state / 2048
+      state = nextNumber(state)
+      listPush(boxes, upper * 524288 + state / 4096)
+      state = nextNumber(state)
+      listPush(mates, (index + 1 + state / 32768) % features)
+    end
+    for part in 0..partCount()
+      state = nextNumber(state)
+      mapSet(densities, part, state / 524288 + 1)
+    end
+    return Snapshot(boxes: boxes, mates: mates, densities: densities)
+  end
+
+  private record AxisGrowth
+    axis: Int
+    clearance: Int
+  end
+
+  private record Reach
+    start: Int
+    finish: Int
+  end
+
+  -- What a box covers on one axis, once it has grown by `clearance`.
+  private function reachOf(box: Int, growth: AxisGrowth) returns Reach
+  do
+    let packed = box >> growth.axis * 13 & 8191
+    let start = packed / 64
+    return Reach(start: start, finish: start + packed % 64 + growth.clearance)
+  end
+
+  private function furtherOf(left: Int, right: Int) returns Int
+  do
+    if left > right
+      return left
+    end
+    return right
+  end
+
+  private function overlapOf(left: Reach, right: Reach) returns Int
+  do
+    let start = furtherOf(left.start, right.start)
+    let further = furtherOf(left.finish, right.finish)
+    return furtherOf(left.finish + right.finish - further - start, 0)
+  end
+
+  -- The mass of all overlaps between the features of one cell and their mates, over all rounds.
+  function measureCell(snapshot: Snapshot, workload: Workload, cell: Int) returns Int
+  do
+    let start = cell * workload.features / cellCount()
+    let finish = (cell + 1) * workload.features / cellCount()
+    var amount = 0
+    for clearance in 0..workload.rounds
+      for feature in start..finish
+        let mate = listGet(snapshot.mates, feature)
+        let first = listGet(snapshot.boxes, feature)
+        let second = listGet(snapshot.boxes, mate)
+        var volume = 1
+        for axis in 0..3
+          volume = volume * overlapOf(reachOf(first, AxisGrowth(axis, clearance)), reachOf(second, AxisGrowth(axis, 0)))
+        end
+        if volume > 0
+          amount = amount + volume * mapGet(snapshot.densities, mate % partCount())
+        end
+      end
+    end
+    return amount
+  end
+
+  -- The checksum depends on the order of the cells, so only a ledger in order gives the right one.
+  private function settle(ledger: List<Int>) returns Int
+  do
+    var checksum = 7
+    for cell in 0..listLength(ledger)
+      checksum = (checksum * 131 + listGet(ledger, cell) % 1000000007) % 1000000007
+    end
+    return checksum
+  end
+
+  function measureAlone(snapshot: Snapshot, workload: Workload) returns Int effects [alloc]
+  do
+    let ledger: List<Int> = listNew()
+    for cell in 0..cellCount()
+      listPush(ledger, measureCell(snapshot, workload, cell))
+    end
+    return settle(ledger)
+  end
+
+  function measureWithFibers(snapshot: Snapshot, workload: Workload) returns Int effects [alloc, concurrent]
+  do
+    let ledger: List<Int> = listNew()
+    for _ in 0..cellCount()
+      listPush(ledger, -1)
+    end
+    let channel: Channel<Contribution> = openBoxedChannel(cellCount())
+    let Channel(sender: input, receiver: output) = take channel
+    var sender = moved(take input)
+    var receiver = moved(take output)
+    scope tasks do
+      for number in 0..workload.fibers
+        let output = anotherSender(edit sender)
+        spawn(edit tasks, take output) do
+          let start = number * cellCount() / workload.fibers
+          for cell in start..(number + 1) * cellCount() / workload.fibers
+            let amount = measureCell(snapshot, workload, cell)
+            select
+              case send(edit output, Contribution(cell: cell, amount: amount))
+            end
+          end
+          endSender(take output)
+        end
+      end
+      endSender(take sender)
+      var isOpen = true
+      while isOpen
+        select
+          case recv(edit receiver) => contribution
+            assertEq(listGet(ledger, contribution.cell), -1)
+            listSet(ledger, contribution.cell, contribution.amount)
+          case closed
+            isOpen = false
+        end
+      end
+    end
+    endReceiver(take receiver)
+    return settle(ledger)
+  end
+
+  test "any number of fibers settles to the same checksum" effects [alloc, concurrent]
+  do
+    let snapshot = buildSnapshot(3000)
+    let expected = measureAlone(snapshot, Workload(features: 3000, rounds: 2, fibers: 0))
+    for fibers in [1, 4, 8, 16, 32, 100, 256]
+      let workload = Workload(features: 3000, rounds: 2, fibers: fibers)
+      assertEq(measureWithFibers(snapshot, workload), expected)
+    end
+  end
+
+  private function runWorkload(workload: Workload) returns Bool effects [alloc, concurrent, ffi, io]
+  do
+    let started = clockNanoseconds()
+    let snapshot = buildSnapshot(workload.features)
+    let built = clockNanoseconds()
+    let expected = measureAlone(snapshot, workload)
+    let alone = clockNanoseconds()
+    let checksum = measureWithFibers(snapshot, workload)
+    let finished = clockNanoseconds()
+    reportNumber("snapshot_ns", built - started)
+    reportNumber("alone_ns", alone - built)
+    reportNumber("fibers_ns", finished - alone)
+    reportNumber("checksum", checksum)
+    return checksum == expected
+  end
+
+  -- Fails if the fibers settle to another checksum than a plain loop, or if anything leaks.
+  function main() returns Int effects [alloc, concurrent, ffi, io]
+  do
+    let live = sal_rt_live_allocations()
+    let isSettled = runWorkload(Workload(features: 1000000, rounds: 128, fibers: 256))
+    let leaked = sal_rt_live_allocations() - live
+    reportNumber("leaked_blocks", leaked)
+    if isSettled and leaked == 0
+      return 0
+    end
+    return 1
+  end
+end

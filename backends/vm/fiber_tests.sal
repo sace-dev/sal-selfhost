@@ -1,0 +1,123 @@
+namespace backends.vm.fiber_tests
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use ir::pipeline
+
+  use types::span
+
+  use util::text
+
+  -- The ends of a channel, as a library declares them, and what most examples do with one.
+  private function endsSource() returns String effects [alloc]
+  do
+    let records = "must record ChannelSender<t>\n handle: Int\nend\nmust record ChannelReceiver<t>\n handle: Int\nend\nmust record ChannelPair<t>\n sender: ChannelSender<t>\n receiver: ChannelReceiver<t>\nend\n"
+    let externs = "extern function sal_rt_chan_new_plain(capacity: Int) returns Int effects [concurrent]\nextern function sal_rt_chan_clone_sender(channel: Int) returns Int effects [concurrent]\nextern function sal_rt_chan_close_sender(channel: Int) effects [concurrent]\nextern function sal_rt_chan_close_receiver(channel: Int) effects [concurrent]\nextern function sal_rt_scope_cancel(edit s: Scope) effects [concurrent]\nextern function sal_rt_fiber_is_cancelled() returns Int effects [concurrent]\nextern function sal_rt_fiber_current() returns Int effects [concurrent]\nextern function sal_rt_fiber_park() effects [concurrent]\nextern function sal_rt_fiber_wake(fiber: Int) effects [concurrent]\nextern function sal_rt_chan_recv(channel: Int, edit output: Int) returns Int effects [concurrent]\n"
+    let make = "function open(capacity: Int) returns ChannelPair<Int> effects [concurrent] do\n let handle = sal_rt_chan_new_plain(capacity)\n return ChannelPair(ChannelSender(handle), ChannelReceiver(handle))\nend\nfunction another<t>(edit tx: ChannelSender<t>) returns ChannelSender<t> effects [concurrent] do\n return ChannelSender(sal_rt_chan_clone_sender(tx.handle))\nend\n"
+    let close = "function endSender<t>(take tx: ChannelSender<t>) effects [concurrent] do\n let ChannelSender(handle) = take tx\n sal_rt_chan_close_sender(handle)\nend\nfunction endReceiver<t>(take rx: ChannelReceiver<t>) effects [concurrent] do\n let ChannelReceiver(handle) = take rx\n sal_rt_chan_close_receiver(handle)\nend\nfunction tell(edit tx: ChannelSender<Int>, number: Int) effects [alloc, concurrent] do\n select\n  case send(edit tx, number)\n end\nend\n"
+    return records + externs + make + close
+  end
+
+  -- What `run` gives: its number, or its trap with the message of the VM.
+  private function outcomeOf(body: String) returns String effects [alloc]
+  do
+    let source = endsSource() + "function run() returns Int effects [alloc, concurrent] do\n" + body + "end\n"
+    return match runSourceOnVm(source, "run", listNew())
+      case RunSuccess(value)
+        integerText(vmSignedWord(value))
+      case RunTrapped(trap)
+        trapShortName(trap.code) + ": " + trap.message
+      case RunCheckFailed(_)
+        "rejected"
+      case RunPipelineFailed(_, _)
+        "not lowered"
+    end
+  end
+
+  private function channelOf(capacity: Int) returns String effects [alloc]
+  do
+    return " let pair = open(" + integerText(capacity) + ")\n let ChannelPair(sender, receiver) = take pair\n var word = 0\n"
+  end
+
+  -- Reads the numbers in the channel as digits, until it is closed.
+  private function readDigits() returns String
+  do
+    return " var going = true\n while going\n  select\n   case recv(edit receiver) => got\n    word = word * 10 + got\n   case closed\n    going = false\n  end\n end\n endReceiver(take receiver)\n return word\n"
+  end
+
+  test "vm fibers take turns in the order in which they start" effects [alloc]
+  do
+    let fibers = " scope s do\n  for index in 1..6\n   let tx = another(edit sender)\n   spawn(edit s, take tx) do\n    tell(edit tx, index)\n    tell(edit tx, index)\n    endSender(take tx)\n   end\n  end\n end\n endSender(take sender)\n"
+    assertEq(outcomeOf(channelOf(10) + fibers + readDigits()), "1122334455")
+    let waiting = " scope s do\n  for index in 1..6\n   let tx = another(edit sender)\n   spawn(edit s, take tx) do\n    tell(edit tx, index)\n    tell(edit tx, index)\n    endSender(take tx)\n   end\n  end\n  endSender(take sender)\n"
+    let digits = splitText(readDigits(), " endReceiver")
+    let parent = waiting + listGet(digits, 0) + " end\n endReceiver" + listGet(digits, 1)
+    assertEq(outcomeOf(channelOf(0) + parent), "1123452345")
+    assertEq(outcomeOf(channelOf(1) + parent), "1123452345")
+  end
+
+  test "vm select jumps to the next timeout once nothing else can happen" effects [alloc]
+  do
+    let sleepers = " scope s do\n  for index in 1..6\n   let tx = another(edit sender)\n   spawn(edit s, take tx) do\n    select\n     case after((6 - index) * 3600000)\n    end\n    tell(edit tx, index)\n    endSender(take tx)\n   end\n  end\n end\n endSender(take sender)\n"
+    assertEq(outcomeOf(channelOf(5) + sleepers + readDigits()), "54321")
+    let limits = " select\n  case recv(edit receiver) => got\n   word = got\n  case after(80)\n   word = 3\n end\n select\n  case send(edit sender, 1)\n   word = 9\n  case after(0)\n   word = word * 10 + 4\n end\n endSender(take sender)\n endReceiver(take receiver)\n return word\n"
+    assertEq(outcomeOf(channelOf(0) + limits), "34")
+    let asking = " scope s do\n  spawn(edit s, take sender) do\n   var count = 0\n   while sal_rt_fiber_is_cancelled() == 0\n    count = 1\n   end\n   endSender(take sender)\n  end\n  select\n   case after(5)\n  end\n  sal_rt_scope_cancel(edit s)\n end\n"
+    assertEq(outcomeOf(channelOf(0) + asking + readDigits()), "0")
+  end
+
+  test "vm cancellation reaches the scopes inside and each fiber that waits" effects [alloc]
+  do
+    let fibers = " scope s do\n  for index in 1..4\n   let tx = another(edit sender)\n   spawn(edit s, take tx) do\n    scope inner do\n     spawn(edit inner) do\n      select\n       case after(1000)\n        assert(false)\n       case cancelled\n      end\n     end\n     sal_rt_fiber_park()\n    end\n    endSender(take tx)\n   end\n  end\n  select\n   case after(1)\n  end\n  sal_rt_scope_cancel(edit s)\n  sal_rt_scope_cancel(edit s)\n  select\n   case after(1)\n    word = 1\n   case cancelled\n    word = 2\n  end\n end\n endSender(take sender)\n"
+    assertEq(outcomeOf(channelOf(0) + fibers + readDigits()), "2")
+    let woken = " scope s do\n  spawn(edit s, take sender) do\n   tell(edit sender, sal_rt_fiber_current())\n   sal_rt_fiber_park()\n   sal_rt_fiber_park()\n   endSender(take sender)\n  end\n  select\n   case recv(edit receiver) => other\n    sal_rt_fiber_wake(other)\n    select\n     case after(1)\n    end\n    sal_rt_fiber_wake(other)\n  end\n end\n"
+    assertEq(outcomeOf(channelOf(0) + woken + readDigits()), "0")
+  end
+
+  test "vm traps of a fiber go on where its scope ends and a run without a way on traps" effects [alloc]
+  do
+    let child = " let items: List<Int> = listNew()\n scope s do\n  spawn(edit s) do\n   let _ = listGet(items, 2)\n  end\n end\n return 1\n"
+    assertEq(outcomeOf(child), "index out of bounds: index out of bounds")
+    let stuck = " select\n  case recv(edit receiver) => got\n   word = got\n end\n endSender(take sender)\n endReceiver(take receiver)\n return word\n"
+    assertEq(outcomeOf(channelOf(3) + stuck), "contract violated: all fibers wait for each other")
+    let closed = " endSender(take sender)\n select\n  case recv(edit receiver) => got\n   word = got\n end\n endReceiver(take receiver)\n return word\n"
+    assertEq(outcomeOf(channelOf(3) + closed), "assertion failed: assertion failed")
+    assertEq(outcomeOf(" return sal_rt_chan_new_plain(0 - 1)\n"), "index out of bounds: index out of bounds")
+    assertEq(outcomeOf(" sal_rt_chan_close_sender(7)\n return 1\n"), "contract violated: contract violated")
+  end
+
+  test "vm traps of a fiber wait for the trap of the one that owns the scope" effects [alloc]
+  do
+    let parent = " var word = 0\n let items: List<Int> = listNew()\n scope s do\n  spawn(edit s) do\n   let _ = listGet(items, 2)\n  end\n  select\n   case cancelled\n  end\n  let zero = listLength(items)\n  word = 1 / zero\n end\n return word\n"
+    assertEq(outcomeOf(parent), "division by zero: division by zero")
+    let middle = " let items: List<Int> = listNew()\n scope s do\n  spawn(edit s) do\n   scope inner do\n    spawn(edit inner) do\n     let _ = listGet(items, 2)\n    end\n    select\n     case cancelled\n    end\n    let _ = 1 / listLength(items)\n   end\n  end\n  select\n   case cancelled\n  end\n end\n return 1\n"
+    assertEq(outcomeOf(middle), "division by zero: division by zero")
+    let siblings = " let items: List<Int> = listNew()\n scope s do\n  for index in 0..3\n   spawn(edit s) do\n    if index > 0\n     select\n      case cancelled\n     end\n     let _ = 1 / listLength(items)\n    end\n    let _ = listGet(items, 2)\n   end\n  end\n end\n return 1\n"
+    assertEq(outcomeOf(siblings), "index out of bounds: index out of bounds")
+  end
+
+  test "vm select keeps its timeout when a channel closes" effects [alloc]
+  do
+    let closing = " let second = open(0)\n let ChannelPair(sender: early, receiver: other) = take second\n scope s do\n  spawn(edit s, take early) do\n   select\n    case after(30)\n   end\n   endSender(take early)\n  end\n  spawn(edit s, take sender) do\n   select\n    case after(75)\n   end\n   tell(edit sender, 9)\n   endSender(take sender)\n  end\n  select\n   case recv(edit other) => got\n    word = got\n   case recv(edit receiver) => got\n    word = got\n   case after(50)\n    word = 5\n  end\n  select\n   case recv(edit receiver) => got\n    word = word * 10 + got\n   case after(24)\n    word = word * 10 + 1\n  end\n end\n endReceiver(take receiver)\n endReceiver(take other)\n return word\n"
+    assertEq(outcomeOf(channelOf(1) + closing), "51")
+  end
+
+  test "vm receive gives its status and writes what came" effects [alloc]
+  do
+    let receive = " var got = 3\n var status = 0\n scope s do\n  spawn(edit s, take sender) do\n   tell(edit sender, 41)\n   endSender(take sender)\n  end\n  status = sal_rt_chan_recv(receiver.handle, edit got)\n end\n word = status * 100 + got\n status = sal_rt_chan_recv(receiver.handle, edit got)\n endReceiver(take receiver)\n return word * 100 + status * 10 + got\n"
+    assertEq(outcomeOf(channelOf(0) + receive), "14100")
+  end
+
+  test "vm channels keep all values in order as lines and buffers grow and shrink" effects [alloc]
+  do
+    let many = " scope s do\n  for round in 0..40\n   let tx = another(edit sender)\n   spawn(edit s, take tx) do\n    for number in 0..10\n     tell(edit tx, round * 10 + number)\n    end\n    endSender(take tx)\n   end\n  end\n  endSender(take sender)\n  var going = true\n  var sum = 0\n  while going\n   select\n    case recv(edit receiver) => got\n     sum = sum + got\n     word = word + 1\n    case closed\n     going = false\n    case after(50)\n     assert(false)\n   end\n  end\n  word = word * 100000 + sum\n end\n endReceiver(take receiver)\n return word\n"
+    assertEq(outcomeOf(channelOf(0) + many), "40079800")
+    assertEq(outcomeOf(channelOf(7) + many), "40079800")
+    assertEq(outcomeOf(channelOf(500) + many), "40079800")
+    let rounds = " var total = 0\n for round in 0..200\n  let pair = open(1)\n  let ChannelPair(sender, receiver) = take pair\n  scope s do\n   spawn(edit s, take sender) do\n    tell(edit sender, round)\n    endSender(take sender)\n   end\n  end\n  select\n   case recv(edit receiver) => got\n    total = total + got\n  end\n  endReceiver(take receiver)\n end\n return total\n"
+    assertEq(outcomeOf(rounds), "19900")
+  end
+end

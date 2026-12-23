@@ -1,0 +1,352 @@
+namespace ir.flat_select
+  use ir::mono_layout
+
+  use util::text
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::fiber_tags
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::flat_branches
+
+  use ir::flat_deadline
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_fibers
+
+  use ir::flat_messages
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- A row of the table that `sal_rt_select` reads: `SalSelectArm` in `runtime/c_shim/sal_rt_chan.h`, as
+  -- eight words. `channel` and `word` are locals, or empty for zero. `message` is the type of what a
+  -- channel carries, and `Unit` for a row without one.
+  record SelectRow
+    arm: Int
+    kind: Int
+    channel: String
+    word: String
+    message: Int
+  end
+
+  -- The locals of one `select`. `fallback` is the row that is chosen once all channels are closed.
+  record SelectTable
+    rows: List<SelectRow>
+    cells: MirExpression
+    winner: MirExpression
+    hasCancelled: Bool
+    hasOtherEnd: Bool
+    closed: Int
+  end
+
+  function wordValue(number: Int) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionInteger(number as Int128), wordType())
+  end
+
+  private function wordOf(name: String) returns MirExpression effects [alloc]
+  do
+    if name == ""
+      return wordValue(0)
+    end
+    return localValue(name, wordType())
+  end
+
+  function savedWord(edit state: FlatState, value: MirExpression) returns String effects [alloc]
+  do
+    let name = freshName(edit state, "saved")
+    emitFlat(edit state, MirLet(name, wordType(), value))
+    return name
+  end
+
+  function whenTrue(condition: MirExpression, body: MirSeq<MirStatement>) returns MirStatement effects [alloc]
+  do
+    return MirIf(condition, body, MirNil)
+  end
+
+  private function twoStatements(first: MirStatement, second: MirStatement) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(first), own(MirCons(own(second), own(MirNil))))
+  end
+
+  private function passedValue(state: FlatState, argument: Int) returns Int
+  do
+    let node = flatNode(state, argument)
+    if nodeTag(node) == frontend::flat::tags::tagArgument()
+      return leftOf(node)
+    end
+    return argument
+  end
+
+  private function selectRow(edit state: FlatState, arm: Int) returns SelectRow effects [alloc]
+  do
+    let node = flatNode(state, arm)
+    let kind = nodeExtra(node)
+    let arguments = partOf(state.index.tree, leftOf(node), 0)
+    let first = passedValue(state, childAt(state.index.tree, arguments, 0))
+    if kind == armAfter()
+      let limit = lowerValue(edit state, first)
+      let saved = savedWord(edit state, limit)
+      return SelectRow(arm, kind, "", saved, typeUnit())
+    end
+    let place = lowerValue(edit state, first)
+    let valueType = nodeType(edit state, first)
+    let owner = canonicalOf(state.index.types, shapeOf(state.index, valueType))
+    let declaration = declaredOf(state.index.types, owner).declaration
+    let field = listGet(state.index.fields, listGet(state.index.declarations, declaration).firstMember).symbol
+    let name = flatSymbol(edit state, field)
+    let channel = savedWord(edit state, MirExpression(MirExpressionField(own(place), name), wordType()))
+    let message = nodeType(edit state, arm)
+    if kind == armReceive()
+      return SelectRow(arm, kind, channel, "", message)
+    end
+    let second = passedValue(state, childAt(state.index.tree, arguments, 1))
+    let value = lowerValue(edit state, second)
+    if message == typeUnit()
+      emitFlat(edit state, MirExpressionStatement(value))
+      return SelectRow(arm, kind, channel, "", message)
+    end
+    let sent = sentWord(edit state, value, message)
+    let word = savedWord(edit state, sent)
+    return SelectRow(arm, kind, channel, word, message)
+  end
+
+  -- The arms in the order of the table, `cancelled` first: a closed channel gets its number as well, and
+  -- the runtime takes the first. All that the arms wait for is made here.
+  private function selectRows(edit state: FlatState, arms: Int) returns List<SelectRow> effects [alloc]
+  do
+    let rows: List<SelectRow> = listNew()
+    let count = childListLength(state.index.tree, arms)
+    for position in 0..count
+      let arm = childAt(state.index.tree, arms, position)
+      if nodeExtra(flatNode(state, arm)) == armCancelled()
+        listPush(rows, SelectRow(arm, armCancelled(), "", "", typeUnit()))
+      end
+    end
+    for position in 0..count
+      let arm = childAt(state.index.tree, arms, position)
+      if nodeExtra(flatNode(state, arm)) <= armAfter()
+        let row = selectRow(edit state, arm)
+        listPush(rows, row)
+      end
+    end
+    return rows
+  end
+
+  private function tableCells(edit state: FlatState, rows: List<SelectRow>) returns MirExpression effects [alloc]
+  do
+    var elements: MirSeq<MirExpression> = MirNil
+    var position = listLength(rows)
+    while position > 0
+      position = position - 1
+      let row = listGet(rows, position)
+      for _ in 0..5
+        elements = MirCons(own(wordValue(0)), own(elements))
+      end
+      elements = MirCons(own(wordOf(row.word)), own(elements))
+      elements = MirCons(own(wordOf(row.channel)), own(elements))
+      elements = MirCons(own(wordValue(row.kind)), own(elements))
+    end
+    let cellType = MirTypeArray(own(wordType()), 8 * listLength(rows) as UInt32)
+    let name = freshName(edit state, "arms")
+    emitFlat(edit state, MirLet(name, cellType, MirExpression(MirExpressionArrayLiteral(elements), cellType)))
+    return localValue(name, cellType)
+  end
+
+  private function cellAt(table: SelectTable, offset: Int) returns MirExpression effects [alloc]
+  do
+    let start = combined(MirOperatorMultiply, table.winner, wordValue(8))
+    let index = combined(MirOperatorAdd, start, wordValue(offset))
+    return MirExpression(MirExpressionArrayGet(own(table.cells), own(index)), wordType())
+  end
+
+  private function choose(table: SelectTable, value: MirExpression) returns MirStatement effects [alloc]
+  do
+    return MirAssign(concretePlace(table.winner), value)
+  end
+
+  -- Waits for an arm. The table has a length of its own type, so the function has one name per length.
+  private function waitStatement(edit state: FlatState, table: SelectTable) returns MirStatement effects [alloc]
+  do
+    let count = listLength(table.rows)
+    let name = selectPrefix() + integerText(count)
+    if rememberLowerName(edit state.seen, name)
+      let cells = MirParameter("arms", table.cells.valueType, MirModeEdit)
+      let limit = MirParameter("count", wordType(), MirModeRead)
+      let parameters: MirSeq<MirParameter> = MirCons(own(cells), own(MirCons(own(limit), own(MirNil))))
+      state.output.module.externs = MirCons(own(MirExtern(name, parameters, wordType())), own(state.output.module.externs))
+    end
+    let limit: MirSeq<MirArgument> = MirCons(own(MirArgumentValue(wordValue(count))), own(MirNil))
+    let arguments: MirSeq<MirArgument> = MirCons(own(MirArgumentPlace(concretePlace(table.cells))), own(limit))
+    return choose(table, MirExpression(MirExpressionCall(name, arguments), wordType()))
+  end
+
+  -- A closed channel is always ready, so its arm is taken out of the table and the others go on. The
+  -- number of `cancelled` does that, because the runtime takes an earlier one, or else says so here.
+  private function awaitOpen(edit state: FlatState, table: SelectTable, channels: Int) effects [alloc]
+  do
+    let deadline = startDeadline(edit state, table)
+    let block = state.reverse
+    let left = freshName(edit state, "open")
+    let isCounted = table.closed >= 0 or not table.hasOtherEnd
+    let open = localValue(left, wordType())
+    let waiting = waitStatement(edit state, table)
+    state.reverse = MirNil
+    emitFlat(edit state, waiting)
+    let stop: MirSeq<MirStatement> = MirCons(own(MirBreak), own(MirNil))
+    emitFlat(edit state, whenTrue(combined(MirOperatorLess, table.winner, wordValue(0)), stop))
+    let kind = cellAt(table, 0)
+    if not table.hasCancelled
+      let nobody = twoStatements(choose(table, wordValue(-1)), MirBreak)
+      emitFlat(edit state, whenTrue(combined(MirOperatorEqual, kind, wordValue(armCancelled())), nobody))
+    end
+    emitFlat(edit state, whenTrue(combined(MirOperatorGreaterEqual, kind, wordValue(armAfter())), stop))
+    emitFlat(edit state, whenTrue(combined(MirOperatorNotEqual, cellAt(table, 3), wordValue(0)), stop))
+    let index = combined(MirOperatorMultiply, table.winner, wordValue(8))
+    emitFlat(edit state, MirArraySet(concretePlace(table.cells), index, wordValue(armCancelled())))
+    if isCounted
+      emitFlat(edit state, MirAssign(PlaceLocal(left, wordType()), combined(MirOperatorSubtract, open, wordValue(1))))
+      let ended = twoStatements(choose(table, wordValue(table.closed)), MirBreak)
+      emitFlat(edit state, whenTrue(combined(MirOperatorEqual, open, wordValue(0)), ended))
+    end
+    match deadline
+      case Some(known)
+        keepDeadline(edit state, table, known)
+      case None
+        let _ = 0
+    end
+    let body = orderedMir(state.reverse)
+    state.reverse = block
+    if isCounted
+      emitFlat(edit state, MirLet(left, wordType(), wordValue(channels)))
+    end
+    emitFlat(edit state, MirWhile(MirExpression(MirExpressionBool(true), MirTypeBool), body))
+  end
+
+  -- The messages of all arms that did not win are released. From here on no word owns one: that of the
+  -- winner belongs to its channel.
+  private function releaseUnsent(edit state: FlatState, table: SelectTable) effects [alloc]
+  do
+    for position in 0..listLength(table.rows)
+      let row = listGet(table.rows, position)
+      if row.kind == armSend()
+        let released = releasedWord(edit state, wordOf(row.word), row.message)
+        match released
+          case MirNil
+            continue
+          case MirCons(_, _)
+            let isUnsent = combined(MirOperatorNotEqual, table.winner, wordValue(position))
+            emitFlat(edit state, whenTrue(isUnsent, released))
+            emitFlat(edit state, MirAssign(PlaceLocal(row.word, wordType()), wordValue(0)))
+        end
+      end
+    end
+  end
+
+  -- One arm: its message, if any, then its statements.
+  private function selectedBody(edit state: FlatState, table: SelectTable, position: Int) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    let row = listGet(table.rows, position)
+    let node = flatNode(state, row.arm)
+    let outer = state.scope
+    let block = state.reverse
+    state.reverse = MirNil
+    if row.kind == armReceive()
+      let binder = partOf(state.index.tree, leftOf(node), 1)
+      let index = wordValue(8 * position + 2)
+      let word = MirExpression(MirExpressionArrayGet(own(table.cells), own(index)), wordType())
+      let content = receivedValue(edit state, word, row.message)
+      if binder != 0 and binder != state.ignored
+        let name = bindLocal(edit state, binder, row.message)
+        emitFlat(edit state, MirLet(name, content.valueType, content))
+      end
+    end
+    let body = branchBody(edit state, rightOf(node), None)
+    appendFlat(edit state, body)
+    let whole = orderedMir(state.reverse)
+    state.reverse = block
+    state.scope = outer
+    return whole
+  end
+
+  function lowerSelect(edit state: FlatState, id: Int) effects [alloc]
+  do
+    let arms = rightOf(flatNode(state, id))
+    let rows = selectRows(edit state, arms)
+    let count = listLength(rows)
+    var closedArm = 0
+    for position in 0..childListLength(state.index.tree, arms)
+      let arm = childAt(state.index.tree, arms, position)
+      if nodeExtra(flatNode(state, arm)) == armClosed()
+        closedArm = arm
+      end
+    end
+    var channels = 0
+    for position in 0..count
+      if listGet(rows, position).kind < armAfter()
+        channels = channels + 1
+      end
+    end
+    let cells = tableCells(edit state, rows)
+    let winner = freshName(edit state, "winner")
+    emitFlat(edit state, MirLet(winner, wordType(), wordValue(-1)))
+    let isCancellable = count > 0 and listGet(rows, 0).kind == armCancelled()
+    let closed = if closedArm != 0
+      count
+    else
+      -1
+    end
+    let table = SelectTable(rows, cells, localValue(winner, wordType()), isCancellable, channels < count, closed)
+    if channels == 0
+      let waiting = waitStatement(edit state, table)
+      emitFlat(edit state, waiting)
+    else
+      awaitOpen(edit state, table, channels)
+    end
+    releaseUnsent(edit state, table)
+    let span = flatSpan(edit state, id)
+    let site = TrapSite(state.instance.name, span, Assert, "no arm of `select` can go ahead")
+    emitCheck(edit state, combined(MirOperatorGreaterEqual, table.winner, wordValue(0)), site)
+    var reverse: MirSeq<MirArm> = MirNil
+    for position in 0..count
+      let body = selectedBody(edit state, table, position)
+      reverse = MirCons(own(MirArm(MirPatternInteger(position as Int128), body)), own(reverse))
+    end
+    if closedArm != 0
+      let list = rightOf(flatNode(state, closedArm))
+      let body = branchBody(edit state, list, None)
+      reverse = MirCons(own(MirArm(MirPatternInteger(count as Int128), body)), own(reverse))
+    end
+    match reverse
+      case MirCons(head, tail)
+        reverse = MirCons(own(MirArm(MirPatternWildcard, unbox(head).body)), tail)
+      case MirNil
+        return
+    end
+    emitFlat(edit state, MirMatch(table.winner, orderedMir(reverse)))
+  end
+end

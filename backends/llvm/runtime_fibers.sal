@@ -1,0 +1,167 @@
+namespace backends.llvm.runtime_fibers
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::calls
+
+  use backends::llvm::storage
+
+  use ir::mir_util
+
+  use backends::llvm::emit_expr
+
+  -- The runtime calls for fibers, scopes and channels as `runtime/c_shim/sal_rt_fiber.h`,
+  -- `sal_rt_chan.h` and `sal_rt_share.h` declare them, in symbol order. SAL holds each of their
+  -- pointers as an `Int`. A module declares only those that it calls.
+  function fiberSignatures() returns String effects [alloc]
+  do
+    var table = "\nptr @sal_rt_chan_clone_sender(ptr)\nvoid @sal_rt_chan_close_receiver(ptr)\nvoid @sal_rt_chan_close_sender(ptr)\nvoid @sal_rt_chan_drop(ptr)\nptr @sal_rt_chan_new_plain(i64)\n"
+    table = table + "ptr @sal_rt_chan_new(i64)\ni64 @sal_rt_chan_recv(ptr, ptr)\ni64 @sal_rt_chan_send(ptr, i64)\nptr @sal_rt_fiber_current()\ni64 @sal_rt_fiber_is_cancelled()\nvoid @sal_rt_fiber_park()\n"
+    table = table + "i64 @sal_rt_fiber_sleep_ms(i64)\ni64 @sal_rt_fiber_spawn(ptr, ptr, ptr)\nvoid @sal_rt_fiber_wake(ptr)\nvoid @sal_rt_fiber_yield()\nvoid @sal_rt_sched_init(i64)\nvoid @sal_rt_sched_shutdown()\nvoid @sal_rt_scope_cancel(ptr)\n"
+    table = table + "ptr @sal_rt_scope_enter()\ni64 @sal_rt_scope_exit(ptr)\ni64 @sal_rt_select(ptr, i64)\ni64 @sal_rt_share_promote(i64)\nvoid @sal_rt_worker_drain_remote()\nvoid @sal_rt_worker_register()\n"
+    return table
+  end
+
+  -- The same for sockets, from `runtime/c_shim/sal_rt_reactor.h`. Text and bytes go by their handles.
+  function reactorSignatures() returns String effects [alloc]
+  do
+    var table = "\ni64 @sal_rt_net_close(i64)\ni64 @sal_rt_net_last_error()\nvoid @sal_rt_reactor_shutdown()\ni64 @sal_rt_tcp_accept(i64, i64)\ni64 @sal_rt_tcp_connect(i64, i64, i64)\n"
+    table = table + "i64 @sal_rt_tcp_listen(i64, i64)\ni64 @sal_rt_tcp_local_port(i64)\ni64 @sal_rt_tcp_read(i64, i64, i64)\ni64 @sal_rt_tcp_write(i64, i64, i64)\n"
+    return table + "i64 @sal_rt_udp_bind(i64, i64)\ni64 @sal_rt_udp_local_port(i64)\ni64 @sal_rt_udp_recv(i64, i64, i64)\ni64 @sal_rt_udp_send_to(i64, i64, i64, i64)\n"
+  end
+
+  function isReactorFamily(symbol: String) returns Bool
+  do
+    if startsWith(symbol, "sal_rt_tcp_") or startsWith(symbol, "sal_rt_udp_")
+      return true
+    end
+    return startsWith(symbol, "sal_rt_net_") or symbol == "sal_rt_reactor_shutdown"
+  end
+
+  -- Tells the many other runtime calls apart without a search.
+  function isFiberFamily(symbol: String) returns Bool
+  do
+    if startsWith(symbol, "sal_rt_chan_") or startsWith(symbol, "sal_rt_fiber_") or startsWith(symbol, "sal_rt_sched_")
+      return true
+    end
+    return startsWith(symbol, "sal_rt_scope_") or startsWith(symbol, "sal_rt_worker_") or symbol == "sal_rt_select" or symbol == "sal_rt_share_promote"
+  end
+
+  -- The line of `symbol` in one of those tables, or an empty text for any other name.
+  function fiberSignature(symbol: String) returns String effects [alloc]
+  do
+    var table = ""
+    if isFiberFamily(symbol)
+      table = fiberSignatures()
+    else if isReactorFamily(symbol)
+      table = reactorSignatures()
+    else
+      return ""
+    end
+    let parts = splitText(table, " @" + symbol + "(")
+    if listLength(parts) != 2
+      return ""
+    end
+    let before = splitText(listGet(parts, 0), "\n")
+    let result = listGet(before, listLength(before) - 1)
+    return result + " @" + symbol + "(" + listGet(splitText(listGet(parts, 1), "\n"), 0)
+  end
+
+  -- Turns a number into a pointer where the signature has one, and a pointer result into a number.
+  function emitFiberCall(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    let signature = fiberSignature(request.symbol)
+    let result = listGet(splitText(signature, " @"), 0)
+    let slots = splitText(listGet(splitText(listGet(splitText(signature, "("), 1), ")"), 0), ", ")
+    var parts: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let position = listLength(parts)
+          let isPointer = position < listLength(slots) and listGet(slots, position) == "ptr"
+          let value = expressionValue(edit builder, unbox(head))
+          listPush(parts, runtimeOperand(edit builder, value, isPointer))
+          cursor = unbox(tail)
+      end
+    end
+    let expected = if listGet(slots, 0) == ""
+      0
+    else
+      listLength(slots)
+    end
+    if listLength(parts) != expected
+      return llvmError(edit builder, "unsupported runtime signature: " + signature)
+    end
+    requestDeclaration(edit builder, signature)
+    let answer = emitInvocation(edit builder, result, request.symbol + "(" + joinText(parts, ", ") + ")")
+    if request.checkError
+      checkSticky(edit builder)
+    end
+    if result == "void" or request.target == MirTypeUnit
+      return ""
+    end
+    let word = if result == "ptr"
+      registerValue(edit builder, "ptrtoint ptr " + answer + " to i64")
+    else
+      answer
+    end
+    return fromWord(edit builder, word, request.target)
+  end
+
+  -- A receive writes what came straight to its `edit` word.
+  private function emitReceive(edit builder: LlvmBuilder, channel: MirSeq<MirExpression>, output: MirPlace) returns String
+    effects [alloc]
+  do
+    match fixedOperands(channel)
+      case OneOperand(handle)
+        let value = expressionValue(edit builder, handle)
+        let source = runtimeOperand(edit builder, value, true)
+        let target = placeAddress(edit builder, output)
+        requestDeclaration(edit builder, fiberSignature("sal_rt_chan_recv"))
+        let status = emitInvocation(edit builder, "i64", "sal_rt_chan_recv(" + source + ", ptr " + target.operand + ")")
+        checkSticky(edit builder)
+        return status
+      else
+        return llvmError(edit builder, "a receive has a channel and an output")
+    end
+  end
+
+  -- The same for a function that the source declares itself. An `edit` parameter is a scope, which the
+  -- runtime knows by its word.
+  function emitFiberExtern(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirExpression> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              reverse = MirCons(own(value), own(reverse))
+            case MirArgumentPlace(place)
+              if request.symbol == "sal_rt_chan_recv"
+                return emitReceive(edit builder, orderedMir(reverse), place)
+              end
+              match place
+                case PlaceLocal(name, valueType)
+                  reverse = MirCons(own(MirExpression(MirExpressionLocal(name), valueType)), own(reverse))
+                case PlaceField(_, _, _)
+                  return llvmError(edit builder, "a runtime call takes no `edit` field: " + request.symbol)
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return emitFiberCall(edit builder, request, orderedMir(reverse))
+  end
+end

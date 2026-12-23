@@ -1,0 +1,167 @@
+namespace ir.flat_fibers
+  use ir::mono_layout
+
+  use util::text
+
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::scalar_types
+
+  use ir::flat_closures
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_layouts
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  use ir::flat_statements
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- `scope` and `spawn`. A scope is a word of the runtime in MIR. Its exit waits for the fibers, so it
+  -- stands on every way out like a `defer`, behind those of the body. After a failed `try` the fibers
+  -- are asked to stop first.
+  function wordType() returns MirType
+  do
+    return MirTypeInteger(MirInt64)
+  end
+
+  function oneOperand(value: MirExpression) returns MirSeq<MirExpression> effects [alloc]
+  do
+    return MirCons(own(value), own(MirNil))
+  end
+
+  function runtimeCall(symbol: String, operands: MirSeq<MirExpression>, output: MirType) returns MirExpression
+    effects [alloc]
+  do
+    return MirExpression(MirExpressionRuntime(symbol, operands, true), output)
+  end
+
+  private function callStatement(call: MirExpression) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(MirExpressionStatement(call)), own(MirNil))
+  end
+
+  -- Gives whether control never gets behind the statement.
+  function lowerScope(edit state: FlatState, node: AstNode) returns Bool effects [alloc]
+  do
+    let outer = state.scope
+    let name = bindLocal(edit state, leftOf(node), typeScope())
+    emitFlat(edit state, MirLet(name, wordType(), runtimeCall("sal_rt_scope_enter", MirNil, wordType())))
+    let entered = oneOperand(localValue(name, wordType()))
+    let leave = callStatement(runtimeCall("sal_rt_scope_exit", entered, wordType()))
+    let cancel = callStatement(runtimeCall("sal_rt_scope_cancel", entered, MirTypeUnit))
+    let depth = outer.depth + 1
+    state.scope.depth = depth
+    let cleanup = FlatCleanup(leave, listNew(), depth, cancel)
+    state.scope.deferred = MirCons(own(cleanup), own(state.scope.deferred))
+    lowerStatements(edit state, rightOf(node))
+    let isLeft = endsBlock(state.reverse)
+    if not isLeft
+      emitCleanups(edit state, depth)
+    end
+    state.scope = outer
+    return isLeft
+  end
+
+  -- What a fiber gets: all that its body uses, and what `spawn` takes even if the body does not. It owns
+  -- what it takes. The rest are its own handles on values that it only reads.
+  private function fiberCaptures(edit state: FlatState, node: AstNode) returns List<CapturedLocal> effects [alloc]
+  do
+    let used = capturedLocals(edit state, rightOf(node))
+    let captures: List<CapturedLocal> = listNew()
+    for position in 1..childListLength(state.index.tree, leftOf(node))
+      let argument = flatNode(state, childAt(state.index.tree, leftOf(node), position))
+      let symbol = rightOf(flatNode(state, leftOf(argument)))
+      let slot = findSlot(state.scope.slots, symbol)
+      listPush(captures, CapturedLocal(symbol, slot.valueType, 2))
+    end
+    let taken = listLength(captures)
+    for position in 0..listLength(used)
+      let captured = listGet(used, position)
+      var isTaken = false
+      for earlier in 0..taken
+        isTaken = isTaken or listGet(captures, earlier).symbol == captured.symbol
+      end
+      if not isTaken
+        listPush(captures, captured)
+      end
+    end
+    return captures
+  end
+
+  -- The record of what a fiber gets, which has no name in the source.
+  private function capturesName(fiber: String) returns String effects [alloc]
+  do
+    return fiber + "_captures"
+  end
+
+  -- The body becomes the function of a new fiber. What it uses goes there in one box, which other
+  -- threads may own from then on.
+  function lowerSpawn(edit state: FlatState, node: AstNode) effects [alloc]
+  do
+    let first = flatNode(state, childAt(state.index.tree, leftOf(node), 0))
+    let target = lowerValue(edit state, leftOf(first))
+    let captures = fiberCaptures(edit state, node)
+    let name = fiberPrefix() + encodedName(state.instance.name) + "$" + integerText(state.closureCount)
+    state.closureCount = state.closureCount + 1
+    let members: List<FlatMember> = listNew()
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    for position in 0..listLength(captures)
+      let captured = listGet(captures, position)
+      let field = flatSymbol(edit state, captured.symbol)
+      let source = findSlot(state.scope.slots, captured.symbol)
+      let value = localRead(edit state, source)
+      listPush(members, FlatMember(field, captured.valueType))
+      reverse = MirCons(own(MirFieldInitializer(field, value)), own(reverse))
+    end
+    if listLength(captures) == 0
+      listPush(members, FlatMember("nothing", typeInteger()))
+      reverse = MirCons(own(MirFieldInitializer("nothing", zeroValue(wordType()))), own(reverse))
+    end
+    let owner = capturesName(name)
+    let shape = MirTypeRecord(owner)
+    makeRecord(edit state, owner, members)
+    let boxed = MirTypeOwn(own(shape))
+    let content = MirExpression(MirExpressionRecord(owner, orderedMir(reverse)), shape)
+    let environment = freshName(edit state, "environment")
+    emitFlat(edit state, MirLet(environment, boxed, MirExpression(MirExpressionOwnNew(own(content)), boxed)))
+    let handle = localValue(environment, boxed)
+    emitFlat(edit state, MirExpressionStatement(runtimeCall("sal_rt_share_promote", oneOperand(handle), wordType())))
+    let arguments: MirSeq<MirArgument> = MirCons(own(MirArgumentValue(target)), own(MirCons(own(MirArgumentValue(handle)), own(MirNil))))
+    emitFlat(edit state, MirExpressionStatement(MirExpression(MirExpressionCall(name, arguments), MirTypeUnit)))
+    let fiber = FlatInstance(name, state.instance.declaration, rightOf(node), captures, state.instance.bindings)
+    queueInstance(edit state, fiber)
+  end
+
+  -- The parameters of the function of a fiber: its scope and the box. Its first statements take the
+  -- captured values out.
+  function fiberParameters(edit state: FlatState) returns MirSeq<MirParameter> effects [alloc]
+  do
+    let shape = MirTypeRecord(capturesName(state.instance.name))
+    let boxed = MirTypeOwn(own(shape))
+    let content = MirExpression(MirExpressionUnbox(own(localValue("environment", boxed)), false), shape)
+    let captures = state.instance.captures
+    for position in 0..listLength(captures)
+      let captured = listGet(captures, position)
+      let field = flatSymbol(edit state, captured.symbol)
+      let name = bindLocal(edit state, captured.symbol, captured.valueType)
+      let stored = ir::flat_types::mirType(edit state, captured.valueType)
+      emitFlat(edit state, MirLet(name, stored, MirExpression(MirExpressionField(own(content), field), stored)))
+    end
+    let scope = MirParameter("scope", wordType(), MirModeRead)
+    let environment = MirParameter("environment", boxed, MirModeTake)
+    return MirCons(own(scope), own(MirCons(own(environment), own(MirNil))))
+  end
+end

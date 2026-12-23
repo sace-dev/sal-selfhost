@@ -61,6 +61,7 @@ static void stealing(void) {
 #include "sal_rt_test_scopes.inc"
 #include "sal_rt_test_channels.inc"
 #include "sal_rt_test_starts.inc"
+#include "sal_rt_test_reactor.inc"
 
 static void fibers(char *program) {
     const int64_t counts[] = {1, 2, 12};
@@ -74,6 +75,7 @@ static void fibers(char *program) {
         migration();
         scopes();
         channels();
+        networks();
         sal_rt_sched_shutdown();
         assert(!sal_rt_sched_leaks() && !sal_rt_live_allocations() && !sal_rt_has_arith_error());
     }

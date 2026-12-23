@@ -8,6 +8,7 @@
 #include "sal_rt_host.h"
 #include "sal_rt_share.h"
 #include "sal_rt_fiber.h"
+#include "sal_rt_reactor.h"
 
 // 64-bit native bootstrap ABI. Address words are intptr_t round trips;
 // callers pass live handles and valid spans of the stated lengths. Data views
@@ -116,5 +117,4 @@ int64_t sal_rt_cli_argc(void);
 int64_t sal_rt_cli_argv(int64_t index);
 void sal_rt_stderr_print_str(int64_t handle);
 void sal_rt_exit(int64_t code);
-
 #endif

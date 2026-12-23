@@ -1,0 +1,315 @@
+namespace backends.vm.channels
+  use backends::vm::fiber_waits
+
+  use backends::vm::fibers
+
+  use backends::vm::integer
+
+  use backends::vm::value
+
+  use types::span
+
+  -- Channels and `select` as in `runtime/c_shim/sal_rt_{chan,select}.inc`. A table has eight words for each
+  -- arm: the kind, the channel, the value and the status come first.
+  function vmNewChannel(edit fibers: VmFibers, capacity: Int) returns VmResult effects [alloc]
+  do
+    if capacity < 0 or capacity > 1152921504606846975
+      return vmFault(Bounds)
+    end
+    let channel = VmChannel(capacity, 1, true, listNew(), 0, vmEmptyLine(), vmEmptyLine())
+    let free = fibers.freeChannel
+    if free >= 0
+      fibers.freeChannel = listGet(fibers.channels, free).capacity
+      listSet(fibers.channels, free, channel)
+      return VmSuccess(vmWord(free + 1))
+    end
+    listPush(fibers.channels, channel)
+    return VmSuccess(vmWord(listLength(fibers.channels)))
+  end
+
+  -- The row that a word of the program stands for, or -1.
+  private function vmChannelAt(fibers: VmFibers, word: VmValue) returns Int
+  do
+    let index = vmIndex(word) - 1
+    if index < 0 or index >= listLength(fibers.channels)
+      return -1
+    end
+    let channel = listGet(fibers.channels, index)
+    return if channel.isOpen or channel.senders > 0
+      index
+    else
+      -1
+    end
+  end
+
+  -- Moves a row out, so that nothing is copied when its lists change. `vmPutChannel` brings it back.
+  private function vmTakeChannel(edit fibers: VmFibers, index: Int) returns VmChannel effects [alloc]
+  do
+    let channel = listGet(fibers.channels, index)
+    listSet(fibers.channels, index, VmChannel(0, 0, false, listNew(), 0, vmEmptyLine(), vmEmptyLine()))
+    return channel
+  end
+
+  private function vmPutChannel(edit fibers: VmFibers, index: Int, take channel: VmChannel) effects [alloc]
+  do
+    if channel.isOpen or channel.senders > 0
+      listSet(fibers.channels, index, channel)
+    else
+      let next = fibers.freeChannel
+      listSet(fibers.channels, index, VmChannel(next, 0, false, listNew(), 0, vmEmptyLine(), vmEmptyLine()))
+      fibers.freeChannel = index
+    end
+  end
+
+  -- The oldest value of the buffer.
+  private function vmTakeBuffered(edit channel: VmChannel) returns VmValue effects [alloc]
+  do
+    let value = listGet(channel.buffer, channel.head)
+    listSet(channel.buffer, channel.head, VmUnit)
+    channel.head = channel.head + 1
+    if channel.head * 2 > listLength(channel.buffer) + 64 or channel.head == listLength(channel.buffer)
+      let rest: List<VmValue> = listNew()
+      for position in channel.head..listLength(channel.buffer)
+        listPush(rest, listGet(channel.buffer, position))
+      end
+      channel.buffer = rest
+      channel.head = 0
+    end
+    return value
+  end
+
+  private function vmOffered(fibers: VmFibers, waiter: VmWaiter) returns VmValue
+  do
+    return listGet(listGet(fibers.rows, waiter.fiber).arms, waiter.arm * 8 + 2)
+  end
+
+  private function vmReceiveNow(edit fibers: VmFibers, index: Int) returns VmArrival effects [alloc]
+  do
+    var channel = vmTakeChannel(edit fibers, index)
+    var outcome = VmArrival(-1, vmWord(0))
+    if channel.head < listLength(channel.buffer)
+      let value = vmTakeBuffered(edit channel)
+      outcome = VmArrival(1, value)
+    end
+    let sender = vmNextWaiter(fibers, edit channel.sending)
+    if sender.fiber >= 0
+      let value = vmOffered(fibers, sender)
+      if outcome.status > 0
+        listPush(channel.buffer, value)
+      else
+        outcome = VmArrival(1, value)
+      end
+      vmFinishArm(edit fibers, sender, VmArrival(1, value))
+    else if outcome.status < 0 and channel.senders == 0
+      outcome = VmArrival(0, vmWord(0))
+    end
+    vmPutChannel(edit fibers, index, take channel)
+    return outcome
+  end
+
+  private function vmSendNow(edit fibers: VmFibers, index: Int, value: VmValue) returns VmArrival effects [alloc]
+  do
+    var channel = vmTakeChannel(edit fibers, index)
+    var status = 0
+    if channel.isOpen
+      let receiver = vmNextWaiter(fibers, edit channel.receiving)
+      status = 1
+      if receiver.fiber >= 0
+        vmFinishArm(edit fibers, receiver, VmArrival(1, value))
+      else if listLength(channel.buffer) - channel.head < channel.capacity
+        listPush(channel.buffer, value)
+      else
+        status = -1
+      end
+    end
+    vmPutChannel(edit fibers, index, take channel)
+    return VmArrival(status, value)
+  end
+
+  function vmCloneSender(edit fibers: VmFibers, word: VmValue) returns VmResult effects [alloc]
+  do
+    let index = vmChannelAt(fibers, word)
+    if index < 0
+      return vmFault(Contract)
+    end
+    var channel = vmTakeChannel(edit fibers, index)
+    channel.senders = channel.senders + 1
+    vmPutChannel(edit fibers, index, take channel)
+    return VmSuccess(word)
+  end
+
+  -- Whoever waits for a value that can no longer come gets nothing.
+  function vmCloseSender(edit fibers: VmFibers, word: VmValue) returns VmResult effects [alloc]
+  do
+    let index = vmChannelAt(fibers, word)
+    if index < 0
+      return vmFault(Contract)
+    end
+    var channel = vmTakeChannel(edit fibers, index)
+    channel.senders = channel.senders - 1
+    while channel.senders == 0
+      let receiver = vmNextWaiter(fibers, edit channel.receiving)
+      if receiver.fiber < 0
+        break
+      end
+      vmFinishArm(edit fibers, receiver, VmArrival(0, vmWord(0)))
+    end
+    vmPutChannel(edit fibers, index, take channel)
+    return VmSuccess(VmUnit)
+  end
+
+  function vmCloseReceiver(edit fibers: VmFibers, word: VmValue) returns VmResult effects [alloc]
+  do
+    let index = vmChannelAt(fibers, word)
+    if index < 0
+      return vmFault(Contract)
+    end
+    var channel = vmTakeChannel(edit fibers, index)
+    channel.isOpen = false
+    channel.buffer = listNew()
+    channel.head = 0
+    while true
+      let sender = vmNextWaiter(fibers, edit channel.sending)
+      if sender.fiber < 0
+        break
+      end
+      let value = vmOffered(fibers, sender)
+      vmFinishArm(edit fibers, sender, VmArrival(0, value))
+    end
+    vmPutChannel(edit fibers, index, take channel)
+    return VmSuccess(VmUnit)
+  end
+
+  private function vmArmKind(arms: List<VmValue>, arm: Int) returns Int
+  do
+    return vmIndex(listGet(arms, arm * 8))
+  end
+
+  -- The first `cancelled` arm, or -1.
+  private function vmCancelledArm(arms: List<VmValue>) returns Int
+  do
+    for arm in 0..listLength(arms) / 8
+      if vmArmKind(arms, arm) == 3
+        return arm
+      end
+    end
+    return -1
+  end
+
+  -- What a cancelled caller gets.
+  function vmCancelledAnswer(arms: List<VmValue>, isTable: Bool) returns VmValue effects [alloc]
+  do
+    if not isTable
+      return vmWord(-1)
+    end
+    return vmTableAnswer(arms, vmCancelledArm(arms), VmArrival(0, vmWord(0)))
+  end
+
+  -- The `after` arm with the shortest time, or -1. An arm that is not valid gives -2.
+  private function vmTimedArm(fibers: VmFibers, arms: List<VmValue>) returns Int
+  do
+    var timed = -1
+    for arm in 0..listLength(arms) / 8
+      let kind = vmArmKind(arms, arm)
+      if kind == 2 and (timed < 0 or vmLimitOf(arms, arm) < vmLimitOf(arms, timed))
+        timed = arm
+      end
+      if kind < 0 or kind > 3 or kind < 2 and vmChannelAt(fibers, listGet(arms, arm * 8 + 1)) < 0
+        return -2
+      end
+    end
+    return timed
+  end
+
+  private function vmLimitOf(arms: List<VmValue>, arm: Int) returns Int
+  do
+    return vmSignedWord(listGet(arms, arm * 8 + 2))
+  end
+
+  -- The waiter joins the line of the channel that its arm is for.
+  private function vmJoinChannel(edit fibers: VmFibers, index: Int, waiter: VmWaiter) effects [alloc]
+  do
+    var channel = vmTakeChannel(edit fibers, index)
+    if vmArmKind(listGet(fibers.rows, waiter.fiber).arms, waiter.arm) == 0
+      vmJoinLine(fibers, edit channel.receiving, waiter)
+    else
+      vmJoinLine(fibers, edit channel.sending, waiter)
+    end
+    vmPutChannel(edit fibers, index, take channel)
+  end
+
+  -- Does the first arm that can go ahead, and gives nothing if the caller has to wait for one. A plain
+  -- send is a table of one arm that wants only the status back.
+  function vmSelect(edit fibers: VmFibers, arms: List<VmValue>, isTable: Bool) returns Option<VmResult> effects [alloc]
+  do
+    let count = listLength(arms) / 8
+    let timed = vmTimedArm(fibers, arms)
+    if timed == -2
+      return Some(vmFault(Overflow))
+    end
+    let running = fibers.running
+    if vmIsCancelled(fibers, listGet(fibers.rows, running).scope)
+      vmPoll(edit fibers, vmCancelledAnswer(arms, isTable))
+      return None
+    end
+    let turn = fibers.turn
+    fibers.turn = turn + 1
+    for offset in 0..count
+      let arm = (turn + offset) % count
+      let kind = vmArmKind(arms, arm)
+      if kind < 2
+        let index = vmChannelAt(fibers, listGet(arms, arm * 8 + 1))
+        let outcome = if kind == 0
+          vmReceiveNow(edit fibers, index)
+        else
+          vmSendNow(edit fibers, index, listGet(arms, arm * 8 + 2))
+        end
+        if outcome.status >= 0
+          let answer = if isTable
+            vmTableAnswer(arms, arm, outcome)
+          else
+            vmWord(outcome.status)
+          end
+
+          if turn % 64 == 63
+            vmPoll(edit fibers, answer)
+            return None
+          end
+          return Some(VmSuccess(answer))
+        end
+      end
+    end
+    if timed >= 0 and vmLimitOf(arms, timed) <= 0
+      let limit = listGet(arms, timed * 8 + 2)
+      vmPoll(edit fibers, vmTableAnswer(arms, timed, VmArrival(0, limit)))
+      return None
+    end
+    let row = listGet(fibers.rows, running)
+    listSet(fibers.rows, running, VmFiber(row.scope, row.ticket, VmWaitArm, arms, isTable, VmUnit, row.isWoken))
+    for arm in 0..count
+      let kind = vmArmKind(arms, arm)
+      if kind < 2
+        let index = vmChannelAt(fibers, listGet(arms, arm * 8 + 1))
+        vmJoinChannel(edit fibers, index, VmWaiter(running, row.ticket, arm))
+      end
+    end
+    if timed >= 0
+      let limit = vmLimitOf(arms, timed)
+      vmAddTimer(edit fibers, limit, VmWaiter(running, row.ticket, timed))
+    end
+    return None
+  end
+
+  function vmIsCancelled(fibers: VmFibers, scope: Int) returns Bool
+  do
+    var index = scope
+    while index >= 0
+      let row = listGet(fibers.scopes, index)
+      if row.isCancelled
+        return true
+      end
+      index = row.outer
+    end
+    return false
+  end
+end

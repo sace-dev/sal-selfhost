@@ -80,7 +80,7 @@ Grounded 100% in Stage 0 Rust source (`crates/sal-core/src/{builtins.rs,builtins
 
 ## 6. Effect Lattice (`crates/sal-core/src/builtins/effects.rs`)
 
-Functions without an `effects` clause default to `effects none` (pure). A caller's effect set must be a superset of every callee's effect set (subset inclusion over the powerset lattice of the 6 canonical effects).
+Functions without an `effects` clause default to `effects none` (pure). A caller's effect set must be a superset of every callee's effect set (subset inclusion over the powerset lattice of the 7 canonical effects).
 
 | Effect | Secret Sink? | May Suspend? | Hosted Target Only? | Raises Tier to `Alloc`? | Meaning |
 |---|---|---|---|---|---|
@@ -91,8 +91,13 @@ Functions without an `effects` clause default to `effects none` (pure). A caller
 | `net` | **Yes** | **Yes** | Yes | Yes | Network sockets / RPC |
 | `hw` | **Yes** | No | No | No | Hardware / PLC / MMIO device registers |
 | `ffi` | **Yes** | No | Yes | No | Foreign C-ABI `extern function` calls |
+| `concurrent` | No | **Yes** | Yes | Yes | Fibers, scopes and channels. Values stay inside the program, so secrets may pass |
 
-> **Stage 0 Grounding Note:** Stage 0 accepts **only** `none` and `[alloc, io, log, net, hw, ffi]`. Unlisted names like `fs` or `proc` are rejected at parse time; `sal-selfhost`'s `shell/` layer uses `effects [alloc, io, ffi]` for file and subprocess operations.
+> **Stage 0 Grounding Note:** Stage 0 accepts **only** `none` and `[alloc, io, log, net, hw, ffi]`. Unlisted names like `fs` or `proc` are rejected at parse time; `sal-selfhost`'s `shell/` layer uses `effects [alloc, io, ffi]` for file and subprocess operations. `concurrent` is new in `sal3`.
+
+**Devices:** Structured Text takes only `hw`, and WGSL and GLSL take no effect. `sal emit` for them refuses a function that declares another one and names it.
+
+**Waiting functions in native code:** A fiber may go on in another worker thread after it waited, while LLVM assumes that a function stays in its thread. In a function with `concurrent`, `io` or `net`, the LLVM backend therefore marks every call `noinline`. Otherwise link-time optimization could inline a runtime helper that keeps using the thread-local data of the old worker. Other functions are inlined as before.
 
 ---
 
@@ -108,3 +113,22 @@ Functions without an `effects` clause default to `effects none` (pure). A caller
   - Structured loops (`ForRange`, `While`) lower to functional state-thread folds carrying explicit `invariants` and (`While`) `decreases`.
   - Functions with `target(...)` overrides set `has_target_overrides = true` so callers verify modularly against their contract rather than inlining one target's body.
   - `FIR` has a canonical alpha-normal textual form and SHA-256 hash that ignores all source `Span`s and diagnostic metadata.
+
+---
+
+## 8. Fibers: `scope`, `spawn` & `select`
+
+All three need `effects [concurrent]`, so they are compile-time errors in functions for PLCs and GPUs. The other text backends and WebAssembly refuse them when they emit. They cannot stand in a `defer`.
+
+- **`scope s do ... end`** binds `s: Scope`. Its fibers never outlive it: each way out waits for them, after the `defer` blocks of the body and before those outside. The end, `return`, `break` and `continue` only wait. A failed `try` cancels the scope first, and so does a trap, in the body or in a fiber. Behind the scope the trap of the body goes on, or else the first one of its fibers. `s` may be passed as `edit s: Scope`, but not copied, stored or returned.
+- **`spawn(edit s, take x) do ... end`** starts a fiber, and the parent goes on at once. The fiber owns what it takes, and the parent cannot use it any more. An `edit` parameter belongs to the caller, so a fiber cannot take it. Everything else that the body names is a value that it only reads. Writing to an outer variable, filling an outer container or passing either as `edit` is an error, also through a closure or a name that a pattern binds. Copies on both sides are separate values, as always. A body gives no value, so results go through a channel.
+- **`select`** waits until one arm can go ahead and runs only that one. If several can, the choice is open.
+  - `recv(edit receiver) => name` and `send(edit sender, value)` need a `ChannelReceiver<t>` or `ChannelSender<t>`. A linear value is sent with `take`; if another arm wins, that arm still owns it.
+  - `after(milliseconds)` wins once the time is over. The time counts from the start of the `select`; a channel that closes meanwhile does not restart it. Zero or less means not to wait.
+  - `cancelled` wins as soon as the scope or one around it is cancelled.
+  - The arm of a closed channel drops out. `closed` wins once all channels of the `select` are closed.
+  - If no arm is left that can win, `select` traps with `Assert`: all channels are closed without a `closed` arm, or the fiber is cancelled without a `cancelled` arm.
+
+**Channel ends:** The compiler knows them by name: `must record ChannelSender<t>` and `ChannelReceiver<t>`, each with one `Int` field for the channel, as in `stdlib/concurrent`. A channel holds one word for each message. An `Int` is its own word and needs a channel from `sal_rt_chan_new_plain`. All others need one from `sal_rt_chan_new`, which owns what it holds: a `String`, `Bytes` or `List<t>` travels as its handle, and any other type in an `Own<t>` box. Whoever writes a library with these calls has to pick the right one, because no check can.
+
+**On the VM** fibers take turns in a fixed order, so a program does the same in every run. Time only passes while no fiber can go on, or a little with each question such as `sal_rt_fiber_is_cancelled`. Where native code would wait for ever, the VM traps with `all fibers wait for each other`.

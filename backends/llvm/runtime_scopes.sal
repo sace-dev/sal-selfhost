@@ -1,0 +1,222 @@
+namespace backends.llvm.runtime_scopes
+  use types::mir
+
+  use util::text
+
+  use util::text_index
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::calls
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::runtime_fibers
+
+  use backends::llvm::storage
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- What `scope`, `spawn` and `select` need besides plain calls of the runtime.
+  -- The runtime starts a fiber with one pointer, so each function of a fiber gets a start of this type.
+  function startSymbol(fiber: String) returns String effects [alloc]
+  do
+    return "sal_start_" + llvmName(fiber)
+  end
+
+  -- Asks for the start of a fiber, for the way out of a scope if the name is empty, or for the clock.
+  -- Each stands once in every module that uses it. No start or way out may have a call inlined, as in any
+  -- function that waits.
+  function requestFiberHelper(edit builder: LlvmBuilder, fiber: String) effects [alloc]
+  do
+    if builder.planning
+      listPush(builder.demands, LlvmDemand(-7, fiber))
+      return
+    end
+    if indexFirstText(edit builder.callees, "@" + startSymbol(fiber), 0) >= 0
+      return
+    end
+    if fiber == ""
+      requestDeclaration(edit builder, fiberSignature("sal_rt_scope_exit"))
+      var body = "define internal void @sal_leave_scope(ptr %slot) #0 {\n  %word = load i64, ptr %slot\n  store i64 0, ptr %slot\n"
+      body = body + "  %scope = inttoptr i64 %word to ptr\n  %trap = call i64 @sal_rt_scope_exit(ptr %scope) noinline\n  ret void\n}\n\n"
+      appendLlvmText(edit builder.globals, body)
+      return
+    end
+    if fiber == clockSymbol()
+      requestDeclaration(edit builder, "i32 @clock_gettime(i32, ptr)")
+      appendLlvmText(edit builder.globals, clockText())
+      return
+    end
+    let header = "define internal void @" + startSymbol(fiber) + "(ptr %environment) #0 {\n"
+    let call = "  call void @sal_fn_" + llvmName(fiber) + "(i64 0, i64 %word) noinline\n"
+    appendLlvmText(edit builder.globals, header + "  %word = ptrtoint ptr %environment to i64\n" + call + "  ret void\n}\n\n")
+  end
+
+  -- Reads `CLOCK_MONOTONIC`, as `sal_rt_timer.inc` does. It is 1 on Linux and 6 on Darwin, where 1 is
+  -- no clock.
+  private function clockText() returns String effects [alloc]
+  do
+    let head = "define internal i64 @" + startSymbol(clockSymbol()) + "() {\n  %time = alloca { i64, i64 }\n  store { i64, i64 } zeroinitializer, ptr %time\n"
+    let linux = "  %status = call i32 @clock_gettime(i32 1, ptr %time)\n  %failed = icmp ne i32 %status, 0\n  br i1 %failed, label %darwin, label %read\n"
+    let darwin = "darwin:\n  %other = call i32 @clock_gettime(i32 6, ptr %time)\n  br label %read\nread:\n  %seconds = load i64, ptr %time\n"
+    let parts = "  %place = getelementptr { i64, i64 }, ptr %time, i64 0, i32 1\n  %nanos = load i64, ptr %place\n"
+    return head + linux + darwin + parts + "  %whole = mul i64 %seconds, 1000000\n  %part = sdiv i64 %nanos, 1000\n  %micros = add i64 %whole, %part\n  ret i64 %micros\n}\n\n"
+  end
+
+  function entersScope(expression: MirExpression) returns Bool
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, _, _)
+        symbol == "sal_rt_scope_enter"
+      else
+        false
+    end
+  end
+
+  -- No fiber may live on when its scope is gone, so a trap in the body also leaves through the exit. It
+  -- empties the slot, and does nothing for an empty one.
+  function trackScope(edit builder: LlvmBuilder, address: String) effects [alloc]
+  do
+    requestFiberHelper(edit builder, "")
+    appendLlvmText(edit builder.slots, "  store i64 0, ptr " + address + "\n")
+    listPush(builder.owners, OwnerSlot(address, "call void @sal_leave_scope(ptr " + address + ")", "store i64 0, ptr " + address))
+  end
+
+  -- The saved word of a message owns it until an arm of the `select` is chosen, so a trap or a way out
+  -- before that releases it. Zero owns nothing.
+  function trackMessage(edit builder: LlvmBuilder, expression: MirExpression, address: String) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, operands, _)
+        if symbol == ownedWordSymbol()
+          match fixedOperands(operands)
+            case OneOperand(handle)
+              trackSlot(edit builder, LlvmValue(handle.valueType, address), true)
+            else
+              return
+          end
+        end
+      else
+        return
+    end
+  end
+
+  -- The end of a scope. A trap of one of its fibers goes on here.
+  function emitScopeExit(edit builder: LlvmBuilder, operands: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(operands)
+      case OneOperand(scope)
+        let slot = expressionAddress(edit builder, scope)
+        requestFiberHelper(edit builder, "")
+        instruction(edit builder, "call void @sal_leave_scope(ptr " + slot.operand + ")")
+        checkSticky(edit builder)
+        return "0"
+      else
+        return llvmError(edit builder, "a scope exit has one operand")
+    end
+  end
+
+  -- One more owner of a handle, for a table or channel that will own it.
+  function emitOwnedWord(edit builder: LlvmBuilder, operands: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(operands)
+      case OneOperand(handle)
+        let value = expressionValue(edit builder, handle)
+        return cloneValue(edit builder, value)
+      else
+        return llvmError(edit builder, "an owned word has one operand")
+    end
+  end
+
+  -- What the passes ask of the fiber runtime. A scope ends through its slot, all else is a plain call.
+  function emitFiberOperation(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    operands: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    if request.symbol == ownedWordSymbol()
+      return emitOwnedWord(edit builder, operands)
+    end
+    if request.symbol == clockSymbol()
+      requestFiberHelper(edit builder, clockSymbol())
+      return emitInvocation(edit builder, "i64", startSymbol(clockSymbol()) + "()")
+    end
+    if request.symbol == "sal_rt_scope_exit"
+      return emitScopeExit(edit builder, operands)
+    end
+    return emitFiberCall(edit builder, request, operands)
+  end
+
+  -- A call of the function of a fiber starts it. The fiber owns the box from here on.
+  function emitSpawn(edit builder: LlvmBuilder, fiber: String, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(expression)
+              let value = if listLength(parts) == 0
+                expressionValue(edit builder, expression)
+              else
+                ownedExpression(edit builder, expression)
+              end
+              listPush(parts, runtimeOperand(edit builder, value, true))
+            case MirArgumentPlace(_)
+              return llvmError(edit builder, "a fiber takes no place")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) != 2
+      return llvmError(edit builder, "a fiber starts with its scope and its box")
+    end
+    if builder.sharded
+      listPush(builder.demands, LlvmDemand(-4, fiber))
+    end
+    requestFiberHelper(edit builder, fiber)
+    requestDeclaration(edit builder, fiberSignature("sal_rt_fiber_spawn"))
+    let start = "ptr @" + startSymbol(fiber)
+    let _ = emitInvocation(edit builder, "i64", "sal_rt_fiber_spawn(" + listGet(parts, 0) + ", " + start + ", " + listGet(parts, 1) + ")")
+    checkSticky(edit builder)
+    return ""
+  end
+
+  -- Waits for one of `count` arms, whose table the runtime fills in.
+  function emitSelect(edit builder: LlvmBuilder, arguments: MirSeq<MirArgument>) returns String effects [alloc]
+  do
+    let parts: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(expression)
+              let value = expressionValue(edit builder, expression)
+              listPush(parts, typed(value))
+            case MirArgumentPlace(place)
+              let table = placeAddress(edit builder, place)
+              listPush(parts, "ptr " + table.operand)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    requestDeclaration(edit builder, fiberSignature("sal_rt_select"))
+    let winner = emitInvocation(edit builder, "i64", "sal_rt_select(" + joinText(parts, ", ") + ")")
+    checkSticky(edit builder)
+    return winner
+  end
+end

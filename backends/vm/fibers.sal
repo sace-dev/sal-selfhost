@@ -1,0 +1,262 @@
+namespace backends.vm.fibers
+  use backends::vm::cells
+
+  use backends::vm::fiber_waits
+
+  use backends::vm::stack
+
+  use backends::vm::value
+
+  use types::bc
+
+  use types::span
+
+  -- Fibers of the VM take turns: one runs until it has to wait, and the one that is ready for the longest
+  -- time goes on. So a program does the same in every run.
+  choice VmWait
+    VmWaitNone
+    VmWaitStart
+    VmWaitWake
+    VmWaitArm
+    VmWaitScope
+  end
+
+  -- What the machine holds for the running fiber, and keeps here for the others.
+  record VmStacks
+    operands: List<VmCell>
+    top: Int
+    locals: List<VmCell>
+    touched: List<Int>
+    touchedCount: Int
+    callers: List<VmFrame>
+    depth: Int
+    frame: VmFrame
+    pending: Option<TrapCode>
+  end
+
+  -- `scope` is the innermost one, or -1. A row that is not in use has the next such row there. Every end
+  -- of a wait changes `ticket`, so what still refers to the old one is out of date. `arms` is the table
+  -- of a `select`; a plain send has one of its own, and its answer is the status alone. `answer` is what
+  -- the call gives that waited.
+  record VmFiber
+    scope: Int
+    ticket: Int
+    wait: VmWait
+    arms: List<VmValue>
+    isTable: Bool
+    answer: VmValue
+    isWoken: Bool
+  end
+
+  -- `owner` is the fiber that entered the scope, and `live` counts the fibers in it. `trap` is the first
+  -- one of them, which goes on in the owner. A row that is not in use has the next such row in `outer`.
+  record VmScope
+    outer: Int
+    owner: Int
+    live: Int
+    isCancelled: Bool
+    trap: Option<VmTrap>
+  end
+
+  record VmWaiter
+    fiber: Int
+    ticket: Int
+    arm: Int
+  end
+
+  -- Fibers in the order they came; those before `head` are gone. Past `limit` the outdated ones go too.
+  record VmWaiters
+    items: List<VmWaiter>
+    head: Int
+    limit: Int
+  end
+
+  -- `buffer` holds sent values from `head` on. `isOpen` says whether the receiver is. A row that is not
+  -- in use has no ends, and the next such row in `capacity`.
+  record VmChannel
+    capacity: Int
+    senders: Int
+    isOpen: Bool
+    buffer: List<VmValue>
+    head: Int
+    sending: VmWaiters
+    receiving: VmWaiters
+  end
+
+  record VmTimer
+    deadline: Int
+    waiter: VmWaiter
+  end
+
+  -- `clock` counts microseconds. It jumps to `alarm`, the earliest timer, if no fiber is ready. Calls
+  -- that a fiber may repeat until time goes by move it a little. `turn` makes each `select` start at
+  -- another arm.
+  record VmFibers
+    rows: List<VmFiber>
+    stacks: List<VmStacks>
+    ready: List<Int>
+    readyHead: Int
+    freeFiber: Int
+    scopes: List<VmScope>
+    freeScope: Int
+    channels: List<VmChannel>
+    freeChannel: Int
+    timers: List<VmTimer>
+    timerLimit: Int
+    alarm: Int
+    clock: Int
+    turn: Int
+    running: Int
+  end
+
+  function vmFibersNew() returns VmFibers effects [alloc]
+  do
+    return VmFibers(
+      rows: listNew(),
+      stacks: listNew(),
+      ready: listNew(),
+      readyHead: 0,
+      freeFiber: -1,
+      scopes: listNew(),
+      freeScope: -1,
+      channels: listNew(),
+      freeChannel: -1,
+      timers: listNew(),
+      timerLimit: 64,
+      alarm: vmNever(),
+      clock: 0,
+      turn: 0,
+      running: 0,
+    )
+  end
+
+  private function vmEmptyStacks() returns VmStacks effects [alloc]
+  do
+    return VmStacks(listNew(), 0, listNew(), listNew(), 0, listNew(), 0, VmFrame(0, 0, 0, 0, 0, 0, 0), None)
+  end
+
+  -- Moves the stacks out of the machine and leaves empty ones, so nothing is copied when it writes on.
+  function vmTakeStacks(edit machine: VmMachine) returns VmStacks effects [alloc]
+  do
+    let stacks = VmStacks(machine.operands, machine.top, machine.locals, machine.touched, machine.touchedCount, machine.callers, machine.depth, machine.frame, machine.pending)
+    vmPutStacks(edit machine, take vmEmptyStacks())
+    return stacks
+  end
+
+  function vmPutStacks(edit machine: VmMachine, take stacks: VmStacks) effects [alloc]
+  do
+    machine.operands = stacks.operands
+    machine.top = stacks.top
+    machine.locals = stacks.locals
+    machine.touched = stacks.touched
+    machine.touchedCount = stacks.touchedCount
+    machine.callers = stacks.callers
+    machine.depth = stacks.depth
+    machine.frame = stacks.frame
+    machine.pending = stacks.pending
+  end
+
+  -- The first row stands for the code that the run began with.
+  function vmStartFibers(edit machine: VmMachine) effects [alloc]
+  do
+    if listLength(machine.fibers.rows) == 0
+      let _ = vmAddFiber(edit machine, -1)
+    end
+  end
+
+  -- A row for a fiber in a scope. Its stacks are empty.
+  function vmAddFiber(edit machine: VmMachine, scope: Int) returns Int effects [alloc]
+  do
+    let free = machine.fibers.freeFiber
+    if free >= 0
+      let former = listGet(machine.fibers.rows, free)
+      machine.fibers.freeFiber = former.scope
+      listSet(machine.fibers.rows, free, VmFiber(scope, former.ticket, VmWaitNone, listNew(), false, VmUnit, false))
+      return free
+    end
+    listPush(machine.fibers.rows, VmFiber(scope, 0, VmWaitNone, listNew(), false, VmUnit, false))
+    listPush(machine.fibers.stacks, vmEmptyStacks())
+    return listLength(machine.fibers.rows) - 1
+  end
+
+  -- Gives back the row of a fiber whose function is done, and says which scope it ran in.
+  function vmFreeFiber(edit fibers: VmFibers, index: Int) returns Int effects [alloc]
+  do
+    let row = listGet(fibers.rows, index)
+    let next = fibers.freeFiber
+    listSet(fibers.rows, index, VmFiber(next, row.ticket + 1, VmWaitNone, listNew(), false, VmUnit, false))
+    fibers.freeFiber = index
+    return row.scope
+  end
+
+  -- The scope is gone, and its owner is back in the one around it. Gives the trap of its fibers.
+  function vmEndScope(edit fibers: VmFibers, index: Int) returns Option<VmTrap> effects [alloc]
+  do
+    let scope = listGet(fibers.scopes, index)
+    var row = listGet(fibers.rows, scope.owner)
+    row.scope = scope.outer
+    listSet(fibers.rows, scope.owner, row)
+    listSet(fibers.scopes, index, VmScope(fibers.freeScope, -1, 0, false, None))
+    fibers.freeScope = index
+    return scope.trap
+  end
+
+  -- What the exit of a scope gives, once no fiber is left in it.
+  function vmExitScope(edit fibers: VmFibers, index: Int) returns VmResult effects [alloc]
+  do
+    return match vmEndScope(edit fibers, index)
+      case Some(trap)
+        VmTrapped(trap)
+      case None
+        VmSuccess(vmWord(0))
+    end
+  end
+
+  -- Goes on with the next fiber that is ready. If none ever will be, native code would hang. The owner of
+  -- a scope only leaves it here, so it may go on with a trap.
+  function vmSwitch(edit machine: VmMachine) returns Option<VmResult> effects [alloc]
+  do
+    if machine.fibers.readyHead >= listLength(machine.fibers.ready)
+      vmKeepTimers(edit machine.fibers)
+      if machine.fibers.alarm == vmNever()
+        return Some(VmTrapped(VmTrap(Contract, None, "all fibers wait for each other", true)))
+      end
+      let clock = machine.fibers.alarm
+      vmPassTime(edit machine.fibers, clock)
+    end
+    let head = machine.fibers.readyHead
+    let next = listGet(machine.fibers.ready, head)
+    machine.fibers.readyHead = head + 1
+    let running = machine.fibers.running
+    if next != running
+      let stacks = vmTakeStacks(edit machine)
+      listSet(machine.fibers.stacks, running, stacks)
+      vmContinue(edit machine, next)
+    end
+    let row = listGet(machine.fibers.rows, next)
+    listSet(machine.fibers.rows, next, VmFiber(row.scope, row.ticket, VmWaitNone, listNew(), false, VmUnit, row.isWoken))
+    let answer = if row.wait == VmWaitScope
+      vmExitScope(edit machine.fibers, row.scope)
+    else
+      VmSuccess(row.answer)
+    end
+    match answer
+      case VmSuccess(value)
+        if row.wait != VmWaitStart
+          vmPush(edit machine, value)
+        end
+      case VmTrapped(_)
+        return Some(answer)
+    end
+    return None
+  end
+
+  -- Puts the stacks of a fiber into the machine, which has none.
+  function vmContinue(edit machine: VmMachine, index: Int) effects [alloc]
+  do
+    let stacks = listGet(machine.fibers.stacks, index)
+    listSet(machine.fibers.stacks, index, vmEmptyStacks())
+    vmPutStacks(edit machine, take stacks)
+    machine.fibers.running = index
+  end
+end

@@ -1,0 +1,354 @@
+namespace backends.vm.scheduler
+  use backends::vm::channels
+
+  use backends::vm::fiber_waits
+
+  use backends::vm::fibers
+
+  use backends::vm::integer
+
+  use backends::vm::stack
+
+  use backends::vm::step
+
+  use backends::vm::value
+
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  -- Runtime calls of fibers carry this in front of their names, so the VM finds them at once.
+  function vmFiberMark() returns String
+  do
+    return "fiber:"
+  end
+
+  function vmIsFiberSymbol(symbol: String) returns Bool effects [alloc]
+  do
+    let parts = words("sal_rt_scope_ sal_rt_fiber_ sal_rt_chan_ sal_rt_select sal_rt_share_ sal_rt_sched_ sal_rt_worker_")
+    for index in 0..listLength(parts)
+      if startsWith(symbol, listGet(parts, index))
+        return true
+      end
+    end
+    return false
+  end
+
+  function vmIsFiberCall(operation: BytecodeOperation) returns Bool
+  do
+    return match operation
+      case BytecodeCallRuntime(symbol, _, _)
+        startsWith(symbol, vmFiberMark())
+      else
+        false
+    end
+  end
+
+  private function vmEnterScope(edit fibers: VmFibers) returns VmResult effects [alloc]
+  do
+    let running = fibers.running
+    let row = listGet(fibers.rows, running)
+    let scope = VmScope(row.scope, running, 0, false, None)
+    var index = fibers.freeScope
+    if index >= 0
+      fibers.freeScope = listGet(fibers.scopes, index).outer
+      listSet(fibers.scopes, index, scope)
+    else
+      index = listLength(fibers.scopes)
+      listPush(fibers.scopes, scope)
+    end
+    listSet(fibers.rows, running, VmFiber(index, row.ticket, row.wait, row.arms, row.isTable, row.answer, row.isWoken))
+    return VmSuccess(vmWord(index + 1))
+  end
+
+  -- The row that a word of the program stands for, or -1.
+  private function vmScopeAt(fibers: VmFibers, word: VmValue) returns Int
+  do
+    let index = vmIndex(word) - 1
+    return if index >= 0 and index < listLength(fibers.scopes) and listGet(fibers.scopes, index).owner >= 0
+      index
+    else
+      -1
+    end
+  end
+
+  private function vmLeaveScope(edit fibers: VmFibers, word: VmValue) returns Option<VmResult> effects [alloc]
+  do
+    if vmIndex(word) == 0
+      return Some(VmSuccess(vmWord(0)))
+    end
+    let index = vmScopeAt(fibers, word)
+    if index < 0
+      return Some(vmFault(Contract))
+    end
+    if listGet(fibers.scopes, index).live > 0
+      vmBeginWait(edit fibers, VmWaitScope)
+      return None
+    end
+    return Some(vmExitScope(edit fibers, index))
+  end
+
+  private function vmCancelScope(edit fibers: VmFibers, word: VmValue) returns VmResult effects [alloc]
+  do
+    let index = vmScopeAt(fibers, word)
+    if index < 0
+      return if vmIndex(word) == 0
+        VmSuccess(VmUnit)
+      else
+        vmFault(Contract)
+      end
+    end
+    vmCancelRow(edit fibers, index)
+    return VmSuccess(VmUnit)
+  end
+
+  -- All that waits in the scope, or in one inside of it, goes on.
+  function vmCancelRow(edit fibers: VmFibers, index: Int) effects [alloc]
+  do
+    var scope = listGet(fibers.scopes, index)
+    if scope.isCancelled
+      return
+    end
+    scope.isCancelled = true
+    listSet(fibers.scopes, index, scope)
+    for fiber in 0..listLength(fibers.rows)
+      let row = listGet(fibers.rows, fiber)
+      if row.wait == VmWaitArm and vmIsCancelled(fibers, row.scope)
+        let answer = vmCancelledAnswer(row.arms, row.isTable)
+        vmAnswer(edit fibers, fiber, answer)
+      else if row.wait == VmWaitWake and vmIsCancelled(fibers, row.scope)
+        vmAnswer(edit fibers, fiber, VmUnit)
+      end
+    end
+  end
+
+  -- The new fiber runs once the others let it. Its function gets the scope, which it has no use for, and
+  -- the box with all that it may use.
+  private function vmSpawn(edit machine: VmMachine, module: BytecodeModule, items: List<VmValue>) returns VmResult effects [alloc]
+  do
+    let scope = vmScopeAt(machine.fibers, listGet(items, 0))
+    let target = vmIndex(listGet(items, 2))
+    if scope < 0 or target < 0 or target >= listLength(module.functions) or listGet(module.functions, target).arity != 2
+      return vmFault(Contract)
+    end
+    let callee = listGet(module.functions, target)
+    vmLoadRoutine(edit machine, callee, target)
+    let parent = vmTakeStacks(edit machine)
+    vmPush(edit machine, listGet(items, 0))
+    vmPush(edit machine, listGet(items, 1))
+    vmEnter(edit machine, target)
+    let child = vmTakeStacks(edit machine)
+    vmPutStacks(edit machine, take parent)
+    let index = vmAddFiber(edit machine, scope)
+    listSet(machine.fibers.stacks, index, child)
+    var row = listGet(machine.fibers.rows, index)
+    row.wait = VmWaitStart
+    listSet(machine.fibers.rows, index, row)
+    var joined = listGet(machine.fibers.scopes, scope)
+    joined.live = joined.live + 1
+    listSet(machine.fibers.scopes, scope, joined)
+    vmMakeReady(edit machine.fibers, index)
+    return VmSuccess(vmWord(1))
+  end
+
+  -- The function of the running fiber has returned.
+  function vmFinishFiber(edit machine: VmMachine) returns Option<VmResult> effects [alloc]
+  do
+    let running = machine.fibers.running
+    let index = vmFreeFiber(edit machine.fibers, running)
+    return vmLeaveFiber(edit machine, index)
+  end
+
+  -- The running fiber was in the scope and is done. The last one lets the owner go on.
+  function vmLeaveFiber(edit machine: VmMachine, index: Int) returns Option<VmResult> effects [alloc]
+  do
+    var scope = listGet(machine.fibers.scopes, index)
+    scope.live = scope.live - 1
+    listSet(machine.fibers.scopes, index, scope)
+    let owner = listGet(machine.fibers.rows, scope.owner)
+    if scope.live == 0 and owner.wait == VmWaitScope and owner.scope == index
+      vmMakeReady(edit machine.fibers, scope.owner)
+    end
+    return vmSwitch(edit machine)
+  end
+
+  private function vmPark(edit fibers: VmFibers) returns Option<VmResult> effects [alloc]
+  do
+    let running = fibers.running
+    var row = listGet(fibers.rows, running)
+    if row.isWoken
+      row.isWoken = false
+      listSet(fibers.rows, running, row)
+      return Some(VmSuccess(VmUnit))
+    end
+    if vmIsCancelled(fibers, row.scope)
+      vmPoll(edit fibers, VmUnit)
+    else
+      vmBeginWait(edit fibers, VmWaitWake)
+    end
+    return None
+  end
+
+  private function vmWake(edit fibers: VmFibers, word: VmValue) returns VmResult effects [alloc]
+  do
+    let index = vmIndex(word) - 1
+    if index < 0 or index >= listLength(fibers.rows)
+      return vmFault(Contract)
+    end
+    var row = listGet(fibers.rows, index)
+    if row.wait == VmWaitWake
+      vmAnswer(edit fibers, index, VmUnit)
+    else
+      row.isWoken = true
+      listSet(fibers.rows, index, row)
+    end
+    return VmSuccess(VmUnit)
+  end
+
+  -- Calls with one operand that never wait.
+  private function vmPlainCall(edit fibers: VmFibers, symbol: String, first: VmValue) returns VmResult effects [alloc]
+  do
+    if symbol == "fiber:sal_rt_share_promote"
+      return VmSuccess(first)
+    end
+    if symbol == "fiber:sal_rt_scope_cancel"
+      return vmCancelScope(edit fibers, first)
+    end
+    if symbol == "fiber:sal_rt_fiber_wake"
+      return vmWake(edit fibers, first)
+    end
+    if symbol == "fiber:sal_rt_chan_new" or symbol == "fiber:sal_rt_chan_new_plain"
+      return vmNewChannel(edit fibers, vmSignedWord(first))
+    end
+    if symbol == "fiber:sal_rt_chan_clone_sender"
+      return vmCloneSender(edit fibers, first)
+    end
+    if symbol == "fiber:sal_rt_chan_close_sender"
+      return vmCloseSender(edit fibers, first)
+    end
+    if symbol == "fiber:sal_rt_chan_close_receiver"
+      return vmCloseReceiver(edit fibers, first)
+    end
+    if symbol == "fiber:sal_rt_chan_drop"
+      let _ = vmCloseReceiver(edit fibers, first)
+      return vmCloseSender(edit fibers, first)
+    end
+    if symbol == "fiber:sal_rt_sched_init"
+      return VmSuccess(VmUnit)
+    end
+    return vmFault(Contract)
+  end
+
+  -- The table for one arm that sends (1) or receives (0). Its status is that of a cancelled call until the
+  -- arm wins.
+  private function vmPlainArm(kind: Int, channel: VmValue, value: VmValue) returns List<VmValue> effects [alloc]
+  do
+    let arms: List<VmValue> = listNew()
+    listPush(arms, vmWord(kind))
+    listPush(arms, channel)
+    listPush(arms, value)
+    listPush(arms, vmWord(-1))
+    for _ in 0..4
+      listPush(arms, vmWord(0))
+    end
+    return arms
+  end
+
+  -- Gives nothing if the fiber waits or lets others go first. Then its row gets the answer.
+  private function vmFiberCall(edit machine: VmMachine, symbol: String, items: List<VmValue>) returns Option<VmResult>
+    effects [alloc]
+  do
+    if symbol == "fiber:sal_rt_scope_enter"
+      return Some(vmEnterScope(edit machine.fibers))
+    end
+    if symbol == "fiber:sal_rt_fiber_current"
+      return Some(VmSuccess(vmWord(machine.fibers.running + 1)))
+    end
+    if symbol == "fiber:$select.clock"
+      return Some(VmSuccess(vmWord(machine.fibers.clock)))
+    end
+    if symbol == "fiber:sal_rt_fiber_park"
+      return vmPark(edit machine.fibers)
+    end
+    if symbol == "fiber:sal_rt_fiber_yield"
+      vmPoll(edit machine.fibers, VmUnit)
+      return None
+    end
+    if symbol == "fiber:sal_rt_fiber_is_cancelled"
+      let running = machine.fibers.running
+      let isCancelled = vmIsCancelled(machine.fibers, listGet(machine.fibers.rows, running).scope)
+      let answer = if isCancelled
+        1
+      else
+        0
+      end
+      vmPoll(edit machine.fibers, vmWord(answer))
+      return None
+    end
+    if listLength(items) == 0
+      return Some(VmSuccess(VmUnit))
+    end
+    let first = listGet(items, 0)
+    if startsWith(symbol, "fiber:sal_rt_select")
+      return vmSelect(edit machine.fibers, vmFields(first), true)
+    end
+    if symbol == "fiber:sal_rt_chan_send" and listLength(items) == 2
+      return vmSelect(edit machine.fibers, vmPlainArm(1, first, listGet(items, 1)), false)
+    end
+    if symbol == "fiber:sal_rt_chan_recv" and listLength(items) == 2
+      return vmSelect(edit machine.fibers, vmPlainArm(0, first, vmWord(0)), true)
+    end
+    if symbol == "fiber:sal_rt_chan_recv_at"
+      let message = "the VM has no addresses: declare the output of `sal_rt_chan_recv` as `edit`"
+      return Some(VmTrapped(VmTrap(Contract, None, message, false)))
+    end
+    if symbol == "fiber:sal_rt_scope_exit"
+      return vmLeaveScope(edit machine.fibers, first)
+    end
+    return Some(vmPlainCall(edit machine.fibers, symbol, first))
+  end
+
+  -- Runs one instruction that calls the runtime of the fibers. If the fiber has to wait, another one goes
+  -- on from here.
+  function vmFiberStep(
+    edit machine: VmMachine,
+    module: BytecodeModule,
+    operation: BytecodeOperation
+  ) returns Option<VmResult>
+    effects [alloc]
+  do
+    match operation
+      case BytecodeCallRuntime(symbol, count, checkError)
+        let items = vmTake(edit machine, count as Int)
+        match machine.pending
+          case Some(code)
+            if checkError
+              return Some(vmFault(code))
+            end
+          case None
+            vmStartFibers(edit machine)
+        end
+        let outcome = if symbol == "fiber:sal_rt_fiber_spawn" and count == 3
+          Some(vmSpawn(edit machine, module, items))
+        else
+          vmFiberCall(edit machine, symbol, items)
+        end
+        match outcome
+          case None
+            return vmSwitch(edit machine)
+          case Some(finished)
+            match finished
+              case VmSuccess(value)
+                vmPush(edit machine, value)
+                return None
+              case VmTrapped(_)
+                return outcome
+            end
+        end
+      else
+        return Some(vmFault(Contract))
+    end
+  end
+end

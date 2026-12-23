@@ -22,6 +22,7 @@ struct SalFiber {
     _Atomic uint32_t state;
     bool is_thread;
     int64_t trap; // Pending in the fiber while it isn't running.
+    int64_t net_error; // Of its last call on a socket.
     SalScope *scope; // The innermost open one.
     void (*entry)(void *);
     void *argument;
@@ -96,3 +97,4 @@ static SAL_NOINLINE uint64_t next_random(void) {
 #include "sal_rt_timer.inc"
 #include "sal_rt_select.inc"
 #include "sal_rt_start.inc"
+#include "sal_rt_net.inc"

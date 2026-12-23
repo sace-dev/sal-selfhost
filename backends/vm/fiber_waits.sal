@@ -1,0 +1,179 @@
+namespace backends.vm.fiber_waits
+  use backends::vm::fibers
+
+  use backends::vm::integer
+
+  use backends::vm::value
+
+  use types::bc
+
+  -- How fibers of the VM start and stop to wait. Lines and timers may still name a wait that is over, so
+  -- each entry is compared with the row of its fiber.
+  function vmWord(number: Int) returns VmValue
+  do
+    return vmNumber(number as Int128, BytecodeInt64)
+  end
+
+  function vmMakeReady(edit fibers: VmFibers, index: Int) effects [alloc]
+  do
+    if fibers.readyHead > 1024 and fibers.readyHead * 2 > listLength(fibers.ready)
+      let rest: List<Int> = listNew()
+      for position in fibers.readyHead..listLength(fibers.ready)
+        listPush(rest, listGet(fibers.ready, position))
+      end
+      fibers.ready = rest
+      fibers.readyHead = 0
+    end
+    listPush(fibers.ready, index)
+  end
+
+  -- The running fiber waits from here on. Its row says what for, and `vmSwitch` finds another one.
+  function vmBeginWait(edit fibers: VmFibers, wait: VmWait) effects [alloc]
+  do
+    let running = fibers.running
+    var row = listGet(fibers.rows, running)
+    row.wait = wait
+    listSet(fibers.rows, running, row)
+  end
+
+  -- Ends the wait of a fiber, whose call gives `answer`.
+  function vmAnswer(edit fibers: VmFibers, index: Int, answer: VmValue) effects [alloc]
+  do
+    let row = listGet(fibers.rows, index)
+    listSet(fibers.rows, index, VmFiber(row.scope, row.ticket + 1, VmWaitNone, listNew(), false, answer, row.isWoken))
+    vmMakeReady(edit fibers, index)
+  end
+
+  function vmIsCurrent(fibers: VmFibers, waiter: VmWaiter) returns Bool
+  do
+    return listGet(fibers.rows, waiter.fiber).ticket == waiter.ticket
+  end
+
+  -- The first fiber in line that still waits, or -1.
+  function vmNextWaiter(fibers: VmFibers, edit line: VmWaiters) returns VmWaiter effects [alloc]
+  do
+    while line.head < listLength(line.items)
+      let waiter = listGet(line.items, line.head)
+      line.head = line.head + 1
+      if vmIsCurrent(fibers, waiter)
+        return waiter
+      end
+    end
+    line.items = listNew()
+    line.head = 0
+    return VmWaiter(-1, 0, 0)
+  end
+
+  function vmEmptyLine() returns VmWaiters effects [alloc]
+  do
+    return VmWaiters(listNew(), 0, 64)
+  end
+
+  function vmJoinLine(fibers: VmFibers, edit line: VmWaiters, waiter: VmWaiter) effects [alloc]
+  do
+    if listLength(line.items) >= line.limit
+      let rest: List<VmWaiter> = listNew()
+      for position in line.head..listLength(line.items)
+        let item = listGet(line.items, position)
+        if vmIsCurrent(fibers, item)
+          listPush(rest, item)
+        end
+      end
+      line.items = rest
+      line.head = 0
+      line.limit = listLength(rest) * 2 + 64
+    end
+    listPush(line.items, waiter)
+  end
+
+  -- What an arm that won gives its `select`: its position, and the table with the outcome in it.
+  function vmFinishArm(edit fibers: VmFibers, waiter: VmWaiter, outcome: VmArrival) effects [alloc]
+  do
+    let row = listGet(fibers.rows, waiter.fiber)
+    if not row.isTable
+      vmAnswer(edit fibers, waiter.fiber, vmWord(outcome.status))
+      return
+    end
+    let answer = vmTableAnswer(row.arms, waiter.arm, outcome)
+    vmAnswer(edit fibers, waiter.fiber, answer)
+  end
+
+  -- `status` is that of the runtime: 1 for done and 0 for closed, or -1 if the channel is not ready.
+  record VmArrival
+    status: Int
+    value: VmValue
+  end
+
+  function vmTableAnswer(arms: List<VmValue>, arm: Int, outcome: VmArrival) returns VmValue effects [alloc]
+  do
+    let table = listClone(arms)
+    if arm >= 0
+      listSet(table, arm * 8 + 2, outcome.value)
+      listSet(table, arm * 8 + 3, vmWord(outcome.status))
+    end
+    let parts: List<VmValue> = listNew()
+    listPush(parts, vmWord(arm))
+    listPush(parts, VmArray(table))
+    return VmArray(parts)
+  end
+
+  -- Later than any deadline.
+  function vmNever() returns Int
+  do
+    return 9000000000000000000
+  end
+
+  function vmKeepTimers(edit fibers: VmFibers) effects [alloc]
+  do
+    let rest: List<VmTimer> = listNew()
+    var alarm = vmNever()
+    for position in 0..listLength(fibers.timers)
+      let timer = listGet(fibers.timers, position)
+      if vmIsCurrent(fibers, timer.waiter)
+        alarm = min(alarm, timer.deadline)
+        listPush(rest, timer)
+      end
+    end
+    fibers.timers = rest
+    fibers.alarm = alarm
+    fibers.timerLimit = listLength(rest) * 2 + 64
+  end
+
+  -- Wakes the waiter after some milliseconds, unless another arm of its `select` wins first.
+  function vmAddTimer(edit fibers: VmFibers, milliseconds: Int, waiter: VmWaiter) effects [alloc]
+  do
+    if listLength(fibers.timers) >= fibers.timerLimit
+      vmKeepTimers(edit fibers)
+    end
+    let deadline = fibers.clock + min(milliseconds, 4000000000000000) * 1000
+    listPush(fibers.timers, VmTimer(deadline, waiter))
+    fibers.alarm = min(fibers.alarm, deadline)
+  end
+
+  -- Moves the clock on. All `after` arms whose time has come win, the earliest first.
+  function vmPassTime(edit fibers: VmFibers, clock: Int) effects [alloc]
+  do
+    fibers.clock = max(fibers.clock, clock)
+    while fibers.alarm <= fibers.clock
+      let alarm = fibers.alarm
+      for position in 0..listLength(fibers.timers)
+        let timer = listGet(fibers.timers, position)
+        if timer.deadline == alarm and vmIsCurrent(fibers, timer.waiter)
+          let limit = listGet(listGet(fibers.rows, timer.waiter.fiber).arms, timer.waiter.arm * 8 + 2)
+          vmFinishArm(edit fibers, timer.waiter, VmArrival(0, limit))
+        end
+      end
+      vmKeepTimers(edit fibers)
+    end
+  end
+
+  -- A fiber may ask without waiting until another one did something, or until time has passed. So each
+  -- such question lets the others go on and takes ten microseconds.
+  function vmPoll(edit fibers: VmFibers, answer: VmValue) effects [alloc]
+  do
+    let running = fibers.running
+    vmAnswer(edit fibers, running, answer)
+    let clock = fibers.clock + 10
+    vmPassTime(edit fibers, clock)
+  end
+end

@@ -35,7 +35,7 @@ These were measured before copy-on-write, at `af3e690f32bd`, and not since:
 
 ## Fiber Runtime (`624b866b87d6`)
 
-The C runtime alone, measured when it landed and not since the audit fixes that followed. SAL code cannot start fibers yet. The Linux host had other load.
+The C runtime alone, measured when it landed and not since the audit fixes that followed. SAL code adds a box per fiber and per message, and the next section measures that. The Linux host had other load.
 
 | | macOS arm64, 1 worker | Linux, 1 worker | Linux, 32 workers |
 |---|---:|---:|---:|
@@ -45,6 +45,50 @@ The C runtime alone, measured when it landed and not since the audit fixes that 
 | Channel of capacity 256, one sender and one receiver | **39M msg/s** | **30M msg/s** | 5.6M msg/s |
 
 With one parent, more workers make a spawn slower, as they contend for the lock of its scope.
+
+## Fibers in SAL Code (`fad46011e130`)
+
+Two programs in pure SAL, with `scope`, `spawn`, `select` and channels. Median of 3 runs, highest peak RSS. The [fiber benchmark README](../benchmarks/fibers/README.md) says how to run them and has the numbers for every worker count.
+
+### Shared Snapshot
+
+256 fibers answer 128 rounds of overlap questions about one CAD assembly with 1,000,000 features. All of them read the same snapshot, and each sends its results through a channel.
+
+| Workers | `sal3 build` | Speedup | Peak RSS | With LTO | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 5,302.9 ms | 1.00x | 33.7 MiB | 1,208.6 ms | 1.00x |
+| 4 | 1,383.5 ms | 3.83x | 34.1 MiB | 316.8 ms | 3.82x |
+| 8 | 696.0 ms | 7.62x | 34.6 MiB | 164.6 ms | 7.34x |
+| 16 | 397.6 ms | 13.34x | 35.2 MiB | 119.2 ms | 10.14x |
+| 32 | **249.9 ms** | **21.22x** | **37.2 MiB** | **85.9 ms** | **14.07x** |
+
+- The checksum was 662072146 in every run, with any number of workers and in a plain loop without fibers.
+- No fiber copies the snapshot. In a changed program, where each fiber wrote to its own copy of one 8 MB list, the peak with 32 workers was 277 MiB.
+- `sal3 build` does not inline runtime calls. LTO does, which is about 4 times faster and scales less far.
+
+### Fibers and Messages
+
+Time for each spawn or message, over the wall time of all of them:
+
+| | 1 worker | 8 workers | 32 workers |
+|---|---:|---:|---:|
+| Spawn + join, 64 parents | 135 ns | 100 ns | **24 ns** (42M/s in total) |
+| Spawn + join, one parent | 429 ns | 829 ns | 892 ns |
+| Buffered message, capacity 256 | **31 ns** (32M/s) | 170 ns | 113 ns |
+| Ping-pong message, no buffer | 95 ns | 331 ns | 357 ns |
+
+Only spawning from many parents gets faster with more workers. All workers contend for the lock of a single parent or channel, so there more of them cost time. Give each fiber enough work for each message, as the snapshot program does.
+
+## TCP Reactor (`3603148bf115`)
+
+An echo server with one fiber per connection, on `epoll` (Linux) and `kqueue` (macOS). A C program called the runtime directly, so this leaves out `stdlib/net`. Clients and server shared one process and its workers, and talked over loopback. Each number is a single run, and the program is not in the repository.
+
+| Connections × message | Linux, 8 workers | Linux, 32 workers (default) | macOS arm64, best |
+|---|---:|---:|---:|
+| 256 × 64 B | **1.16M echoes/s** | 421k echoes/s | **139k echoes/s** |
+| 64 × 64 KiB, each way | 20 GB/s | **28 GB/s** | **3.6 GB/s** |
+
+Small messages are fastest on Linux with 8 workers, and 32 make them almost 3 times slower. On macOS the number of workers makes little difference.
 
 ## Formal Gates (`e0bd59c2ed61`)
 
