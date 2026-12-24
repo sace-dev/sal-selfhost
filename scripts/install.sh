@@ -120,7 +120,7 @@ check_links() {
     done
 }
 
-parts='bin lib libexec share LICENSE README.md VERSION'
+parts='bin lib libexec share licenses LICENSE README.md VERSION'
 
 # Runs on every exit. An interrupted replacement goes back to the old version.
 clean_up() {
@@ -142,13 +142,14 @@ clean_up() {
 
 replace_home() {
     for part in $parts; do
-        [ -e "$release/$part" ] || die "$tarball has no $part"
+        # Older releases have no licenses.
+        [ -e "$release/$part" ] || [ "$part" = licenses ] || die "$tarball has no $part"
     done
     mkdir "$work/old"
     replacing=1
     for part in $parts; do
         if [ -e "$home/$part" ]; then mv "$home/$part" "$work/old/$part"; fi
-        mv "$release/$part" "$home/$part"
+        if [ -e "$release/$part" ]; then mv "$release/$part" "$home/$part"; fi
     done
     replacing=0
 }

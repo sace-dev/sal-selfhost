@@ -86,7 +86,8 @@ itself and those that inlined it.
 - It needs Clang with a linker that can do ThinLTO: lld of the same LLVM
   version on Linux, the Xcode tools on macOS. Without one the build fails and
   says so. It never makes a plain program instead.
-- The hosted library (`runtime/stdlib_ffi`) is linked as it is.
+- The hosted library (`runtime/stdlib_ffi`) is linked as it is, and only if the
+  program calls it.
 
 Build times in ms for the program of the stdlib tests (580 objects) on Linux
 x86_64, median and range of 5 rounds. Other work was running on the machine, so

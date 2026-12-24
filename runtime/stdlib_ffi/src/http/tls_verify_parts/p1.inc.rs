@@ -58,6 +58,23 @@ impl SignatureVerificationAlgorithm for EcdsaP256Verify {
         alg_id::ECDSA_SHA256
     }
 }
+/// ECDSA over P-384 with SHA-384 and a DER-encoded signature.
+#[derive(Debug)]
+pub struct EcdsaP384Verify;
+impl SignatureVerificationAlgorithm for EcdsaP384Verify {
+    // @sace-calls p384_verify_der
+    fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+        p384_verify_der(public_key, message, signature).map_err(|_| InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ECDSA_P384
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::ECDSA_SHA384
+    }
+}
 /// RSASSA-PKCS1-v1_5 verification (RFC 8017 section 8.2.2).
 fn rsa_pkcs1_check(key: &rsa::PublicKey, prefix: &[u8], digest: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
     use rsa::traits::PublicKeyParts;

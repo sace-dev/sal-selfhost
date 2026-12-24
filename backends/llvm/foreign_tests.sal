@@ -21,11 +21,16 @@ namespace backends.llvm.llvm_tests
 
   function emitSourceToLlvm(source: String, shards: Int) returns String effects [alloc]
   do
+    return emitSourceFor(source, LlvmOutput("", shards, false))
+  end
+
+  function emitSourceFor(source: String, output: LlvmOutput) returns String effects [alloc]
+  do
     var program = checkFlatSource(source)
     let request = PipelineRequest(listNew(), capabilitiesFor(TargetLlvm), noProvedFacts())
     match lowerFlatMir(edit program, take request)
       case MirReady(module)
-        let emitted = emitLlvmShards(module, "", LlvmOutput("", shards, false))
+        let emitted = emitLlvmShards(module, "", output)
         assertEq(listLength(emitted.errors), 0)
         return emitted.llvmText
       else
@@ -62,7 +67,7 @@ namespace backends.llvm.llvm_tests
   end
 
   -- Which calls of the function `name` have to stay out of line: `all`, `some` or `none` of them.
-  -- Read helpers don't count, because they keep the calls inside them out of line.
+  -- Read helpers, LLVM intrinsics and compiler barriers don't count.
   function keptCalls(llvmText: String, name: String) returns String effects [alloc]
   do
     let start = splitText(llvmText, " @sal_fn_" + name + "(")
@@ -76,7 +81,8 @@ namespace backends.llvm.llvm_tests
       end
       for position in 1..listLength(lines)
         let line = listGet(lines, position)
-        if containsText(line, " call ") and not containsText(line, "@__sal_list_") and not containsText(line, "@__sal_own_data(")
+        let ignored = containsText(line, "@__sal_list_") or containsText(line, "@__sal_own_data(") or containsText(line, "@llvm.") or containsText(line, "call void asm sideeffect")
+        if containsText(line, " call ") and not ignored
           made = made + 1
           if endsWith(line, ") noinline")
             kept = kept + 1
@@ -97,9 +103,15 @@ namespace backends.llvm.llvm_tests
   test "LLVM keeps every call of a function that may wait out of line and no other" effects [alloc]
   do
     let body = "do\n  let items: List<Int> = listNew()\n  listPush(items, number)\n  return listLength(items) + plain(number)\nend\n"
+    let leaf = "function leaf(number: Int) returns Int\ndo\n  return number ^ 1\nend\n"
+    let leafChain = "function leafChain(number: Int) returns Int\ndo\n  return leaf(number) ^ 1\nend\n"
     let plain = "function plain(number: Int) returns Int\ndo\n  return number + 1\nend\n"
+    let chain = "function chain(number: Int) returns Int\ndo\n  return plain(number) + 1\nend\n"
     let pure = "function pure(number: Int) returns Int\ndo\n  return plain(number) + plain(number)\nend\n"
-    var source = plain + pure
+    let foreign = "extern function c_tls_probe(value: Int) returns Int effects [ffi]\nfunction wrap(value: Int) returns Int effects [ffi]\ndo\n  return c_tls_probe(value)\nend\n"
+    let caller = "function waiter(value: Int) returns Int effects [concurrent, ffi]\ndo\n  return plain(value) + chain(value) + wrap(value)\nend\n"
+    let fastCaller = "function fastWaiter(value: Int) returns Int effects [concurrent]\ndo\n  return leaf(value) ^ leafChain(value)\nend\n"
+    var source = leaf + leafChain + plain + chain + pure + foreign + caller + fastCaller
     let names = words("alloc log hw ffi concurrent io net")
     for index in 0..7
       let name = listGet(names, index)
@@ -108,16 +120,42 @@ namespace backends.llvm.llvm_tests
     for shards in 1..3
       let text = emitSourceToLlvm(source, shards)
       assertEq(keptCalls(text, "pure"), "none")
+      assertEq(keptCalls(text, "fastWaiter"), "none")
       for index in 0..7
         let name = listGet(names, index)
         let expected = if index < 4
           "none"
         else
-          "all"
+          "some"
         end
         assertEq(keptCalls(text, "with_5f" + name), expected)
       end
+      let fastBody = listGet(splitText(listGet(splitText(text, " @sal_fn_fastWaiter("), 1), "\n}\n"), 0)
+      assert(not containsText(fastBody, "sal_rt_has_arith_error"))
+      assert(not containsText(fastBody, "~{memory}"))
+      let waiterBody = listGet(splitText(listGet(splitText(text, " @sal_fn_waiter("), 1), "\n}\n"), 0)
+      assert(containsText(waiterBody, "call i64 @sal_fn_plain(i64 %"))
+      assert(not containsText(waiterBody, "@sal_fn_plain(i64 %sal2) noinline"))
+      assert(containsText(waiterBody, "@sal_fn_chain(i64 %"))
+      assert(containsText(waiterBody, "@sal_fn_wrap(i64 %"))
+      assert(containsText(waiterBody, ") noinline\n  call void asm sideeffect \"\", \"~{memory}\"()\n"))
+      assert(not containsText(waiterBody, "call i64 @sal_rt_has_arith_error() noinline\n  call void asm sideeffect \"\", \"~{memory}\"()\n"))
+      let suspending: List<String> = listNew()
+      listPush(suspending, "sal_fn_waiter")
+      listPush(suspending, "sal_fn_fastWaiter")
+      assertEq(listLength(backends::llvm::runtime_thread::verifyIrThreadLocals(text, suspending)), 0)
     end
+    assert(backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call i64 %unknown(i64 1)"))
+    assert(backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call i64 @sal_fn_missing(i64 1)"))
+    assert(backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call ptr @llvm.threadlocal.address(ptr @tls)"))
+    assert(not backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 1, i64 2)"))
+    assert(not backends::llvm::runtime_thread::callMaySuspend(ir::mir_util::MirNameEmpty, "call i64 @sal_rt_has_arith_error()"))
+    assert(backends::llvm::runtime_thread::callMaySuspend(ir::mir_util::MirNameEmpty, "call void @sal_rt_fiber_yield()"))
+    let planted = "@planted_tls = thread_local global i64 0, align 8\ndefine i64 @sal_fn_bad() {\n  %a = load i64, ptr @planted_tls, align 8\n  %b = call ptr @llvm.threadlocal.address(ptr @planted_tls)\n  ret i64 %a\n}\n"
+    let watched: List<String> = listNew()
+    listPush(watched, "sal_fn_bad")
+    let found = backends::llvm::runtime_thread::verifyIrThreadLocals(planted, watched)
+    assert(listLength(found) >= 2)
   end
 
   -- The types in the last line for `name` among the declarations that the checker allows: those of the
@@ -252,7 +290,7 @@ namespace backends.llvm.llvm_tests
       assert(containsText(text, ", ptr @sal_start_"))
       assert(containsText(text, "call i64 @sal_rt_share_promote(i64 %"))
       assertEq(keptCalls(text, "gather"), "all")
-      assertEq(keptCalls(text, "_5f_5fsal_5ffiber_5fgather_240"), "all")
+      assertEq(keptCalls(text, "_5f_5fsal_5ffiber_5fgather_240"), "some")
     end
   end
 

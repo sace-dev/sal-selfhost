@@ -35,7 +35,7 @@ FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into three ti
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | `crypto` | `stdlib.crypto`, `stdlib.crypto.compat` | 8 | 46 | 9 + 0 | Post-quantum KEM (`ML-KEM-768/1024`, `X25519MLKEM768`), signatures (`ML-DSA-65/87`, `SLH-DSA-128s`), SHA-3/SHAKE256/BLAKE3, ChaCha20-Poly1305/AES-256-GCM, linear `KeyRing` / `EphemeralNonce`, plus policy-gated classical `compat` |
 | `fs` | `stdlib.fs` | 5 | 44 | 15 + 0 | Atomic write-then-rename, directory traversal, linear `FileLock`, and durable `File` / `Dir` / `StagedWrite` / `SyncedWrite` APIs |
-| `http` | `stdlib.http` | 5 | 26 | 5 + 0 | HTTP/1.1 client and server with PQ-first TLS 1.3 (`X25519MLKEM768`) and `TlsInfo` inspection |
+| `http` | `stdlib.http` | 5 | 26 | 5 + 0 | HTTP/1.1 client and server with PQ-first TLS 1.3 (`X25519MLKEM768`) and `TlsInfo` inspection. Certificates may have Ed25519, ECDSA P-256 or P-384, or RSA signatures |
 | `ipc` | `stdlib.ipc` | 2 | 10 | 3 + 0 | Unix domain sockets via linear `UnixListener` and `UnixStream` with timeouts |
 | `log` | `stdlib.log` | 3 | 5 | 4 + 0 | Structured text and JSON-line logging, level filtering, and test capture (`Secret<T>` rejected) |
 | `os` | `stdlib.os` | 2 | 12 | 6 + 0 | CLI arguments, environment variables, working directory, stdio, exit, and shutdown polling |
@@ -107,10 +107,24 @@ sal check --stdlib=stdlib app.sal
 # Run the entire standard library test and law suite
 sal test --stdlib=stdlib
 
-# Build the Rust library behind the hosted modules once, then a native program
-bash runtime/stdlib_ffi/build_archive.sh
+# Build a native program
 sal build --stdlib=stdlib -o app app.sal
 
 # Write LLVM IR instead of a program
 sal build --stdlib=stdlib -o app.ll app.sal
 ```
+
+### The Rust library behind the hosted modules
+
+`sal build` and `sal test` link `libsal_stdlib_ffi.a` only if the program reaches a `sal_std_*` extern.
+A program of pure modules, `concurrent` and `net` builds without it. The compiler takes the first of:
+
+1. `$CARGO_TARGET_DIR/release/`
+2. `stdlib_ffi/target/release/` in the runtime folder: `$SAL_RUNTIME` if set, else `./runtime` or the
+   one beside the compiler
+3. `<exe_dir>/../lib/`, where a release has it
+
+In a source checkout, `bash runtime/stdlib_ffi/build_archive.sh` builds it, with the versions in
+`Cargo.lock`. After `cargo update` there, run `python3 pack_lock.py`. The linker drops what the program
+does not reach. A release has the notices of all crates and of SQLite in `licenses/`. On macOS the program is also
+linked with the `Security` and `CoreFoundation` frameworks, which hold the trusted certificates.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares list reads in generated code with the runtime calls they replace, and with its structs."""
+"""Compares list accesses in generated code with the runtime calls they replace, and with its structs."""
 import argparse
 from pathlib import Path
 import re
@@ -13,18 +13,20 @@ from sanitizers import LEVELS, SANITIZERS, SHIM, invoke
 
 UNITS = [SHIM / f"sal_rt_{unit}.c" for unit in ("core", "collections", "values", "os")]
 MODES = {"direct": [], "checked": ["-DSAL_RT_CHECKED_SLOTS=1"]}
-HELPERS = ("__sal_list_length", "__sal_list_slot", "__sal_list_word", "__sal_own_data")
+HELPERS = ("__sal_list_edit", "__sal_list_length", "__sal_list_slot", "__sal_list_word", "__sal_own_data")
 STRUCTS = """
 #include "sal_rt_internal.h"
 #include <stddef.h>
 _Static_assert(offsetof(Block, kind) == {kind}, "kind");
+_Static_assert(offsetof(Block, references) == {references}, "references");
+_Static_assert(offsetof(Block, flags) == {flags} && SAL_FLAG_SHARED == {sharedFlag}, "flags");
 _Static_assert(offsetof(Block, length) == {length}, "length");
 _Static_assert(offsetof(Block, width) == {width}, "width");
 _Static_assert(offsetof(Block, data) == {data}, "data");
 _Static_assert(sizeof(Block) == 8 * {blockWords}, "size");
 _Static_assert(LIST == {listKind} && OWN == {ownKind}, "kinds");
 #ifndef SAL_RT_CHECKED_SLOTS
-_Static_assert(offsetof(Cell, block) == 0 && {cellTag} == 1, "cells");
+_Static_assert(offsetof(Cell, block) == 0 && offsetof(Cell, aliases) == {aliases} && {cellTag} == 1, "cells");
 #endif
 """
 
@@ -58,6 +60,10 @@ def emitted_layout(module):
     word, box = helper(module, "__sal_list_word"), helper(module, "__sal_own_data")
     numbers = {field: re.search(rf"%{field}\.place = .*, i64 (\d+)$", word, re.MULTILINE)[1]
                for field in ("kind", "length", "width", "data")}
+    edit = helper(module, "__sal_list_edit")
+    numbers |= {field: re.search(rf"%{field}\.place = .*, i64 (\d+)$", edit, re.MULTILINE)[1]
+                for field in ("references", "flags", "aliases")}
+    numbers["sharedFlag"] = re.search(r"%shared = and i8 %flags, (\d+)$", edit, re.MULTILINE)[1]
     numbers["blockWords"] = re.search(r"@__sal_vacant = internal constant \[(\d+) x i64\] zeroinitializer", module)[1]
     numbers["listKind"], numbers["ownKind"] = (re.search(r"icmp eq i8 %kind, (\d+)", text)[1] for text in (word, box))
     numbers["cellTag"] = re.search(r"%untagged = sub i64 %handle, (\d+)$", word, re.MULTILINE)[1]

@@ -66,7 +66,7 @@ end
 | Other targets | `emit` also writes `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean` and `quint`. A target that cannot express a program refuses it. The formal targets warn about each declaration they leave out. `wasm` writes a binary file with `-o` and hex to stdout. |
 | Tests | `sal3 test` compiles the tests with Clang and runs them on all cores. `--filter` picks tests and laws by name. |
 | Bytecode VM | Runs `sal3 run` and `sal3 test --vm`, and needs no Clang. It cannot call the host, so code that performs I/O traps there. |
-| Standard library | 106 modules. The 9 pure subsystems pass natively and in the VM. The 9 hosted ones need `runtime/stdlib_ffi/`, so they only pass natively, as do `concurrent` and `net`, which need the fibers of the runtime. |
+| Standard library | 106 modules. The 9 pure subsystems pass natively and in the VM. The 9 hosted ones call a Rust library that comes with every release, so they only pass natively, as do `concurrent` and `net`, which need the fibers of the runtime. |
 | Language coverage | Programs that pass `check` but run differently in the VM and as native code are listed in [`known_gaps.py`](./tests/parity/known_gaps.py). No gap is known at the moment. |
 | Incremental builds | `check`, `emit` and `build` accept `--cache-dir`. See [`docs/INCREMENTAL.md`](./docs/INCREMENTAL.md). |
 
@@ -173,7 +173,7 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefine
 **Rust shim:**
 
 ```bash
-(cd runtime/stdlib_ffi && cargo clippy --all-targets -- -D warnings && cargo test)
+(cd runtime/stdlib_ffi && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 ```
 
 **Differential parity and fuzz suite.** Pass `--seed` and `--count` for other programs:
@@ -188,7 +188,7 @@ python3 tests/parity/run_parity.py
 python3 tests/native/list_reads.py --sanitize
 ```
 
-**Standard library.** The hosted modules need their Rust library, which `sal3 test` finds in `$CARGO_TARGET_DIR` or `runtime/stdlib_ffi/target`:
+**Standard library.** A release brings the Rust library of the hosted modules. In a checkout, build it first; `sal3` finds it in `$CARGO_TARGET_DIR` or `runtime/stdlib_ffi/target`:
 
 ```bash
 bash runtime/stdlib_ffi/build_archive.sh

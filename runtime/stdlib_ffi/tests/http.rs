@@ -36,6 +36,9 @@ mod crypto;
 #[path = "http/fixtures.rs"]
 mod fixtures;
 
+#[path = "http/fixtures_p384.rs"]
+mod fixtures_p384;
+
 #[path = "http/plain.rs"]
 mod plain;
 

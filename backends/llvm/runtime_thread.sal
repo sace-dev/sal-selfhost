@@ -1,0 +1,218 @@
+namespace backends.llvm.runtime_thread
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use util::text_index
+
+  use backends::llvm::abi
+
+  use kernels::effect
+
+  -- Whole-graph thread-local, sticky-error, and suspension reachability for a MIR module:
+  --   touches            = LLVM symbol ("sal_fn_" + llvmName) -> may touch TLS
+  --   byName             = MIR function name -> may touch TLS
+  --   calledBySuspending = MIR function name -> TLS-free helper reachable from a suspending caller
+  --   canSetSticky       = MIR function name -> may set the sticky arithmetic/runtime error flag
+  --   maySuspend         = LLVM symbol ("sal_fn_" + llvmName) -> may suspend or call externs
+  record ThreadTouchMap
+    touches: MirNameIndex<Bool>
+    byName: MirNameIndex<Bool>
+    calledBySuspending: MirNameIndex<Bool>
+    canSetSticky: MirNameIndex<Bool>
+    maySuspend: MirNameIndex<Bool>
+  end
+
+  function attachThreadTouch(edit lookup: LlvmIndex, module: MirModule, callsRuntime: Bool) effects [alloc]
+  do
+    let summary = analyzeThreadTouch(module, callsRuntime)
+    lookup.threadTouch = summary.touches
+    lookup.calledBySuspending = summary.calledBySuspending
+    lookup.canSetSticky = summary.canSetSticky
+    lookup.maySuspend = summary.maySuspend
+  end
+
+  private function propagateTouches(edit touches: List<Bool>, edges: List<List<Int>>) effects [alloc]
+  do
+    let count = listLength(touches)
+    var changed = true
+    while changed
+      changed = false
+      for index in 0..count
+        if not listGet(touches, index)
+          let callees = listGet(edges, index)
+          for position in 0..listLength(callees)
+            if listGet(touches, listGet(callees, position))
+              let _ = listSet(touches, index, true)
+              changed = true
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+
+  private function markStickyCallers(edit touches: List<Bool>, sticky: List<Bool>, edges: List<List<Int>>) effects [alloc]
+  do
+    let count = listLength(touches)
+    for index in 0..count
+      if not listGet(touches, index)
+        let callees = listGet(edges, index)
+        for position in 0..listLength(callees)
+          if listGet(sticky, listGet(callees, position))
+            let _ = listSet(touches, index, true)
+            break
+          end
+        end
+      end
+    end
+  end
+
+  private function propagateSuspendingCallers(
+    maySuspend: List<Bool>,
+    touches: List<Bool>,
+    edges: List<List<Int>>
+  ) returns List<Bool>
+    effects [alloc]
+  do
+    let count = listLength(touches)
+    let called: List<Bool> = listNew()
+    for _ in 0..count
+      listPush(called, false)
+    end
+    var changed = true
+    while changed
+      changed = false
+      for index in 0..count
+        if listGet(maySuspend, index) or listGet(called, index)
+          let callees = listGet(edges, index)
+          for position in 0..listLength(callees)
+            let callee = listGet(callees, position)
+            if not listGet(touches, callee) and not listGet(called, callee)
+              let _ = listSet(called, callee, true)
+              changed = true
+            end
+          end
+        end
+      end
+    end
+    return called
+  end
+
+  function analyzeThreadTouch(module: MirModule, callsRuntime: Bool) returns ThreadTouchMap effects [alloc]
+  do
+    var functionIndices = newTextIndex()
+    let names: List<String> = listNew()
+    let maySuspend: List<Bool> = listNew()
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let position = listLength(names)
+          let _ = indexFirstText(edit functionIndices, item.name, position)
+          listPush(names, item.name)
+          listPush(maySuspend, effectMaySuspend(item.effectMask))
+          cursor = unbox(tail)
+      end
+    end
+    let context = ScanContext(indexRecords(module.records), indexChoices(module.choices), indexExterns(module.externs), functionIndices, callsRuntime)
+    let count = listLength(names)
+    var touches: List<Bool> = listNew()
+    var sticky: List<Bool> = listNew()
+    var suspends: List<Bool> = listNew()
+    let edges: List<List<Int>> = listNew()
+    var position = 0
+    cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let scan = scanFunction(context, unbox(head))
+          listPush(touches, scan.directTouch)
+          listPush(sticky, scan.directSticky)
+          listPush(suspends, listGet(maySuspend, position) or scan.directSuspend)
+          listPush(edges, scan.callees)
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    propagateTouches(edit sticky, edges)
+    markStickyCallers(edit touches, sticky, edges)
+    propagateTouches(edit touches, edges)
+    propagateTouches(edit suspends, edges)
+    let called = propagateSuspendingCallers(maySuspend, touches, edges)
+    var llvmMap: MirNameIndex<Bool> = MirNameEmpty
+    var nameMap: MirNameIndex<Bool> = MirNameEmpty
+    var calledMap: MirNameIndex<Bool> = MirNameEmpty
+    var stickyMap: MirNameIndex<Bool> = MirNameEmpty
+    var suspendMap: MirNameIndex<Bool> = MirNameEmpty
+    for index in 0..count
+      let name = listGet(names, index)
+      let flag = listGet(touches, index)
+      let llvmSymbol = "sal_fn_" + llvmName(name)
+      indexName(edit llvmMap, llvmSymbol, own(flag))
+      indexName(edit nameMap, name, own(flag))
+      indexName(edit calledMap, name, own(listGet(called, index)))
+      indexName(edit stickyMap, name, own(listGet(sticky, index)))
+      indexName(edit suspendMap, llvmSymbol, own(listGet(suspends, index)))
+    end
+    return ThreadTouchMap(llvmMap, nameMap, calledMap, stickyMap, suspendMap)
+  end
+
+  private function extractCallSymbol(operation: String) returns String effects [alloc]
+  do
+    let openParts = splitText(operation, "(")
+    if listLength(openParts) < 2
+      return ""
+    end
+    let head = listGet(openParts, 0)
+    let atParts = splitText(head, "@")
+    if listLength(atParts) < 2
+      return ""
+    end
+    return listGet(atParts, listLength(atParts) - 1)
+  end
+
+  function callTouchesThread(touches: MirNameIndex<Bool>, operation: String) returns Bool effects [alloc]
+  do
+    let symbol = extractCallSymbol(operation)
+    if symbol == ""
+      return true
+    end
+    if symbol == "llvm.threadlocal.address"
+      return true
+    end
+    if startsWith(symbol, "llvm.")
+      return false
+    end
+    if startsWith(symbol, "__sal_list_") or symbol == "__sal_own_data"
+      return false
+    end
+    if startsWith(symbol, "sal_fn_")
+      return unwrapOr(indexedName(touches, symbol), true)
+    end
+    return true
+  end
+
+  function callMaySuspend(maySuspend: MirNameIndex<Bool>, operation: String) returns Bool effects [alloc]
+  do
+    let symbol = extractCallSymbol(operation)
+    if symbol == ""
+      return true
+    end
+    if symbol == "sal_rt_has_arith_error" or symbol == "sal_rt_set_trap"
+      return false
+    end
+    if startsWith(symbol, "sal_fn_")
+      return unwrapOr(indexedName(maySuspend, symbol), true)
+    end
+    return true
+  end
+end

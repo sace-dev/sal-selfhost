@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from ir_thread_locals import check_ir_tls
 
 IS_MACOS = sys.platform == "darwin"
 HEADER = re.compile(r"^[0-9a-f]+ <(.+)>:$")

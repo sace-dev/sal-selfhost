@@ -1,0 +1,370 @@
+namespace backends.llvm.list_spans
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::mir_operations
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::storage
+
+  -- A loop that writes to a list looks in the runtime once, and then keeps the address of the buffer
+  -- and the length in two slots, which LLVM turns into registers. The first write through the runtime
+  -- fills them. It leaves the list with one owner, and only code that names the list can change that.
+  -- So each statement that names it other than to read or write an element empties the slots first,
+  -- and does without them itself. A length of zero marks them as empty.
+  --   slot = the address of the handle, "" once the loop is over
+  --   isOpen = whether the statement being emitted may use the span
+
+  -- Scalars that lie in a buffer as they are. No hook has to run when one goes away.
+  function scalarElement(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        width != MirInt128 and width != MirUInt128
+      case MirTypeBool
+        true
+      case MirTypeFloat32
+        true
+      case MirTypeFloat64
+        true
+      else
+        false
+    end
+  end
+
+  private function localName(value: MirExpression) returns String
+  do
+    return match value.kind
+      case MirExpressionLocal(name)
+        name
+      else
+        ""
+    end
+  end
+
+  private function elementAccess(symbol: String) returns Bool
+  do
+    return symbol == "sal_rt_list_get" or symbol == "sal_rt_list_set" or symbol == "sal_rt_list_len"
+  end
+
+  private function noteWrittenList(edit names: List<String>, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol != "sal_rt_list_set"
+          return
+        end
+        match fixedOperands(arguments)
+          case ThreeOperands(source, _, element)
+            let name = localName(source)
+            if name != "" and scalarElement(element.valueType) and not listHas(names, name)
+              listPush(names, name)
+            end
+          else
+            return
+        end
+      else
+        return
+    end
+  end
+
+  -- The locals whose elements a loop sets, in the order of their first write.
+  private function writtenLists(edit names: List<String>, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              noteWrittenList(edit names, value)
+            case MirExpressionStatement(value)
+              noteWrittenList(edit names, value)
+            case MirIf(_, positive, negative)
+              writtenLists(edit names, positive)
+              writtenLists(edit names, negative)
+            case MirWhile(_, body)
+              writtenLists(edit names, body)
+            case MirForRange(_, _, _, _, body)
+              writtenLists(edit names, body)
+            case MirMatch(_, arms)
+              var remaining = arms
+              while true
+                match remaining
+                  case MirNil
+                    break
+                  case MirCons(arm, rest)
+                    writtenLists(edit names, unbox(arm).body)
+                    remaining = unbox(rest)
+                end
+              end
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function spanAt(builder: LlvmBuilder, name: String) returns Int
+  do
+    let address = boundAddress(builder, name)
+    if address != ""
+      for position in 0..listLength(builder.spans)
+        if listGet(builder.spans, position).slot == address
+          return position
+        end
+      end
+    end
+    return -1
+  end
+
+  -- Call this right before the loop. The answer is for `closeSpans`.
+  function openSpans(edit builder: LlvmBuilder, body: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    let floorIndex = listLength(builder.spans)
+    var names: List<String> = listNew()
+    writtenLists(edit names, body)
+    for index in 0..listLength(names)
+      let name = listGet(names, index)
+      let address = boundAddress(builder, name)
+      let isBorrowed = util::text_index::textPosition(builder.borrowed, name) >= 0
+      if address != "" and not isBorrowed and spanAt(builder, name) < 0
+        let data = allocateSlot(edit builder, "ptr")
+        let length = allocateSlot(edit builder, "i64")
+        instruction(edit builder, "store i64 0, ptr " + length)
+        listPush(builder.spans, ListSpan(address, data, length, true))
+      end
+    end
+    return floorIndex
+  end
+
+  function closeSpans(edit builder: LlvmBuilder, floorIndex: Int) effects [alloc]
+  do
+    if floorIndex == 0
+      builder.spans = listNew()
+    end
+    for position in floorIndex..listLength(builder.spans)
+      listSet(builder.spans, position, ListSpan("", "", "", false))
+    end
+  end
+
+  -- The span that an access through this expression may use, or -1.
+  function spanOf(builder: LlvmBuilder, source: MirExpression) returns Int
+  do
+    if listLength(builder.spans) == 0
+      return -1
+    end
+    let name = localName(source)
+    if name == ""
+      return -1
+    end
+    let position = spanAt(builder, name)
+    if position < 0 or not listGet(builder.spans, position).isOpen
+      return -1
+    end
+    return position
+  end
+
+  private function dropSpan(edit builder: LlvmBuilder, name: String) effects [alloc]
+  do
+    let position = spanAt(builder, name)
+    if position < 0 or builder.terminated
+      return
+    end
+    let span = listGet(builder.spans, position)
+    if span.isOpen
+      instruction(edit builder, "store i64 0, ptr " + span.length)
+      listSet(builder.spans, position, ListSpan(span.slot, span.data, span.length, false))
+    end
+  end
+
+  -- Whether a local only stands for another one until its last use. `bindRead` gives it the address of
+  -- that one, so no owner appears here or goes away, and `spanAt` finds the same span for both names.
+  private function isLoan(builder: LlvmBuilder, name: String) returns Bool
+  do
+    let mode = util::text_index::textPosition(builder.borrowed, name)
+    return mode >= 0 and mode != 3
+  end
+
+  private function dropPlace(edit builder: LlvmBuilder, place: MirPlace) effects [alloc]
+  do
+    dropSpan(edit builder, ir::verify_state::storageRoot(place).name)
+  end
+
+  private function visitValues(edit builder: LlvmBuilder, values: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          visitValue(edit builder, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function visitFields(edit builder: LlvmBuilder, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          visitValue(edit builder, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function visitArguments(edit builder: LlvmBuilder, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              visitValue(edit builder, value)
+            case MirArgumentPlace(place)
+              dropPlace(edit builder, place)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function visitPair(edit builder: LlvmBuilder, left: Own<MirExpression>, right: Own<MirExpression>) effects [alloc]
+  do
+    visitValue(edit builder, unbox(left))
+    visitValue(edit builder, unbox(right))
+  end
+
+  -- Empties the span of every list that the expression uses other than for its elements or length.
+  -- Every kind has its own case, so that a new one cannot be missed.
+  function visitValue(edit builder: LlvmBuilder, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionInteger(_)
+      case MirExpressionFloat(_)
+      case MirExpressionBool(_)
+      case MirExpressionString(_)
+      case MirExpressionDecimalLiteral(_)
+      case MirExpressionZero
+      case MirExpressionLocal(name)
+        dropSpan(edit builder, name)
+      case MirExpressionField(base, _)
+        visitValue(edit builder, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        visitValues(edit builder, elements)
+      case MirExpressionUnary(_, operand)
+        visitValue(edit builder, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        visitPair(edit builder, left, right)
+      case MirExpressionCast(operand)
+        visitValue(edit builder, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        visitPair(edit builder, operand, count)
+      case MirExpressionBitCount(_, operand)
+        visitValue(edit builder, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        visitPair(edit builder, left, right)
+      case MirExpressionFloatMath(_, arguments)
+        visitValues(edit builder, arguments)
+      case MirExpressionRecord(_, fields)
+        visitFields(edit builder, fields)
+      case MirExpressionVariant(_, _, fields)
+        visitFields(edit builder, fields)
+      case MirExpressionArrayGet(array, index)
+        visitPair(edit builder, array, index)
+      case MirExpressionView(_, arguments)
+        visitValues(edit builder, arguments)
+      case MirExpressionCall(_, arguments)
+        visitArguments(edit builder, arguments)
+      case MirExpressionRuntime(symbol, arguments, _)
+        match arguments
+          case MirCons(head, tail)
+            if elementAccess(symbol) and localName(unbox(head)) != ""
+              visitValues(edit builder, unbox(tail))
+              return
+            end
+          case MirNil
+        end
+        visitValues(edit builder, arguments)
+      case MirExpressionOwnNew(operand)
+        visitValue(edit builder, unbox(operand))
+      case MirExpressionUnbox(operand, _)
+        visitValue(edit builder, unbox(operand))
+      case MirExpressionDeepClone(operand)
+        visitValue(edit builder, unbox(operand))
+    end
+  end
+
+  -- What the last statement closed, the next one may use again. It then starts out empty.
+  function resumeSpans(edit builder: LlvmBuilder) effects [alloc]
+  do
+    for position in 0..listLength(builder.spans)
+      let span = listGet(builder.spans, position)
+      if span.slot != "" and not span.isOpen
+        listSet(builder.spans, position, ListSpan(span.slot, span.data, span.length, true))
+      end
+    end
+  end
+
+  -- Call this before every statement. The blocks inside one do so for their own statements, and
+  -- `emitStatement` looks at the condition of a `while` where it stands, once per round.
+  function guardSpans(edit builder: LlvmBuilder, statement: MirStatement) effects [alloc]
+  do
+    if listLength(builder.spans) == 0
+      return
+    end
+    resumeSpans(edit builder)
+    match statement
+      case MirLet(name, _, value)
+        if not isLoan(builder, name) or localName(backends::llvm::emit_stmt::snapshotSource(value)) == ""
+          visitValue(edit builder, value)
+        end
+      case MirAssign(place, value)
+        dropPlace(edit builder, place)
+        visitValue(edit builder, value)
+      case MirArraySet(place, index, value)
+        dropPlace(edit builder, place)
+        visitValue(edit builder, index)
+        visitValue(edit builder, value)
+      case MirIf(condition, _, _)
+        visitValue(edit builder, condition)
+      case MirWhile(_, _)
+      case MirForRange(_, _, start, finish, _)
+        visitValue(edit builder, start)
+        visitValue(edit builder, finish)
+      case MirBreak
+      case MirContinue
+      case MirMatch(subject, _)
+        visitValue(edit builder, subject)
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            visitValue(edit builder, value)
+          case None
+        end
+      case MirExpressionStatement(value)
+        visitValue(edit builder, value)
+      case MirTrapIf(condition, _)
+        visitValue(edit builder, condition)
+      case MirDrop(place)
+        if not isLoan(builder, ir::verify_state::storageRoot(place).name)
+          dropPlace(edit builder, place)
+        end
+    end
+  end
+end

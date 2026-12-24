@@ -65,7 +65,7 @@ do
 end
 ```
 
-- **Rows** fit data that is large, walked often or changed by position. Items of numbers, `Bool`s and records of these lie side by side in the list (`7050b4409496`). A `String` or `List` field puts each item in a box, so store a number that stands for the name.
+- **Rows** fit data that is large, walked often or changed by position. Items of numbers, `Bool`s and records of these lie side by side in the list (`7050b4409496`). A `Bool` of its own takes one byte there, a number of up to 64 bits takes eight, and a record takes the size of its fields. A `String` or `List` field puts each item in a box, so store a number that stands for the name.
 - **`Own`** fits a recursive value that you build and fold by its shape, as in [pattern 04](./patterns/04_mvs_edit_and_cow_own_tree.sal). The compiler's MIR and FIR still use it. No prover handles recursive functions yet, so cover such a fold with tests.
 - **Gain:** `check` went from 1,850 to 127 ms while the whole frontend moved to rows. Other changes are in that number too.
 

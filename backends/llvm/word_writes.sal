@@ -1,0 +1,254 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::builder
+
+  use backends::llvm::storage
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::element_reads
+
+  use backends::llvm::list_spans
+
+  -- One scalar element of a list that a write or a read is about to reach.
+  --   list = the container, `position` = the index as a word
+  --   span = what the loop around it knows about the list, or -1
+  --   memory = the type that the element has in the buffer
+  record ElementPlace
+    list: ChangedContainer
+    position: String
+    span: Int
+    memory: String
+  end
+
+  -- Goes on in a new block with the address of the element in a span. The caller opens `other`,
+  -- where control goes for an index that the span does not have.
+  private function spanElement(edit builder: LlvmBuilder, place: ElementPlace, other: String) returns String effects [alloc]
+  do
+    let span = listGet(builder.spans, place.span)
+    let length = registerValue(edit builder, "load i64, ptr " + span.length)
+    let inside = registerValue(edit builder, "icmp ult i64 " + place.position + ", " + length)
+    let near = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + inside + ", label %" + near + ", label %" + other)
+    openBlock(edit builder, near)
+    let data = registerValue(edit builder, "load ptr, ptr " + span.data)
+    return registerValue(edit builder, "getelementptr inbounds " + place.memory + ", ptr " + data + ", i64 " + place.position)
+  end
+
+  -- The same, but asks the block of the list. Only a build without ThinLTO inlines these checks.
+  private function checkedElement(edit builder: LlvmBuilder, place: ElementPlace, other: String) returns String effects [alloc]
+  do
+    let handle = loadValue(edit builder, place.list.value)
+    let operands = "i64 " + handle + ", i64 " + place.position + ", i64 " + memorySize(place.memory)
+    let element = callReadHelper(edit builder, "list_edit", operands)
+    let missing = registerValue(edit builder, "icmp eq ptr " + element + ", null")
+    let near = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + missing + ", label %" + other + ", label %" + near)
+    openBlock(edit builder, near)
+    return element
+  end
+
+  -- Lets the runtime detach the list and find the element, and fills the span with what it says.
+  -- Like any other write, one outside the list does nothing.
+  private function openedElement(edit builder: LlvmBuilder, place: ElementPlace, missing: String) returns String effects [alloc]
+  do
+    let handle = loadValue(edit builder, place.list.value)
+    let operands = "i64 " + handle + ", i64 " + place.position + ", i64 " + memorySize(place.memory)
+    let opened = openElement(edit builder, operands)
+    storeValue(edit builder, place.list.address, LlvmValue(place.list.value.valueType, opened.handle))
+    let absent = registerValue(edit builder, "icmp eq ptr " + opened.element + ", null")
+    let found = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + absent + ", label %" + missing + ", label %" + found)
+    openBlock(edit builder, found)
+    if place.span >= 0
+      let span = listGet(builder.spans, place.span)
+      let back = registerValue(edit builder, "sub i64 0, " + place.position)
+      let data = registerValue(edit builder, "getelementptr inbounds " + place.memory + ", ptr " + opened.element + ", i64 " + back)
+      instruction(edit builder, "store ptr " + data + ", ptr " + span.data)
+      instruction(edit builder, "store i64 " + opened.length + ", ptr " + span.length)
+    end
+    return opened.element
+  end
+
+  -- Writes an element in place where the list allows it and calls the runtime otherwise. The answer is
+  -- an i1 that tells whether the index was in the list.
+  private function storeWord(edit builder: LlvmBuilder, place: ElementPlace, word: String) returns String effects [alloc]
+  do
+    let search = freshName(edit builder)
+    let write = freshName(edit builder)
+    let finish = freshName(edit builder)
+    let direct = if place.span >= 0
+      spanElement(edit builder, place, search)
+    else
+      checkedElement(edit builder, place, search)
+    end
+    let near = freshName(edit builder)
+    jumpTo(edit builder, near)
+    openBlock(edit builder, near)
+    jumpTo(edit builder, write)
+    openBlock(edit builder, search)
+    let nowhere = freshName(edit builder)
+    let opened = openedElement(edit builder, place, nowhere)
+    let far = freshName(edit builder)
+    jumpTo(edit builder, far)
+    openBlock(edit builder, far)
+    jumpTo(edit builder, write)
+    openBlock(edit builder, nowhere)
+    jumpTo(edit builder, finish)
+    openBlock(edit builder, write)
+    let address = registerValue(edit builder, "phi ptr [ " + direct + ", %" + near + " ], [ " + opened + ", %" + far + " ]")
+    instruction(edit builder, "store " + place.memory + " " + word + ", ptr " + address + ", align " + memorySize(place.memory))
+    jumpTo(edit builder, finish)
+    openBlock(edit builder, finish)
+    return registerValue(edit builder, "phi i1 [ true, %" + write + " ], [ false, %" + nowhere + " ]")
+  end
+
+  -- Whether `writeWord` does this call. A release build leaves writes outside loops to the runtime.
+  function writesWord(builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns Bool
+    effects [alloc]
+  do
+    if request.symbol != "sal_rt_list_set"
+      return false
+    end
+    match fixedOperands(arguments)
+      case ThreeOperands(source, _, element)
+        return scalarElement(element.valueType) and (not builder.callsRuntime or spanOf(builder, source) >= 0)
+      else
+        return false
+    end
+  end
+
+  function writeWord(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case ThreeOperands(source, index, element)
+        let changed = changedContainer(edit builder, source)
+        let place = expressionValue(edit builder, index)
+        let position = wordOperand(edit builder, place)
+        let value = expressionValue(edit builder, element)
+        let memory = elementMemory(source.valueType, element.valueType)
+        let word = packedOperand(edit builder, value, memory)
+        let span = spanOf(builder, source)
+        let found = storeWord(edit builder, ElementPlace(changed, position, span, memory), word)
+        if request.checkError
+          checkSticky(edit builder)
+        end
+        if request.target == MirTypeUnit
+          return ""
+        end
+        let outcome = registerValue(edit builder, "zext i1 " + found + " to i64")
+        return fromWord(edit builder, outcome, request.target)
+      else
+        return llvmError(edit builder, "expected a list, an index and an element")
+    end
+  end
+
+  -- A read or a length in a loop that knows the list. What the span lacks goes the usual way, so an
+  -- index outside the list still traps there.
+  function readsSpan(builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns Bool
+    effects [alloc]
+  do
+    if listLength(builder.spans) == 0
+      return false
+    end
+    return match fixedOperands(arguments)
+      case OneOperand(source)
+        request.symbol == "sal_rt_list_len" and request.target != MirTypeUnit and spanOf(builder, source) >= 0
+      case TwoOperands(source, _)
+        request.symbol == "sal_rt_list_get" and request.checkError and scalarElement(request.target) and spanOf(builder, source) >= 0
+      else
+        false
+    end
+  end
+
+  -- A length above zero means that the span is filled, and then it is that of the list.
+  private function spanLength(edit builder: LlvmBuilder, source: MirExpression, answer: String) effects [alloc]
+  do
+    let span = listGet(builder.spans, spanOf(builder, source))
+    let length = registerValue(edit builder, "load i64, ptr " + span.length)
+    instruction(edit builder, "store i64 " + length + ", ptr " + answer)
+    let known = registerValue(edit builder, "icmp ne i64 " + length + ", 0")
+    let search = freshName(edit builder)
+    let finish = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + known + ", label %" + finish + ", label %" + search)
+    openBlock(edit builder, search)
+    let list = expressionValue(edit builder, source)
+    let counted = if builder.callsRuntime
+      emitInvocation(edit builder, "i64", "sal_rt_list_len(" + typed(list) + ")")
+    else
+      callReadHelper(edit builder, "list_length", typed(list))
+    end
+    instruction(edit builder, "store i64 " + counted + ", ptr " + answer)
+    jumpTo(edit builder, finish)
+    openBlock(edit builder, finish)
+  end
+
+  -- What the span lacks. An index outside the list traps here.
+  private function searchedElement(edit builder: LlvmBuilder, operands: String, memory: String) returns ElementWord
+    effects [alloc]
+  do
+    if memory == "i8"
+      let flag = flagPlace(edit builder, operands)
+      return loadElement(edit builder, flag, memory)
+    end
+    if builder.callsRuntime
+      let word = emitInvocation(edit builder, "i64", "sal_rt_list_get(" + operands + ")")
+      checkSticky(edit builder)
+      return ElementWord(word, memory)
+    end
+    let place = checkedPlace(edit builder, "list_word", operands)
+    return loadElement(edit builder, place, memory)
+  end
+
+  private function spanElementWord(edit builder: LlvmBuilder, source: MirExpression, position: String) returns ElementWord
+    effects [alloc]
+  do
+    let memory = elementMemory(source.valueType, MirTypeUnit)
+    let answer = allocateSlot(edit builder, memory)
+    let search = freshName(edit builder)
+    let finish = freshName(edit builder)
+    let nowhere = ChangedContainer(LlvmValue(source.valueType, ""), "")
+    let span = spanOf(builder, source)
+    let address = spanElement(edit builder, ElementPlace(nowhere, position, span, memory), search)
+    let near = loadElement(edit builder, address, memory)
+    instruction(edit builder, "store " + memory + " " + near.operand + ", ptr " + answer)
+    jumpTo(edit builder, finish)
+    openBlock(edit builder, search)
+    let list = expressionValue(edit builder, source)
+    let far = searchedElement(edit builder, typed(list) + ", i64 " + position, memory)
+    instruction(edit builder, "store " + memory + " " + far.operand + ", ptr " + answer)
+    jumpTo(edit builder, finish)
+    openBlock(edit builder, finish)
+    return loadElement(edit builder, answer, memory)
+  end
+
+  -- The check for an earlier trap goes first, as in `wordElement`.
+  function readSpan(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(source)
+        let answer = allocateSlot(edit builder, "i64")
+        spanLength(edit builder, source, answer)
+        if request.checkError and not (builder.callsRuntime and backends::llvm::builder::infallibleRuntime(request.symbol))
+          checkSticky(edit builder)
+        end
+        let length = registerValue(edit builder, "load i64, ptr " + answer)
+        return fromWord(edit builder, length, request.target)
+      case TwoOperands(source, index)
+        let place = expressionValue(edit builder, index)
+        let position = wordOperand(edit builder, place)
+        checkSticky(edit builder)
+        let element = spanElementWord(edit builder, source, position)
+        return unpackedValue(edit builder, request.target, element)
+      else
+        return llvmError(edit builder, "expected a list and an index")
+    end
+  end
+end

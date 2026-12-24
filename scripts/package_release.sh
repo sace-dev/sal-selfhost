@@ -4,8 +4,10 @@
 #   bin/sal                    starts libexec/sal by its real path
 #   libexec/sal                the compiler, byte for byte the --bin file
 #   lib/libsal_rt.a            the C11 runtime that programs link with
+#   lib/libsal_stdlib_ffi.a    the Rust library behind the hosted standard library
 #   share/sal/stdlib/          the standard library, for --stdlib
 #   share/sal/runtime/c_shim/  runtime sources, which `sal test` compiles
+#   licenses/                  notices of what is inside libsal_stdlib_ffi.a
 #   LICENSE README.md VERSION
 #
 # The compiler looks for ../share/sal beside the path it was started with. A
@@ -21,6 +23,10 @@ usage() {
 usage: bash scripts/package_release.sh --version VERSION [options]
   --bin PATH      compiler to pack (default: sal3 on PATH)
   --version V     for example 0.1.0 or 0.2.0-rc.1, without a leading v
+  --hosted PATH   libsal_stdlib_ffi.a to pack (default: the one that
+                  runtime/stdlib_ffi/build_archive.sh makes, built if missing).
+                  Its notices come from Cargo.lock, so it must be made of
+                  this checkout. That needs Cargo and Python 3.
   --out DIR       where the tarball goes (default: build/release)
   --bundle-llvm   Linux only: add llc and ld.lld with the libraries they need.
                   LLVM and those libraries have licenses of their own, so add
@@ -32,15 +38,16 @@ SOURCE_DATE_EPOCH (time stamp of the packed files), MACOSX_DEPLOYMENT_TARGET
 EOF
 }
 
-bin='' version='' out='' bundle=false smoke=false
+bin='' version='' out='' hosted='' bundle=false smoke=false
 while (($#)); do
     case $1 in
-        --bin|--version|--out)
+        --bin|--version|--out|--hosted)
             (($# >= 2)) && [[ -n $2 ]] || { usage >&2; exit 2; }
             case $1 in
                 --bin) bin=$2 ;;
                 --version) version=$2 ;;
                 --out) out=$2 ;;
+                --hosted) hosted=$2 ;;
             esac
             shift ;;
         --bundle-llvm) bundle=true ;;
@@ -61,6 +68,10 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out=${out:-$repo/build/release}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+if [[ -n $hosted ]]; then
+    [[ -f $hosted ]] || die "no such file: $hosted"
+    hosted=$(cd "$(dirname "$hosted")" && pwd)/$(basename "$hosted")
+fi
 cd "$repo"
 
 case $(uname -s) in
@@ -131,6 +142,14 @@ for part in core collections values os; do
 done
 (cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" sal_rt_{core,collections,values,os}.o)
 
+if [[ -z $hosted ]]; then
+    hosted=${CARGO_TARGET_DIR:-runtime/stdlib_ffi/target}/release/libsal_stdlib_ffi.a
+    [[ -f $hosted ]] || bash runtime/stdlib_ffi/build_archive.sh
+fi
+cp "$hosted" "$stage/lib/libsal_stdlib_ffi.a"
+strip -S "$stage/lib/libsal_stdlib_ffi.a"
+python3 scripts/library_notices.py "$stage/licenses"
+
 for source in "$runtime"/*.c "$runtime"/*.h "$runtime"/*.inc; do
     case ${source##*/} in
         sal_rt_test*) ;; # the tests of the runtime itself
@@ -140,6 +159,8 @@ done
 find stdlib -type f -name '*.sal' | sort > "$work/stdlib"
 [[ -s $work/stdlib ]] || die "no sources under stdlib/"
 while IFS= read -r source; do
+    # --stdlib loads only what the compiler lists.
+    grep -qw -- "${source#stdlib/}" shell/standard_library.sal || die "standardLibraryManifest lacks $source"
     mkdir -p "$stage/share/sal/$(dirname "$source")"
     cp "$source" "$stage/share/sal/$source"
 done < "$work/stdlib"
@@ -275,6 +296,35 @@ smoke_test() {
     expect 0 sal check --stdlib hello_sal.sal
     expect 0 sal test hello_sal.sal
     say "smoke: sal on PATH finds its library and runtime"
+
+    # The standard library, with neither Rust nor a checkout in reach.
+    local program
+    for program in json:'^json: .*"count":\[1,2,3\]' files:'^fs: written by SAL$' \
+        database:'^sqlite: SAL 2026$' web:'^http: POST /hello ping$' process:'^proc: child says hi$' \
+        digest:'^crypto: 3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532$' \
+        secure_web:'^https: trusted X25519MLKEM768$'; do
+        expect 0 sal build --stdlib --entry "tests::package::${program%%:*}::main" -o "${program%%:*}" \
+            "$repo/tests/package/${program%%:*}.sal"
+        expect 0 "./${program%%:*}"
+        expect_line "${program#*:}"
+        say "smoke: $(head -n 1 "$clean/output")"
+    done
+    expect 0 sal build --release --stdlib --entry tests::package::files::main -o files_release "$repo/tests/package/files.sal"
+    expect 0 ./files_release
+    # The linker has to drop what a program does not call: the whole library is several times as large.
+    for program in files files_release; do
+        (($(wc -c < "$clean/project/$program") < 2000000)) || die "smoke test: $program has unused parts of the library"
+    done
+    say "smoke: build --release --stdlib ok"
+
+    # Only programs that call the library need it, and the others say so.
+    mv "$clean/$name/lib/libsal_stdlib_ffi.a" "$clean/hosted.a"
+    expect 0 sal build --stdlib --entry tests::package::json::main -o pure "$repo/tests/package/json.sal"
+    expect 0 ./pure
+    expect 1 sal build --stdlib --entry tests::package::files::main -o hosted "$repo/tests/package/files.sal"
+    expect_line 'need libsal_stdlib_ffi.a'
+    mv "$clean/hosted.a" "$clean/$name/lib/libsal_stdlib_ffi.a"
+    say "smoke: a pure program builds without the Rust library, a hosted one says that it is missing"
 
     if $bundle; then
         local tools=$clean/$name/bin

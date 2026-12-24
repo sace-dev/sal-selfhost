@@ -47,6 +47,17 @@ pub(crate) fn p256_verify_der(public: &[u8], message: &[u8], signature_der: &[u8
     let sig = p256::ecdsa::Signature::from_der(signature_der).map_err(|_| ERR_CRYPTO)?;
     p256_verify_sig(public, message, &sig)
 }
+/// ECDSA-P384-SHA384 verification of a DER-encoded signature against SEC1 `public` (for TLS X.509 /
+/// `CertificateVerify`).
+///
+/// # Errors
+///
+/// `ERR_INVALID_KEY` for a malformed public key, `ERR_CRYPTO` for a bad signature.
+pub(crate) fn p384_verify_der(public: &[u8], message: &[u8], signature_der: &[u8]) -> Res<()> {
+    let sig = p384::ecdsa::Signature::from_der(signature_der).map_err(|_| ERR_CRYPTO)?;
+    let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(public).map_err(|_| ERR_INVALID_KEY)?;
+    key.verify(message, &sig).map_err(|_| ERR_CRYPTO)
+}
 // @sace-calls compat_allowed
 // @sace-calls bytes_arg
 // @sace-calls p256_verify

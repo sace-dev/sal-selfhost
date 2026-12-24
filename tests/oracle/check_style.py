@@ -5,7 +5,8 @@ import os
 import re
 import sys
 
-ROOTS = ("types", "kernels", "util", "diag", "frontend", "pkg", "ir", "prove", "backends", "runtime", "shell")
+ROOTS = ("types", "kernels", "util", "diag", "frontend", "pkg", "ir", "prove", "backends", "runtime", "shell",
+         "docs/patterns")
 FN_RE = re.compile(r"^\s*(?:public\s+|private\s+)?function\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(", re.M)
 PRIMITIVES = {
     "Bool", "String", "Int",

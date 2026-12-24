@@ -92,7 +92,7 @@ sal build -o hello hello.sal
 ./hello                         # hello from SAL
 ```
 
-Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. An output that ends in `.ll` gets the LLVM IR instead of a program:
+Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. An output that ends in `.ll` gets the LLVM IR instead of a program:
 
 ```bash
 sal build -o hello.ll hello.sal
@@ -100,7 +100,13 @@ sal build -o hello.ll hello.sal
 
 `sal prove` exits with 0 only when it proves everything. [`examples/hello_sal.sal`](../examples/hello_sal.sal) is a longer program in which it finds a real overflow.
 
-Add `--stdlib` to use the [standard library](./STDLIB.md). The release has all of its sources, but not the Rust library behind the hosted modules (`fs`, `http`, `sqlite` and others). `sal check`, `sal run` and `sal test` work with `--stdlib` as long as you use no hosted module. A program built with `sal build --stdlib` always links that library, so it needs a source checkout.
+Add `--stdlib` to use the [standard library](./STDLIB.md). The release has all of its sources and, in `lib/libsal_stdlib_ffi.a`, the Rust library behind the hosted modules (`crypto`, `fs`, `http`, `ipc`, `log`, `os`, `proc`, `sqlite` and `time`). You need neither Rust nor a source checkout:
+
+```bash
+sal build --stdlib -o app app.sal
+```
+
+Only programs that call a hosted module get that library, and only the parts of it that they reach: about 0.4 MB for files, and 2 to 3 MB for HTTP with TLS. If you pass on such a program, pass on the notices in `licenses/` of the release too. `sal run` cannot call hosted modules, as its VM has no access to the system.
 
 ## Uninstall
 

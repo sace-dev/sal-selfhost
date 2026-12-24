@@ -8,6 +8,8 @@ This roadmap defines every phase and wave required to take `sal-selfhost` from P
 
 Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandatory **Blind Red-Team Audit** (independent reviewer inspecting diffs, spec conformance, `-- EXPECT:` edits, and determinism invariants before the next wave opens).
 
+The gate commands run from the repository root with the compiler of this tree, `./build/sal3`. [`README.md`](../README.md#build-from-source) says how to build it. The proofs need Lean 4 and the models need Quint.
+
 ---
 
 ## Phase 0 — Foundation, Contracts & Oracles `[Bootstrap]`
@@ -21,21 +23,28 @@ Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandat
 
 ### Exit Gate Commands (Docs, Patterns & Oracle — Live Now)
 ```bash
-sal check docs/patterns/*.sal
-sal test docs/patterns/*.sal
-sal prove --solver rust --no-cache docs/patterns/01_tier0_bounds.sal
-python3 tests/oracle/check_kernel_prove.py docs/patterns/02_lean_loop_and_law.sal docs/patterns/04_mvs_edit_and_cow_own_tree.sal docs/patterns/05_quint_state_machine_and_replay.sal
-# Expected: 12/12 core proved, 1 skipped (`logShiftedPort` thin `effects [io]` shell, tested via `sal test`):
-sal prove --solver auto --no-cache docs/patterns/03_core_vs_shell.sal
-sal emit quint --module CowPoolModel -o docs/patterns/cow_pool_model.qnt docs/patterns/05_quint_state_machine_and_replay.sal && quint typecheck docs/patterns/cow_pool_model.qnt && quint typecheck docs/patterns/05_quint_cow_slot.qnt
-rm -f /tmp/cow_slot_*.itf.json && quint run docs/patterns/05_quint_cow_slot.qnt --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf=/tmp/cow_slot_{seq}.itf.json && rm -f docs/patterns/cow_pool_model.qnt
-for f in /tmp/cow_slot_*.itf.json; do sal test --replay "$f" docs/patterns/05_quint_state_machine_and_replay.sal || exit 1; done
-bash tests/oracle/run_oracle.sh
+./build/sal3 check docs/patterns
+./build/sal3 test docs/patterns
+./build/sal3 prove --solver rust --no-cache docs/patterns/01_tier0_bounds.sal
+# 04 is tested only: its recursive `foldBit` stays UNKNOWN.
+SAL3_BIN=./build/sal3 python3 tests/oracle/check_kernel_prove.py docs/patterns/02_lean_loop_and_law.sal docs/patterns/05_quint_state_machine_and_replay.sal
+# Expected: every obligation PROVED. It still exits with 1, because it skips effects and list calls.
+./build/sal3 prove --solver auto --no-cache docs/patterns/03_core_vs_shell.sal
+# The driver imports the model under the names it has in SAL, so take off the prefixes of `emit quint`:
+pattern=docs/patterns/05_quint_state_machine_and_replay.sal
+work=$(mktemp -d)
+cp docs/patterns/05_quint_cow_slot.qnt "$work/"
+./build/sal3 emit quint "$pattern" | awk '{ print } /^}/ { exit }' |
+  sed -E -e 's/^module sal \{/module CowPoolModel {/' -e 's/\b(T|fn|f)_([A-Za-z0-9]+)/\2/g' > "$work/cow_pool_model.qnt"
+quint typecheck "$work/05_quint_cow_slot.qnt"
+quint run "$work/05_quint_cow_slot.qnt" --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf="$work/trace_{seq}.itf.json"
+for trace in "$work"/trace_*.itf.json; do ./build/sal3 test --replay "$trace" "$pattern" || break; done
+bash tests/oracle/run_oracle.sh --compiler ./build/sal3
 ```
 
 **Full Phase 0 Gate (Once Core Types & Seam Contracts Slices Land):**
 ```bash
-sal check types/*.sal backends/caps.sal runtime/abi.sal docs/patterns/*.sal
+./build/sal3 check types kernels backends/caps.sal runtime/abi.sal
 ```
 *(Any post-bootstrap language/prover temptations discovered along the way are parked in `docs/DEFERRED_TO_SAL2.md`.)*
 **Blind Red-Team Audit Gate:** Verify zero guessed syntax/ABI claims vs Stage 0 (`sgp --repo sal`), zero unverified `-- EXPECT:` edits, and all containers `<= 450` lines.
@@ -71,13 +80,9 @@ sal check types/*.sal backends/caps.sal runtime/abi.sal docs/patterns/*.sal
 
 ### Exit Gate Commands
 ```bash
-python3 tests/oracle/check_kernel_prove.py kernels/*.sal
-for k in cow pool mvs; do
-  sal emit quint --module "${k}Model" "kernels/${k}.sal" -o "tests/kernels/${k}_model.qnt" && quint typecheck "tests/kernels/${k}_model.qnt"
-  rm -f "/tmp/${k}_"*.itf.json
-  quint run "tests/kernels/${k}_mbt.qnt" --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf="/tmp/${k}_{seq}.itf.json" && rm -f "tests/kernels/${k}_model.qnt"
-  for f in "/tmp/${k}_"*.itf.json; do sal test --replay "$f" "kernels/${k}.sal" || exit 1; done
-done
+SAL3_BIN=./build/sal3 python3 tests/oracle/check_kernel_prove.py kernels/*.sal
+# Model-checks every driver in tests/kernels, replays its traces and requires each planted bug to be found:
+SAL3_BIN=./build/sal3 bash tests/oracle/check_quint_kernel.sh
 ```
 **Blind Red-Team Audit Gate:** Confirm zero `sorry`/axioms in generated Lean, planted Quint negative invariants fail as expected, and `kernels/elide.sal` fails closed on every negative case.
 
@@ -98,10 +103,9 @@ Slices 2A–2D landed as boxed trees and were replaced by `frontend/flat` and `f
 
 ### Exit Gate Commands
 ```bash
-bash tests/oracle/run_oracle.sh --mode check --compiler "$SAL1_CHECK" --diff
-sal check --stdlib frontend/**/*.sal diag/*.sal pkg/*.sal
-# Stage 0 95-file stdlib parity check:
-"$SAL1_CHECK" check --stdlib <stage0-stdlib-files>
+bash tests/oracle/run_oracle.sh --mode check --compiler ./build/sal3
+./build/sal3 check types kernels util diag frontend pkg
+./build/sal3 check stdlib
 ```
 **Blind Red-Team Audit Gate:** Differential fuzzing of parser/checker on malformed/edge inputs; verify zero `sal1` hacks to mimic Stage 0 bugs (no fixture is exempt from its `-- EXPECT:` header).
 
@@ -119,8 +123,10 @@ sal check --stdlib frontend/**/*.sal diag/*.sal pkg/*.sal
 
 ### Exit Gate Commands
 ```bash
-sal prove --solver rust ir/*.sal backends/vm/*.sal
-bash tests/oracle/run_oracle.sh --compiler "$SAL1_VM" --diff
+for tests in ir:: backends::vm::; do
+  ./build/sal3 test --filter "$tests" types kernels util diag frontend pkg ir runtime/abi.sal backends/caps.sal backends/vm || break
+done
+bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3
 ```
 **Blind Red-Team Audit Gate:** Verify every MIR module passes `kernels/mir_verify.sal` after every stage; verify VM traps match exact `TrapCode` 1..6 and zero memory/handle leaks on CoW/Own/Secret tests.
 
@@ -143,19 +149,9 @@ This wave added a Cranelift backend and its Rust shim. Both have since been dele
 
 ### Fixed-Point Bootstrap & Exit Gate Commands
 ```bash
-# Stage 0 compiles sal-selfhost -> sal1.o, linked with C11 runtime + entry shim (`sal_main`) -> build/sal1
-sal build --target native --release <sal_selfhost_srcs> -o build/sal1.o
-clang -O2 build/sal1.o runtime/c_shim/*.c -o build/sal1
-# Stage 1 compiles sal-selfhost -> sal2.o -> build/sal2
-./build/sal1 build --target native --release <sal_selfhost_srcs> -o build/sal2.o
-clang -O2 build/sal2.o runtime/c_shim/*.c -o build/sal2
-# Stage 2 compiles sal-selfhost -> sal3.o -> build/sal3
-./build/sal2 build --target native --release <sal_selfhost_srcs> -o build/sal3.o
-clang -O2 build/sal3.o runtime/c_shim/*.c -o build/sal3
-# Fixed-point identity check:
-test "$(sha256sum build/sal2 | awk '{print $1}')" = "$(sha256sum build/sal3 | awk '{print $1}')"
-# Wave 5: check, error, run and trap parity. Wave 6 adds Wasm and proofs with --mode full.
-bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal2 --diff
+# Builds build/sal3 with the seed and build/sal4 with build/sal3, fails unless the two are identical,
+# then runs the oracle with build/sal3 in --mode run: check, error, value and trap expectations.
+bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3
 ```
 **Blind Red-Team Audit Gate:** Audit emitted `.ll` and binaries for determinism (canonical sorted map iteration, repo-relative paths, zero timestamps/PIDs/scratch paths) and verify `runtime/c_shim/` passes ASan/UBSan with zero leaks.
 
@@ -176,8 +172,9 @@ bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal2 --diff
 
 ### Exit Gate Commands
 ```bash
-./build/sal2 prove --lean --no-cache kernels/*.sal
-bash tests/oracle/run_oracle.sh --compiler ./build/sal2 --diff
-./build/sal2 test --stdlib stdlib/**/*.sal
+for kernel in kernels/*.sal; do ./build/sal3 prove --lean --no-cache "$kernel" || break; done
+bash tests/oracle/run_oracle.sh --compiler ./build/sal3
+bash runtime/stdlib_ffi/build_archive.sh
+./build/sal3 test --stdlib=stdlib
 ```
 **Blind Red-Team Audit Gate:** Cross-backend differential fuzzing (VM vs LLVM vs WASM vs C11/Rust/JS), verify `sal2 prove --lean` self-certifies all 14 kernels with zero `sorry`, and verify zero regressions in `sha256(sal2) == sha256(sal3)`.

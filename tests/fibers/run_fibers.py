@@ -7,15 +7,16 @@ import sys
 import tempfile
 
 from sanitizers import ROOT, SANITIZERS, invoke, sanitize, sanitize_builds
-from thread_locals import unsafe_functions
+from thread_locals import check_ir_tls, unsafe_functions
 
 HERE = Path(__file__).resolve().parent
-GROUPS = ("values", "moves", "closures", "exits", "nesting", "timeouts", "waits", "traps")
+GROUPS = ("list_copies", "list_calls", "list_places", "list_fibers", "list_bools", "list_traps", "values", "moves",
+          "closures", "exits", "nesting", "timeouts", "waits", "traps")
 TEST = re.compile(r'^test "([^"]*)" effects \[([^\]]*)\]\ndo$', re.MULTILINE)
 
 
-def fixture(name):
-    return (HERE / f"{name}.sal.fixture").read_text(encoding="utf-8")
+def fixture(*names):
+    return "\n".join((HERE / f"{name}.sal.fixture").read_text(encoding="utf-8") for name in names)
 
 
 def verdict(compiler, engine, source, name):
@@ -29,7 +30,7 @@ def verdict(compiler, engine, source, name):
 
 def check_group(compiler, directory, group):
     source = directory / f"{group}.sal"
-    source.write_text(fixture(group) + "\n" + fixture("ends"), encoding="utf-8")
+    source.write_text(fixture(group, "ends", "list_values"), encoding="utf-8")
     failures = 0
     for name, _ in TEST.findall(source.read_text(encoding="utf-8")):
         expected = name.split(":")[0] if name.startswith("trap ") else "pass"
@@ -48,12 +49,12 @@ def write_program(options, directory):
         names.append(f"check{len(names)}")
         return f"function {names[-1]}() effects [{match[2]}]\ndo"
 
-    body = "\n".join(TEST.sub(rename, fixture(group)) for group in GROUPS if group != "traps")
+    body = "\n".join(TEST.sub(rename, fixture(group)) for group in GROUPS if "traps" not in group)
     calls = "".join(f"    {name}()\n" for name in names)
     main = "function main() returns Int effects [alloc, concurrent]\ndo\n"
     main += f"  for _ in 0..{options.rounds}\n{calls}  end\n  return 0\nend\n"
     source = directory / "program.sal"
-    source.write_text("\n".join((body, main, fixture("ends"))), encoding="utf-8")
+    source.write_text("\n".join((body, main, fixture("ends", "list_values"))), encoding="utf-8")
     return source
 
 
@@ -103,13 +104,12 @@ def main():
             return 0
         failures = 0
         if not options.module:
-            failures = sum(check_group(options.compiler, directory, group) for group in GROUPS)
+            failures = sum(check_group(options.compiler, directory, group) for group in GROUPS) + check_ir_tls(emit_program(options, directory))
             failures += sum(check_build(options, directory, mode) for mode in ("", "--release"))
         if options.sanitize and not options.module:
             failures += sanitize_builds(options.compiler, write_program(options, directory))
         if options.sanitize or options.module:
-            module = directory / "sanitized.ll"
-            written = options.module or emit_program(options, directory)
+            module, written = directory / "sanitized.ll", options.module or emit_program(options, directory)
             module.write_text(written.read_text(encoding="utf-8"), encoding="utf-8")
             failures += sum(sanitize(module, kind) for kind in SANITIZERS)
     print(f"{failures} failed" if failures else "all passed")

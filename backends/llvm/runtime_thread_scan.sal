@@ -1,0 +1,418 @@
+namespace backends.llvm.runtime_thread
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use util::text_index
+
+  record ScanContext
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    externs: MirNameIndex<MirExtern>
+    functionIndices: TextIndex
+    callsRuntime: Bool
+  end
+
+  record FunctionScan
+    directTouch: Bool
+    directSticky: Bool
+    directSuspend: Bool
+    callees: List<Int>
+  end
+
+  private function isManagedContainer(name: String) returns Bool
+  do
+    return name == "List" or name == "Map" or name == "Set" or name == "Queue"
+  end
+
+  private function isManagedFields(context: ScanContext, fields: MirSeq<MirField>, depth: Int) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if isManagedType(context, unbox(head).valueType, depth)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function isManagedType(context: ScanContext, valueType: MirType, depth: Int) returns Bool effects [alloc]
+  do
+    if depth > 16
+      return true
+    end
+    return match valueType
+      case MirTypeString
+        true
+      case MirTypeBytes
+        true
+      case MirTypeDecimal
+        true
+      case MirTypeOwn(_)
+        true
+      case MirTypeSecret(_)
+        true
+      case MirTypeContainer(name, _)
+        isManagedContainer(name)
+      case MirTypeArray(element, _)
+        isManagedType(context, unbox(element), depth + 1)
+      case MirTypeRecord(name)
+        match indexedName(context.records, name)
+          case Some(item)
+            isManagedFields(context, item.fields, depth + 1)
+          case None
+            true
+        end
+      case MirTypeChoice(name)
+        match indexedName(context.choices, name)
+          case Some(item)
+            var variants = item.variants
+            var managed = false
+            while true
+              match variants
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  if isManagedFields(context, unbox(head).fields, depth + 1)
+                    managed = true
+                    break
+                  end
+                  variants = unbox(tail)
+              end
+            end
+            managed
+          case None
+            true
+        end
+      else
+        false
+    end
+  end
+
+  private function placeValueType(place: MirPlace) returns MirType effects [alloc]
+  do
+    return match place
+      case PlaceLocal(_, valueType)
+        valueType
+      case PlaceField(_, _, valueType)
+        valueType
+    end
+  end
+
+  private function isInlineListRead(context: ScanContext, symbol: String, target: MirType) returns Bool effects [alloc]
+  do
+    if context.callsRuntime
+      return false
+    end
+    if symbol == "sal_rt_list_len"
+      return true
+    end
+    if symbol == "sal_rt_list_get" and target != MirTypeUnit
+      return not isManagedType(context, target, 0)
+    end
+    return false
+  end
+
+  private function scanExpressions(context: ScanContext, edit scan: FunctionScan, items: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanExpression(context, edit scan, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanArguments(context: ScanContext, edit scan: FunctionScan, items: MirSeq<MirArgument>) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              scanExpression(context, edit scan, value)
+            case MirArgumentPlace(_)
+              let _ = 0
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanInitializers(context: ScanContext, edit scan: FunctionScan, items: MirSeq<MirFieldInitializer>)
+    effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanExpression(context, edit scan, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanCall(context: ScanContext, edit scan: FunctionScan, callee: String) effects [alloc]
+  do
+    if startsWith(callee, "__sal_fiber_") or startsWith(callee, "$select.")
+      scan.directTouch = true
+      scan.directSticky = true
+      scan.directSuspend = true
+    else if startsWith(callee, "__sal_eq_")
+      scan.directTouch = true
+      scan.directSticky = true
+    else if isSome(indexedName(context.externs, callee))
+      scan.directTouch = true
+      scan.directSticky = true
+      scan.directSuspend = true
+    else
+      let targetIndex = textPosition(context.functionIndices, callee)
+      if targetIndex < 0
+        scan.directTouch = true
+        scan.directSticky = true
+        scan.directSuspend = true
+      else
+        listPush(scan.callees, targetIndex)
+      end
+    end
+  end
+
+  private function scanExpression(context: ScanContext, edit scan: FunctionScan, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionField(base, _)
+        scanExpression(context, edit scan, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        scanExpressions(context, edit scan, elements)
+      case MirExpressionUnary(operator, operand)
+        let inner = unbox(operand)
+        if inner.valueType == MirTypeDecimal
+          scan.directTouch = true
+          scan.directSticky = true
+        end
+        if operator == MirOperatorNegate and inner.valueType != MirTypeFloat32 and inner.valueType != MirTypeFloat64
+          scan.directSticky = true
+        end
+        if operator == MirOperatorNot
+          match inner.valueType
+            case MirTypeChoice(_)
+              scan.directTouch = true
+              scan.directSticky = true
+            else
+          end
+        end
+        scanExpression(context, edit scan, inner)
+      case MirExpressionBinary(operator, left, right)
+        let leftValue = unbox(left)
+        let rightValue = unbox(right)
+        if leftValue.valueType == MirTypeString or leftValue.valueType == MirTypeBytes or leftValue.valueType == MirTypeDecimal
+          scan.directTouch = true
+          scan.directSticky = true
+        end
+        if leftValue.valueType == MirTypeStringSlice
+          scan.directSticky = true
+        end
+        match leftValue.valueType
+          case MirTypeChoice(_)
+            scan.directTouch = true
+            scan.directSticky = true
+          else
+        end
+        let checkedOperator = operator == MirOperatorAdd or operator == MirOperatorSubtract or operator == MirOperatorMultiply or operator == MirOperatorDivide or operator == MirOperatorRemainder or operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+        if leftValue.valueType != MirTypeFloat32 and leftValue.valueType != MirTypeFloat64 and checkedOperator
+          scan.directSticky = true
+        end
+        scanExpression(context, edit scan, leftValue)
+        scanExpression(context, edit scan, rightValue)
+      case MirExpressionCast(operand)
+        let inner = unbox(operand)
+        if inner.valueType != expression.valueType
+          if inner.valueType == MirTypeDecimal or expression.valueType == MirTypeDecimal
+            scan.directTouch = true
+            scan.directSticky = true
+          else if expression.valueType != MirTypeFloat32 and expression.valueType != MirTypeFloat64
+            scan.directSticky = true
+          end
+        end
+        scanExpression(context, edit scan, inner)
+      case MirExpressionRotate(_, value, count)
+        scan.directSticky = true
+        scanExpression(context, edit scan, unbox(value))
+        scanExpression(context, edit scan, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        scanExpression(context, edit scan, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        scanExpression(context, edit scan, unbox(left))
+        scanExpression(context, edit scan, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        scan.directTouch = true
+        scanExpressions(context, edit scan, arguments)
+      case MirExpressionRecord(_, fields)
+        scanInitializers(context, edit scan, fields)
+      case MirExpressionVariant(_, _, fields)
+        scanInitializers(context, edit scan, fields)
+      case MirExpressionArrayGet(array, index)
+        scan.directSticky = true
+        scanExpression(context, edit scan, unbox(array))
+        scanExpression(context, edit scan, unbox(index))
+      case MirExpressionView(_, arguments)
+        scan.directTouch = true
+        scan.directSticky = true
+        scanExpressions(context, edit scan, arguments)
+      case MirExpressionCall(callee, arguments)
+        scanCall(context, edit scan, callee)
+        scanArguments(context, edit scan, arguments)
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        if not (checkError and isInlineListRead(context, symbol, expression.valueType))
+          scan.directTouch = true
+        end
+        if not backends::llvm::builder::infallibleRuntime(symbol)
+          scan.directSticky = true
+        end
+        if startsWith(symbol, "sal_rt_fiber_") or startsWith(symbol, "sal_rt_chan_") or startsWith(symbol, "sal_rt_scope_") or symbol == "sal_rt_select"
+          scan.directSuspend = true
+        end
+        scanExpressions(context, edit scan, arguments)
+      case MirExpressionOwnNew(value)
+        scan.directTouch = true
+        scan.directSticky = true
+        scanExpression(context, edit scan, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        scan.directTouch = true
+        scan.directSticky = true
+        scanExpression(context, edit scan, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        scan.directTouch = true
+        scan.directSticky = true
+        scanExpression(context, edit scan, unbox(value))
+      case MirExpressionDecimalLiteral(_)
+        scan.directTouch = true
+        scan.directSticky = true
+      case MirExpressionString(_)
+        scan.directSticky = true
+      else
+    end
+  end
+
+  private function scanStatements(context: ScanContext, edit scan: FunctionScan, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanStatement(context, edit scan, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanStatement(context: ScanContext, edit scan: FunctionScan, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(_, valueType, value)
+        if isManagedType(context, valueType, 0)
+          scan.directTouch = true
+          scan.directSticky = true
+        end
+        scanExpression(context, edit scan, value)
+      case MirAssign(place, value)
+        if isManagedType(context, placeValueType(place), 0)
+          scan.directTouch = true
+          scan.directSticky = true
+        end
+        scanExpression(context, edit scan, value)
+      case MirArraySet(_, index, value)
+        scan.directSticky = true
+        if isManagedType(context, value.valueType, 0)
+          scan.directTouch = true
+        end
+        scanExpression(context, edit scan, index)
+        scanExpression(context, edit scan, value)
+      case MirIf(condition, thenBody, elseBody)
+        scanExpression(context, edit scan, condition)
+        scanStatements(context, edit scan, thenBody)
+        scanStatements(context, edit scan, elseBody)
+      case MirWhile(condition, body)
+        scanExpression(context, edit scan, condition)
+        scanStatements(context, edit scan, body)
+      case MirForRange(_, _, rangeStart, rangeEnd, body)
+        scan.directSticky = true
+        scanExpression(context, edit scan, rangeStart)
+        scanExpression(context, edit scan, rangeEnd)
+        scanStatements(context, edit scan, body)
+      case MirMatch(scrutinee, arms)
+        scanExpression(context, edit scan, scrutinee)
+        var cursor = arms
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              scanStatements(context, edit scan, unbox(head).body)
+              cursor = unbox(tail)
+          end
+        end
+      case MirReturn(value)
+        match value
+          case Some(returned)
+            if isManagedType(context, returned.valueType, 0)
+              scan.directTouch = true
+              scan.directSticky = true
+            end
+            scanExpression(context, edit scan, returned)
+          case None
+            let _ = 0
+        end
+      case MirExpressionStatement(expression)
+        scanExpression(context, edit scan, expression)
+      case MirTrapIf(condition, _)
+        scan.directSticky = true
+        scanExpression(context, edit scan, condition)
+      case MirDrop(_)
+        scan.directTouch = true
+        scan.directSticky = true
+      else
+        let _ = 0
+    end
+  end
+
+  function scanFunction(context: ScanContext, item: MirFunction) returns FunctionScan effects [alloc]
+  do
+    var scan = FunctionScan(false, false, false, listNew())
+    var parameters = item.parameters
+    while true
+      match parameters
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          if parameter.mode == MirModeTake and isManagedType(context, parameter.valueType, 0)
+            scan.directTouch = true
+            scan.directSticky = true
+          end
+          parameters = unbox(tail)
+      end
+    end
+    scanStatements(context, edit scan, item.body)
+    return scan
+  end
+end

@@ -2,7 +2,8 @@
 """Naming gate: ban single-letter identifiers and unclear abbreviations/compiler shorthand."""
 import glob, os, re, sys
 
-ROOTS = ("types", "kernels", "util", "diag", "frontend", "pkg", "ir", "prove", "backends", "runtime", "shell")
+ROOTS = ("types", "kernels", "util", "diag", "frontend", "pkg", "ir", "prove", "backends", "runtime", "shell",
+         "docs/patterns")
 BANNED = {
     "ty", "fn", "fns", "stmt", "stmts", "expr", "exprs", "decl", "decls", "diag", "diags",
     "pat", "pats", "eff", "effs", "lit", "lits", "dec", "tok", "toks", "ident", "idents",

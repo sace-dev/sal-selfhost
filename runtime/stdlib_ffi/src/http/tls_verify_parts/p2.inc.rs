@@ -52,6 +52,8 @@ impl SignatureVerificationAlgorithm for RsaPssVerify {
 pub static ED25519: &dyn SignatureVerificationAlgorithm = &Ed25519Verify;
 /// ECDSA P-256 / SHA-256.
 pub static ECDSA_P256_SHA256: &dyn SignatureVerificationAlgorithm = &EcdsaP256Verify;
+/// ECDSA P-384 / SHA-384.
+pub static ECDSA_P384_SHA384: &dyn SignatureVerificationAlgorithm = &EcdsaP384Verify;
 /// RSA PKCS#1 v1.5 / SHA-256.
 pub static RSA_PKCS1_SHA256: &dyn SignatureVerificationAlgorithm = &RsaPkcs1Verify(ShaKind::Sha256);
 /// RSA PKCS#1 v1.5 / SHA-384.
@@ -64,10 +66,20 @@ pub static RSA_PSS_SHA256: &dyn SignatureVerificationAlgorithm = &RsaPssVerify(S
 pub static RSA_PSS_SHA384: &dyn SignatureVerificationAlgorithm = &RsaPssVerify(ShaKind::Sha384);
 /// Every algorithm for certificate chains and TLS `CertificateVerify`.
 pub static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[ED25519, ECDSA_P256_SHA256, RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512],
+    all: &[
+        ED25519,
+        ECDSA_P256_SHA256,
+        ECDSA_P384_SHA384,
+        RSA_PSS_SHA256,
+        RSA_PSS_SHA384,
+        RSA_PKCS1_SHA256,
+        RSA_PKCS1_SHA384,
+        RSA_PKCS1_SHA512,
+    ],
     mapping: &[
         (SignatureScheme::ED25519, &[ED25519]),
         (SignatureScheme::ECDSA_NISTP256_SHA256, &[ECDSA_P256_SHA256]),
+        (SignatureScheme::ECDSA_NISTP384_SHA384, &[ECDSA_P384_SHA384]),
         (SignatureScheme::RSA_PSS_SHA256, &[RSA_PSS_SHA256]),
         (SignatureScheme::RSA_PSS_SHA384, &[RSA_PSS_SHA384]),
         (SignatureScheme::RSA_PKCS1_SHA256, &[RSA_PKCS1_SHA256]),

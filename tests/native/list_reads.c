@@ -1,4 +1,4 @@
-// Calls the read helpers of generated code and the runtime with the same bad and
+// Calls the helpers of generated code and the runtime with the same bad and
 // good arguments. Both must give the same answer and leave the same trap.
 #include "sal_rt.h"
 #include <assert.h>
@@ -11,6 +11,7 @@ const void *__sal_own_data(int64_t handle);
 int64_t sal_fn_checks(void);
 int64_t sal_fn_wordAt(int64_t list, int64_t index);
 int64_t sal_fn_total(int64_t list);
+_Bool sal_fn_flagAt(int64_t list, int64_t index);
 
 typedef struct { int64_t row, column; } Spot;
 
@@ -31,7 +32,9 @@ static void compare(int64_t handle, int64_t index) {
         assert(sal_rt_take_arith_error() == trap);
         assert(trap || (found && word == *found));
 
-        for (int64_t width = 0; width <= 24; width += 8) {
+        const int64_t widths[] = {0, 1, 8, 16, 24};
+        for (size_t position = 0; position < sizeof(widths) / sizeof(*widths); ++position) {
+            int64_t width = widths[position];
             if (earlier) sal_rt_set_trap(earlier);
             int64_t slot = sal_rt_list_slot(handle, index, width);
             trap = sal_rt_take_arith_error();
@@ -54,6 +57,8 @@ static void compare(int64_t handle, int64_t index) {
     }
 }
 
+#include "list_writes.inc"
+
 static void compare_indices(int64_t handle) {
     const int64_t indices[] = {0, 1, 2, 3, 4, -1, 1000, INT64_MAX, INT64_MIN, INT64_C(1) << 32, INT64_C(1) << 61};
     for (size_t position = 0; position < sizeof(indices) / sizeof(*indices); ++position)
@@ -61,16 +66,17 @@ static void compare_indices(int64_t handle) {
 }
 
 int main(void) {
-    int64_t words = sal_rt_list_new(), empty = sal_rt_list_new(), spots = sal_rt_list_new();
+    int64_t words = sal_rt_list_new(), empty = sal_rt_list_new(), spots = sal_rt_list_new(), flags = sal_rt_list_new();
     int64_t text = sal_rt_str_from_utf8_owned((intptr_t) "longer than seven bytes", 23);
     int64_t map = sal_rt_map_new(), bytes = sal_rt_bytes_new(), box = sal_rt_own_new(7);
     for (int64_t index = 0; index < 4; ++index) {
         sal_rt_list_push(words, index * 11 - 5);
         *(Spot *)(intptr_t)sal_rt_list_append_slot(spots, sizeof(Spot)) = (Spot){index, -index};
+        *(char *)(intptr_t)sal_rt_list_append_slot(flags, 1) = index % 2;
     }
     int64_t clone = sal_rt_list_clone(words), shared = sal_rt_list_clone(words);
     assert(sal_rt_share_promote(shared) == shared);
-    const int64_t handles[] = {words, empty, spots, clone, shared, text, map, bytes, box, 0, -1, -2, INT64_MIN,
+    const int64_t handles[] = {words, empty, spots, flags, clone, shared, text, map, bytes, box, 0, -1, -2, INT64_MIN,
                                INT64_MIN + 1, sal_rt_str_from_utf8((intptr_t) "short", 5)};
     for (size_t position = 0; position < sizeof(handles) / sizeof(*handles); ++position)
         compare_indices(handles[position]);
@@ -83,6 +89,9 @@ int main(void) {
     compare_indices(sal_rt_list_new());
     compare_indices(INT64_C(1) << 40 | 1);
 #endif
+    check_owners(8);
+    check_owners(1);
+    check_flags(flags);
     // Writes after a read give the clone a buffer of its own.
     assert(sal_rt_list_set(words, 0, 99) && sal_fn_wordAt(words, 0) == 99 && sal_fn_wordAt(clone, 0) == -5);
     assert(sal_fn_total(words) == 99 + 6 + 17 + 28 && sal_fn_total(clone) == 46 && sal_fn_total(empty) == 0);

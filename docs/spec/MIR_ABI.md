@@ -123,7 +123,7 @@ Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 gr
 | Group | Representative Symbols | Fault Protocol |
 |---|---|---|
 | `Core` | `sal_rt_str_{from_utf8,len,byte_at,slice,concat,eq,clone}`, `sal_rt_hash_{init,mix}`, `sal_rt_io_print_{i64,str}`, `sal_rt_{has,set,take}_arith_error`, `sal_rt_set_trap`, `sal_rt_live_{allocations,strings}`, `sal_rt_handle_release` | Sticky trap flag (`0` or `1..=6`), cleared & read via `sal_rt_take_arith_error` |
-| `Collections` | `sal_rt_list_{new,clone,drop,rc,push,len,get,set}`, `sal_rt_map_{new,clone,drop,rc,set,get,has,len,remove,key_at,val_at}` | `get`/`key_at`/`val_at` set `Bounds`/`Overflow` |
+| `Collections` | `sal_rt_list_{new,clone,drop,rc,push,len,get,set}`, `sal_rt_map_{new,clone,drop,rc,set,get,has,len,remove,key_at,val_at}` | `get`/`key_at`/`val_at` set `Bounds`/`Overflow`. A `List<Bool>` has one byte per entry, so it uses `sal_rt_list_{slot,edit_slot,append_slot}` with width 1 instead of `push`, `get` and `set` |
 | `Ordered` | `sal_rt_set_{new,clone,drop,rc,insert,contains,remove,len,get_at}`, `sal_rt_queue_{new,clone,drop,rc,push,pop,peek,len}` | `get_at` → `Bounds`; `pop`/`peek` → `Overflow` |
 | `Pool` | `sal_rt_pool_{new,new_bounded,drop,alloc,get,set,free,is_live,len,capacity}` | `new_bounded` → `Bounds`; stale `get` → `Overflow` |
 | `Own` | `sal_rt_own_{new,mark_child,get_word,set_word,take_child,clone,drop,make_unique,same}` | CoW `Own<T>` box operations |

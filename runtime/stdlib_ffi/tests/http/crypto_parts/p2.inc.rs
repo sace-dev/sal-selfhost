@@ -97,4 +97,9 @@ fn sal_http_tests_embed_exact_rust_pem_fixtures() {
         let escaped = pem.replace('\n', "\\n");
         assert!(sal_src.contains(&escaped), "stdlib/http/tests.sal drifted from tests/http/fixtures.rs::{name}");
     }
+    let package = super::common::stdlib_root().join("../tests/package/secure_web.sal");
+    let package_src = std::fs::read_to_string(package).expect("read tests/package/secure_web.sal");
+    for pem in [CA_P384_PEM, CA_P384_OTHER_PEM, LEAF_P384_PEM, LEAF_P384_KEY] {
+        assert!(package_src.contains(&pem.replace('\n', "\\n")), "tests/package/secure_web.sal drifted from tests/http/fixtures_p384.rs");
+    }
 }
