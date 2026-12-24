@@ -1,0 +1,356 @@
+namespace prove.ledger_fuzz
+  use backends::vm::interp
+
+  use backends::vm::sim_run
+
+  use backends::vm::value
+
+  use ir::mir_util
+
+  use pkg::json_tree
+
+  use prove::layouts
+
+  use prove::ledger
+
+  use prove::ledger_fuzz_repro
+
+  use prove::machine
+
+  use prove::prop
+
+  use prove::property
+
+  use prove::random
+
+  use prove::shrink
+
+  use prove::source
+
+  use prove::trial
+
+  use prove::types
+
+  use types::bc
+
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  record FuzzOptions
+    seed: UInt64
+    casesPerSymbol: Int
+    shrinkLimit: Int
+    stepBudget: Int
+    simulate: Bool
+  end
+
+  record FuzzInput
+    firModule: FirModule
+    mirModule: MirModule
+    bytecode: BytecodeModule
+    options: FuzzOptions
+  end
+
+  record FuzzFinding
+    symbol: String
+    obligation: String
+    trapCode: String
+    trapMessage: String
+    argumentsText: String
+    reproducer: String
+    seed: UInt64
+    caseIndex: Int
+  end
+
+  record FuzzReport
+    targetedSymbols: Int
+    casesExecuted: Int
+    inconclusiveCases: Int
+    corruptLines: Int
+    findings: List<FuzzFinding>
+    skippedSymbols: List<String>
+  end
+
+  private choice AdmissionResult
+    AdmissionAdmitted
+    AdmissionRejected
+    AdmissionInconclusive
+  end
+
+  private record FuzzTarget
+    symbol: String
+    obligation: String
+    declaration: FirFunction
+    bytecodeIndex: Int
+    bytecodeName: String
+    modes: List<MirParameterMode>
+    needsAllocation: Bool
+  end
+
+  private record FuzzContext
+    firModule: FirModule
+    bytecode: BytecodeModule
+    layouts: MirNameIndex<Layout>
+    options: FuzzOptions
+  end
+
+  private record FuzzCounters
+    casesExecuted: Int
+    inconclusiveCases: Int
+  end
+
+  private record FuzzShrinkInput
+    target: FuzzTarget
+    values: List<VmValue>
+    trapCode: TrapCode
+  end
+
+  function defaultFuzzOptions(seed: UInt64) returns FuzzOptions
+  do
+    return FuzzOptions(seed, 128, 256, 20000000, false)
+  end
+
+  function countCorruptLedgerLines(content: String) returns Int effects [alloc]
+  do
+    if content == ""
+      return 0
+    end
+    let lines = splitText(content, "\n")
+    var corrupt = 0
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if line == ""
+        continue
+      end
+      let document = parseJsonDoc(line, 0)
+      if isSome(document.error) or listLength(document.nodes) == 0
+        corrupt = corrupt + 1
+      else if listGet(document.nodes, 0).kind != pkg::json_scan::JsonObject
+        corrupt = corrupt + 1
+      end
+    end
+    return corrupt
+  end
+
+  private function isUnknownVerdict(verdict: String) returns Bool
+  do
+    return verdict == "unknown" or verdict == "Unknown"
+  end
+
+  function unknownLedgerEntries(entries: List<LedgerEntry>) returns List<LedgerEntry> effects [alloc]
+  do
+    let unique: List<LedgerEntry> = listNew()
+    let seen: List<String> = listNew()
+    for index in 0..listLength(entries)
+      let entry = listGet(entries, index)
+      if isUnknownVerdict(entry.verdict) and entry.symbol != ""
+        if listIndexOf(seen, entry.symbol) < 0
+          listPush(seen, entry.symbol)
+          listPush(unique, entry)
+        end
+      end
+    end
+    return unique
+  end
+
+  private function hasRequiresClauses(declaration: FirFunction) returns Bool
+  do
+    return match declaration.requiresClauses
+      case FirNil
+        false
+      case FirCons(_, _)
+        true
+    end
+  end
+
+  private function checkPreconditions(
+    firModule: FirModule,
+    declaration: FirFunction,
+    values: List<VmValue>
+  ) returns AdmissionResult
+    effects [alloc]
+  do
+    if not hasRequiresClauses(declaration)
+      return AdmissionAdmitted
+    end
+    let owner = ProofOwner(OwnerFunction, declaration.name)
+    let parameters = parameterBindings(declaration.parameters)
+    let subject = TrialSubject(owner, parameters, declaration.requiresClauses, FirNil, FirNil, FirNil)
+    var evaluator = newMachine(firModule)
+    return match runTrial(edit evaluator, subject, values)
+      case TrialPassed
+        AdmissionAdmitted
+      case TrialDiscarded(_)
+        AdmissionRejected
+      case TrialFailed(_)
+        AdmissionRejected
+      case TrialStopped(_)
+        AdmissionInconclusive
+    end
+  end
+
+  private function executeTargetOnVm(context: FuzzContext, target: FuzzTarget, values: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    let budget = context.options.stepBudget + 0
+    if context.options.simulate
+      let seed = context.options.seed + 0
+      return executeFunctionSimulatedWithArguments(context.bytecode, target.bytecodeName, take VmSimRequest(listClone(values), seed, budget))
+    end
+    let entry = BytecodeModule(context.bytecode.functions, context.bytecode.typeNames, Some(target.bytecodeIndex as UInt32))
+    return executeBytecodeWithBudget(entry, values, budget)
+  end
+
+  private function shrinkCounterexample(context: FuzzContext, input: FuzzShrinkInput) returns List<VmValue> effects [alloc]
+  do
+    var current = input.values
+    var probes = 0
+    var improved = true
+    while improved and probes < context.options.shrinkLimit
+      improved = false
+      let candidates = simplerRows(current)
+      for index in 0..listLength(candidates)
+        if probes >= context.options.shrinkLimit
+          break
+        end
+        probes = probes + 1
+        let candidate = listGet(candidates, index)
+        if checkPreconditions(context.firModule, input.target.declaration, candidate) != AdmissionAdmitted
+          continue
+        end
+        match executeTargetOnVm(context, input.target, candidate)
+          case VmTrapped(trap)
+            if not trap.isResourceLimit and trap.code == input.trapCode
+              current = candidate
+              improved = true
+              break
+            end
+          case VmSuccess(_)
+        end
+      end
+    end
+    return current
+  end
+
+  private function fuzzSingleTarget(
+    edit context: FuzzContext,
+    target: FuzzTarget,
+    edit counters: FuzzCounters
+  ) returns Option<FuzzFinding>
+    effects [alloc]
+  do
+    let parameters = parameterBindings(target.declaration.parameters)
+    let hints: List<Int128> = listNew()
+    let baseSeed = if context.options.seed == 0
+      defaultSeed(target.symbol)
+    else
+      context.options.seed
+    end
+    let localLayouts = moduleLayouts(context.firModule)
+    for caseIndex in 0..context.options.casesPerSymbol
+      var generator = caseGenerator(localLayouts, hints, PropertyReplay(baseSeed, caseIndex))
+      match drawArguments(edit generator, parameters)
+        case None
+          return None
+        case Some(values)
+          match checkPreconditions(context.firModule, target.declaration, values)
+            case AdmissionRejected
+              continue
+            case AdmissionInconclusive
+              counters.inconclusiveCases = counters.inconclusiveCases + 1
+              continue
+            case AdmissionAdmitted
+          end
+          counters.casesExecuted = counters.casesExecuted + 1
+          match executeTargetOnVm(context, target, values)
+            case VmSuccess(_)
+            case VmTrapped(trap)
+              if trap.isResourceLimit
+                counters.inconclusiveCases = counters.inconclusiveCases + 1
+                continue
+              end
+              let minimal = shrinkCounterexample(context, FuzzShrinkInput(target, values, trap.code))
+              let argumentsText = formatFuzzArguments(context.layouts, minimal)
+              let reproRequest = ReproRequest(target.symbol, target.declaration.parameters, target.modes, minimal, target.needsAllocation)
+              let reproducer = renderPlainSalReproducer(context.layouts, reproRequest)
+              let finding = FuzzFinding(target.symbol, target.obligation, trapShortName(trap.code), trap.message, argumentsText, reproducer, baseSeed, caseIndex)
+              return Some(finding)
+          end
+      end
+    end
+    return None
+  end
+
+  function fuzzUnknownLedger(ledgerContent: String, take input: FuzzInput) returns FuzzReport effects [alloc]
+  do
+    let corruptLines = countCorruptLedgerLines(ledgerContent)
+    let parsed = parseLedgerJsonl(ledgerContent)
+    let targets = unknownLedgerEntries(parsed)
+    var context = FuzzContext(input.firModule, input.bytecode, moduleLayouts(input.firModule), input.options)
+    let findings: List<FuzzFinding> = listNew()
+    let skippedSymbols: List<String> = listNew()
+    var counters = FuzzCounters(0, 0)
+    for index in 0..listLength(targets)
+      let entry = listGet(targets, index)
+      match findFuzzFirFunction(context.firModule, entry.symbol)
+        case None
+          listPush(skippedSymbols, entry.symbol)
+        case Some(declaration)
+          let bytecodeIndex = findFuzzBytecodeIndex(context.bytecode, entry.symbol)
+          if bytecodeIndex < 0
+            listPush(skippedSymbols, entry.symbol)
+          else
+            let bytecodeName = listGet(context.bytecode.functions, bytecodeIndex).name
+            var modes: List<MirParameterMode> = listNew()
+            var needsAllocation = false
+            match findFuzzMirFunction(input.mirModule, entry.symbol)
+              case Some(mirFunction)
+                modes = collectMirParameterModes(mirFunction.parameters)
+                needsAllocation = mirFunction.effectMask.allocate
+              case None
+            end
+            let target = FuzzTarget(entry.symbol, entry.obligation, declaration, bytecodeIndex, bytecodeName, modes, needsAllocation)
+            match fuzzSingleTarget(edit context, target, edit counters)
+              case Some(finding)
+                listPush(findings, finding)
+              case None
+            end
+          end
+      end
+    end
+    return FuzzReport(listLength(targets), counters.casesExecuted, counters.inconclusiveCases, corruptLines, findings, skippedSymbols)
+  end
+
+  function renderFuzzReport(report: FuzzReport) returns String effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    listPush(lines, "fuzz: " + integerText(report.targetedSymbols) + " unknown symbol(s), " + integerText(report.casesExecuted) + " case(s), " + integerText(listLength(report.findings)) + " failure(s)")
+    if report.corruptLines > 0
+      listPush(lines, "WARN: " + integerText(report.corruptLines) + " corrupt ledger line(s) in " + proofLogPath())
+    end
+    if report.inconclusiveCases > 0
+      listPush(lines, "inconclusive: " + integerText(report.inconclusiveCases) + " case(s) hit resource/fuel limits")
+    end
+    if listLength(report.skippedSymbols) > 0
+      listPush(lines, "skipped: " + joinText(report.skippedSymbols, ", "))
+    end
+    if report.targetedSymbols > 0 and report.casesExecuted == 0
+      listPush(lines, "WARN: 0 cases executed for " + integerText(report.targetedSymbols) + " unknown symbol(s)")
+    end
+    for index in 0..listLength(report.findings)
+      let finding = listGet(report.findings, index)
+      listPush(lines, "FAIL " + finding.symbol + " [" + finding.trapCode + "]: " + finding.trapMessage)
+      listPush(lines, "  obligation: " + finding.obligation)
+      listPush(lines, "  inputs: " + finding.argumentsText)
+      listPush(lines, "  seed: " + unsignedText(finding.seed as UInt128) + " case: " + integerText(finding.caseIndex))
+      listPush(lines, "  reproducer:")
+      listPush(lines, finding.reproducer)
+    end
+    return joinText(lines, "\n")
+  end
+end

@@ -1,0 +1,163 @@
+namespace prove.ledger_fuzz_tests
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use prove::ledger
+
+  use prove::ledger_fuzz
+
+  use prove::source
+
+  use types::bc
+
+  use types::mir
+
+  use util::text
+
+  private record CompiledFixture
+    mirModule: MirModule
+    bytecode: BytecodeModule
+  end
+
+  private function compileFixture(source: String, entryName: String) returns Option<CompiledFixture> effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    if listLength(program.diagnostics) > 0
+      return None
+    end
+    let entries: List<String> = listNew()
+    listPush(entries, entryName)
+    let request = PipelineRequest(entries, capabilitiesFor(TargetVm), noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        None
+      case MirReady(mirModule)
+        Some(CompiledFixture(mirModule, compileMirToBytecode(mirModule, entryName)))
+    end
+  end
+
+  private function unknownEntryJsonl(symbol: String, obligation: String) returns String effects [alloc]
+  do
+    let entries: List<LedgerEntry> = listNew()
+    let checks: List<String> = listNew()
+    listPush(checks, "Contract")
+    listPush(entries, LedgerEntry(symbol, "buggy.sal:1:1", obligation, "unknown", "solver timeout", checks))
+    return renderLedgerJsonl(entries)
+  end
+
+  test "unknown ledger fuzzing finds a planted bug and shrinks it to a minimal plain SAL reproducer" effects [alloc]
+  do
+    let source = "function triggerBug(amount: Int) returns Int do\n  assert(amount < 50)\n  return amount\nend\n"
+    let loaded = loadProofModule(source)
+    assertEq(listLength(loaded.errors), 0)
+    match compileFixture(source, "triggerBug")
+      case None
+        assert(false)
+      case Some(fixture)
+        let ledgerContent = unknownEntryJsonl("triggerBug", "amount < 50")
+        let options = FuzzOptions(1337, 256, 256, 20000000, false)
+        let report = fuzzUnknownLedger(ledgerContent, take FuzzInput(loaded.module, fixture.mirModule, fixture.bytecode, options))
+        assertEq(report.targetedSymbols, 1)
+        assertEq(listLength(report.findings), 1)
+        let finding = listGet(report.findings, 0)
+        assertEq(finding.symbol, "triggerBug")
+        assertEq(finding.argumentsText, "50")
+        assert(containsText(finding.reproducer, "let _ = triggerBug(50)"))
+        let checkedRepro = checkFlatSource(source + "\n" + finding.reproducer)
+        assertEq(listLength(checkedRepro.diagnostics), 0)
+    end
+  end
+
+  test "unknown ledger fuzzing respects requires clauses and rejects trapping requires" effects [alloc]
+  do
+    let source = "function trappingRequires(divisor: Int) returns Int\n  requires 10 / divisor > 0\ndo\n  assert(divisor != 0)\n  return divisor\nend\n"
+    let loaded = loadProofModule(source)
+    assertEq(listLength(loaded.errors), 0)
+    match compileFixture(source, "trappingRequires")
+      case None
+        assert(false)
+      case Some(fixture)
+        let ledgerContent = unknownEntryJsonl("trappingRequires", "divisor != 0")
+        let options = FuzzOptions(99, 64, 64, 20000000, false)
+        let report = fuzzUnknownLedger(ledgerContent, take FuzzInput(loaded.module, fixture.mirModule, fixture.bytecode, options))
+        assertEq(report.targetedSymbols, 1)
+        assertEq(listLength(report.findings), 0)
+    end
+  end
+
+  test "unknown ledger fuzzing treats step budget exhaustion as inconclusive not a failure" effects [alloc]
+  do
+    let source = "function slowLoop(limit: Int) returns Int do\n  var index = 0\n  while index < 500\n    index = index + 1\n  end\n  return index + limit\nend\n"
+    let loaded = loadProofModule(source)
+    assertEq(listLength(loaded.errors), 0)
+    match compileFixture(source, "slowLoop")
+      case None
+        assert(false)
+      case Some(fixture)
+        let ledgerContent = unknownEntryJsonl("slowLoop", "overflow")
+        let options = FuzzOptions(7, 8, 8, 50, false)
+        let report = fuzzUnknownLedger(ledgerContent, take FuzzInput(loaded.module, fixture.mirModule, fixture.bytecode, options))
+        assertEq(report.targetedSymbols, 1)
+        assertEq(listLength(report.findings), 0)
+        assert(report.inconclusiveCases > 0)
+        let rendered = renderFuzzReport(report)
+        assert(containsText(rendered, "inconclusive:"))
+    end
+  end
+
+  test "unknown ledger fuzzing emits compiling reproducers for List, edit, and take parameters" effects [alloc]
+  do
+    let source = "function badList(items: List<Int>, edit counter: Int, take offset: Int) returns Int do\n  assert(listLength(items) == 0)\n  counter = offset\n  return counter\nend\n"
+    let loaded = loadProofModule(source)
+    assertEq(listLength(loaded.errors), 0)
+    match compileFixture(source, "badList")
+      case None
+        assert(false)
+      case Some(fixture)
+        let ledgerContent = unknownEntryJsonl("badList", "list empty")
+        let options = FuzzOptions(42, 128, 128, 20000000, false)
+        let report = fuzzUnknownLedger(ledgerContent, take FuzzInput(loaded.module, fixture.mirModule, fixture.bytecode, options))
+        assertEq(listLength(report.findings), 1)
+        let finding = listGet(report.findings, 0)
+        assert(containsText(finding.reproducer, "listNew()"))
+        assert(containsText(finding.reproducer, "listPush(input0,"))
+        assert(containsText(finding.reproducer, "edit input1"))
+        assert(containsText(finding.reproducer, "take input2"))
+        let checkedRepro = checkFlatSource(source + "\n" + finding.reproducer)
+        assertEq(listLength(checkedRepro.diagnostics), 0)
+    end
+  end
+
+  test "unknown ledger fuzzing reports skipped symbols, zero cases, and corrupt ledger lines" effects [alloc]
+  do
+    let source = "function pureHelper(value: Int) returns Int do\n  return value\nend\n"
+    let loaded = loadProofModule(source)
+    assertEq(listLength(loaded.errors), 0)
+    match compileFixture(source, "pureHelper")
+      case None
+        assert(false)
+      case Some(fixture)
+        let ledgerContent = "{not valid json\n" + unknownEntryJsonl("missingSymbol", "bounds")
+        let options = FuzzOptions(1, 16, 16, 20000000, false)
+        let report = fuzzUnknownLedger(ledgerContent, take FuzzInput(loaded.module, fixture.mirModule, fixture.bytecode, options))
+        assertEq(report.corruptLines, 1)
+        assertEq(listLength(report.skippedSymbols), 1)
+        assertEq(report.casesExecuted, 0)
+        let rendered = renderFuzzReport(report)
+        assert(containsText(rendered, "WARN: 1 corrupt ledger line(s)"))
+        assert(containsText(rendered, "skipped: missingSymbol"))
+        assert(containsText(rendered, "WARN: 0 cases executed"))
+    end
+  end
+end

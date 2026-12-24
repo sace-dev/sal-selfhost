@@ -1,0 +1,177 @@
+namespace backends.vm.sim_tests
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::sim_run
+
+  use backends::vm::value
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  private function channelPrelude() returns String effects [alloc]
+  do
+    let records = "must record ChannelSender<item>\n handle: Int\nend\nmust record ChannelReceiver<item>\n handle: Int\nend\nmust record ChannelPair<item>\n sender: ChannelSender<item>\n receiver: ChannelReceiver<item>\nend\n"
+    let externs = "extern function sal_rt_chan_new_plain(capacity: Int) returns Int effects [concurrent]\nextern function sal_rt_chan_clone_sender(channel: Int) returns Int effects [concurrent]\nextern function sal_rt_chan_close_sender(channel: Int) effects [concurrent]\nextern function sal_rt_chan_close_receiver(channel: Int) effects [concurrent]\nextern function sal_rt_fiber_yield() effects [concurrent]\nextern function sal_rt_chan_recv(channel: Int, edit output: Int) returns Int effects [concurrent]\n"
+    let helpers = "function openChannel(capacity: Int) returns ChannelPair<Int> effects [concurrent] do\n let handle = sal_rt_chan_new_plain(capacity)\n return ChannelPair(ChannelSender(handle), ChannelReceiver(handle))\nend\nfunction cloneSender<item>(edit sender: ChannelSender<item>) returns ChannelSender<item> effects [concurrent] do\n return ChannelSender(sal_rt_chan_clone_sender(sender.handle))\nend\nfunction closeSender<item>(take sender: ChannelSender<item>) effects [concurrent] do\n let ChannelSender(handle) = take sender\n sal_rt_chan_close_sender(handle)\nend\nfunction closeReceiver<item>(take receiver: ChannelReceiver<item>) effects [concurrent] do\n let ChannelReceiver(handle) = take receiver\n sal_rt_chan_close_receiver(handle)\nend\nfunction sendNumber(edit sender: ChannelSender<Int>, number: Int) effects [alloc, concurrent] do\n select\n  case send(edit sender, number)\n end\nend\n"
+    return records + externs + helpers
+  end
+
+  private function compileBytecodeForTest(source: String, entryName: String) returns Option<BytecodeModule> effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    if listLength(program.diagnostics) > 0
+      assertEq(listGet(program.diagnostics, 0).message, "")
+      return None
+    end
+    let entries: List<String> = listNew()
+    listPush(entries, entryName)
+    let request = PipelineRequest(entries, capabilitiesFor(TargetVm), noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        assertEq("pipeline failed", "")
+        None
+      case MirReady(module)
+        Some(compileMirToBytecode(module, entryName))
+    end
+  end
+
+  private function raceProgramSource() returns String effects [alloc]
+  do
+    let body = "function run() returns Int effects [alloc, concurrent] do\n let pair = openChannel(16)\n let ChannelPair(sender, receiver) = take pair\n scope group do\n  for index in 1..6\n   let branch = cloneSender(edit sender)\n   spawn(edit group, take branch) do\n    sal_rt_fiber_yield()\n    sendNumber(edit branch, index)\n    sal_rt_fiber_yield()\n    sendNumber(edit branch, index)\n    closeSender(take branch)\n   end\n  end\n end\n closeSender(take sender)\n var total = 0\n var item = 0\n while sal_rt_chan_recv(receiver.handle, edit item) == 1\n  total = total * 10 + item\n end\n closeReceiver(take receiver)\n return total\nend\n"
+    return channelPrelude() + body
+  end
+
+  private function formatSimulatedResult(execution: VmSimExecution) returns String effects [alloc]
+  do
+    return match execution.outcome
+      case VmSuccess(value)
+        integerText(vmSignedWord(value))
+      case VmTrapped(trap)
+        trapShortName(trap.code) + ": " + trap.message
+    end
+  end
+
+  test "deterministic simulation replays bit for bit identically with the same seed" effects [alloc]
+  do
+    let compiled = compileBytecodeForTest(raceProgramSource(), "run")
+    match compiled
+      case None
+        assert(false)
+      case Some(module)
+        let firstRun = vmExecuteSimulated(module, listNew(), 42)
+        let secondRun = vmExecuteSimulated(module, listNew(), 42)
+        let thirdRun = vmExecuteSimulated(module, listNew(), 42)
+        assertEq(formatSimulatedResult(firstRun), formatSimulatedResult(secondRun))
+        assertEq(formatSimulatedResult(secondRun), formatSimulatedResult(thirdRun))
+        assertEq(firstRun.decisions, secondRun.decisions)
+        assertEq(secondRun.decisions, thirdRun.decisions)
+        assertEq(firstRun.finalClock, secondRun.finalClock)
+        assertEq(secondRun.finalClock, thirdRun.finalClock)
+        assert(firstRun.decisions > 0)
+        assert(firstRun.finalClock > 0)
+    end
+  end
+
+  test "deterministic simulation explores different fiber interleavings across seeds" effects [alloc]
+  do
+    let compiled = compileBytecodeForTest(raceProgramSource(), "run")
+    match compiled
+      case None
+        assert(false)
+      case Some(module)
+        let firstOrder = formatSimulatedResult(vmExecuteSimulated(module, listNew(), 1))
+        var foundDifferent = false
+        for seed in 2..32
+          let nextOrder = formatSimulatedResult(vmExecuteSimulated(module, listNew(), seed as UInt64))
+          if nextOrder != firstOrder
+            foundDifferent = true
+            break
+          end
+        end
+        assert(foundDifferent)
+    end
+  end
+
+  test "deterministic simulation catches race dependent faults across seeds and replays them" effects [alloc]
+  do
+    let body = "function run() returns Int effects [alloc, concurrent] do\n let pair = openChannel(4)\n let ChannelPair(sender, receiver) = take pair\n scope group do\n  let first = cloneSender(edit sender)\n  spawn(edit group, take first) do\n   sal_rt_fiber_yield()\n   sendNumber(edit first, 1)\n   closeSender(take first)\n  end\n  let second = cloneSender(edit sender)\n  spawn(edit group, take second) do\n   sal_rt_fiber_yield()\n   sendNumber(edit second, 2)\n   closeSender(take second)\n  end\n end\n closeSender(take sender)\n var firstReceived = 0\n let _ = sal_rt_chan_recv(receiver.handle, edit firstReceived)\n var secondReceived = 0\n let _ = sal_rt_chan_recv(receiver.handle, edit secondReceived)\n closeReceiver(take receiver)\n assert(firstReceived == 1)\n return firstReceived * 10 + secondReceived\nend\n"
+    let compiled = compileBytecodeForTest(channelPrelude() + body, "run")
+    match compiled
+      case None
+        assert(false)
+      case Some(module)
+        var failingSeed: UInt64 = 0
+        var passedCount = 0
+        for seed in 1..40
+          let execution = vmExecuteSimulated(module, listNew(), seed as UInt64)
+          match execution.outcome
+            case VmSuccess(_)
+              passedCount = passedCount + 1
+            case VmTrapped(_)
+              if failingSeed == 0
+                failingSeed = seed as UInt64
+              end
+          end
+        end
+        assert(passedCount > 0)
+        assert(failingSeed > 0)
+        let replay = vmExecuteSimulated(module, listNew(), failingSeed)
+        match replay.outcome
+          case VmTrapped(_)
+            assert(true)
+          case VmSuccess(_)
+            assert(false)
+        end
+    end
+  end
+
+  test "deterministic simulation rejects raw ffi calls cleanly" effects [alloc]
+  do
+    let source = "extern function custom_host_probe() returns Int effects [ffi]\nfunction run() returns Int effects [ffi] do\n return custom_host_probe()\nend\n"
+    let compiled = compileBytecodeForTest(source, "run")
+    match compiled
+      case None
+        assert(false)
+      case Some(module)
+        let execution = vmExecuteSimulated(module, listNew(), 7)
+        match execution.outcome
+          case VmTrapped(trap)
+            assert(containsText(trap.message, "simulation rejected raw ffi call"))
+            assert(containsText(trap.message, "custom_host_probe"))
+          case VmSuccess(_)
+            assert(false)
+        end
+    end
+  end
+
+  test "deterministic simulation preserves hash determinism without consuming scheduler draws" effects [alloc]
+  do
+    let source = "function run() returns Int do\n assertEq(hash(7), hash(7))\n return 1\nend\n"
+    let compiled = compileBytecodeForTest(source, "run")
+    match compiled
+      case None
+        assert(false)
+      case Some(module)
+        let execution = vmExecuteSimulated(module, listNew(), 42)
+        assertEq(formatSimulatedResult(execution), "1")
+        assertEq(execution.decisions, 0)
+    end
+  end
+end

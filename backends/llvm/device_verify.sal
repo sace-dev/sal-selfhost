@@ -1,0 +1,160 @@
+namespace backends.llvm.device_verify
+  use types::mir
+
+  use util::text
+
+  use kernels::effect
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::mir_util
+
+  use ir::device_operations
+
+  use ir::pipeline
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::runtime_thread
+
+  private function deviceOne<item>(value: item) returns MirSeq<item> effects [alloc]
+  do
+    return MirCons(own(value), own(MirNil))
+  end
+
+  private function devicePrepend<item>(head: item, tail: MirSeq<item>) returns MirSeq<item> effects [alloc]
+  do
+    return MirCons(own(head), own(tail))
+  end
+
+  private function deviceRuntime(symbol: String, arguments: MirSeq<MirExpression>, valueType: MirType) returns MirExpression
+    effects [alloc]
+  do
+    return MirExpression(MirExpressionRuntime(symbol, arguments, false), valueType)
+  end
+
+  private function addressLiteral(address: Int64) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionInteger(address as Int128), MirTypeInteger(MirUInt64))
+  end
+
+  private function functionBodySlice(llvmText: String, marker: String) returns String effects [alloc]
+  do
+    let parts = splitText(llvmText, marker)
+    if listLength(parts) < 2
+      return ""
+    end
+    let afterMarker = listGet(parts, 1)
+    let bodies = splitText(afterMarker, "\n}\n")
+    return listGet(bodies, 0)
+  end
+
+  private function wordRegisterFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirUInt32)
+    let inputType = inputRegisterType(word)
+    let outputType = outputRegisterType(word)
+    let inputExpression = deviceRuntime(deviceFromAddressSymbol(), deviceOne(addressLiteral(1073872896 as Int64)), inputType)
+    let outputExpression = deviceRuntime(deviceOutputFromAddressSymbol(), deviceOne(addressLiteral(1073872900 as Int64)), outputType)
+    let inputLocal = MirExpression(MirExpressionLocal("sensor"), inputType)
+    let outputLocal = MirExpression(MirExpressionLocal("actuator"), outputType)
+    let readCall = deviceRuntime(deviceReadSymbol(), deviceOne(inputLocal), word)
+    let readLocal = MirExpression(MirExpressionLocal("reading"), word)
+    let writeCall = deviceRuntime(deviceWriteSymbol(), devicePrepend(outputLocal, deviceOne(readLocal)), MirTypeUnit)
+    let statements = devicePrepend(MirLet("sensor", inputType, inputExpression), devicePrepend(MirLet("actuator", outputType, outputExpression), devicePrepend(MirLet("reading", word, readCall), devicePrepend(MirExpressionStatement(writeCall), deviceOne(MirReturn(Some(readLocal)))))))
+    return MirFunction("scanWords", MirNil, word, effectSingle(EffectHardware), statements, None)
+  end
+
+  private function boolRegisterFunction() returns MirFunction effects [alloc]
+  do
+    let inputType = inputRegisterType(MirTypeBool)
+    let outputType = outputRegisterType(MirTypeBool)
+    let parameters = devicePrepend(MirParameter("stopSensor", inputType, MirModeRead), deviceOne(MirParameter("driveCoil", outputType, MirModeEdit)))
+    let sensorLocal = MirExpression(MirExpressionLocal("stopSensor"), inputType)
+    let coilLocal = MirExpression(MirExpressionLocal("driveCoil"), outputType)
+    let readCall = deviceRuntime(deviceReadSymbol(), deviceOne(sensorLocal), MirTypeBool)
+    let flagLocal = MirExpression(MirExpressionLocal("flag"), MirTypeBool)
+    let writeCall = deviceRuntime(deviceWriteSymbol(), devicePrepend(coilLocal, deviceOne(flagLocal)), MirTypeUnit)
+    let statements = devicePrepend(MirLet("flag", MirTypeBool, readCall), devicePrepend(MirExpressionStatement(writeCall), deviceOne(MirReturn(Some(flagLocal)))))
+    return MirFunction("scanBits", parameters, MirTypeBool, effectSingle(EffectHardware), statements, None)
+  end
+
+  test "LLVM lowers InputRegister and OutputRegister operations to volatile loads, stores, and inttoptr" effects [alloc]
+  do
+    let module = MirModule(MirNil, MirNil, MirNil, devicePrepend(wordRegisterFunction(), deviceOne(boolRegisterFunction())), listNew())
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    let text = emitted.llvmText
+    let wordsBody = functionBodySlice(text, "@sal_fn_scanWords(")
+    let bitsBody = functionBodySlice(text, "@sal_fn_scanBits(")
+    assert(containsText(wordsBody, "inttoptr i64 1073872896 to ptr"))
+    assert(containsText(wordsBody, "inttoptr i64 1073872900 to ptr"))
+    assert(containsText(wordsBody, "load volatile i32, ptr"))
+    assert(containsText(wordsBody, "align 4"))
+    assert(containsText(wordsBody, "store volatile i32"))
+    assert(containsText(bitsBody, "load volatile i8, ptr"))
+    assert(containsText(bitsBody, "trunc i8"))
+    assert(containsText(bitsBody, "zext i1"))
+    assert(containsText(bitsBody, "store volatile i8"))
+    assert(not containsText(wordsBody, "sal_rt_handle_release"))
+    assert(not containsText(wordsBody, "__sal_drop_value"))
+    assert(not containsText(bitsBody, "sal_rt_handle_release"))
+    assert(not containsText(bitsBody, "__sal_drop_value"))
+  end
+
+  test "LLVM end-to-end source pipeline compiles PLC device registers with volatile IR and zero handle drops" effects [alloc]
+  do
+    let source = "namespace demo\nfunction scanHardware() returns UInt32 effects [hw]\ndo\n  let sensor = unsafe do\n    deviceFromAddress<UInt32>(1073872896 as UInt64)\n  end\n  var actuator = unsafe do\n    deviceOutputFromAddress<UInt32>(1073872900 as UInt64)\n  end\n  let reading = readRegister(sensor)\n  writeRegister(edit actuator, reading)\n  releaseOutputRegister(take actuator)\n  let flagInput = unsafe do\n    deviceFromAddress<Bool>(1073872904 as UInt64)\n  end\n  var flagOutput = unsafe do\n    deviceOutputFromAddress<Bool>(1073872908 as UInt64)\n  end\n  let flag = readRegister(flagInput)\n  writeRegister(edit flagOutput, flag)\n  releaseOutputRegister(take flagOutput)\n  return reading\nend\nend\n"
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let entries: List<String> = listNew()
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), noProvedFacts())
+    let lowered = match lowerFlatMir(edit checked, take request)
+      case MirReady(module)
+        module
+      case MirFailed(_, _)
+        assert(false)
+        MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+    let emitted = emitMirModuleToLlvm(lowered)
+    assertEq(listLength(emitted.errors), 0)
+    let body = functionBodySlice(emitted.llvmText, "scanHardware(")
+    assert(containsText(body, "store i64 1073872896"))
+    assert(containsText(body, "store i64 1073872900"))
+    assert(containsText(body, "inttoptr i64 %"))
+    assert(containsText(body, "load volatile i32, ptr"))
+    assert(containsText(body, "store volatile i32"))
+    assert(containsText(body, "load volatile i8, ptr"))
+    assert(containsText(body, "store volatile i8"))
+    assert(not containsText(body, "sal_rt_handle_release"))
+    assert(not containsText(body, "__sal_drop_value"))
+    assert(not containsText(emitted.llvmText, "call void @__sal_drop_value"))
+    assert(not containsText(emitted.llvmText, "sal_rt_inputregister"))
+    assert(not containsText(emitted.llvmText, "sal_rt_outputregister"))
+  end
+
+  test "LLVM device lowering rejects non-scalar element types in volatile loads and stores" effects [alloc]
+  do
+    let inputType = inputRegisterType(MirTypeString)
+    let inputLocal = MirExpression(MirExpressionLocal("badSensor"), inputType)
+    let readCall = deviceRuntime(deviceReadSymbol(), deviceOne(inputLocal), MirTypeString)
+    let badFunction = MirFunction("badRead", deviceOne(MirParameter("badSensor", inputType, MirModeRead)), MirTypeString, effectSingle(EffectHardware), deviceOne(MirReturn(Some(readCall))), None)
+    let emitted = emitMirModuleToLlvm(MirModule(MirNil, MirNil, MirNil, deviceOne(badFunction), listNew()))
+    assert(listLength(emitted.errors) > 0)
+  end
+
+  test "LLVM runtime thread scan treats volatile device register ops as non-touching bare-metal ops" effects [alloc]
+  do
+    let wordFunction = wordRegisterFunction()
+    let module = MirModule(MirNil, MirNil, MirNil, deviceOne(wordFunction), listNew())
+    let context = ScanContext(indexRecords(module.records), indexChoices(module.choices), indexExterns(module.externs), util::text_index::newTextIndex(), false)
+    let scanned = scanFunction(context, wordFunction)
+    assert(not scanned.directTouch and not scanned.directSticky and not scanned.directSuspend)
+  end
+end

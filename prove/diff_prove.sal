@@ -1,0 +1,323 @@
+namespace prove.diff_prove
+  use types::fir
+
+  use util::text
+
+  use shell::proc
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  use backends::formal::order
+
+  use backends::formal::output
+
+  use backends::formal::smt
+
+  use prove::types
+
+  use prove::source
+
+  use prove::solver
+
+  use prove::smt
+
+  use prove::walk_calls
+
+  -- Concrete plain-SAL input and observed behavior showing how `old` and `new` diverge.
+  record DiffCounterexample
+    inputs: String
+    oldResult: String
+    newResult: String
+  end
+
+  -- 3-way semantic equivalence verdict for `sal diff-prove`.
+  -- Note on trap semantics: the SMT query checks trap-existence (`oldOk == newOk`, where
+  -- each side's validity folds `requires`, body `.valid`, and `ensures`), while concrete
+  -- replay additionally distinguishes differing trap kinds (`oldText != newText`).
+  choice DiffVerdict
+    DiffSame
+    DiffDifferent(counterexample: DiffCounterexample)
+    DiffUnknown(reason: String)
+  end
+
+  record DiffPair
+    oldSource: ProofSource
+    newSource: ProofSource
+    functionName: String
+  end
+
+  record DiffRequest
+    oldSource: String
+    newSource: String
+    functionName: String
+    limits: SolverLimits
+  end
+
+  choice DiffPrepared
+    DiffReady(plan: SolverPlan, query: SolverQuery, pair: DiffPair)
+    DiffBlocked(reason: String)
+  end
+
+  private function skipReasonFor(skipped: List<SkippedDeclaration>, name: String) returns String effects [alloc]
+  do
+    for index in 0..listLength(skipped)
+      let entry = listGet(skipped, index)
+      if entry.name == name
+        return entry.reason
+      end
+    end
+    return "unsupported construct"
+  end
+
+  private function missingReason(source: ProofSource, side: String, name: String) returns String effects [alloc]
+  do
+    if listLength(source.errors) > 0
+      return side + " failed to lower: " + listGet(source.errors, 0)
+    end
+    for index in 0..listLength(source.skipped)
+      let note = listGet(source.skipped, index)
+      if containsText(note, name)
+        return side + " skipped: " + note
+      end
+    end
+    return "function `" + name + "` not found in " + side
+  end
+
+  private function parameterSymbolNames(parameters: FirSeq<FirBinding>) returns List<String> effects [alloc]
+  do
+    let names: List<String> = listNew()
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          listPush(names, plainSymbol(smtVariable(unbox(head))))
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  private record ClauseGroup
+    ownerPrefix: String
+    clauses: FirSeq<FirClause>
+  end
+
+  private function clausesTerm(document: SmtDocument, group: ClauseGroup, arguments: List<String>) returns String effects [alloc]
+  do
+    var condition = "true"
+    var cursor = group.clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clauseName = group.ownerPrefix + "." + integerText(unbox(head).index as Int)
+          if listHas(document.state.faulting, clauseName)
+            condition = smtAnd(condition, smtApply(clauseName + ".valid", arguments))
+          end
+          condition = smtAnd(condition, smtApply(clauseName, arguments))
+          cursor = unbox(tail)
+      end
+    end
+    return condition
+  end
+
+  private function sideValidity(document: SmtDocument, concrete: FirFunction, arguments: List<String>) returns String
+    effects [alloc]
+  do
+    let owner = "fn." + concrete.name
+    let requiresValid = clausesTerm(document, ClauseGroup(owner + ".requires", concrete.requiresClauses), arguments)
+    let bodyValid = if listHas(document.state.faulting, owner)
+      smtApply(owner + ".valid", arguments)
+    else
+      "true"
+    end
+    let ensuresArguments = listClone(arguments)
+    listPush(ensuresArguments, smtApply(owner, arguments))
+    let ensuresValid = clausesTerm(document, ClauseGroup(owner + ".ensures", concrete.ensuresClauses), ensuresArguments)
+    return smtAnd(requiresValid, smtAnd(bodyValid, ensuresValid))
+  end
+
+  private record TargetFunctions
+    oldNormalized: FirFunction
+    newNormalized: FirFunction
+    functionName: String
+  end
+
+  private function equivalenceGoalContext(edit document: SmtDocument, targets: TargetFunctions) returns String effects [alloc]
+  do
+    var goals = newGoals(document.state, targets.functionName, FirNil)
+    let bindings = backends::formal::terms::parameterBindings(targets.oldNormalized)
+    let arguments = goalParameters(edit goals, bindings)
+    let oldOwner = "fn." + targets.oldNormalized.name
+    let newOwner = "fn." + targets.newNormalized.name
+    let oldValid = sideValidity(document, targets.oldNormalized, arguments)
+    let newValid = sideValidity(document, targets.newNormalized, arguments)
+    let equalValues = "(= " + smtApply(oldOwner, arguments) + " " + smtApply(newOwner, arguments) + ")"
+    let equivalence = if oldValid == "true" and newValid == "true"
+      equalValues
+    else
+      "(and (= " + oldValid + " " + newValid + ") (=> " + oldValid + " " + equalValues + "))"
+    end
+    document.state = goals.state
+    return goals.context + "(assert (not " + equivalence + "))\n(check-sat)\n"
+  end
+
+  private function defineTargetEnsures(edit document: SmtDocument, concrete: FirFunction) returns Bool effects [alloc]
+  do
+    if sequenceLength(concrete.ensuresClauses) == 0
+      return true
+    end
+    let owner = "fn." + concrete.name + ".ensures"
+    let clauses = smtDefineClauses(edit document.state, owner, concrete.ensuresClauses)
+    if not isAccepted(edit document.state.errors, edit document.skipped, concrete.name)
+      return false
+    end
+    document.definitions = document.definitions + clauses
+    return true
+  end
+
+  private function buildDiffQuery(functionName: String, combined: FirModule) returns Result<SolverQuery, String> effects [alloc]
+  do
+    let normal = normalizeModule(combined)
+    let order = orderFunctions(normal.module)
+    let state = SmtState(normal.module, FirNil, listNew(), listNew(), listNew(), 2, listNew())
+    var document = SmtDocument(state, "", listNew(), listNew())
+    appendSkipped(edit document.skipped, normal.skipped)
+    appendSkipped(edit document.skipped, order.skipped)
+    let types = smtTypeDeclarations(edit document.state)
+    document.state.errors = listNew()
+    var cursor = order.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          defineFunction(edit document, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+    let oldName = "old$" + functionName
+    let newName = "new$" + functionName
+    if not listHas(document.state.defined, oldName)
+      return Err("old: " + skipReasonFor(document.skipped, oldName))
+    end
+    if not listHas(document.state.defined, newName)
+      return Err("new: " + skipReasonFor(document.skipped, newName))
+    end
+    let oldNormalized = match findFunction(normal.module, oldName)
+      case Some(concrete)
+        concrete
+      case None
+        return Err("normalized old function missing")
+    end
+    let newNormalized = match findFunction(normal.module, newName)
+      case Some(concrete)
+        concrete
+      case None
+        return Err("normalized new function missing")
+    end
+    if not defineTargetEnsures(edit document, oldNormalized)
+      return Err("old: " + skipReasonFor(document.skipped, oldName))
+    end
+    if not defineTargetEnsures(edit document, newNormalized)
+      return Err("new: " + skipReasonFor(document.skipped, newName))
+    end
+    let bindings = backends::formal::terms::parameterBindings(oldNormalized)
+    let goalTail = equivalenceGoalContext(edit document, TargetFunctions(oldNormalized, newNormalized, functionName))
+    let prelude = smtTupleDeclarations(document.state.tupleLimit) + smtDecimalPrelude()
+    let script = "(set-logic ALL)\n" + prelude + types + document.definitions + goalTail
+    let problem = queryProblem(script)
+    if problem != ""
+      return Err(problem)
+    end
+    return Ok(SolverQuery(ProofOwner(OwnerFunction, functionName), 0, ToolZ3, script, parameterSymbolNames(bindings)))
+  end
+
+  -- Build a single deterministic Z3 SMT-LIB2 equivalence query comparing `old` and `new`.
+  function prepareDiff(pair: DiffPair, limits: SolverLimits) returns DiffPrepared effects [alloc]
+  do
+    let oldFunction = match findFunction(pair.oldSource.module, pair.functionName)
+      case Some(concrete)
+        concrete
+      case None
+        return DiffBlocked(missingReason(pair.oldSource, "old", pair.functionName))
+    end
+    let newFunction = match findFunction(pair.newSource.module, pair.functionName)
+      case Some(concrete)
+        concrete
+      case None
+        return DiffBlocked(missingReason(pair.newSource, "new", pair.functionName))
+    end
+    if hasEditParameter(oldFunction) or hasEditParameter(newFunction)
+      return DiffBlocked("edit parameters are not supported")
+    end
+    if not sameFunctionSignature(oldFunction, newFunction)
+      return DiffBlocked("function signature changed between old and new")
+    end
+    match helperWithEnsures(pair.oldSource.module, pair.functionName)
+      case Some(helperName)
+        return DiffBlocked("old helper `" + helperName + "` has ensures clauses not yet folded")
+      case None
+    end
+    match helperWithEnsures(pair.newSource.module, pair.functionName)
+      case Some(helperName)
+        return DiffBlocked("new helper `" + helperName + "` has ensures clauses not yet folded")
+      case None
+    end
+    let combined = match mergeDiffModules(pair.oldSource.module, pair.newSource.module)
+      case Some(merged)
+        merged
+      case None
+        return DiffBlocked("type definitions differ between old and new")
+    end
+    return match buildDiffQuery(pair.functionName, combined)
+      case Err(reason)
+        DiffBlocked(reason)
+      case Ok(query)
+        DiffReady(planSmt(query, queryFileName(query, 0), limits), query, pair)
+    end
+  end
+
+  function prepareDiffSources(request: DiffRequest) returns DiffPrepared effects [alloc]
+  do
+    let oldSource = loadProofModule(request.oldSource)
+    let newSource = loadProofModule(request.newSource)
+    return prepareDiff(DiffPair(oldSource, newSource, request.functionName), request.limits)
+  end
+
+  function settleDiff(prepared: DiffPrepared, outcome: ProcessOutcome) returns DiffVerdict effects [alloc]
+  do
+    return match prepared
+      case DiffBlocked(reason)
+        DiffUnknown(reason)
+      case DiffReady(_, query, pair)
+        match readSmtOutcome(outcome)
+          case SmtUnsat
+            DiffSame
+          case SmtSat(model)
+            replayDiffCounterexample(pair, query.names, model)
+          case SmtUnknown(reason)
+            DiffUnknown(reason)
+          case SmtInvalid(reason)
+            DiffUnknown(reason)
+        end
+    end
+  end
+
+  function diffVerdictText(verdict: DiffVerdict) returns String effects [alloc]
+  do
+    return match verdict
+      case DiffSame
+        "same"
+      case DiffDifferent(example)
+        "different: " + example.inputs + " => old: " + example.oldResult + ", new: " + example.newResult
+      case DiffUnknown(reason)
+        "unknown: " + reason
+    end
+  end
+end

@@ -1,0 +1,366 @@
+namespace backends.llvm.memory_lowering
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::memory_operations
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::calls
+
+  use backends::llvm::storage
+
+  record CheckedOffset
+    bytes: String
+    overflowed: String
+  end
+
+  private function elementByteSize(module: LlvmIndex, elementType: MirType) returns UInt64 effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    return llvmMemory(edit layouts, elementType).size
+  end
+
+  private function memoryBasePointer(edit builder: LlvmBuilder, memory: LlvmValue) returns String effects [alloc]
+  do
+    return registerValue(edit builder, "extractvalue { ptr, i64 } " + memory.operand + ", 0")
+  end
+
+  private function indexWord(edit builder: LlvmBuilder, indexValue: LlvmValue) returns String effects [alloc]
+  do
+    return integerResize(edit builder, indexValue, MirTypeInteger(MirInt64))
+  end
+
+  private function resolveElementType(memoryType: MirType, fallbackType: MirType) returns MirType effects [alloc]
+  do
+    return match memoryElementType(memoryType)
+      case Some(element)
+        element
+      case None
+        fallbackType
+    end
+  end
+
+  private function emitSlotPointer(edit builder: LlvmBuilder, memory: MirExpression, index: MirExpression) returns String
+    effects [alloc]
+  do
+    let memoryValue = expressionValue(edit builder, memory)
+    let indexValue = expressionValue(edit builder, index)
+    let basePointer = memoryBasePointer(edit builder, memoryValue)
+    let offset = indexWord(edit builder, indexValue)
+    let elementType = resolveElementType(memoryValue.valueType, MirTypeInteger(MirUInt8))
+    let spelling = llvmType(elementType)
+    if spelling == "void"
+      return basePointer
+    end
+    return registerValue(edit builder, "getelementptr inbounds " + spelling + ", ptr " + basePointer + ", i64 " + offset)
+  end
+
+  private function checkedByteOffset(edit builder: LlvmBuilder, countWord: String, strideText: String) returns CheckedOffset
+    effects [alloc]
+  do
+    let product = registerValue(edit builder, "call { i64, i1 } @llvm.umul.with.overflow.i64(i64 " + countWord + ", i64 " + strideText + ")")
+    let bytes = registerValue(edit builder, "extractvalue { i64, i1 } " + product + ", 0")
+    let overflowed = registerValue(edit builder, "extractvalue { i64, i1 } " + product + ", 1")
+    return CheckedOffset(bytes, overflowed)
+  end
+
+  private function optionElementType(module: LlvmIndex, optionType: MirType) returns Option<MirType> effects [alloc]
+  do
+    let payload = llvmPayload(module, optionType, 1)
+    if payload.position < 0
+      return None
+    end
+    return match payload.fields
+      case MirCons(head, _)
+        memoryElementType(unbox(head).valueType)
+      case MirNil
+        None
+    end
+  end
+
+  private function emitMemoryAllocate(
+    edit builder: LlvmBuilder,
+    optionType: MirType,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let capacityExpression = match fixedOperands(arguments)
+      case OneOperand(first)
+        first
+      else
+        return llvmError(edit builder, "memoryAllocate expects 1 argument")
+    end
+    let elementType = match optionElementType(builder.module, optionType)
+      case Some(element)
+        element
+      case None
+        return llvmError(edit builder, "memoryAllocate requires Option<Memory<item>> return type")
+    end
+    let payload = llvmPayload(builder.module, optionType, 1)
+    let optionSpelling = llvmType(optionType)
+    let capacityValue = expressionValue(edit builder, capacityExpression)
+    let capacity = indexWord(edit builder, capacityValue)
+    let elementBytes = elementByteSize(builder.module, elementType)
+    let resultSlot = allocateSlot(edit builder, optionSpelling)
+    let negative = registerValue(edit builder, "icmp slt i64 " + capacity + ", 0")
+    let scaled = checkedByteOffset(edit builder, capacity, integerText(elementBytes as Int))
+    let invalid = registerValue(edit builder, "or i1 " + negative + ", " + scaled.overflowed)
+    let allocateBlock = freshName(edit builder)
+    let readyBlock = freshName(edit builder)
+    let failedBlock = freshName(edit builder)
+    let finishedBlock = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + invalid + ", label %" + failedBlock + ", label %" + allocateBlock)
+    openBlock(edit builder, allocateBlock)
+    requestDeclaration(edit builder, "ptr @malloc(i64)")
+    let isZero = registerValue(edit builder, "icmp eq i64 " + scaled.bytes + ", 0")
+    let requestBytes = registerValue(edit builder, "select i1 " + isZero + ", i64 1, i64 " + scaled.bytes)
+    let rawPointer = registerValue(edit builder, "call ptr @malloc(i64 " + requestBytes + ")")
+    let isNull = registerValue(edit builder, "icmp eq ptr " + rawPointer + ", null")
+    finishBlock(edit builder, "br i1 " + isNull + ", label %" + failedBlock + ", label %" + readyBlock)
+    openBlock(edit builder, readyBlock)
+    let withBase = registerValue(edit builder, "insertvalue { ptr, i64 } undef, ptr " + rawPointer + ", 0")
+    let memoryStruct = registerValue(edit builder, "insertvalue { ptr, i64 } " + withBase + ", i64 " + capacity + ", 1")
+    let targetPayload = payloadPointer(edit builder, StructPointer(optionSpelling, resultSlot), payload)
+    let fieldAddress = memberAddress(edit builder, targetPayload, 0)
+    instruction(edit builder, "store { ptr, i64 } " + memoryStruct + ", ptr " + fieldAddress)
+    instruction(edit builder, "store i64 1, ptr " + resultSlot)
+    jumpTo(edit builder, finishedBlock)
+    openBlock(edit builder, failedBlock)
+    instruction(edit builder, "store i64 0, ptr " + resultSlot)
+    jumpTo(edit builder, finishedBlock)
+    openBlock(edit builder, finishedBlock)
+    return loadValue(edit builder, LlvmValue(optionType, resultSlot))
+  end
+
+  private function emitMemoryRead(edit builder: LlvmBuilder, targetType: MirType, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(memory, index)
+        let slotPointer = emitSlotPointer(edit builder, memory, index)
+        let spelling = llvmType(targetType)
+        if spelling == "void"
+          return ""
+        end
+        let loaded = registerValue(edit builder, "load " + spelling + ", ptr " + slotPointer)
+        return storedValue(edit builder, LlvmValue(targetType, loaded)).operand
+      else
+        return llvmError(edit builder, "memoryRead expects 2 arguments")
+    end
+  end
+
+  private function emitMemoryTake(edit builder: LlvmBuilder, targetType: MirType, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(memory, index)
+        let slotPointer = emitSlotPointer(edit builder, memory, index)
+        let spelling = llvmType(targetType)
+        if spelling == "void"
+          return ""
+        end
+        return registerValue(edit builder, "load " + spelling + ", ptr " + slotPointer)
+      else
+        return llvmError(edit builder, "memoryTake expects 2 arguments")
+    end
+  end
+
+  private function emitMemoryWrite(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case ThreeOperands(memory, index, itemValue)
+        let slotPointer = emitSlotPointer(edit builder, memory, index)
+        let stored = ownedExpression(edit builder, itemValue)
+        if llvmType(stored.valueType) == "void"
+          return ""
+        end
+        instruction(edit builder, "store " + typed(stored) + ", ptr " + slotPointer)
+        return ""
+      else
+        return llvmError(edit builder, "memoryWrite expects 3 arguments")
+    end
+  end
+
+  private function emitMemoryMove(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case ThreeOperands(sourceExpression, targetExpression, rangeExpression)
+        let sourceValue = expressionValue(edit builder, sourceExpression)
+        let targetValue = expressionValue(edit builder, targetExpression)
+        let rangeValue = expressionValue(edit builder, rangeExpression)
+        let elementType = resolveElementType(sourceValue.valueType, MirTypeInteger(MirUInt8))
+        let elementBytes = elementByteSize(builder.module, elementType)
+        if elementBytes == 0
+          return ""
+        end
+        let rangeSpelling = llvmType(rangeValue.valueType)
+        let sourceBase = memoryBasePointer(edit builder, sourceValue)
+        let targetBase = memoryBasePointer(edit builder, targetValue)
+        let sourceStart = registerValue(edit builder, "extractvalue " + rangeSpelling + " " + rangeValue.operand + ", 0")
+        let targetStart = registerValue(edit builder, "extractvalue " + rangeSpelling + " " + rangeValue.operand + ", 1")
+        let itemCount = registerValue(edit builder, "extractvalue " + rangeSpelling + " " + rangeValue.operand + ", 2")
+        let nonPositive = registerValue(edit builder, "icmp sle i64 " + itemCount + ", 0")
+        let copyBlock = freshName(edit builder)
+        let finishedBlock = freshName(edit builder)
+        finishBlock(edit builder, "br i1 " + nonPositive + ", label %" + finishedBlock + ", label %" + copyBlock)
+        openBlock(edit builder, copyBlock)
+        let negativeSource = registerValue(edit builder, "icmp slt i64 " + sourceStart + ", 0")
+        let negativeTarget = registerValue(edit builder, "icmp slt i64 " + targetStart + ", 0")
+        let negativeStart = registerValue(edit builder, "or i1 " + negativeSource + ", " + negativeTarget)
+        let strideText = integerText(elementBytes as Int)
+        let sourceScaled = checkedByteOffset(edit builder, sourceStart, strideText)
+        let targetScaled = checkedByteOffset(edit builder, targetStart, strideText)
+        let countScaled = checkedByteOffset(edit builder, itemCount, strideText)
+        let offsetOverflow = registerValue(edit builder, "or i1 " + sourceScaled.overflowed + ", " + targetScaled.overflowed)
+        let anyOverflow = registerValue(edit builder, "or i1 " + offsetOverflow + ", " + countScaled.overflowed)
+        let invalidRange = registerValue(edit builder, "or i1 " + negativeStart + ", " + anyOverflow)
+        trapWhen(edit builder, invalidRange, 1)
+        let sourcePointer = registerValue(edit builder, "getelementptr inbounds i8, ptr " + sourceBase + ", i64 " + sourceScaled.bytes)
+        let targetPointer = registerValue(edit builder, "getelementptr inbounds i8, ptr " + targetBase + ", i64 " + targetScaled.bytes)
+        requestDeclaration(edit builder, "void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)")
+        instruction(edit builder, "call void @llvm.memmove.p0.p0.i64(ptr " + targetPointer + ", ptr " + sourcePointer + ", i64 " + countScaled.bytes + ", i1 false)")
+        jumpTo(edit builder, finishedBlock)
+        openBlock(edit builder, finishedBlock)
+        return ""
+      else
+        return llvmError(edit builder, "memoryMove expects 3 arguments")
+    end
+  end
+
+  private function emitSlotLend(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(memory, index)
+        return emitSlotPointer(edit builder, memory, index)
+      else
+        return llvmError(edit builder, "slotLend expects 2 arguments")
+    end
+  end
+
+  private function emitMemoryFree(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(memory)
+        let memoryValue = expressionValue(edit builder, memory)
+        let basePointer = memoryBasePointer(edit builder, memoryValue)
+        requestDeclaration(edit builder, "void @free(ptr)")
+        instruction(edit builder, "call void @free(ptr " + basePointer + ")")
+        return ""
+      else
+        return llvmError(edit builder, "memoryFree expects 1 argument")
+    end
+  end
+
+  private function emitMemoryAsRawPointer(
+    edit builder: LlvmBuilder,
+    targetType: MirType,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(memory)
+        let memoryValue = expressionValue(edit builder, memory)
+        let basePointer = memoryBasePointer(edit builder, memoryValue)
+        let targetSpelling = llvmType(targetType)
+        if targetSpelling == "ptr"
+          return basePointer
+        end
+        return registerValue(edit builder, "ptrtoint ptr " + basePointer + " to " + targetSpelling)
+      else
+        return llvmError(edit builder, "memoryAsRawPtr expects 1 argument")
+    end
+  end
+
+  private function emitMemoryFromAddress(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(addressExpression, capacityExpression)
+        let addressValue = expressionValue(edit builder, addressExpression)
+        let capacityValue = expressionValue(edit builder, capacityExpression)
+        let basePointer = if llvmType(addressValue.valueType) == "ptr"
+          addressValue.operand
+        else
+          registerValue(edit builder, "inttoptr " + typed(addressValue) + " to ptr")
+        end
+        let capacity = indexWord(edit builder, capacityValue)
+        let withBase = registerValue(edit builder, "insertvalue { ptr, i64 } undef, ptr " + basePointer + ", 0")
+        return registerValue(edit builder, "insertvalue { ptr, i64 } " + withBase + ", i64 " + capacity + ", 1")
+      else
+        return llvmError(edit builder, "memoryFromAddress expects 2 arguments")
+    end
+  end
+
+  private function emitMemorySwap(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(target, replacement)
+        let targetAddress = expressionAddress(edit builder, target)
+        let oldValue = loadValue(edit builder, targetAddress)
+        let replacementValue = expressionValue(edit builder, replacement)
+        instruction(edit builder, "store " + typed(replacementValue) + ", ptr " + targetAddress.operand)
+        return oldValue
+      else
+        return llvmError(edit builder, "memorySwap expects 2 arguments")
+    end
+  end
+
+  function emitMemoryOperation(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == memoryAllocateSymbol()
+      return emitMemoryAllocate(edit builder, request.target, arguments)
+    end
+    if symbol == memoryReadSymbol()
+      return emitMemoryRead(edit builder, request.target, arguments)
+    end
+    if symbol == memoryTakeSymbol()
+      return emitMemoryTake(edit builder, request.target, arguments)
+    end
+    if symbol == memoryWriteSymbol()
+      return emitMemoryWrite(edit builder, arguments)
+    end
+    if symbol == memoryMoveSymbol()
+      return emitMemoryMove(edit builder, arguments)
+    end
+    if symbol == slotLendSymbol()
+      return emitSlotLend(edit builder, arguments)
+    end
+    if symbol == slotReturnSymbol()
+      return ""
+    end
+    if symbol == memoryFreeSymbol()
+      return emitMemoryFree(edit builder, arguments)
+    end
+    if symbol == memoryAsRawPointerSymbol()
+      return emitMemoryAsRawPointer(edit builder, request.target, arguments)
+    end
+    if symbol == memoryFromAddressSymbol()
+      return emitMemoryFromAddress(edit builder, arguments)
+    end
+    if symbol == memoryForgetSymbol()
+      return ""
+    end
+    if symbol == memorySwapSymbol()
+      return emitMemorySwap(edit builder, arguments)
+    end
+    return llvmError(edit builder, "unsupported memory operation: " + symbol)
+  end
+end
