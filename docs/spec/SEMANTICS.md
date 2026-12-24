@@ -42,7 +42,8 @@ Grounded 100% in Stage 0 Rust source (`crates/sal-core/src/{builtins.rs,builtins
   - **A copy costs O(1) in native code.** It shares the buffer and counts one more owner (`rc += 1`). The compiler inserts the matching releases. The VM gives the same results but promises no cost.
   - **Writes detach.** `listPush`, `listSet`, `mapSet`, `mapRemove`, `setInsert`, `setRemove`, `queuePush`, `queuePop`, `bytesPush`, `bytesSet` and `bytesAppend` write **in place** when `rc == 1`. When `rc > 1` they first copy the buffer and leave the other owners as they were.
   - **`edit` is how a callee changes the caller's container.** A container taken out of a field or an element is a copy, so store it back (`listSet(rows, index, row)`) or write through the place itself (`listPush(state.items, value)`). An element of a fixed array is a place too: `listPush(rows[0], value)` changes the array `rows`.
-  - **`listClone`, `mapClone`, `setClone` and `queueClone`** mean the same as a plain copy.
+  - **A copy of a `read` parameter is read-only too.** The checker rejects a write to it and a `take` of it (`cannot mutate read-only ...`, `cannot move ...`). This also covers a copy of a field, a pattern binding or a `for` element of such a parameter, and a record built from it. What `listGet` or another call returns is free to change.
+  - **`listClone`, `mapClone`, `setClone` and `queueClone`** give the same value as a plain copy, and the result may always be changed. So they are needed for a `read` parameter and for the targets named below, and nowhere else. `Bytes` has no clone function: use `bytesSlice(data, 0, bytesLength(data))`.
   - **Fast-code idiom:** pass large containers by `edit` and keep no second copy alive while you write, so `rc` stays 1. One copy that outlives a write costs one detach, but a new copy before each write costs one detach per write.
   - **Where it holds:** native code (LLVM) and the VM, checked against a model by `tests/parity/`. The C, Rust, Swift, Kotlin, JavaScript and WebAssembly targets still let a plain copy share its container. Use the clone functions in programs for those ([`DEFERRED_TO_SAL2.md`](../DEFERRED_TO_SAL2.md) D1). Stage 0 shares too.
 - **String:** immutable, so sharing never shows.
@@ -97,7 +98,7 @@ Functions without an `effects` clause default to `effects none` (pure). A caller
 
 **Devices:** Structured Text takes only `hw`, and WGSL and GLSL take no effect. `sal emit` for them refuses a function that declares another one and names it.
 
-**Waiting functions in native code:** A fiber may go on in another worker thread after it waited, while LLVM assumes that a function stays in its thread. In a function with `concurrent`, `io` or `net`, the LLVM backend therefore marks every call `noinline`. Otherwise link-time optimization could inline a runtime helper that keeps using the thread-local data of the old worker. Other functions are inlined as before.
+**Waiting functions in native code:** A fiber may go on in another worker thread after it waited, while LLVM assumes that a function stays in its thread. In a function with `concurrent`, `io` or `net`, the LLVM backend therefore marks every call `noinline`. The helpers that read a list are the one exception: they use no thread-local data and keep the calls inside them out of line. Otherwise link-time optimization could inline a runtime helper that keeps using the thread-local data of the old worker. Other functions are inlined as before. `sal build --release` depends on this, and `tests/fibers/thread_locals.py` checks it in the finished program.
 
 ---
 

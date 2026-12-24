@@ -1,11 +1,5 @@
 static bool start_timer_thread(void) {
-    pthread_condattr_t clock;
-    pthread_condattr_init(&clock);
-#ifndef __APPLE__
-    pthread_condattr_setclock(&clock, CLOCK_MONOTONIC);
-#endif
-    pthread_cond_init(&timers.changed, &clock);
-    pthread_condattr_destroy(&clock);
+    init_timed_cond(&timers.changed);
     timers.stopping = false;
     timers.running = !pthread_create(&timers.thread, NULL, run_timers, NULL);
     if (!timers.running) pthread_cond_destroy(&timers.changed);

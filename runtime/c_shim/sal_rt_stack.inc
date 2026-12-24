@@ -14,10 +14,14 @@ enum { DEFAULT_STACK_BYTES = 256 * 1024 };
 #else
 enum { DEFAULT_STACK_BYTES = 64 * 1024 };
 #endif
-enum { LEAST_STACK_BYTES = 16 * 1024, MOST_STACK_BYTES = 1024 * 1024 * 1024, MOST_CACHED_STACKS = 64 };
+enum { LEAST_STACK_BYTES = 16 * 1024, MOST_STACK_BYTES = 1024 * 1024 * 1024, MOST_CACHED_STACKS = 64, KEPT_STACKS = 4 };
 static size_t stack_bytes, guard_bytes; // Fixed while workers run.
 
-typedef struct { FiberStack *first; int count; } StackCache;
+typedef struct {
+    FiberStack *first;
+    int count;
+    bool used; // Some fiber gave back its stack since the last trim.
+} StackCache;
 
 static int64_t number_from_environment(const char *name, int64_t least, int64_t most, int64_t otherwise) {
     const char *text = getenv(name);
@@ -65,6 +69,22 @@ static void give_stack(StackCache *cache, FiberStack *stack) {
     stack->next = cache->first;
     cache->first = stack;
     ++cache->count;
+    cache->used = true;
+}
+
+// For a worker that ran out of work, as it would cost too much after each fiber.
+// Those that stay keep their top page, which holds the links and is used first.
+static void trim_stacks(StackCache *cache) {
+#ifdef __APPLE__
+    const int unused = MADV_FREE; // Still counts as resident until memory runs low.
+#else
+    const int unused = MADV_DONTNEED;
+#endif
+    cache->used = false;
+    while (cache->count > KEPT_STACKS) unmap_stack(take_stack(cache));
+    if (stack_bytes == guard_bytes) return;
+    for (FiberStack *stack = cache->first; stack; stack = stack->next)
+        madvise(stack_bottom(stack), stack_bytes - guard_bytes, unused);
 }
 
 static void clear_stacks(StackCache *cache) {

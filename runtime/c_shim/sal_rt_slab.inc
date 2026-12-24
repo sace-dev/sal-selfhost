@@ -1,7 +1,7 @@
 // All cells are 16-byte aligned for Decimal. Large cells get a slab of their
 // own. Only a reset or the end of a thread returns slabs to libc.
 #include "sal_rt_owner.inc"
-enum { SLAB_BYTES = 256 * 1024 };
+enum { SLAB_BYTES = 256 * 1024, OPENED_BYTES = 16 * 1024 };
 typedef struct Slab {
     struct Slab *previous;
     SalOwner *owner;
@@ -9,7 +9,8 @@ typedef struct Slab {
     _Atomic size_t remaining;
     size_t stride, bytes;
     // Its place in local.arenas, and cells found free as the thread ends.
-    uint32_t home, unused;
+    uint16_t home, unused;
+    uint32_t closed; // Bytes at the bottom that no cell may come from yet.
     // Only for the smaller chunks of worker arenas, which are not aligned.
     struct Slab *next_bucket;
     uint64_t epoch;
@@ -59,6 +60,17 @@ static inline void put_cell(Arena *arena, void *cell) {
     arena->spare = cell;
 }
 
+// On workers a slab opens in steps from the top. Before each, cells that came
+// back from other threads are used again, so pages below stay untouched until
+// then. Plain threads are few, and spawn about 5% slower with so few cells.
+static bool open_slab(Slab *slab, size_t stride) {
+    size_t remaining = unissued(slab), needed = stride + OPENED_BYTES;
+    if (remaining < stride) return false;
+    bool in_steps = local.roaming & MOVES_FIBERS;
+    slab->closed = in_steps && remaining > needed ? (uint32_t)(remaining - needed) : 0;
+    return true;
+}
+
 static Slab *new_slab(Arena *arena, size_t stride) {
     size_t home = (size_t)(arena - local.arenas), bytes = sizeof(Slab) + stride;
     bool holds_data = home >= CELL_CLASSES && home != HANDLE_HOME;
@@ -67,7 +79,8 @@ static Slab *new_slab(Arena *arena, size_t stride) {
     if (ensure_owner() && !posix_memalign(&memory, SLAB_BYTES, bytes)) {
         Slab *slab = memory;
         *slab = (Slab){.previous = arena->head, .owner = local.owner, .stride = stride,
-                       .bytes = bytes, .home = (uint32_t)home, .remaining = bytes - sizeof(Slab)};
+                       .bytes = bytes, .home = (uint16_t)home, .remaining = bytes - sizeof(Slab)};
+        open_slab(slab, stride);
         if (holds_data || register_slab(slab)) return arena->head = slab;
         free(slab);
     }
@@ -80,14 +93,16 @@ static bool drain_remote(void);
 
 static void *SAL_COLD refill_cell(Arena *arena, size_t stride) {
     if (!arena->rewindable && drain_remote() && arena->spare) return reuse_cell(arena);
-    Slab *slab = arena->rewindable ? next_chunk(arena, stride) : new_slab(arena, stride);
+    Slab *slab = arena->head;
+    if (arena->rewindable) slab = next_chunk(arena, stride);
+    else if (!slab || !open_slab(slab, stride)) slab = new_slab(arena, stride);
     return slab ? issue_cell(arena, slab, stride) : NULL;
 }
 
 static inline void *take_cell(Arena *arena, size_t stride) {
     if (arena->spare) return reuse_cell(arena);
     Slab *slab = arena->head;
-    if (SAL_UNLIKELY(!slab || unissued(slab) < stride)) return refill_cell(arena, stride);
+    if (SAL_UNLIKELY(!slab || unissued(slab) < slab->closed + stride)) return refill_cell(arena, stride);
     return issue_cell(arena, slab, stride);
 }
 

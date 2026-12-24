@@ -10,10 +10,12 @@ python3 tests/fibers/run_fibers.py --compiler PATH --sanitize   # also ASan with
 ```
 
 A test passes if both engines pass it. If its name starts with `trap N`, both must trap with that number.
-All tests without a trap also run once more as one program of `sal build`, which makes its objects by a
-path of its own.
+All tests without a trap also run once more as one program of `sal build` and of `sal build --release`,
+which make their objects by a path of their own. `thread_locals.py` then looks through the machine
+code for functions that may wait and still touch thread-local data.
 For the sanitizers all tests without a trap become one program that runs them five times (`--rounds`), at
-`-O1` and `-O2`.
+`-O1`, at `-O2` and with ThinLTO. `sal build --release` also makes it, with the sanitizer in every object of a
+function or of the runtime.
 
 To check another machine, write the program with `--emit program.ll --triple x86_64-unknown-linux-gnu`, and
 run `--module program.ll` there. That needs `clang` and this folder, but no compiler.

@@ -1,0 +1,357 @@
+namespace frontend.fmt.simplify
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::fiber_tags
+
+  use frontend::flat::interner
+
+  use frontend::flat::kinds
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  use frontend::fmt::comments
+
+  use frontend::fmt::format
+
+  -- `sal fmt --simplify`: takes out two kinds of clutter that plain `sal fmt` has to keep, because
+  -- it promises the same syntax tree.
+  --   * `let _ = 0`, `let _ = name` or `name = name` as the only statement of a block.
+  --   * `let _ =` in front of a call to a builtin that changes a container.
+  -- Both leave what the program does as it is. Everything that might not is left alone: the value of
+  -- a branch, and a block with a comment, which would end up next to other code.
+  --   `cuts` holds, for a token on the tape, the token up to which the text goes, or 0.
+  --   `commented` marks tokens with a comment in front of them.
+  --   `statements` marks each `if`, `match` and arm whose value nobody uses, by node.
+  --   `removed` marks the nodes that go with the text.
+  --   `declared` holds the names of the file's own functions.
+  record Simplifier
+    tree: SyntaxTree
+    tape: List<Int>
+    tokenCount: Int
+    names: PairTable
+    cuts: List<Int>
+    cutCount: Int
+    commented: List<Bool>
+    statements: List<Bool>
+    removed: List<Bool>
+    declared: List<String>
+  end
+
+  -- A list of statements. In a value the last one is the value. `isElse` holds for the `else` of an
+  -- `if`, which goes too when nothing is left in it.
+  record StatementBlock
+    list: Int
+    isValue: Bool
+    isElse: Bool
+  end
+
+  -- Builtins that change a container and give back only a count or whether they did. `queuePop` and
+  -- `poolAlloc` are not here: what they return exists nowhere else.
+  private function isDroppable(name: String) returns Bool effects [alloc]
+  do
+    let builtins = words("listPush listSet bytesPush bytesSet bytesAppend mapSet mapRemove setInsert setRemove queuePush poolSet poolFree sliceSet arraySet")
+    return listHas(builtins, name)
+  end
+
+  private function unmarked(count: Int) returns List<Bool> effects [alloc]
+  do
+    let marks: List<Bool> = listNew()
+    for _ in 0..count
+      listPush(marks, false)
+    end
+    return marks
+  end
+
+  private function simplifierFor(parser: FlatParser) returns Simplifier effects [alloc]
+  do
+    let tape = parser.lexer.tape
+    let tokenCount = parser.lexer.count
+    let commented = unmarked(tokenCount)
+    let comments = scanComments(streamOf(parser.lexer))
+    for index in 0..listLength(comments)
+      listSet(commented, listGet(comments, index).tokensBefore + 1, true)
+    end
+    let declared: List<String> = listNew()
+    for id in 1..parser.tree.nodeCount
+      let node = nodeAt(parser.tree, id)
+      if nodeTag(node) == tagFunction()
+        listPush(declared, symbolText(parser.lexer.names, leftOf(node)))
+      end
+    end
+    return Simplifier(
+      tree: parser.tree,
+      tape: tape,
+      tokenCount: tokenCount,
+      names: parser.lexer.names,
+      cuts: zeroSlots(tokenCount),
+      cutCount: 0,
+      commented: commented,
+      statements: unmarked(parser.tree.nodeCount),
+      removed: unmarked(parser.tree.nodeCount),
+      declared: declared,
+    )
+  end
+
+  -- Place on the tape of the token at `offset`.
+  private function tokenAt(plan: Simplifier, offset: Int) returns Int
+  do
+    var first = 0
+    var past = plan.tokenCount
+    while past - first > 1
+      let middle = (first + past) / 2
+      if tokenOffset(listGet(plan.tape, middle)) > offset
+        past = middle
+      else
+        first = middle
+      end
+    end
+    return first
+  end
+
+  private function kindAt(plan: Simplifier, position: Int) returns Int
+  do
+    return tokenKind(listGet(plan.tape, position))
+  end
+
+  -- Whether a comment stands in front of one of the tokens `start..finish`.
+  private function hasComment(plan: Simplifier, start: Int, finish: Int) returns Bool
+  do
+    for position in start..finish
+      if listGet(plan.commented, position)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function cutTokens(edit plan: Simplifier, start: Int, finish: Int) effects [alloc]
+  do
+    listSet(plan.cuts, start, finish)
+    plan.cutCount = plan.cutCount + 1
+  end
+
+  -- An integer, `true`, `false` or a plain name: nothing happens when it is read.
+  private function isPlainValue(node: AstNode) returns Bool
+  do
+    let tag = nodeTag(node)
+    return tag == tagInteger() or tag == tagBool() or tag == tagName() and not hasFlag(node, flagQualified())
+  end
+
+  private function isSameName(tree: SyntaxTree, left: Int, right: Int) returns Bool
+  do
+    let place = nodeAt(tree, left)
+    let value = nodeAt(tree, right)
+    return nodeTag(place) == tagName() and nodeTag(value) == tagName() and place.links == value.links
+  end
+
+  -- Cuts a statement of `width` tokens that is all there is in its block. The `end`, `else` or `case`
+  -- behind it shows that nothing else belongs to it.
+  private function cutFiller(edit plan: Simplifier, statement: Int, width: Int) returns Bool effects [alloc]
+  do
+    let start = tokenAt(plan, nodeOffset(nodeAt(plan.tree, statement)))
+    let finish = start + width
+    let next = kindAt(plan, finish)
+    if next != kindEnd() and next != kindElse() and next != kindCase() or hasComment(plan, start, finish + 1)
+      return false
+    end
+    listSet(plan.removed, statement, true)
+    cutTokens(edit plan, start, finish)
+    return true
+  end
+
+  -- The only statement of a block, when it does nothing.
+  private function visitOnly(edit plan: Simplifier, block: StatementBlock) effects [alloc]
+  do
+    let statement = childAt(plan.tree, block.list, 0)
+    let node = nodeAt(plan.tree, statement)
+    let isAssign = nodeTag(node) == tagAssign()
+    if not isAssign and (nodeTag(node) != tagLet() or leftOf(node) != wordUnderscore())
+      return
+    end
+    if not isPlainValue(nodeAt(plan.tree, rightOf(node)))
+      return
+    end
+    if isAssign and not isSameName(plan.tree, leftOf(node), rightOf(node))
+      return
+    end
+    let width = if isAssign
+      3
+    else
+      4
+    end
+    if not cutFiller(edit plan, statement, width)
+      return
+    end
+    if isAssign
+      listSet(plan.removed, leftOf(node), true)
+    end
+    listSet(plan.removed, rightOf(node), true)
+    if block.isElse
+      let start = tokenAt(plan, nodeOffset(node))
+      let finish = listGet(plan.cuts, start)
+      listSet(plan.cuts, start, 0)
+      listSet(plan.cuts, start - 1, finish)
+    end
+  end
+
+  -- `let _ = listPush(..)` without its first three tokens.
+  private function visitDiscard(edit plan: Simplifier, statement: Int) effects [alloc]
+  do
+    let node = nodeAt(plan.tree, statement)
+    let value = nodeAt(plan.tree, rightOf(node))
+    if leftOf(node) != wordUnderscore() or nodeTag(value) != tagCall()
+      return
+    end
+    let callee = nodeAt(plan.tree, leftOf(value))
+    let start = tokenAt(plan, nodeOffset(node))
+    if nodeTag(callee) != tagName() or hasFlag(callee, flagQualified()) or hasComment(plan, start + 1, start + 4)
+      return
+    end
+    let name = symbolText(plan.names, rightOf(callee))
+    let first = listGet(plan.tape, start + 3)
+    if tokenOffset(first) != nodeOffset(callee) or not isDroppable(name) or listHas(plan.declared, name)
+      return
+    end
+    listSet(plan.removed, statement, true)
+    cutTokens(edit plan, start, start + 3)
+  end
+
+  private function visitStatement(edit plan: Simplifier, id: Int) effects [alloc]
+  do
+    let node = nodeAt(plan.tree, id)
+    let tag = nodeTag(node)
+    if tag == tagIf() or tag == tagMatch()
+      listSet(plan.statements, id, true)
+    else if tag == tagLet()
+      visitDiscard(edit plan, id)
+    else if tag == tagDefer()
+      visitStatement(edit plan, leftOf(node))
+    end
+  end
+
+  private function visitBlock(edit plan: Simplifier, block: StatementBlock) effects [alloc]
+  do
+    var count = childListLength(plan.tree, block.list)
+    if block.isValue
+      count = max(count - 1, 0)
+    else if count == 1
+      visitOnly(edit plan, block)
+    end
+    for index in 0..count
+      let statement = childAt(plan.tree, block.list, index)
+      visitStatement(edit plan, statement)
+    end
+  end
+
+  -- The blocks of one node. A node comes after everything in it, so going backwards tells of an `if`
+  -- whether it is a statement before its own blocks are visited.
+  private function visitNode(edit plan: Simplifier, id: Int) effects [alloc]
+  do
+    let node = nodeAt(plan.tree, id)
+    let tag = nodeTag(node)
+    let isValue = not listGet(plan.statements, id)
+    let right = rightOf(node)
+    if tag == tagIf()
+      let thenBody = partOf(plan.tree, right, 0)
+      let elseBody = partOf(plan.tree, right, 1)
+      visitBlock(edit plan, StatementBlock(thenBody, isValue, false))
+      visitBlock(edit plan, StatementBlock(elseBody, isValue, true))
+    else if tag == tagMatch()
+      for index in 0..childListLength(plan.tree, right)
+        let arm = childAt(plan.tree, right, index)
+        listSet(plan.statements, arm, not isValue)
+      end
+    else if tag == tagArm()
+      visitBlock(edit plan, StatementBlock(right, isValue, false))
+    else if tag == tagTest() or tag == tagScope() or tag == tagSelectArm()
+      visitBlock(edit plan, StatementBlock(right, false, false))
+    else if tag == tagWhile() or tag == tagLambda() or tag == tagFor() or tag == tagFunction()
+      let parts = if tag == tagLambda()
+        leftOf(node)
+      else
+        right
+      end
+      let place = if tag == tagFor()
+        3
+      else if tag == tagFunction()
+        4
+      else
+        2
+      end
+      let body = partOf(plan.tree, parts, place)
+      visitBlock(edit plan, StatementBlock(body, false, false))
+    end
+  end
+
+  -- `source` without the tokens that were cut.
+  private function remainingText(plan: Simplifier, source: String) returns String effects [alloc]
+  do
+    let octets = bytesFromString(source)
+    let kept = bytesNew()
+    var written = 0
+    for position in 0..plan.tokenCount
+      let next = listGet(plan.cuts, position)
+      if next > 0
+        bytesAppend(kept, bytesSlice(octets, written, tokenOffset(listGet(plan.tape, position))))
+        written = tokenOffset(listGet(plan.tape, next))
+      end
+    end
+    bytesAppend(kept, bytesSlice(octets, written, bytesLength(octets)))
+    return bytesToString(kept)
+  end
+
+  -- Whether `tree` holds the nodes that the plan keeps, in the same order.
+  private function isRemainder(plan: Simplifier, tree: SyntaxTree) returns Bool
+  do
+    var kept = 1
+    for id in 1..plan.tree.nodeCount
+      if not listGet(plan.removed, id)
+        if kept >= tree.nodeCount or nodeTag(nodeAt(tree, kept)) != nodeTag(nodeAt(plan.tree, id))
+          return false
+        end
+        kept = kept + 1
+      end
+    end
+    return kept == tree.nodeCount
+  end
+
+  -- `formatNext`, and then the clutter is taken out of the formatted text. The result is formatted
+  -- again, so it is canonical, and a second time changes nothing. A text that no longer parses to
+  -- the rest of the program is refused, never written.
+  function simplifyNext(edit session: FormatSession, source: String) returns FormatOutcome effects [alloc]
+  do
+    match formatNext(edit session, source)
+      case FormatFailure(diagnostic)
+        return FormatFailure(diagnostic)
+      case FormatSuccess(text)
+        clearSession(edit session)
+        parseFile(edit session.parser, text, 0)
+        var plan = simplifierFor(session.parser)
+        var id = plan.tree.nodeCount - 1
+        while id > 0
+          visitNode(edit plan, id)
+          id = id - 1
+        end
+        if plan.cutCount == 0
+          return FormatSuccess(text)
+        end
+        let remaining = remainingText(plan, text)
+        clearSession(edit session)
+        parseFile(edit session.parser, remaining, 0)
+        if listLength(session.parser.diagnostics) > 0 or not isRemainder(plan, session.parser.tree)
+          return FormatFailure(internalFailure("simplifying changes the program"))
+        end
+        return formatNext(edit session, remaining)
+    end
+  end
+end

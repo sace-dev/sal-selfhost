@@ -15,7 +15,8 @@ typedef struct SalScope SalScope;
 
 // Starts the workers: as many as asked for, or else SAL_FIBER_WORKERS, or else
 // one per core. The first spawn does so by itself. Fibers get stacks of
-// SAL_FIBER_STACK_BYTES. Shut down from a plain thread, once all scopes ended.
+// SAL_FIBER_STACK_BYTES. Workers give back what those used once nobody needed
+// them for SAL_FIBER_IDLE_MS. Shut down from a plain thread, once all scopes ended.
 void sal_rt_sched_init(int64_t workers);
 void sal_rt_sched_shutdown(void);
 // How many values from the workers were still in use at the last shutdown.

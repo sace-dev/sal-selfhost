@@ -182,6 +182,12 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefine
 python3 tests/parity/run_parity.py
 ```
 
+**List reads.** Generated code reads lists itself, except with `--release`. This compares each kind of read with the runtime call it replaces, with direct and with checked slots, and the layout that the compiler takes for granted with the structs of the runtime. `--layout` does only the last part, without a compiler:
+
+```bash
+python3 tests/native/list_reads.py --sanitize
+```
+
 **Standard library.** The hosted modules need their Rust library, which `sal3 test` finds in `$CARGO_TARGET_DIR` or `runtime/stdlib_ffi/target`:
 
 ```bash

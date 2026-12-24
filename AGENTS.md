@@ -1,5 +1,7 @@
 # SAL Stage 1 Self-Hosted Compiler (`sal-selfhost`)
 
+**Design SAL code with [`docs/THINKING_IN_SAL.md`](docs/THINKING_IN_SAL.md)**.
+
 ## Workflow & SACE Rules
 - Edit and commit directly on SACE `main` via `sgp`. Skip raw disk edits and Git worktrees.
 - Give every agent a distinct `SACE_SGP_SESSION` and use symbol-targeted edits (never full-file overwrites on shared files).
@@ -24,10 +26,10 @@
 - **Idiomatic SAL (Zero Bloat):**
   - Use `+` on strings (never nested `stringConcat`); use built-in `<` on `String` (never hand-rolled `textLess`).
   - Use `break` and `continue` to exit loops (never `going` flag loops or `x = x` filler statements).
+  - Leave an arm or block with nothing to do empty (never `let _ = 0`), and call mutating builtins as statements (`listPush(items, value)`, never `let _ = listPush(...)`). `sal3 fmt --simplify` takes both out; plain `fmt` keeps the syntax tree.
   - Use `unwrapOr` and `Option` `==` directly instead of one-line wrapper functions.
-  - Write string→enum / escape tables as compact parallel arrays or `listIndexOf(words(...), name)`, not 30-line `if`-chains.
+  - Write string→enum / escape tables as compact parallel arrays, not 30-line `if`-chains. `listIndexOf(words(...), name)` builds its list in every call: fine for options, not per token or name (compare directly, or `match` on the length).
   - Keep hint & diagnostic text in a single source of truth (`diag/hints.sal` or one rules module per domain).
-  - Never recurse on `*Seq` cons-list tails (build reversed in a `while` loop + reverse iteratively so large inputs run in O(1) stack).
   - Put test helpers in `*_test.sal` (never import test modules from production files, and never write fake toy tokenizers — reuse `frontend::flat::lexer::lexFile`).
 
 ## Architecture Layers (What to Prove vs. Test)
@@ -43,7 +45,7 @@
 |---|---|---|
 | **Tier 0 (intervals)** | Body bounds/overflow/casts/shifts, `for i in 0..sliceLength(xs)` loops, and bounded call-site `requires` | `ensures`, non-linear math, `while` invariants, recursion |
 | **SMT (Z3 / Bitwuzla)** | Bit-accurate overflow, bitwise, `Decimal128`, refined ints, `ensures`, sequences, fast counterexamples | Loops, recursive `Own<T>` ADTs, quantifiers, multi-step state |
-| **Lean 4 (`--lean`)** | Loops with invariants, recursive `Own<T>` ADTs, algebraic `law`s, inductive state invariants, fail-closed elision | Multi-step protocol search, I/O |
+| **Lean 4 (`--lean`)** | Loops with invariants, algebraic `law`s, inductive state invariants, fail-closed elision | Recursive functions (`UNKNOWN`), protocol search, I/O |
 | **Quint (+ `--mbt` & `--replay`)** | Multi-step lifecycles (`cow`, `pool`, `mvs`, secret scrub-on-drop, tx protocols) across multi-trace replay | Deep bit arithmetic, unbounded structures |
 | **Prop / Fuzz & DST** | Random differential parity (Python model vs. VM vs. native), deterministic OOM/timeout faults | Proving absence of bugs |
 
@@ -60,10 +62,9 @@
 - When the VM and native code disagree, or `sal3` and an older compiler do, fix whichever breaks the spec. Never copy a bug to make them agree.
 
 ## SAL Mental Model & Fast-Code Idioms
-- **Core thesis:** Values use Mutable Value Semantics (**MVS**): `List`/`Map`/`Set`/`Queue`/`Bytes` and `Own<T>` are all automatic O(1) CoW in native code and the VM, and side effects are labeled up front (**Effects**)—so provers can verify core code and delete runtime checks for maximum speed.
-- **Fast flat writes:** Pass big `List`/`Map`/`Set`/`Queue`/`Bytes` buffers by **`edit`** (keeping `rc == 1`, zero copies, in-place C speed). `let snap = xs` is an isolated O(1) snapshot, the same as `listClone(xs)`. The first write while both live copies the buffer.
-- **Never write through a copy:** `let items = state.items` followed by `listPush(items, value)` leaves `state.items` unchanged. Write `listPush(state.items, value)`, or store the copy back. A record built from fields (`DeriveState(seen: state.seen, ...)`) is a copy too.
-- **Recursive compiler trees:** Use **CoW `Own<T>`** for `Ast`, `Mir`, `Fir`, and snapshots (`O(1)` clone, in-place when statically exclusive via `own_pass`)—no manual index-arena boilerplate. Note `List` cannot hold `Own` (`DEFERRED_TO_SAL2.md` D6), so variable-arity tree children use `Own`-linked cons-lists (`*Seq`).
+- **Core thesis:** Values use Mutable Value Semantics (**MVS**): containers and `Own<T>` are automatic O(1) CoW in native code and the VM, and **effects** are declared, so provers can verify core code and delete runtime checks.
+- **Fast flat writes:** Pass big containers by **`edit`** (`rc == 1`, zero copies). `let snap = xs` is an isolated O(1) snapshot; the next write to either copies the buffer. To change a copy of a `read` parameter, use `listClone`. **Never write through a copy:** after `let items = state.items`, `listPush(items, value)` leaves `state.items` unchanged. Write `listPush(state.items, value)`. A record built from fields copies too.
+- **Rows or `Own<T>`:** Use flat `List<record>` rows with index links for large data that is walked often or changed by position (`frontend/flat`), and `Own<T>` for recursive values folded by shape (`Mir`, `Fir`). `List` cannot hold `Own` (`DEFERRED_TO_SAL2.md` D6), so those use `*Seq` cons-lists: never recurse on a tail, build reversed in a `while` loop and reverse (O(1) stack).
 - **Linear & `Secret<T>` idioms:** Consume linear `Result` with `match r` (never `isErr`/`isOk` in place) or apply `try` directly to the producing call (`let v = try f(...)`); never print or branch on `Secret<T>` (use `stdlib::crypto::secretEq`).
 
 ## Microkernel Proof Ergonomics & Caching (Wave 1+)

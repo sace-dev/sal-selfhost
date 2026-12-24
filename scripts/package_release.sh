@@ -264,6 +264,12 @@ smoke_test() {
     expect_line '^sending 2000 cents$'
     say "smoke: build ok, and the native program ran"
 
+    # It compiles the packed runtime sources to bitcode, which needs no other file of the release.
+    expect 0 "$sal" build --release --incremental -o hello_release hello_sal.sal
+    expect 188 ./hello_release
+    expect_line '^sending 2000 cents$'
+    say "smoke: build --release ok"
+
     # From PATH through a symlink, as the installer sets it up.
     ln -s "$sal" "$clean/links/sal"
     expect 0 sal check --stdlib hello_sal.sal

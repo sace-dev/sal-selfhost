@@ -7,7 +7,7 @@
 ## Parked Upgrades
 
 ### D1. Automatic O(1) CoW on `List` / `Map` / `Set` / `Queue` / `Bytes` `let` Copy — **Landed in native code and the VM**
-- **Now:** A plain `let snap = xs` is an O(1) snapshot with a value of its own. A write to either side detaches it first when the buffer is shared. `listClone`/`mapClone`/`setClone`/`queueClone` mean the same as a plain copy. The rules are in [`SEMANTICS.md`](./spec/SEMANTICS.md) §3.
+- **Now:** A plain `let snap = xs` is an O(1) snapshot with a value of its own. A write to either side detaches it first when the buffer is shared. `listClone`/`mapClone`/`setClone`/`queueClone` give the same value, and are needed to change a copy of a `read` parameter. The rules are in [`SEMANTICS.md`](./spec/SEMANTICS.md) §3.
 - **Where:** `runtime/c_shim/sal_rt_cow.inc` (detach), `backends/llvm/storage_cow.sal` (native writes), `backends/vm/` (VM values). `tests/parity/` checks both engines against a model, including `Bytes`, records that hold containers and lists of lists.
 - **Still open:** The C, Rust, Swift, Kotlin, JavaScript and WebAssembly targets let a plain copy share its container, so `let second = first` followed by `listPush(first, 3)` changes `second` there. Programs for those targets must call the clone functions.
 - **Stage 0 Behavior:** A bare `let snap = xs` copies the handle, and a write to `xs` shows in `snap`. A `sal3` built before this change does the same.

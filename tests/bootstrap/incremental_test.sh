@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
     probe("strict rejects non-strict snapshot", b"3015", True)
     middle.write_text(caller)
     probe("strict cold", strict=True)
-    assert b"SAL-STRICT-2" in manifest.read_bytes()
+    assert b"SAL-STRICT-3" in manifest.read_bytes()
     probe("strict warm", strict=True)
     leaf.write_text(boolean)
     probe("strict leaf breaks middle", b"middle.sal", True)
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as directory:
     leaf.write_text(boolean.replace("true", "false"))
     probe("strict body edit", strict=True)
     probe("default after strict")
-    assert b"SAL-INDEX-2" in manifest.read_bytes()
+    assert b"SAL-INDEX-3" in manifest.read_bytes()
 PYTHON
 }
 
@@ -150,7 +150,7 @@ def verified_rows():
     checksum = 14695981039346656037
     for byte in data[cursor:]:
         checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
-    version = b"SAL-INDEX-2\n"
+    version = b"SAL-INDEX-3\n"
     if seal != str(checksum) or not data.startswith(version, cursor):
         raise ValueError("invalid check manifest")
     cursor += len(version)
@@ -170,6 +170,7 @@ def verified_rows():
             tests.append([value[0], start, finish])
         rows[path] = dict(hash=digest(sources[path]), header=header, modules=names.split(),
                           imports=imports.split(), references=references.split(), tests=tests)
+    frame()  # The hints for all files.
     if cursor != len(data):
         raise ValueError("extra rows")
     return rows

@@ -61,6 +61,7 @@ static void stealing(void) {
 #include "sal_rt_test_scopes.inc"
 #include "sal_rt_test_channels.inc"
 #include "sal_rt_test_starts.inc"
+#include "sal_rt_test_stacks.inc"
 #include "sal_rt_test_reactor.inc"
 
 static void fibers(char *program) {
@@ -81,5 +82,8 @@ static void fibers(char *program) {
     }
     feclearexcept(FE_ALL_EXCEPT);
     starts();
+    idle_stacks();
+    calls_during_trims();
+    close_values();
     stack_guard(program);
 }

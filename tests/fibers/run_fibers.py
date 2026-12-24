@@ -6,7 +6,8 @@ import re
 import sys
 import tempfile
 
-from sanitizers import ROOT, SANITIZERS, invoke, sanitize
+from sanitizers import ROOT, SANITIZERS, invoke, sanitize, sanitize_builds
+from thread_locals import unsafe_functions
 
 HERE = Path(__file__).resolve().parent
 GROUPS = ("values", "moves", "closures", "exits", "nesting", "timeouts", "waits", "traps")
@@ -65,17 +66,23 @@ def emit_program(options, directory):
     return module
 
 
-def check_build(options, directory):
+def check_build(options, directory, mode):
     """`sal build` makes an object per function, by a path of its own through the compiler."""
-    program = directory / "program"
+    program = directory / f"program{mode}"
     source = write_program(options, directory)
-    process = invoke([options.compiler, "build", "--cache-dir", directory / "cache", "-o", program, source])
+    process = invoke([options.compiler, "build", *([mode] if mode else []), "--cache-dir", directory / "cache",
+                      "-o", program, source])
+    problems = {}
     if process.returncode == 0:
+        problems = unsafe_functions(program) or {}
         process = invoke([program])
-    print(f"{'FAIL' if process.returncode else 'PASS'} build: one object per function")
+    failed = process.returncode != 0 or bool(problems)
+    print(f"{'FAIL' if failed else 'PASS'} build{' ' + mode if mode else ''}: one object per function")
     if process.returncode:
         print(process.stdout + process.stderr)
-    return int(process.returncode != 0)
+    for name, instruction in sorted(problems.items()):
+        print(f"{name} may wait, but has thread-local data: {instruction}")
+    return int(failed)
 
 
 def main():
@@ -97,7 +104,9 @@ def main():
         failures = 0
         if not options.module:
             failures = sum(check_group(options.compiler, directory, group) for group in GROUPS)
-            failures += check_build(options, directory)
+            failures += sum(check_build(options, directory, mode) for mode in ("", "--release"))
+        if options.sanitize and not options.module:
+            failures += sanitize_builds(options.compiler, write_program(options, directory))
         if options.sanitize or options.module:
             module = directory / "sanitized.ll"
             written = options.module or emit_program(options, directory)

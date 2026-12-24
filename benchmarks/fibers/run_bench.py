@@ -3,59 +3,38 @@
 import argparse
 import pathlib
 import re
-import statistics
 import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path += [str(HERE.parent), str(HERE.parent.parent / "tests" / "fibers")]
-from bench_process import IS_MACOS, TIME_TOOL, parse_peak_mib
 from sanitizers import SANITIZERS, SHIM, invoke
+from trials import checked, measure, readings
 
 NAMES = ("worth_snapshot", "spawn_channel")
-
-
-def checked(command, environment=None):
-    process = invoke(command, environment)
-    if process.returncode:
-        sys.exit(f"{pathlib.Path(command[0]).name} exited {process.returncode}\n{process.stdout}{process.stderr}"[:6000])
-    return process.stdout
+MODES = {"sal build": [], "sal build --release": ["--release"]}
 
 
 def sources(name):
     return ["--entry", f"benchmarks::fibers::{name}::main", HERE / "support.sal", HERE / f"{name}.sal"]
 
 
-def readings(output):
-    """The programs print each name and its number on two lines."""
-    lines = output.split()
-    return {name: int(number) for name, number in zip(lines[::2], lines[1::2])}
+def print_scaling(modes):
+    print("| Workers |" + "".join(f" `{mode}`: fan-out ms | Speedup | Plain loop ms | Peak RSS MiB |" for mode in modes))
+    print("|---:|" + "---:|" * 4 * len(modes))
+    for workers in next(iter(modes.values())):
+        cells = []
+        for results in modes.values():
+            run, base = results[workers], next(iter(results.values()))["fibers_ns"]
+            cells += [f"{run['fibers_ns'] / 1e6:,.1f}", f"{base / run['fibers_ns']:.2f}x",
+                      f"{run['alone_ns'] / 1e6:,.1f}", f"{run['peak_mib']:.1f}"]
+        print(f"| {workers} | " + " | ".join(cells) + " |")
+    print(f"\nChecksum {run['checksum']} in every run.")
 
 
-def run_trials(program, workers, trials):
-    """The median of every reading, and the highest peak RSS. A program fails on a lost message or a leak."""
-    runs, peaks, report = [], [], program.with_suffix(".time")
-    for _ in range(trials):
-        wrapper = [TIME_TOOL, "-l" if IS_MACOS else "-v", "-o", report]
-        runs.append(readings(checked([*wrapper, program], {"SAL_FIBER_WORKERS": str(workers), "LC_ALL": "C"})))
-        peaks.append(parse_peak_mib(report.read_text(encoding="utf-8")))
-    if len({run["checksum"] for run in runs}) != 1:
-        sys.exit(f"{program.name}: checksums differ between runs")
-    return {name: statistics.median(run[name] for run in runs) for name in runs[0]} | {"peak_mib": max(peaks)}
-
-
-def print_scaling(results):
-    base = next(iter(results.values()))["fibers_ns"]
-    print("| Workers | Fan-out ms | Speedup | Same work in a plain loop ms | Peak RSS MiB | Checksum |")
-    print("|---:|---:|---:|---:|---:|---:|")
-    for workers, run in results.items():
-        times = f"{run['fibers_ns'] / 1e6:,.1f} | {base / run['fibers_ns']:.2f}x | {run['alone_ns'] / 1e6:,.1f}"
-        print(f"| {workers} | {times} | {run['peak_mib']:.1f} | {run['checksum']} |")
-
-
-def print_rates(results):
+def print_rates(mode, results):
     measured = [name for name in next(iter(results.values())) if name + "_ns" in next(iter(results.values()))]
-    print("\n| Measurement | " + " | ".join(f"{workers} workers" for workers in results) + " |")
+    print(f"\n`{mode}`:\n\n| Measurement | " + " | ".join(f"{workers} workers" for workers in results) + " |")
     print("|---|" + "---:|" * len(results))
     for name in measured:
         cells = [f"{run[name + '_ns'] / run[name]:.0f} ns ({run[name] / run[name + '_ns'] * 1e3:.2f}M/s)"
@@ -95,14 +74,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sal-fiber-bench-") as temporary:
         folder, results = pathlib.Path(temporary), {}
         for name in NAMES:
-            checked([options.compiler, "build", "--cache-dir", folder / "cache", "-o", folder / name, *sources(name)])
-            results[name] = {workers: run_trials(folder / name, workers, options.trials) for workers in options.workers}
-            if len({run["checksum"] for run in results[name].values()}) != 1:
-                sys.exit(f"{name}: checksums differ between worker counts")
+            programs = {mode: folder / f"{name}{''.join(flags)}" for mode, flags in MODES.items()}
+            for mode, program in programs.items():
+                checked([options.compiler, "build", *MODES[mode], "--cache-dir", folder / "cache", "-o", program,
+                         *sources(name)])
+            results[name] = measure(programs, options)
         print_scaling(results["worth_snapshot"])
-        print_rates(results["spawn_channel"])
+        for mode, rates in results["spawn_channel"].items():
+            print_rates(mode, rates)
         if options.sanitize:
-            sanitize(options, folder, {name: runs[options.workers[0]]["checksum"] for name, runs in results.items()})
+            sanitize(options, folder, {name: runs["sal build"][options.workers[0]]["checksum"]
+                                       for name, runs in results.items()})
 
 
 if __name__ == "__main__":

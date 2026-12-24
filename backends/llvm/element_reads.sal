@@ -1,0 +1,174 @@
+namespace backends.llvm.element_reads
+  use util::text
+
+  use util::text_index
+
+  use backends::llvm::builder
+
+  -- Where the C runtime keeps what a read needs. This is the only place in the compiler that knows.
+  -- `runtime/c_shim/sal_rt_layout.inc` asserts the same numbers, and `tests/native/list_reads.py`
+  -- compares the emitted code with the structs of the runtime.
+  --   blockWords = the size of a block in words of 8 bytes
+  --   data, length, width, kind = offsets in a block
+  --   cellTag = what a handle has in its low bit when the rest is the address of a cell
+  record RuntimeLayout
+    blockWords: Int
+    data: Int
+    length: Int
+    width: Int
+    kind: Int
+    listKind: Int
+    ownKind: Int
+    cellTag: Int
+  end
+
+  function runtimeLayout() returns RuntimeLayout
+  do
+    return RuntimeLayout(blockWords: 6, data: 16, length: 24, width: 32, kind: 44, listKind: 1, ownKind: 4, cellTag: 1)
+  end
+
+  -- Finds the block of a handle without a branch, so that LLVM can move all of it out of a loop that
+  -- only reads. A handle that is no cell, and a cell without a block, give a block of zeros. Its kind
+  -- is that of text, so the read then takes the slow path. With checked slots the mask is zero, and
+  -- every handle goes that way.
+  private function blockText(layout: RuntimeLayout, kind: Int) returns String effects [alloc]
+  do
+    let tag = integerText(layout.cellTag)
+    var text = "entry:\n  %mask = load i64, ptr @sal_rt_cell_mask, align 8\n  %tag = and i64 %handle, %mask\n"
+    text = text + "  %tagged = icmp eq i64 %tag, " + tag + "\n  %untagged = sub i64 %handle, " + tag + "\n"
+    text = text + "  %address = inttoptr i64 %untagged to ptr\n  %cell = select i1 %tagged, ptr %address, ptr @__sal_vacant\n"
+    text = text + "  %held = load ptr, ptr %cell, align 8\n  %missing = icmp eq ptr %held, null\n"
+    text = text + "  %block = select i1 %missing, ptr @__sal_vacant, ptr %held\n"
+    text = text + "  %kind.place = getelementptr inbounds i8, ptr %block, i64 " + integerText(layout.kind) + "\n"
+    text = text + "  %kind = load i8, ptr %kind.place, align 1\n"
+    return text + "  %expected = icmp eq i8 %kind, " + integerText(kind) + "\n"
+  end
+
+  private function fieldText(name: String, valueType: String, offset: Int) returns String effects [alloc]
+  do
+    let place = "%" + name + ".place"
+    let address = "  " + place + " = getelementptr inbounds i8, ptr %block, i64 " + integerText(offset) + "\n"
+    return address + "  %" + name + " = load " + valueType + ", ptr " + place + ", align 8\n"
+  end
+
+  -- The address of an element, or null once the runtime has set the trap. Only an index below the
+  -- length uses the data, and a list that has elements has a buffer, so that is never null.
+  -- `sal_rt_list_peek` looks again without setting a trap. It finds the element with checked slots,
+  -- and otherwise nothing.
+  --   failing = the call that sets the trap
+  private function elementText(width: String, failing: String) returns String effects [alloc]
+  do
+    let layout = runtimeLayout()
+    var text = blockText(layout, layout.listKind) + fieldText("length", "i64", layout.length)
+    text = text + fieldText("width", "i64", layout.width)
+    let data = fieldText("data", "ptr", layout.data)
+    text = text + stringSlice(data, 0, stringLength(data) - 1) + ", !nonnull !{}\n"
+    text = text + "  %fits = icmp eq i64 %width, " + width + "\n  %inside = icmp ult i64 %index, %length\n"
+    text = text + "  %shaped = and i1 %expected, %fits\n  %usable = and i1 %shaped, %inside\n"
+    text = text + "  br i1 %usable, label %found, label %search\nfound:\n  %offset = mul i64 %index, " + width + "\n"
+    text = text + "  %element = getelementptr inbounds i8, ptr %data, i64 %offset\n  ret ptr %element\nsearch:\n"
+    text = text + "  %seen = call ptr @sal_rt_list_peek(i64 %handle, i64 %index, i64 " + width + ") noinline\n"
+    text = text + "  %absent = icmp eq ptr %seen, null\n  br i1 %absent, label %fault, label %finish\nfinish:\n  ret ptr %seen\n"
+    return text + "fault:\n  call i64 @" + failing + " noinline\n  ret ptr null\n"
+  end
+
+  private function helperText(name: String) returns String effects [alloc]
+  do
+    let layout = runtimeLayout()
+    if name == "list_word"
+      let body = elementText("8", "sal_rt_list_get(i64 %handle, i64 %index)")
+      return "ptr @__sal_list_word(i64 %handle, i64 %index) alwaysinline #0 {\n" + body
+    end
+    if name == "list_slot"
+      let body = elementText("%size", "sal_rt_list_slot(i64 %handle, i64 %index, i64 %size)")
+      return "ptr @__sal_list_slot(i64 %handle, i64 %index, i64 %size) alwaysinline #0 {\n" + body
+    end
+    let ending = "  br i1 %expected, label %found, label %fault\nfound:\n  ret "
+    if name == "list_length"
+      let body = blockText(layout, layout.listKind) + fieldText("length", "i64", layout.length)
+      let failing = " %length\nfault:\n  %answer = call i64 @sal_rt_list_len(i64 %handle) noinline\n  ret i64 %answer\n"
+      return "i64 @__sal_list_length(i64 %handle) alwaysinline #0 {\n" + body + ending + "i64" + failing
+    end
+    let body = blockText(layout, layout.ownKind) + fieldText("data", "ptr", layout.data)
+    let failing = " %data\nfault:\n  %word = call i64 @sal_rt_own_data(i64 %handle) noinline\n  %answer = inttoptr i64 %word to ptr\n  ret ptr %answer\n"
+    return "ptr @__sal_own_data(i64 %handle) alwaysinline #0 {\n" + body + ending + "ptr" + failing
+  end
+
+  -- What the helpers share. The mask never changes, and nothing writes to the block of zeros.
+  -- `sal_rt_list_peek` only reads and always returns, so LLVM may keep what it knows across a call.
+  -- With checked slots its `page_at` does an acquire load, and Clang infers for the definition that such
+  -- a load may also write, because it orders other memory. `memory(read)` is still safe here. The load
+  -- finds a page of slots that another thread made, and a page never moves or goes away. A program that
+  -- has a handle from another thread got it through a call that LLVM knows nothing of, such as a join or
+  -- a receive. That call already orders the memory of the list, so nothing relies on this load for it.
+  -- This goes behind the literals, because a module lists its globals in lexicographic order.
+  function sharedText() returns String effects [alloc]
+  do
+    let mask = "@sal_rt_cell_mask = external constant i64, align 8\n"
+    let vacant = "@__sal_vacant = internal constant [" + integerText(runtimeLayout().blockWords) + " x i64] zeroinitializer, align 8\n"
+    return vacant + mask + "declare ptr @sal_rt_list_peek(i64, i64, i64) nounwind willreturn memory(read)\n"
+  end
+
+  -- All that generated code takes for granted about the runtime. The keys of cached objects include it.
+  function readContract() returns String effects [alloc]
+  do
+    var text = sharedText() + pendingDeclaration()
+    for name in ["list_length", "list_slot", "list_word", "own_data"]
+      text = text + helperText(name)
+    end
+    return text
+  end
+
+  -- Asking for the pending trap only reads it. Without that, a call in each round would keep LLVM
+  -- from moving any other read out of a loop.
+  function pendingDeclaration() returns String effects [alloc]
+  do
+    return "declare i64 @sal_rt_has_arith_error() nounwind willreturn memory(read)\n"
+  end
+
+  -- Stands among the requests of a module for the text that its helpers share.
+  function readMarker() returns String
+  do
+    return "@__sal_vacant"
+  end
+
+  function requestReadHelper(edit builder: LlvmBuilder, name: String) effects [alloc]
+  do
+    if builder.planning
+      listPush(builder.demands, LlvmDemand(-8, name))
+      return
+    end
+    let _ = indexFirstText(edit builder.callees, readMarker(), 0)
+    if indexFirstText(edit builder.callees, "@__sal_" + name, 0) >= 0
+      return
+    end
+    if name == "list_slot"
+      requestDeclaration(edit builder, "i64 @sal_rt_list_slot(i64, i64, i64)")
+    end
+    appendLlvmText(edit builder.globals, "define internal " + helperText(name) + "}\n\n")
+  end
+
+  -- A helper uses no thread-local data and keeps its own calls out of line, so it may be inlined even
+  -- into a function that waits.
+  function callReadHelper(edit builder: LlvmBuilder, name: String, arguments: String) returns String effects [alloc]
+  do
+    requestReadHelper(edit builder, name)
+    let result = "%" + freshName(edit builder)
+    let spelling = if name == "list_length"
+      "i64"
+    else
+      "ptr"
+    end
+    appendLlvmText(edit builder.body, "  " + result + " = call " + spelling + " @__sal_" + name + "(" + arguments + ")\n")
+    return result
+  end
+
+  -- Null means that the runtime has set the trap.
+  function checkedPlace(edit builder: LlvmBuilder, name: String, arguments: String) returns String effects [alloc]
+  do
+    let place = callReadHelper(edit builder, name, arguments)
+    let failed = registerValue(edit builder, "icmp eq ptr " + place + ", null")
+    trapWhen(edit builder, failed, 0)
+    return place
+  end
+end

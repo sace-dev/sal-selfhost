@@ -8,6 +8,7 @@ static void end_workers(void) {
     sched.stopping = true;
     for (int64_t index = 0; index < started_workers; ++index) pthread_cond_signal(&sched.workers[index].wake);
     pthread_mutex_unlock(&sched.lock);
+    end_trimmer();
     for (int64_t index = 0; index < started_workers; ++index) pthread_join(sched.workers[index].thread, NULL);
     for (int64_t index = 0; index < atomic_load(&sched.count); ++index)
         pthread_cond_destroy(&sched.workers[index].wake);
@@ -32,8 +33,12 @@ static void start_workers(int64_t count) {
         Worker *worker = &sched.workers[started_workers];
         if (pthread_create(&worker->thread, NULL, run_worker, worker)) break;
     }
-    if (started_workers) atomic_store_explicit(&sched_ready, true, memory_order_release);
-    else end_workers();
+    if (!started_workers) {
+        end_workers();
+        return;
+    }
+    start_trimmer();
+    atomic_store_explicit(&sched_ready, true, memory_order_release);
 }
 
 void sal_rt_sched_init(int64_t workers) {

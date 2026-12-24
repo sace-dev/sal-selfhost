@@ -64,7 +64,10 @@ Two programs in pure SAL, with `scope`, `spawn`, `select` and channels. Median o
 
 - The checksum was 662072146 in every run, with any number of workers and in a plain loop without fibers.
 - No fiber copies the snapshot. In a changed program, where each fiber wrote to its own copy of one 8 MB list, the peak with 32 workers was 277 MiB.
-- `sal3 build` does not inline runtime calls. LTO does, which is about 4 times faster and scales less far.
+- `sal3 build` compiles each function on its own, so calls between functions and to the runtime stay calls. LTO inlines them, which is about 4 times faster and scales less far.
+- The table is from before generated code read lists itself. That made `sal3 build` 1.22 times faster with 1 worker (6,076 ms to 4,987 ms) and 1.10 times with 32 (273 ms to 249 ms), as medians of 7 interleaved runs. A loop that only sums a list became 3.1 times faster (590 ms to 188 ms).
+- `sal3 build --release` keeps the runtime calls for lists and makes the same code as before. ThinLTO inlines those calls anyway, and with the reads of plain builds it took 2,585 ms instead of 1,489 ms with 1 worker.
+- The compiler is linked with ThinLTO as well, so its own builds use `sal emit llvm --runtime-calls`. `sal3 check` of 746 files took 113.4 ms that way instead of 120.0 ms with 1 job, as medians of 40 interleaved runs.
 
 ### Fibers and Messages
 

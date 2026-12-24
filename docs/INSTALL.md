@@ -92,7 +92,7 @@ sal build -o hello hello.sal
 ./hello                         # hello from SAL
 ```
 
-Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. An output that ends in `.ll` gets the LLVM IR instead of a program:
+Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. An output that ends in `.ll` gets the LLVM IR instead of a program:
 
 ```bash
 sal build -o hello.ll hello.sal

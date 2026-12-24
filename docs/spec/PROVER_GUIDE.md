@@ -12,7 +12,7 @@ Choose the weakest/fastest engine that decisively discharges the obligation—ne
 |---|---|---|---|---|
 | **Tier 0 (Intervals)** | `sal prove --solver rust` | Body bounds, overflow, checked casts, bounded call-site `requires` (ms-scale) | Non-linear arithmetic, loops with invariants, recursion | **`Certified`** |
 | **SMT (Z3 / Bitwuzla)** | `sal prove --solver z3\|bitwuzla\|cross` | Bit-accurate overflow, bitwise ops, `Decimal128`, refined ints, sequences, fast counterexamples | Loops, recursive `Own<T>` ADTs, quantifiers, multi-step state | `SmtChecked` (elides only with `--elide=smt`) |
-| **Lean 4 Kernel** | `sal prove --lean` | Loops (`invariant` + `decreases`), recursive ADTs, algebraic `law`s (`proof auto`), fail-closed elision | Multi-step protocol search, I/O | **`Certified`** (`kernel` trust, zero `sorry`) |
+| **Lean 4 Kernel** | `sal prove --lean` | Loops (`invariant` + `decreases`), algebraic `law`s (`proof auto`), fail-closed elision | Recursive functions (`UNKNOWN` for now), multi-step protocol search, I/O | **`Certified`** (`kernel` trust, zero `sorry`) |
 | **Quint + `--replay`** | `sal emit quint` + `sal test --replay trace.itf.json` | Multi-step state lifecycles (`cow`, `pool`, `mvs`, secret scrub-on-drop, protocols) | Deep bit arithmetic, unbounded structures | Bounded model check + trace replay |
 | **Prop / Fuzz & DST** | `sal test --prop-cases N --prop-seed 0x...` | Differential parity (`sal1` vs VM vs `sal0`), deterministic fault injection (OOM/timeout) | Proving absence of bugs | Empirical falsification |
 

@@ -62,6 +62,42 @@ objects. When nothing changed it leaves the program alone and says so.
 target. With a cache, a native build also needs `-o`. The folder holds
 objects and digests, and is safe to delete.
 
+A release build takes longer and makes a faster program:
+
+```sh
+sal3 build --release --incremental -o build/app lib.sal app.sal
+```
+
+`--release` makes the linker optimize the program across symbols and into the
+C runtime. The build model stays: each symbol, and each file of the runtime,
+becomes an object of its own, but one of LLVM bitcode. ThinLTO then optimizes
+each of them together with the small functions it inlines from others. With a
+cache the results stay in `<cache>/thinlto`, so an edit costs the symbol
+itself and those that inlined it.
+
+- List reads stay calls of the runtime, which ThinLTO then inlines. A plain
+  build reads lists in generated code instead. The keys of objects tell the
+  two apart, so both modes can share a cache.
+- The runtime is compiled from the sources that come with SAL, by the Clang
+  that also links. `libsal_rt.a` holds machine code and plays no part in it.
+- Each mode has a manifest of its own, `symbols.manifest` and
+  `symbols.manifest.release`.
+- It needs the native target and `-o PROGRAM`.
+- It needs Clang with a linker that can do ThinLTO: lld of the same LLVM
+  version on Linux, the Xcode tools on macOS. Without one the build fails and
+  says so. It never makes a plain program instead.
+- The hosted library (`runtime/stdlib_ffi`) is linked as it is.
+
+Build times in ms for the program of the stdlib tests (580 objects) on Linux
+x86_64, median and range of 5 rounds. Other work was running on the machine, so
+only large differences mean something:
+
+| Build | `sal build` | `--release` |
+| --- | ---: | ---: |
+| Clean | 1,630 (1,504 to 2,581) | 2,187 (1,988 to 2,626) |
+| No change | 21 (18 to 36) | 24 (22 to 25) |
+| One symbol edited | 153 (146 to 431) | 229 (196 to 611) |
+
 ## Tests by symbol
 
 ```sh
@@ -147,6 +183,8 @@ file locking.
 | `--dev` | `dev/` | `-O0` | `-O2` | lld, pthreads |
 | `--release` | `release/` | `-O2 -flto=thin` | `-O2 -flto=thin` | lld, pthreads, cached ThinLTO |
 
+`--release` passes `--runtime-calls` to `sal emit llvm` if the compiler knows it. List reads then stay calls of the runtime, which ThinLTO inlines, as with `sal build --release`. The bootstrap does the same.
+
 Each mode locks its cache and seals a manifest with SHA-256. The keys cover
 ordered SAL paths and content, compiler and tool binaries, driver, flags,
 C sources, headers and included fragments. Stable file stamps can reuse a
@@ -190,3 +228,24 @@ fresh full emit. Single-shard emission took 26–40 ms in that build run.
 Clang and linking accounted for most remaining time. Under heavier load
 a separate run reached 799 ms for the edit. The test edit parenthesized
 zero in `isValidSymbolId` and ran one suite with 11 tests and laws.
+## Hints
+
+`check` also points out code that does work SAL makes unnecessary. Hints go to
+stderr and change neither the exit status nor stdout. `--no-hints` leaves them out.
+
+```text
+app.sal:8:3 hint: `items` is a copy, so this write is lost. Write through the place itself: `listPush(holder.items, ...)`, or store `items` back.
+hint: 16 more lost writes
+```
+
+Of each kind you see the first two in file order, and then how many more there
+are. With `--json` each line is an object like that of an error, but with
+`severity` `hint` and `code` 0. A program with errors gets no hints. The
+manifest keeps them, so a check that the cache answers prints the same.
+
+| Kind | What it finds |
+| --- | --- |
+| Lost write | A local copy of a container that is only written to |
+| Container handed back | A function that clones a parameter for callers that all do `items = add(items, ...)` |
+| Counting loop | A `while` that `for index in start..limit` replaces |
+| Needless cast | A cast of a number literal to the type that its place wants anyway |

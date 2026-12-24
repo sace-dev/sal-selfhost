@@ -6,71 +6,73 @@
 module cow_slot_mbt {
   import CowPoolModel as M from "./cow_pool_model"
 
-  var rc0: int
-  var val0: int
-  var sec0: bool
-  var scrub0: bool
-  var rc1: int
-  var val1: int
-  var sec1: bool
-  var scrub1: bool
+  var owners0: int
+  var value0: int
+  var secret0: bool
+  var scrubbed0: bool
+  var owners1: int
+  var value1: int
+  var secret1: bool
+  var scrubbed1: bool
   var detached: bool
 
   pure val SLOTS = Set(0, 1)
   pure val VALUES = Set(7, 42, 99)
 
   val state: M::CowPool = {
-    rc0: rc0, val0: val0, sec0: sec0, scrub0: scrub0,
-    rc1: rc1, val1: val1, sec1: sec1, scrub1: scrub1,
+    owners0: owners0, value0: value0, secret0: secret0, scrubbed0: scrubbed0,
+    owners1: owners1, value1: value1, secret1: secret1, scrubbed1: scrubbed1,
     detached: detached,
   }
 
-  action applyPool(nxt: M::CowPool): bool = all {
-    rc0' = nxt.rc0, val0' = nxt.val0, sec0' = nxt.sec0, scrub0' = nxt.scrub0,
-    rc1' = nxt.rc1, val1' = nxt.val1, sec1' = nxt.sec1, scrub1' = nxt.scrub1,
-    detached' = nxt.detached,
+  action applyPool(updated: M::CowPool): bool = all {
+    owners0' = updated.owners0, value0' = updated.value0, secret0' = updated.secret0, scrubbed0' = updated.scrubbed0,
+    owners1' = updated.owners1, value1' = updated.value1, secret1' = updated.secret1, scrubbed1' = updated.scrubbed1,
+    detached' = updated.detached,
   }
 
-  action applySalR(res: M::SalR[M::CowPool]): bool = match res {
-    | SalOk(nxt) => applyPool(nxt)
-    | SalFault(_) => all { false, applyPool(M::init) }
+  action applySalR(outcome: M::SalR[M::CowPool]): bool = match outcome {
+    | SalOk(updated) => applyPool(updated)
+    | SalFault(_) => all { false, applyPool(M::initialState) }
   }
 
-  action init = applyPool(M::init)
+  action initialState = applyPool(M::initialState)
+  // `any` records `initialState` as the action of state 0, which is the SAL function that replay calls.
+  action init = any { initialState }
 
-  action allocPlain(slot: int): bool = all {
-    (if (slot == 0) rc0 == 0 else rc1 == 0),
-    applyPool(M::allocPlain(state, slot)),
+  action allocatePlain(slot: int): bool = all {
+    (if (slot == 0) owners0 == 0 else owners1 == 0),
+    applyPool(M::allocatePlain(state, slot)),
   }
 
-  action allocSecret(slot: int): bool = all {
-    (if (slot == 0) rc0 == 0 else rc1 == 0),
-    applyPool(M::allocSecret(state, slot)),
+  action allocateSecret(slot: int): bool = all {
+    (if (slot == 0) owners0 == 0 else owners1 == 0),
+    applyPool(M::allocateSecret(state, slot)),
   }
 
   action share(slot: int): bool = all {
-    (if (slot == 0) (rc0 >= 1 and rc0 < 8) else (rc1 >= 1 and rc1 < 8)),
+    (if (slot == 0) (owners0 >= 1 and owners0 < 8) else (owners1 >= 1 and owners1 < 8)),
     applySalR(M::share(state, slot)),
   }
 
-  action writeSlot(slot: int, nextVal: int): bool = all {
-    (if (slot == 0) (rc0 >= 1 and (rc0 == 1 or rc1 == 0)) else (rc1 >= 1 and (rc1 == 1 or rc0 == 0))),
-    applySalR(M::writeSlot(state, slot, nextVal)),
+  action writeSlot(slot: int, nextValue: int): bool = all {
+    (if (slot == 0) (owners0 >= 1 and (owners0 == 1 or owners1 == 0)) else (owners1 >= 1 and (owners1 == 1 or owners0 == 0))),
+    applySalR(M::writeSlot(state, slot, nextValue)),
   }
 
   action dropSlot(slot: int): bool = all {
-    (if (slot == 0) rc0 >= 1 else rc1 >= 1),
+    (if (slot == 0) owners0 >= 1 else owners1 >= 1),
     applySalR(M::dropSlot(state, slot)),
   }
 
   action step = {
     nondet slot = SLOTS.oneOf()
-    nondet nextVal = VALUES.oneOf()
-    any { allocPlain(slot), allocSecret(slot), share(slot), writeSlot(slot, nextVal), dropSlot(slot) }
+    nondet nextValue = VALUES.oneOf()
+    any { allocatePlain(slot), allocateSecret(slot), share(slot), writeSlot(slot, nextValue), dropSlot(slot) }
   }
 
-  val InvAll = M::invValidRc(state) and M::invScrubbedWhenFree(state)
-  // Exact non-vacuity witnesses (expected violations proving rc >= 2 and a true detach are reachable):
-  val NotYetShared = rc0 <= 1 and rc1 <= 1
+  val InvAll = M::ownerCountsAreValid(state) and M::freeSlotsAreScrubbed(state)
+  // Exact non-vacuity witnesses (expected violations proving two owners and a true detach are reachable):
+  val NotYetShared = owners0 <= 1 and owners1 <= 1
   val NotYetDetached = not(detached)
 }

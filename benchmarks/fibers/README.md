@@ -30,7 +30,16 @@ Compiler built from `fad46011e130`, Clang 18.1.3, Ubuntu 24.04 in a virtual mach
 The checksum was 662072146 in every run. The plain loop takes as long as the fibers do with one worker. Other sessions on this machine gave 20x to 22x with 32 workers.
 
 - **No copies:** Peak RSS grows by 3.5 MiB from 1 to 32 workers. As a check that it would show copies, a changed program let each fiber write to its own copy of one 8 MB list. It peaked at 41 MiB with 1 worker and 277 MiB with 32.
-- **LTO:** `sal build` compiles each symbol to an object of its own and does not inline runtime calls such as `listGet`. Linking the output of `sal emit llvm` with `-flto` does, which is about 4 times faster and scales less far. The runner measures `sal build` only.
+- **LTO:** `sal build` compiles each symbol to an object of its own, so calls between functions and most runtime calls stay calls. Linking the output of `sal emit llvm` with `-flto` inlines them, which is about 4 times faster and scales less far. The table above is from before `sal build --release`. Both tables are from before the code of `sal build` read lists itself, which `docs/BENCHMARKS.md` measures. `--release` leaves list reads to the runtime.
+
+`sal build --release` against `sal build`, both modes in turn, on the same machine while other work ran on it. Median and range of 5 runs:
+
+| Workers | `sal build`: fan-out ms | `--release`: fan-out ms | Faster by |
+|---:|---:|---:|---:|
+| 1 | 5,965.0 (5,840.0 to 6,794.0) | 1,495.6 (1,478.3 to 1,754.4) | 3.99x |
+| 32 | 334.4 (267.1 to 374.2) | 124.2 (114.2 to 181.4) | 2.69x |
+
+The checksum was 662072146 again. Calls spell out the layout of a record instead of its name, because LLVM only inlines a call whose type is that of the function, and the linker merges the names of equal layouts. Without that, `--release` took 2,861.9 ms with 1 worker and 195.0 ms with 32 in the same session: six calls in the inner loop of `measureCell` stayed calls. The program of `sal build` is the same byte for byte either way.
 
 ### Fibers and messages
 

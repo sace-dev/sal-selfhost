@@ -38,6 +38,7 @@ typedef struct {
 struct CheckBatch {
     const SalSnapshot *snapshot;
     int64_t entry, triple, shared;
+    _Bool calls_runtime;
     int64_t *runs;
     void *emission;
     struct RunPlan *plan;

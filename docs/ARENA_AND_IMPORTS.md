@@ -16,10 +16,10 @@ namespace example
     var children: Arena<Int> = arenaNew(None)
     let start = arenaRangeBegin(children)
     let first = arenaPush(edit children, 12)
-    let _ = arenaPush(edit children, 30)
+    arenaPush(edit children, 30)
     let group = arenaRangeFinish(children, start)
     let snapshot = children
-    let _ = arenaSet(edit children, first, 99)
+    arenaSet(edit children, first, 99)
     let values = arenaSlice(snapshot, group)
     return listGet(values, 0) + listGet(values, 1)
   end

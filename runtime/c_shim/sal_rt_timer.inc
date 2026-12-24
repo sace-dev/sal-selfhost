@@ -17,14 +17,6 @@ static struct {
     pthread_t thread;
 } timers = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-enum { NANOS_PER_MILLI = 1000000, NANOS_PER_SECOND = 1000000000 };
-
-static int64_t now_nanos(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec * (int64_t)NANOS_PER_SECOND + now.tv_nsec;
-}
-
 static void place_timer(Timer *timer, size_t place) {
     timers.heap[place] = timer;
     timer->place = place;
@@ -49,17 +41,6 @@ static void remove_timer(Timer *timer) {
     timer->place = 0;
 }
 
-static void sleep_until(int64_t due) {
-#ifdef __APPLE__ // Its condition variables can't follow the monotonic clock.
-    int64_t left = due - now_nanos();
-    struct timespec span = {.tv_sec = left / NANOS_PER_SECOND, .tv_nsec = left % NANOS_PER_SECOND};
-    if (left > 0) pthread_cond_timedwait_relative_np(&timers.changed, &timers.lock, &span);
-#else
-    struct timespec time = {.tv_sec = due / NANOS_PER_SECOND, .tv_nsec = due % NANOS_PER_SECOND};
-    pthread_cond_timedwait(&timers.changed, &timers.lock, &time);
-#endif
-}
-
 static void *run_timers(void *unused) {
     pthread_mutex_lock(&timers.lock);
     while (!timers.stopping) {
@@ -67,7 +48,7 @@ static void *run_timers(void *unused) {
         if (!first) {
             pthread_cond_wait(&timers.changed, &timers.lock);
         } else if (first->due > now_nanos()) {
-            sleep_until(first->due);
+            sleep_until(first->due, &timers.changed, &timers.lock);
         } else {
             remove_timer(first);
             // The fiber needs this lock before it can drop its timer.

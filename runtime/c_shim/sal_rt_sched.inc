@@ -85,35 +85,3 @@ static SalFiber *steal_from_others(Worker *worker) {
     }
     return NULL;
 }
-
-static bool work_left(void) {
-    if (atomic_load(&sched.queued)) return true;
-    for (int64_t index = 0; index < atomic_load(&sched.count); ++index)
-        if (has_fibers(&sched.workers[index].deque)) return true;
-    return false;
-}
-
-// Called as a searcher, and returns as one. False means to end the worker.
-static bool rest(Worker *worker) {
-    sal_rt_worker_drain_remote();
-    pthread_mutex_lock(&sched.lock);
-    worker->called = false;
-    worker->next_idle = sched.idle;
-    sched.idle = worker;
-    atomic_fetch_add(&sched.idlers, 1);
-    atomic_fetch_sub(&sched.searchers, 1);
-    pthread_mutex_unlock(&sched.lock);
-    bool found = work_left();
-    pthread_mutex_lock(&sched.lock);
-    while (!found && !worker->called && !sched.stopping) pthread_cond_wait(&worker->wake, &sched.lock);
-    if (!worker->called) {
-        Worker **link = &sched.idle;
-        while (*link != worker) link = &(*link)->next_idle;
-        *link = worker->next_idle;
-        atomic_fetch_sub(&sched.idlers, 1);
-        atomic_fetch_add(&sched.searchers, 1);
-    }
-    bool stopping = sched.stopping;
-    pthread_mutex_unlock(&sched.lock);
-    return !stopping;
-}

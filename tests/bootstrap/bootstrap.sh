@@ -119,16 +119,26 @@ split_shards() {
     '
 }
 
+# The LTO link inlines the runtime, so the compiler's own list reads stay calls into it. A seed that
+# lacks the switch builds without it, and what it builds is then not the last generation.
+read_switches() {
+    if [[ -n $lto ]] && { [[ $1 == ./build/* ]] ||
+        "$1" emit llvm --runtime-calls --triple "$host_triple" "$work/marker.sal" >/dev/null 2>&1; }; then
+        echo --runtime-calls
+    fi
+}
+
 build_stage() {
-    local compiler=$1 stage=$2 folder="$work/$2"
+    local compiler=$1 stage=$2 folder="$work/$2" switches
+    switches=$(read_switches "$1")
     local TIMEFORMAT="$2 clang + link: %3R seconds"
     rm -rf "$folder"
     mkdir "$folder"
     echo "$compiler -> build/$stage ($shards LLVM modules)"
     if ((shards == 1)); then
-        "$compiler" emit llvm --triple "$host_triple" "${sources[@]}" > "$folder/shard_0000.ll"
+        "$compiler" emit llvm ${switches:+"$switches"} --triple "$host_triple" "${sources[@]}" > "$folder/shard_0000.ll"
     else
-        "$compiler" emit llvm --shards "$shards" --triple "$host_triple" "${sources[@]}" | split_shards "$folder"
+        "$compiler" emit llvm ${switches:+"$switches"} --shards "$shards" --triple "$host_triple" "${sources[@]}" | split_shards "$folder"
     fi
     printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 python3 "$auditor" --check-ll
     time link_stage "$folder"

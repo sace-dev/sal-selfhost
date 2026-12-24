@@ -1,5 +1,5 @@
 // SAL ABI. Only the compilation thread stores runtime handles between phases.
-typedef struct { int64_t entry, triple, shards; } EmitOptions;
+typedef struct { int64_t entry, triple, shards; _Bool calls_runtime; } EmitOptions;
 typedef struct {
     EmitOptions options;
     int64_t module, lookup;

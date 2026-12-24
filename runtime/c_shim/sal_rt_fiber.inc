@@ -37,7 +37,9 @@ typedef struct Worker {
     SalContext context;
     SalFiber *fiber;
     bool yielded, called;
+    bool trims; // Asked to trim its stacks, or doing so.
     uint32_t turns;
+    uint32_t rests, seen_rests; // How often it went to rest, and at the last look of the trimmer.
     StackCache stacks;
     void *fake_stack, *sanitizer;
     const void *thread_stack; // The bounds of its own stack, for ASan.
@@ -90,6 +92,9 @@ static SAL_NOINLINE uint64_t next_random(void) {
 
 #include "sal_rt_switch.inc"
 #include "sal_rt_sched.inc"
+#include "sal_rt_clock.inc"
+#include "sal_rt_trim.inc"
+#include "sal_rt_rest.inc"
 #include "sal_rt_park.inc"
 #include "sal_rt_scope.inc"
 #include "sal_rt_worker.inc"

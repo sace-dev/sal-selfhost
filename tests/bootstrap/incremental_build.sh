@@ -183,8 +183,19 @@ def validate(name):
     return artifact(shards / (name + ".ll")), artifact(shards / (name + ".o"))
 
 
+def read_switches():
+    # ThinLTO inlines the runtime, so list reads stay calls into it. An older compiler lacks the switch.
+    if options.dev:
+        return []
+    probe = work / "probe.sal"
+    probe.write_text("function probe() returns Int\ndo\n  return 0\nend\n")
+    known = subprocess.run([compiler, "emit", "llvm", "--runtime-calls", probe],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return [] if known.returncode else ["--runtime-calls"]
+
+
 def emit(allow_delta=False):
-    command = [compiler, "emit", "llvm", "--triple", host_triple(), "--shards", "64"]
+    command = [compiler, "emit", "llvm", *read_switches(), "--triple", host_triple(), "--shards", "64"]
     if allow_delta:
         selected = dirty_shard(command)
         if selected:

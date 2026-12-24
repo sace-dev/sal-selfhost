@@ -1,0 +1,163 @@
+namespace shell.native_entry
+  use backends::llvm::symbol_digest
+
+  use backends::llvm::symbol_emit
+
+  use shell::fs_io
+
+  use shell::standard_library
+
+  use shell::symbol_cache
+
+  use util::text
+
+  -- `build --release` leaves every object as LLVM bitcode. The linker then optimizes each symbol along
+  -- with what it inlines from other symbols and from the C runtime (ThinLTO), and keeps the result in
+  -- `<cache>/thinlto` until one of them changes.
+  private function codeFlags(build: SymbolBuild) returns String effects [alloc]
+  do
+    let level = "-O" + integerText(build.optimization)
+    if build.isRelease
+      return level + " -flto=thin"
+    end
+    return level
+  end
+
+  -- What stands for the compiler in the keys of objects. Bitcode never has the key of machine code.
+  private function compilerMark(build: SymbolBuild, stamp: String) returns String effects [alloc]
+  do
+    if build.isRelease
+      return stamp + " thinlto"
+    end
+    return stamp
+  end
+
+  -- The manifest of the last build. Each mode has its own, so neither makes the other link again.
+  private function buildManifestPath(build: SymbolBuild) returns String effects [alloc]
+  do
+    let path = symbolManifestPath(build.cacheFolder)
+    if build.isRelease
+      return path + ".release"
+    end
+    return path
+  end
+
+  -- What makes Clang link with ThinLTO. `-Xlinker` keeps a comma in the path of the cache. LLVM hardly
+  -- inlines into code that it thinks is rare. It takes even a loop for that after a few of the checks for
+  -- traps that SAL makes, as it expects each of them to fail half of the time. So it must not guess here.
+  private function releaseLinkWords(session: SymbolSession) returns List<String> effects [alloc]
+  do
+    let options = words("-flto=thin")
+    listPush(options, "-O" + integerText(session.build.optimization))
+    listPush(options, "-Wl,-mllvm,-cold-callsite-rel-freq=0")
+    let folder = session.build.cacheFolder + "/thinlto"
+    listPush(options, "-Xlinker")
+    if isDarwinTriple(session.target.triple)
+      listPush(options, "-cache_path_lto")
+      listPush(options, "-Xlinker")
+      listPush(options, folder)
+    else
+      listPush(options, "--thinlto-cache-dir=" + folder)
+      listPush(options, "-Wl,--thinlto-jobs=" + integerText(session.linkJobs))
+    end
+    return options
+  end
+
+  -- The C files of the runtime with these names; none and a failure if one is missing.
+  private function runtimeSources(edit session: SymbolSession, names: List<String>) returns List<String> effects [alloc, ffi]
+  do
+    let sources: List<String> = listNew()
+    for position in 0..listLength(names)
+      let path = runtimeFile(session.build.executablePath, "c_shim/" + listGet(names, position) + ".c")
+      if path == ""
+        session.report.failure = "the build needs the runtime sources: run beside ./runtime or set SAL_RUNTIME"
+        return listNew()
+      end
+      listPush(sources, path)
+    end
+    return sources
+  end
+
+  -- Adds the C runtime to the libraries as bitcode, one object per file of `names`, because joining them
+  -- would make machine code. The sources come with every SAL, so the Clang that links also made these.
+  -- @sace-calls runtimeSources
+  -- @sace-calls takeObject
+  -- @sace-calls storeObjects
+  private function useReleaseRuntime(edit session: SymbolSession, names: List<String>) returns Bool effects [alloc, ffi]
+  do
+    let sources = runtimeSources(edit session, names)
+    if listLength(sources) == 0
+      return false
+    end
+    let folder = parentFolder(listGet(sources, 0))
+    let version = integerText(nativeSourceHash(asStrSlice(folder)))
+    let compiles: List<HostCommand> = listNew()
+    let keys: List<String> = listNew()
+    for position in 0..listLength(sources)
+      let key = "thinlto-" + listGet(names, position) + "-" + session.target.triple + "-" + version
+      listPush(session.libraries, symbolObjectPath(session.build.cacheFolder, key))
+      if not takeObject(edit session.store, key)
+        let flags = "-std=c11 " + codeFlags(session.build) + " -pthread --target=" + session.target.triple
+        listPush(compiles, compileStep(CompileTask(flags, listGet(sources, position), stagedObject(session.store, key))))
+        listPush(keys, key)
+      end
+    end
+    if listLength(keys) == 0
+      return true
+    end
+    return runSymbolStep(edit session, compiles) and storeObjects(edit session, keys)
+  end
+
+  -- After a failed link: when not even an empty program links, the tools are to blame and not the
+  -- sources. A release build never becomes a slower one instead.
+  -- @sace-calls driverLink
+  private function explainReleaseLink(edit session: SymbolSession) effects [alloc, ffi]
+  do
+    let object = stagedObject(session.store, "probe")
+    let compile = words("clang -x c -flto=thin -c - --target=" + session.target.triple + " -o")
+    listPush(compile, object)
+    let compiles: List<HostCommand> = listNew()
+    listPush(compiles, HostCommand(compile, "", "int main(void) { return 0; }\n", 1200))
+    let failure = session.report.failure
+    let link = oneCommand(driverLink(session, oneText(object), object + ".out"))
+    if not runSymbolStep(edit session, compiles) or not runSymbolStep(edit session, link)
+      session.report.failure = "--release needs Clang and a linker that can do ThinLTO: lld of the same LLVM version, or on macOS the Xcode tools\n" + session.report.failure
+      return
+    end
+    session.report.failure = failure
+  end
+
+  private function exampleSession(isRelease: Bool, triple: String) returns SymbolSession effects [alloc]
+  do
+    let build = SymbolBuild(listNew(), "my,cache", "app", 2, "main", triple, "", false, isRelease)
+    let report = SymbolBuildReport("", listNew(), 0, listNew(), listNew(), 0, listNew(), false)
+    let target = SymbolTarget(triple, 2, compilerMark(build, "7"), isRelease)
+    return SymbolSession(build, target, words("runtime.o"), report, emptyStore("my,cache"), 6)
+  end
+
+  test "both modes share a cache, but no key and no manifest" effects [alloc]
+  do
+    let plain = exampleSession(false, "x86_64-pc-linux-gnu")
+    let release = exampleSession(true, "x86_64-pc-linux-gnu")
+    assertEq(codeFlags(plain.build) + codeFlags(release.build), "-O2-O2 -flto=thin")
+    assertEq(plain.target.compiler, "7")
+    assert(release.target.callsRuntime and not plain.target.callsRuntime)
+    assert(digestText(targetSeed(plain.target)) != digestText(targetSeed(release.target)))
+    assertEq(buildManifestPath(plain.build), "my,cache/symbols.manifest")
+    assertEq(buildManifestPath(release.build), "my,cache/symbols.manifest.release")
+    assertEq(linkTemplatePath(plain), "my,cache/link.x86_64-pc-linux-gnu")
+    assertEq(linkTemplatePath(release), "my,cache/link.x86_64-pc-linux-gnu.release-6")
+  end
+
+  test "only a release build links with ThinLTO" effects [alloc]
+  do
+    let plain = driverLink(exampleSession(false, "x86_64-pc-linux-gnu"), words("a.o"), "app")
+    assertEq(joinText(plain, " "), "clang -pthread --target=x86_64-pc-linux-gnu -fuse-ld=lld -Wl,--threads=4 a.o -lm -ldl -o app")
+    let linux = driverLink(exampleSession(true, "x86_64-pc-linux-gnu"), words("a.o"), "app")
+    let extra = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Xlinker --thinlto-cache-dir=my,cache/thinlto -Wl,--thinlto-jobs=6"
+    assertEq(joinText(linux, " "), "clang -pthread --target=x86_64-pc-linux-gnu -fuse-ld=lld -Wl,--threads=4 " + extra + " a.o -lm -ldl -o app")
+    let mac = driverLink(exampleSession(true, "arm64-apple-macosx14.0.0"), words("a.o"), "app")
+    let folder = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Xlinker -cache_path_lto -Xlinker my,cache/thinlto"
+    assertEq(joinText(mac, " "), "clang -pthread --target=arm64-apple-macosx14.0.0 " + folder + " a.o -lm -ldl -o app")
+  end
+end
