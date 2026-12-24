@@ -8,6 +8,8 @@ pub const HYBRID_SECRET_LEN: usize = MLKEM_SS_LEN + pq::X25519_LEN;
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768Group;
 /// The classical group, only for `HybridPreferred` fallback and classical-only test servers.
 pub static X25519: &dyn SupportedKxGroup = &X25519Group;
+/// X25519 as `PostQuantumStrict` clients name it: a server that asks for it learns that they refuse.
+pub static REFUSED_X25519: &dyn SupportedKxGroup = &RefusedX25519Group;
 /// A malformed peer key share.
 fn kx_invalid_share() -> Error {
     Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare)
@@ -74,6 +76,19 @@ impl ActiveKeyExchange for ActiveX25519 {
     }
 
     fn group(&self) -> NamedGroup {
+        NamedGroup::X25519
+    }
+}
+/// X25519 that never starts. A server without post-quantum key exchange has to ask for a group that the
+/// client names, so this tells it apart from one that fails for another reason.
+#[derive(Debug)]
+struct RefusedX25519Group;
+impl SupportedKxGroup for RefusedX25519Group {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        Err(Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon))
+    }
+
+    fn name(&self) -> NamedGroup {
         NamedGroup::X25519
     }
 }

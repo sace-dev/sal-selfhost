@@ -47,12 +47,13 @@ fn conn_close_tls<D>(conn: &mut ConnectionCommon<D>, sock: &mut TcpStream) {
 /// Runs a TLS 1.3 client handshake for `host` over `sock` and checks `policy`.
 ///
 /// # Errors
-/// `ERR_HTTP_INVALID_URL` for a host that is no valid server name, `ERR_POLICY`,
-/// `ERR_HTTP_TLS` or `ERR_TIMEOUT`.
+/// `ERR_HTTP_INVALID_URL` for a host that is no valid server name, `ERR_HTTP_NO_POST_QUANTUM` if
+/// `policy` refuses the key exchange of the server, `ERR_HTTP_TLS` or `ERR_TIMEOUT`.
 pub fn tls_client(sock: TcpStream, host: &str, config: Arc<ClientConfig>, policy: TlsPolicy, deadline: Option<Instant>) -> Result<Conn, i32> {
     let name = ServerName::try_from(host.to_owned()).map_err(|_| handles::ERR_HTTP_INVALID_URL)?;
     let tls = ClientConnection::new(config, name).map_err(|_| handles::ERR_HTTP_TLS)?;
     conn_finish_tls(tls, sock, policy, deadline, Transport::Client)
+        .map_err(|code| if code == handles::ERR_POLICY { handles::ERR_HTTP_NO_POST_QUANTUM } else { code })
 }
 // @sace-calls conn_finish_tls
 /// Runs a TLS 1.3 server handshake over an accepted `sock` and checks `policy`.

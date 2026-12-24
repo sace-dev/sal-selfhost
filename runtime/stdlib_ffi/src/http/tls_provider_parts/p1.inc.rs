@@ -75,6 +75,16 @@ impl TlsPolicy {
             Self::ClassicalOnly => vec![tls_kx::X25519],
         }
     }
+
+    // @sace-calls kx_groups
+    /// The groups that a client names. Under `PostQuantumStrict` it cannot start the second one.
+    #[must_use]
+    pub fn client_kx_groups(self) -> Vec<&'static dyn SupportedKxGroup> {
+        match self {
+            Self::PostQuantumStrict => vec![tls_kx::X25519MLKEM768, tls_kx::REFUSED_X25519],
+            _ => self.kx_groups(),
+        }
+    }
 }
 // @sace-calls kx_groups
 /// SAL's crypto provider for `policy`.

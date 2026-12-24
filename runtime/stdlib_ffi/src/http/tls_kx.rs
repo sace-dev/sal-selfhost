@@ -19,7 +19,7 @@ use crate::crypto::provider::{CryptoProvider, provider};
 
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 
-use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
+use rustls::{Error, NamedGroup, PeerIncompatible, PeerMisbehaved, ProtocolVersion};
 
 use zeroize::{Zeroize, Zeroizing};
 

@@ -9,6 +9,7 @@ _Static_assert(offsetof(Block, references) == 40 && sizeof(((Block *)0)->referen
 _Static_assert(offsetof(Block, kind) == 44 && sizeof(((Block *)0)->kind) == 1, "kind");
 _Static_assert(offsetof(Block, flags) == 46 && sizeof(((Block *)0)->flags) == 1, "flags");
 _Static_assert(SAL_FLAG_SHARED == 4, "sharedFlag");
+_Static_assert(sizeof(Buffer) == 16 && offsetof(Buffer, capacity) == 0, "bufferBack");
 _Static_assert(STRING == 0 && LIST == 1 && OWN == 4, "listKind and ownKind");
 
 // A handle names a cell if this mask leaves only its low bit. Checked slots have

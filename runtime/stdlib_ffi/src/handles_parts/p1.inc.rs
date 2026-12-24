@@ -30,8 +30,10 @@ pub const ERR_HTTP_CONNECT: i32 = 21;
 pub const ERR_HTTP_TLS: i32 = 22;
 /// HTTP peer sent a malformed HTTP/1.1 message or closed the connection mid-message.
 pub const ERR_HTTP_PROTOCOL: i32 = 23;
-/// Every error code with its stable name, in code order (`0..=11` shared, `20..=23` HTTP).
-pub const ERROR_CODES: [(i32, &str); 16] = [
+/// HTTP server asked for classical key exchange, which `PostQuantumStrict` refuses.
+pub const ERR_HTTP_NO_POST_QUANTUM: i32 = 24;
+/// Every error code with its stable name, in code order (`0..=11` shared, `20..=24` HTTP).
+pub const ERROR_CODES: [(i32, &str); 17] = [
     (ERR_OK, "ok"),
     (ERR_INVALID_HANDLE, "invalid_handle"),
     (ERR_INVALID_ARG, "invalid_arg"),
@@ -48,6 +50,7 @@ pub const ERROR_CODES: [(i32, &str); 16] = [
     (ERR_HTTP_CONNECT, "http_connect"),
     (ERR_HTTP_TLS, "http_tls"),
     (ERR_HTTP_PROTOCOL, "http_protocol"),
+    (ERR_HTTP_NO_POST_QUANTUM, "http_no_post_quantum"),
 ];
 /// The stable name of error `code` (`"unknown"` for codes outside [`ERROR_CODES`]).
 #[must_use]

@@ -18,6 +18,8 @@ namespace backends.llvm.list_spans
   -- and does without them itself. A length of zero marks them as empty.
   --   slot = the address of the handle, "" once the loop is over
   --   isOpen = whether the statement being emitted may use the span
+  -- A list that the loop pushes to has two more slots, or else "" for both. `room` is zero until a push
+  -- fills it. Each push also stores the new length in the list, so whatever looks there finds it right.
 
   -- Scalars that lie in a buffer as they are. No hook has to run when one goes away.
   function scalarElement(valueType: MirType) returns Bool
@@ -48,21 +50,42 @@ namespace backends.llvm.list_spans
 
   private function elementAccess(symbol: String) returns Bool
   do
-    return symbol == "sal_rt_list_get" or symbol == "sal_rt_list_set" or symbol == "sal_rt_list_len"
+    return symbol == "sal_rt_list_get" or symbol == "sal_rt_list_set" or symbol == "sal_rt_list_len" or pushesElement(symbol)
   end
 
-  private function noteWrittenList(edit names: List<String>, value: MirExpression) effects [alloc]
+  function pushesElement(symbol: String) returns Bool
+  do
+    return symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique"
+  end
+
+  record WrittenLists
+    names: List<String>
+    pushed: List<String>
+  end
+
+  private function noteWrittenList(edit builder: LlvmBuilder, edit lists: WrittenLists, value: MirExpression) effects [alloc]
   do
     match value.kind
       case MirExpressionRuntime(symbol, arguments, _)
-        if symbol != "sal_rt_list_set"
+        if symbol != "sal_rt_list_set" and not pushesElement(symbol)
           return
         end
         match fixedOperands(arguments)
+          case TwoOperands(source, element)
+            let name = localName(source)
+            if name == "" or not backends::llvm::calls::pushedInPlace(edit builder, element.valueType)
+              return
+            end
+            if not listHas(lists.names, name)
+              listPush(lists.names, name)
+            end
+            if not listHas(lists.pushed, name)
+              listPush(lists.pushed, name)
+            end
           case ThreeOperands(source, _, element)
             let name = localName(source)
-            if name != "" and scalarElement(element.valueType) and not listHas(names, name)
-              listPush(names, name)
+            if name != "" and scalarElement(element.valueType) and not listHas(lists.names, name)
+              listPush(lists.names, name)
             end
           else
             return
@@ -72,8 +95,9 @@ namespace backends.llvm.list_spans
     end
   end
 
-  -- The locals whose elements a loop sets, in the order of their first write.
-  private function writtenLists(edit names: List<String>, statements: MirSeq<MirStatement>) effects [alloc]
+  -- The locals whose elements a loop sets or adds, in the order of their first write.
+  private function writtenLists(edit builder: LlvmBuilder, edit lists: WrittenLists, statements: MirSeq<MirStatement>)
+    effects [alloc]
   do
     var cursor = statements
     while true
@@ -83,16 +107,16 @@ namespace backends.llvm.list_spans
         case MirCons(head, tail)
           match unbox(head)
             case MirLet(_, _, value)
-              noteWrittenList(edit names, value)
+              noteWrittenList(edit builder, edit lists, value)
             case MirExpressionStatement(value)
-              noteWrittenList(edit names, value)
+              noteWrittenList(edit builder, edit lists, value)
             case MirIf(_, positive, negative)
-              writtenLists(edit names, positive)
-              writtenLists(edit names, negative)
+              writtenLists(edit builder, edit lists, positive)
+              writtenLists(edit builder, edit lists, negative)
             case MirWhile(_, body)
-              writtenLists(edit names, body)
+              writtenLists(edit builder, edit lists, body)
             case MirForRange(_, _, _, _, body)
-              writtenLists(edit names, body)
+              writtenLists(edit builder, edit lists, body)
             case MirMatch(_, arms)
               var remaining = arms
               while true
@@ -100,7 +124,7 @@ namespace backends.llvm.list_spans
                   case MirNil
                     break
                   case MirCons(arm, rest)
-                    writtenLists(edit names, unbox(arm).body)
+                    writtenLists(edit builder, edit lists, unbox(arm).body)
                     remaining = unbox(rest)
                 end
               end
@@ -128,17 +152,24 @@ namespace backends.llvm.list_spans
   function openSpans(edit builder: LlvmBuilder, body: MirSeq<MirStatement>) returns Int effects [alloc]
   do
     let floorIndex = listLength(builder.spans)
-    var names: List<String> = listNew()
-    writtenLists(edit names, body)
-    for index in 0..listLength(names)
-      let name = listGet(names, index)
+    var lists = WrittenLists(names: listNew(), pushed: listNew())
+    writtenLists(edit builder, edit lists, body)
+    for index in 0..listLength(lists.names)
+      let name = listGet(lists.names, index)
       let address = boundAddress(builder, name)
       let isBorrowed = util::text_index::textPosition(builder.borrowed, name) >= 0
       if address != "" and not isBorrowed and spanAt(builder, name) < 0
         let data = allocateSlot(edit builder, "ptr")
         let length = allocateSlot(edit builder, "i64")
         instruction(edit builder, "store i64 0, ptr " + length)
-        listPush(builder.spans, ListSpan(address, data, length, true))
+        var room = ""
+        var count = ""
+        if listHas(lists.pushed, name)
+          room = allocateSlot(edit builder, "i64")
+          count = allocateSlot(edit builder, "ptr")
+          instruction(edit builder, "store i64 0, ptr " + room)
+        end
+        listPush(builder.spans, ListSpan(address, data, length, room, count, true))
       end
     end
     return floorIndex
@@ -150,7 +181,7 @@ namespace backends.llvm.list_spans
       builder.spans = listNew()
     end
     for position in floorIndex..listLength(builder.spans)
-      listSet(builder.spans, position, ListSpan("", "", "", false))
+      listSet(builder.spans, position, ListSpan("", "", "", "", "", false))
     end
   end
 
@@ -180,7 +211,10 @@ namespace backends.llvm.list_spans
     let span = listGet(builder.spans, position)
     if span.isOpen
       instruction(edit builder, "store i64 0, ptr " + span.length)
-      listSet(builder.spans, position, ListSpan(span.slot, span.data, span.length, false))
+      if span.room != ""
+        instruction(edit builder, "store i64 0, ptr " + span.room)
+      end
+      listSet(builder.spans, position, ListSpan(span.slot, span.data, span.length, span.room, span.count, false))
     end
   end
 
@@ -316,7 +350,7 @@ namespace backends.llvm.list_spans
     for position in 0..listLength(builder.spans)
       let span = listGet(builder.spans, position)
       if span.slot != "" and not span.isOpen
-        listSet(builder.spans, position, ListSpan(span.slot, span.data, span.length, true))
+        listSet(builder.spans, position, ListSpan(span.slot, span.data, span.length, span.room, span.count, true))
       end
     end
   end

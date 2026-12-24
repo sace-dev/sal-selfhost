@@ -10,8 +10,8 @@ from sanitizers import ROOT, SANITIZERS, invoke, sanitize, sanitize_builds
 from thread_locals import check_ir_tls, unsafe_functions
 
 HERE = Path(__file__).resolve().parent
-GROUPS = ("list_copies", "list_calls", "list_places", "list_fibers", "list_bools", "list_traps", "values", "moves",
-          "closures", "exits", "nesting", "timeouts", "waits", "traps")
+GROUPS = ("list_copies", "list_calls", "list_places", "list_fibers", "list_bools", "list_traps", "list_pushes",
+          "list_grown", "list_sent", "values", "moves", "closures", "exits", "nesting", "timeouts", "waits", "traps")
 TEST = re.compile(r'^test "([^"]*)" effects \[([^\]]*)\]\ndo$', re.MULTILINE)
 
 

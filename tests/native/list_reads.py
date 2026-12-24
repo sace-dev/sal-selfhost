@@ -24,6 +24,7 @@ _Static_assert(offsetof(Block, length) == {length}, "length");
 _Static_assert(offsetof(Block, width) == {width}, "width");
 _Static_assert(offsetof(Block, data) == {data}, "data");
 _Static_assert(sizeof(Block) == 8 * {blockWords}, "size");
+_Static_assert(sizeof(Buffer) == {bufferBack} && offsetof(Buffer, capacity) == 0, "bufferBack");
 _Static_assert(LIST == {listKind} && OWN == {ownKind}, "kinds");
 #ifndef SAL_RT_CHECKED_SLOTS
 _Static_assert(offsetof(Cell, block) == 0 && offsetof(Cell, aliases) == {aliases} && {cellTag} == 1, "cells");
@@ -64,6 +65,8 @@ def emitted_layout(module):
     numbers |= {field: re.search(rf"%{field}\.place = .*, i64 (\d+)$", edit, re.MULTILINE)[1]
                 for field in ("references", "flags", "aliases")}
     numbers["sharedFlag"] = re.search(r"%shared = and i8 %flags, (\d+)$", edit, re.MULTILINE)[1]
+    room = re.search(r"^define internal [^\n]*@__sal_list_room\(.*?^\}$", module, re.MULTILINE | re.DOTALL)[0]
+    numbers["bufferBack"] = re.search(r"%room\.place = .*, i64 -(\d+)$", room, re.MULTILINE)[1]
     numbers["blockWords"] = re.search(r"@__sal_vacant = internal constant \[(\d+) x i64\] zeroinitializer", module)[1]
     numbers["listKind"], numbers["ownKind"] = (re.search(r"icmp eq i8 %kind, (\d+)", text)[1] for text in (word, box))
     numbers["cellTag"] = re.search(r"%untagged = sub i64 %handle, (\d+)$", word, re.MULTILINE)[1]

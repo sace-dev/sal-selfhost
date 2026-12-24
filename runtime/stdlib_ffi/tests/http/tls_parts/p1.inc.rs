@@ -55,7 +55,7 @@ fn strict_client_fails_closed_against_a_classical_only_server() {
     let _guard = serial();
     let before = open_count();
     let (got, served) = https_echo(LEAF_ED25519_PEM, LEAF_ED25519_KEY, CLASSICAL, STRICT, CA_ED25519_PEM);
-    assert_eq!(got.map(|m| m.status), Err(ERR_POLICY), "PostQuantumStrict must refuse X25519-only peers");
+    assert_eq!(got.map(|m| m.status), Err(ERR_HTTP_NO_POST_QUANTUM), "PostQuantumStrict must refuse X25519-only peers");
     assert_eq!(served.map(|m| m.status), Err(handles::ERR_HTTP_TLS), "the classical server finds no common group");
     assert_eq!(open_count(), before);
 }

@@ -43,12 +43,13 @@ fn concurrent_inserts_reads_and_removes_are_consistent() {
 // @sace-calls error_name
 #[test]
 fn error_codes_are_stable_and_named() {
-    use sal_stdlib_ffi::handles::{ERR_HTTP_CONNECT, ERR_HTTP_INVALID_URL, ERR_HTTP_PROTOCOL, ERR_HTTP_TLS};
+    use sal_stdlib_ffi::handles::{ERR_HTTP_CONNECT, ERR_HTTP_INVALID_URL, ERR_HTTP_NO_POST_QUANTUM, ERR_HTTP_PROTOCOL, ERR_HTTP_TLS};
     let codes = [
         ERR_OK, ERR_INVALID_HANDLE, ERR_INVALID_ARG, ERR_IO, ERR_NOT_FOUND, ERR_PERMISSION, ERR_TIMEOUT, ERR_EOF, ERR_CRYPTO,
         ERR_POLICY, ERR_SQL, ERR_LIMIT, ERR_HTTP_INVALID_URL, ERR_HTTP_CONNECT, ERR_HTTP_TLS, ERR_HTTP_PROTOCOL,
+        ERR_HTTP_NO_POST_QUANTUM,
     ];
-    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23]);
+    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24]);
     assert_eq!(ERROR_CODES.map(|(c, _)| c), codes);
     assert_eq!(error_name(ERR_INVALID_HANDLE), "invalid_handle");
     assert_eq!(error_name(ERR_LIMIT), "limit");

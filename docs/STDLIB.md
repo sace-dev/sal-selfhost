@@ -35,7 +35,7 @@ FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into three ti
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | `crypto` | `stdlib.crypto`, `stdlib.crypto.compat` | 8 | 46 | 9 + 0 | Post-quantum KEM (`ML-KEM-768/1024`, `X25519MLKEM768`), signatures (`ML-DSA-65/87`, `SLH-DSA-128s`), SHA-3/SHAKE256/BLAKE3, ChaCha20-Poly1305/AES-256-GCM, linear `KeyRing` / `EphemeralNonce`, plus policy-gated classical `compat` |
 | `fs` | `stdlib.fs` | 5 | 44 | 15 + 0 | Atomic write-then-rename, directory traversal, linear `FileLock`, and durable `File` / `Dir` / `StagedWrite` / `SyncedWrite` APIs |
-| `http` | `stdlib.http` | 5 | 26 | 5 + 0 | HTTP/1.1 client and server with PQ-first TLS 1.3 (`X25519MLKEM768`) and `TlsInfo` inspection. Certificates may have Ed25519, ECDSA P-256 or P-384, or RSA signatures |
+| `http` | `stdlib.http` | 5 | 26 | 6 + 0 | HTTP/1.1 client and server with PQ-first TLS 1.3 (`X25519MLKEM768`) and `TlsInfo` inspection. Certificates may have Ed25519, ECDSA P-256 or P-384, or RSA signatures |
 | `ipc` | `stdlib.ipc` | 2 | 10 | 3 + 0 | Unix domain sockets via linear `UnixListener` and `UnixStream` with timeouts |
 | `log` | `stdlib.log` | 3 | 5 | 4 + 0 | Structured text and JSON-line logging, level filtering, and test capture (`Secret<T>` rejected) |
 | `os` | `stdlib.os` | 2 | 12 | 6 + 0 | CLI arguments, environment variables, working directory, stdio, exit, and shutdown polling |
@@ -70,7 +70,40 @@ stdlib::net::tcpCloseListener(take listener)
 Here `acceptStream` unwraps the result of `tcpAccept`, as [`net/tests.sal`](../stdlib/net/tests.sal)
 does.
 
-Totals: **106 files**, **628 public functions**, **189 `sal_std_*` externs**, **33 `sal_rt_*` externs**, **255 `test`s**, **99 `law`s**.
+Totals: **106 files**, **631 public functions**, **189 `sal_std_*` externs**, **33 `sal_rt_*` externs**, **256 `test`s**, **99 `law`s**.
+
+## HTTPS Without Post-Quantum Key Exchange
+
+`defaultConfig()` uses `TlsPolicy::PostQuantumStrict`: a connection needs post-quantum key exchange
+(`X25519MLKEM768`). Some servers offer only classical key exchange; `https://github.com` was one of them
+in December 2026. A request to such a server fails with `HttpError::NoPostQuantumKeyExchange` before any of
+it is sent. SAL never falls back by itself. To allow such servers, say so where you make the request:
+
+```sal
+let response = get(configAllowingClassicalKeyExchange(), "https://github.com/")
+```
+
+That is `defaultConfig()` with `TlsPolicy::HybridPreferred`, so post-quantum key exchange still comes first
+where the server has it, and certificates are checked as strictly as before. **What you give up:** whoever
+records a classical connection today can keep it and read it later with a large enough quantum computer.
+So don't allow it for anything that has to stay secret for years. `tls` in the response says what you got:
+
+```sal
+match get(defaultConfig(), url)
+  case Ok(response)
+    -- With `TlsPolicy::HybridPreferred` it may also be false, and the group `X25519`.
+    assert(response.tls.isPostQuantum)
+  case Err(problem)
+    if problem == HttpError::NoPostQuantumKeyExchange
+      printText("only classical key exchange: " + url)
+    end
+    printText(httpErrorText(problem))
+end
+```
+
+The error means that the server asked for classical `X25519`. A server that has neither group, or no
+TLS 1.3, fails with `HttpError::TlsHandshakeFailed` under both policies, as does a bad certificate.
+`ConnectFailed` and `Timeout` are errors of their own.
 
 ## Host FFI & Security Boundaries
 

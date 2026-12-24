@@ -6,7 +6,8 @@
 //!   `TLS13_CHACHA20_POLY1305_SHA256`, `TLS13_AES_128_GCM_SHA256`.
 //! * [`TlsPolicy::PostQuantumStrict`]: key exchange `[X25519MLKEM768]` only. A classical-only
 //!   peer cannot complete a handshake, and [`tls_enforce_policy`] re-checks the negotiated
-//!   group afterwards anyway.
+//!   group afterwards anyway. Clients also name X25519, without a share, and stop once a
+//!   server asks for it, so they know why they failed.
 //! * [`TlsPolicy::HybridPreferred`]: `[X25519MLKEM768, X25519]`.
 //! * [`TlsPolicy::ClassicalOnly`] (FFI code `2`, servers only): `[X25519]`, for interop tests.
 //!
@@ -19,6 +20,8 @@ use super::{tls_aead, tls_hash, tls_kx, tls_sign, tls_verify};
 
 use crate::handles::{ERR_INVALID_ARG, ERR_POLICY};
 
+use rustls::client::{KeyShareSelection, KeyShareSelector};
+
 use rustls::crypto::tls13::HkdfUsingHmac;
 
 use rustls::crypto::{CipherSuiteCommon, CryptoProvider, GetRandomFailed, SecureRandom, SupportedKxGroup};
@@ -26,7 +29,7 @@ use rustls::crypto::{CipherSuiteCommon, CryptoProvider, GetRandomFailed, SecureR
 use rustls::pki_types::CertificateDer;
 
 use rustls::{
-    AlertDescription, CipherSuite, ClientConfig, Error, NamedGroup, PeerIncompatible, RootCertStore, ServerConfig,
+    CipherSuite, ClientConfig, Error, NamedGroup, PeerIncompatible, RootCertStore, ServerConfig,
     SupportedCipherSuite, Tls13CipherSuite,
 };
 
