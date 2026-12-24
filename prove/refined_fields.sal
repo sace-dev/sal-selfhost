@@ -1,0 +1,400 @@
+namespace prove.refined_fields
+  use types::fir
+
+  use types::span
+
+  use types::refined
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::vm::value
+
+  use prove::machine
+
+  use prove::execute_calls
+
+  use prove::refined_ids
+
+  -- Result of instrumenting one FIR function with refined-field construction checks.
+  record RefinedFunctionResult
+    functionValue: FirFunction
+    obligations: List<RefinedFieldObligation>
+  end
+
+  -- Result of instrumenting a whole FIR module with refined-field construction checks.
+  record RefinedModuleResult
+    moduleValue: FirModule
+    obligations: List<RefinedFieldObligation>
+  end
+
+  -- Concrete check request for evaluating a record-constructing function with arguments.
+  record ConstructionCheckRequest
+    moduleValue: FirModule
+    functionName: String
+    arguments: List<VmValue>
+  end
+
+  -- Runtime/checker outcome for a refined-field record construction check.
+  choice FieldCheckOutcome
+    FieldCheckPassed(value: VmValue)
+    FieldCheckViolated(obligation: RefinedFieldObligation, detail: String)
+    FieldCheckStopped(reason: String)
+  end
+
+  private record InstrumentState
+    ownerName: String
+    records: FirSeq<FirRecordDeclaration>
+    refinements: FirSeq<FieldRefinement>
+    nextSiteId: UInt32
+    nextVariableId: UInt32
+    addedSites: FirSeq<ObligationSite>
+    obligations: List<RefinedFieldObligation>
+  end
+
+  private record PendingFieldCheck
+    binding: FirBinding
+    value: FirExpression
+    refinements: FirSeq<FieldRefinement>
+  end
+
+  private record RewrittenFields
+    fields: FirSeq<FirFieldInitializer>
+    pending: FirSeq<PendingFieldCheck>
+  end
+
+  private record CheckWrapInput
+    refinements: FirSeq<FieldRefinement>
+    variableId: UInt32
+    remaining: FirSeq<PendingFieldCheck>
+    inner: FirExpression
+  end
+
+  private record ModuleContext
+    records: FirSeq<FirRecordDeclaration>
+    refinements: FirSeq<FieldRefinement>
+  end
+
+  private function allocateSite(edit state: InstrumentState, refinement: FieldRefinement) returns UInt32 effects [alloc]
+  do
+    let siteId = state.nextSiteId
+    state.nextSiteId = siteId + 1
+    let site = ObligationSite(siteId, SiteContract, PartBody, None, refinement.span)
+    state.addedSites = appendSites(state.addedSites, FirCons(own(site), own(FirNil)))
+    let entry = RefinedFieldObligation(state.ownerName, site, refinement.recordName, refinement.fieldName, refinement.refinedType)
+    listPush(state.obligations, entry)
+    return siteId
+  end
+
+  private function wrapChecks(edit state: InstrumentState, input: CheckWrapInput) returns FirExpression effects [alloc]
+  do
+    return match input.refinements
+      case FirNil
+        wrapPendingChecks(edit state, input.remaining, input.inner)
+      case FirCons(head, tail)
+        let refinement = unbox(head)
+        let siteId = allocateSite(edit state, refinement)
+        let substitution = SelfSubstitution(refinement.selfVariable, FirExpressionVariable(input.variableId))
+        let condition = substituteSelf(refinement.predicate, substitution)
+        let next = wrapChecks(edit state, CheckWrapInput(unbox(tail), input.variableId, input.remaining, input.inner))
+        FirExpressionCheck(siteId, own(condition), Contract, own(next))
+    end
+  end
+
+  private function wrapPendingChecks(
+    edit state: InstrumentState,
+    pending: FirSeq<PendingFieldCheck>,
+    inner: FirExpression
+  ) returns FirExpression
+    effects [alloc]
+  do
+    return match pending
+      case FirNil
+        inner
+      case FirCons(head, tail)
+        let check = unbox(head)
+        let checked = wrapChecks(edit state, CheckWrapInput(check.refinements, check.binding.variableId, unbox(tail), inner))
+        FirExpressionLet(FirCons(own(check.binding), own(FirNil)), own(check.value), own(checked))
+    end
+  end
+
+  private function hasAnyRefinedField(
+    refinements: FirSeq<FieldRefinement>,
+    recordName: String,
+    fields: FirSeq<FirFieldInitializer>
+  ) returns Bool
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          let target = RefinedFieldTarget(recordName, unbox(head).name)
+          match matchingRefinements(refinements, target)
+            case FirCons(_, _)
+              return true
+            case FirNil
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- Let-binds every field in left-to-right source order so unrefined fields before a refined field
+  -- still evaluate in exact initializer order prior to running subsequent refinement checks.
+  private function rewriteRecordFields(
+    edit state: InstrumentState,
+    recordName: String,
+    fields: FirSeq<FirFieldInitializer>
+  ) returns RewrittenFields
+    effects [alloc]
+  do
+    return match fields
+      case FirNil
+        RewrittenFields(FirNil, FirNil)
+      case FirCons(head, tail)
+        let initializer = unbox(head)
+        let value = instrumentExpression(edit state, initializer.value)
+        let target = RefinedFieldTarget(recordName, initializer.name)
+        let matched = matchingRefinements(state.refinements, target)
+        let tempId = state.nextVariableId
+        state.nextVariableId = tempId + 1
+        let binding = FirBinding(tempId, fieldTypeIn(state.records, target), "field$" + initializer.name)
+        let updated = FirFieldInitializer(initializer.name, FirExpressionVariable(tempId))
+        let rest = rewriteRecordFields(edit state, recordName, unbox(tail))
+        RewrittenFields(FirCons(own(updated), own(rest.fields)), FirCons(own(PendingFieldCheck(binding, value, matched)), own(rest.pending)))
+    end
+  end
+
+  private function instrumentSequence(edit state: InstrumentState, items: FirSeq<FirExpression>) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    return match items
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let first = instrumentExpression(edit state, unbox(head))
+        FirCons(own(first), own(instrumentSequence(edit state, unbox(tail))))
+    end
+  end
+
+  private function instrumentFields(
+    edit state: InstrumentState,
+    fields: FirSeq<FirFieldInitializer>
+  ) returns FirSeq<FirFieldInitializer>
+    effects [alloc]
+  do
+    return match fields
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let entry = unbox(head)
+        let updated = FirFieldInitializer(entry.name, instrumentExpression(edit state, entry.value))
+        FirCons(own(updated), own(instrumentFields(edit state, unbox(tail))))
+    end
+  end
+
+  private function instrumentArms(edit state: InstrumentState, arms: FirSeq<FirArm>) returns FirSeq<FirArm> effects [alloc]
+  do
+    return match arms
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let arm = unbox(head)
+        let updated = FirArm(arm.pattern, instrumentExpression(edit state, arm.body))
+        FirCons(own(updated), own(instrumentArms(edit state, unbox(tail))))
+    end
+  end
+
+  private function instrumentOptional(
+    edit state: InstrumentState,
+    optional: Option<Own<FirExpression>>
+  ) returns Option<Own<FirExpression>>
+    effects [alloc]
+  do
+    return match optional
+      case None
+        None
+      case Some(inner)
+        Some(own(instrumentExpression(edit state, unbox(inner))))
+    end
+  end
+
+  private function instrumentControl(edit state: InstrumentState, expression: FirExpression) returns FirExpression effects [alloc]
+  do
+    return match expression
+      case FirExpressionForRange(loopVariable, rangeStart, rangeEnd, invariants, clauseSites, stateBindings, initialState, body)
+        let nextStart = instrumentExpression(edit state, unbox(rangeStart))
+        let nextEnd = instrumentExpression(edit state, unbox(rangeEnd))
+        let nextInvariants = instrumentSequence(edit state, invariants)
+        let nextInitial = instrumentSequence(edit state, initialState)
+        let nextBody = instrumentExpression(edit state, unbox(body))
+        FirExpressionForRange(loopVariable, own(nextStart), own(nextEnd), nextInvariants, clauseSites, stateBindings, nextInitial, own(nextBody))
+      case FirExpressionWhile(condition, invariants, clauseSites, decreases, body, stateBindings, initialState)
+        let nextCondition = instrumentExpression(edit state, unbox(condition))
+        let nextInvariants = instrumentSequence(edit state, invariants)
+        let nextDecreases = instrumentOptional(edit state, decreases)
+        let nextBody = instrumentExpression(edit state, unbox(body))
+        let nextInitial = instrumentSequence(edit state, initialState)
+        FirExpressionWhile(own(nextCondition), nextInvariants, clauseSites, nextDecreases, own(nextBody), stateBindings, nextInitial)
+      case FirExpressionForall(boundVariable, lower, upper, body)
+        let nextLower = instrumentExpression(edit state, unbox(lower))
+        let nextUpper = instrumentExpression(edit state, unbox(upper))
+        FirExpressionForall(boundVariable, own(nextLower), own(nextUpper), own(instrumentExpression(edit state, unbox(body))))
+      case FirExpressionExists(boundVariable, lower, upper, body)
+        let nextLower = instrumentExpression(edit state, unbox(lower))
+        let nextUpper = instrumentExpression(edit state, unbox(upper))
+        FirExpressionExists(boundVariable, own(nextLower), own(nextUpper), own(instrumentExpression(edit state, unbox(body))))
+      case FirExpressionReturn(value)
+        FirExpressionReturn(own(instrumentExpression(edit state, unbox(value))))
+      else
+        expression
+    end
+  end
+
+  private function instrumentExpression(edit state: InstrumentState, expression: FirExpression) returns FirExpression
+    effects [alloc]
+  do
+    return match expression
+      case FirExpressionLet(bindings, value, body)
+        let nextValue = instrumentExpression(edit state, unbox(value))
+        FirExpressionLet(bindings, own(nextValue), own(instrumentExpression(edit state, unbox(body))))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        let nextCondition = instrumentExpression(edit state, unbox(condition))
+        let nextThen = instrumentExpression(edit state, unbox(thenBranch))
+        FirExpressionIfThenElse(own(nextCondition), own(nextThen), own(instrumentExpression(edit state, unbox(elseBranch))))
+      case FirExpressionMatch(scrutinee, arms)
+        let nextScrutinee = instrumentExpression(edit state, unbox(scrutinee))
+        FirExpressionMatch(own(nextScrutinee), instrumentArms(edit state, arms))
+      case FirExpressionCall(callee, arguments)
+        FirExpressionCall(callee, instrumentSequence(edit state, arguments))
+      case FirExpressionRequires(callee, clause, arguments)
+        FirExpressionRequires(callee, clause, instrumentSequence(edit state, arguments))
+      case FirExpressionConstructor(valueType, variant, fields)
+        match valueType
+          case FirTypeRecord(recordName)
+            match variant
+              case None
+                if hasAnyRefinedField(state.refinements, recordName, fields)
+                  let rewritten = rewriteRecordFields(edit state, recordName, fields)
+                  wrapPendingChecks(edit state, rewritten.pending, FirExpressionConstructor(valueType, None, rewritten.fields))
+                else
+                  FirExpressionConstructor(valueType, None, instrumentFields(edit state, fields))
+                end
+              case Some(_)
+                FirExpressionConstructor(valueType, variant, instrumentFields(edit state, fields))
+            end
+          else
+            FirExpressionConstructor(valueType, variant, instrumentFields(edit state, fields))
+        end
+      case FirExpressionField(base, field)
+        FirExpressionField(own(instrumentExpression(edit state, unbox(base))), field)
+      case FirExpressionWith(base, field, value)
+        let nextBase = instrumentExpression(edit state, unbox(base))
+        FirExpressionWith(own(nextBase), field, own(instrumentExpression(edit state, unbox(value))))
+      case FirExpressionTuple(elements)
+        FirExpressionTuple(instrumentSequence(edit state, elements))
+      case FirExpressionArray(elements)
+        FirExpressionArray(instrumentSequence(edit state, elements))
+      case FirExpressionPrimitive(primitive, arguments)
+        FirExpressionPrimitive(primitive, instrumentSequence(edit state, arguments))
+      case FirExpressionCheck(site, condition, fault, continuation)
+        let nextCondition = instrumentExpression(edit state, unbox(condition))
+        FirExpressionCheck(site, own(nextCondition), fault, own(instrumentExpression(edit state, unbox(continuation))))
+      else
+        instrumentControl(edit state, expression)
+    end
+  end
+
+  function instrumentFunctionRefinedFields(
+    concrete: FirFunction,
+    records: FirSeq<FirRecordDeclaration>,
+    refinements: FirSeq<FieldRefinement>
+  ) returns RefinedFunctionResult
+    effects [alloc]
+  do
+    let startSite = nextSiteId(concrete.sites)
+    let startVariable = nextRefinementsVariableId(refinements, nextFunctionVariableId(concrete))
+    var state = InstrumentState(concrete.name, records, refinements, startSite, startVariable, FirNil, listNew())
+    let body = instrumentExpression(edit state, concrete.body)
+    let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, body, appendSites(concrete.sites, state.addedSites), concrete.hasTargetOverrides)
+    return RefinedFunctionResult(updated, state.obligations)
+  end
+
+  private function instrumentFunctions(
+    functions: FirSeq<FirFunction>,
+    context: ModuleContext,
+    edit allObligations: List<RefinedFieldObligation>
+  ) returns FirSeq<FirFunction>
+    effects [alloc]
+  do
+    return match functions
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let instrumented = instrumentFunctionRefinedFields(unbox(head), context.records, context.refinements)
+        for index in 0..listLength(instrumented.obligations)
+          listPush(allObligations, listGet(instrumented.obligations, index))
+        end
+        let rest = instrumentFunctions(unbox(tail), context, edit allObligations)
+        FirCons(own(instrumented.functionValue), own(rest))
+    end
+  end
+
+  function instrumentModuleRefinedFields(
+    moduleValue: FirModule,
+    refinements: FirSeq<FieldRefinement>
+  ) returns RefinedModuleResult
+    effects [alloc]
+  do
+    var obligations: List<RefinedFieldObligation> = listNew()
+    let functions = instrumentFunctions(moduleValue.functions, ModuleContext(moduleValue.records, refinements), edit obligations)
+    return RefinedModuleResult(FirModule(moduleValue.records, moduleValue.choices, functions, moduleValue.laws), obligations)
+  end
+
+  private function attachMachine(edit machine: Machine, moduleValue: FirModule) effects [alloc]
+  do
+    machine = newMachine(moduleValue)
+    machine.fuel = 20000
+  end
+
+  function checkRefinedConstruction(
+    request: ConstructionCheckRequest,
+    refinements: FirSeq<FieldRefinement>
+  ) returns FieldCheckOutcome
+    effects [alloc]
+  do
+    let instrumented = instrumentModuleRefinedFields(request.moduleValue, refinements)
+    var machine = newMachine(FirModule(FirNil, FirNil, FirNil, FirNil))
+    attachMachine(edit machine, instrumented.moduleValue)
+    let found = indexedName(machine.functions, request.functionName)
+    match found
+      case None
+        return FieldCheckStopped("unknown function " + request.functionName)
+      case Some(concrete)
+        let outcome = runBody(edit machine, concrete, request.arguments)
+        match outcome
+          case EvaluatedValue(value)
+            return FieldCheckPassed(value)
+          case EvaluatedFault(siteId)
+            for index in 0..listLength(instrumented.obligations)
+              let obligation = listGet(instrumented.obligations, index)
+              if obligation.ownerName == request.functionName and obligation.site.id as Int == siteId
+                let detail = "refined field " + obligation.recordName + "." + obligation.fieldName + " (" + obligation.refinedType + ") violated at construction"
+                return FieldCheckViolated(obligation, detail)
+              end
+            end
+            return FieldCheckStopped("trapped at site #" + integerText(siteId))
+          case EvaluatedStopped(reason)
+            return FieldCheckStopped(reason)
+          else
+            return FieldCheckStopped("unexpected control flow")
+        end
+    end
+    return FieldCheckStopped("unreachable")
+  end
+end

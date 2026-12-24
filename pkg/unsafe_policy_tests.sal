@@ -1,0 +1,149 @@
+namespace pkg.unsafe_policy_tests
+  use util::text
+
+  use pkg::unsafe_audit
+
+  use pkg::unsafe_hash
+
+  use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  test "sha256Digest matches standard SHA-256 test vectors" effects [alloc]
+  do
+    assertEq(sha256Digest(""), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assertEq(sha256Digest("abc"), "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  end
+
+  test "sal.toml [unsafe] policy and sal.lock [unsafe_hashes] parse and round-trip cleanly" effects [alloc]
+  do
+    let tomlText = "# project config\n[unsafe]\ndefault = \"forbid\"\nallow = [\"board.mmio\", \"audited::driver\"]\n"
+    match parseSalTomlUnsafePolicy(tomlText)
+      case Err(_)
+        assert(false)
+      case Ok(policy)
+        assert(policy.defaultMode == UnsafeForbid)
+        assertEq(listLength(policy.allowedNamespaces), 2)
+        assertEq(listGet(policy.allowedNamespaces, 0), "board.mmio")
+        assertEq(listGet(policy.allowedNamespaces, 1), "audited.driver")
+    end
+    match parseSalTomlUnsafePolicy("[unsafe]\ndefault = \"allow_all\"\n")
+      case Err(message)
+        assert(containsText(message, "invalid [unsafe].default"))
+      case Ok(_)
+        assert(false)
+    end
+    let entries: List<NamespaceHashEntry> = listNew()
+    listPush(entries, NamespaceHashEntry("zeta.hw", "sha256:1111"))
+    listPush(entries, NamespaceHashEntry("alpha.mmio", "sha256:2222"))
+    let rendered = renderSalLockUnsafeHashes(entries)
+    assertEq(rendered, "[unsafe_hashes]\n\"alpha.mmio\" = \"sha256:2222\"\n\"zeta.hw\" = \"sha256:1111\"\n")
+    match parseSalLockUnsafeHashes(rendered)
+      case Err(_)
+        assert(false)
+      case Ok(lockfile)
+        assertEq(listLength(lockfile.entries), 2)
+        assertEq(unwrapOr(lookupLockedHash(lockfile, "alpha.mmio"), ""), "sha256:2222")
+    end
+  end
+
+  test "transitive unsafe policy blocks unallowed dependency unsafe and catches whole-namespace hash drift" effects [alloc]
+  do
+    let units: List<SourceUnit> = listNew()
+    listPush(units, SourceUnit("src/mmio.sal", "namespace board.mmio\n  function readTimer() returns Int\n  do\n    -- Hardware timer register is 4-byte aligned\n    unsafe do\n      return 1\n    end\n  end\nend\n", false))
+    listPush(units, SourceUnit("src/mmio_helpers.sal", "namespace board.mmio\n  function safeHelper(value: Int) returns Int\n  do\n    return value + 1\n  end\nend\n", false))
+    listPush(units, SourceUnit("deps/rogue/lib.sal", "namespace rogue.dep\n  unsafe function poke() returns Int\n  do\n    return 0\n  end\nend\n", true))
+
+    let policy = match parseSalTomlUnsafePolicy("[unsafe]\ndefault = \"forbid\"\nallow = [\"board.mmio\"]\n")
+      case Ok(parsed)
+        parsed
+      case Err(_)
+        defaultUnsafePolicy()
+    end
+
+    let initialReport = evaluateUnsafePolicy(units, policy, emptyUnsafeLockfile())
+    assert(listLength(initialReport.violations) >= 2)
+    var sawRogueViolation = false
+    for index in 0..listLength(initialReport.violations)
+      let violation = listGet(initialReport.violations, index)
+      if violation.namespaceName == "rogue.dep" and violation.path == "deps/rogue/lib.sal" and violation.lineNumber == 2
+        sawRogueViolation = true
+        assert(containsText(violation.message, "transitive dependency"))
+      end
+    end
+    assert(sawRogueViolation)
+
+    let approvedUnits: List<SourceUnit> = listNew()
+    listPush(approvedUnits, listGet(units, 0))
+    listPush(approvedUnits, listGet(units, 1))
+    let baseline = evaluateUnsafePolicy(approvedUnits, policy, emptyUnsafeLockfile())
+    let lockText = renderSalLockUnsafeHashes(lockEntriesFromAudit(baseline))
+    let lockfile = match parseSalLockUnsafeHashes(lockText)
+      case Ok(parsed)
+        parsed
+      case Err(_)
+        emptyUnsafeLockfile()
+    end
+    let approvedReport = evaluateUnsafePolicy(approvedUnits, policy, lockfile)
+    assertEq(listLength(approvedReport.violations), 0)
+
+    let mutatedUnits: List<SourceUnit> = listNew()
+    listPush(mutatedUnits, listGet(units, 0))
+    listPush(mutatedUnits, SourceUnit("src/mmio_helpers.sal", "namespace board.mmio\n  function safeHelper(value: Int) returns Int\n  do\n    return value + 2\n  end\nend\n", false))
+    let driftReport = evaluateUnsafePolicy(mutatedUnits, policy, lockfile)
+    assertEq(listLength(driftReport.violations), 1)
+    assert(containsText(listGet(driftReport.violations, 0).message, "hash mismatch vs sal.lock"))
+    assert(containsText(listGet(driftReport.violations, 0).message, "sal3 check --audit --write-lock"))
+  end
+
+  test "AST scanner catches extern unsafe, double-space unsafe, inline unsafe args, ignores strings, and hashes multi-namespace files" effects [alloc]
+  do
+    let units: List<SourceUnit> = listNew()
+    listPush(units, SourceUnit("src/tricky.sal", "namespace safe.strings\n  function describe() returns String\n  do\n    return \"an unsafe do block and unsafeAssume(true)\"\n  end\nend\n\nnamespace tricky.hw\n  extern unsafe function rawPeek(address: Int) returns Int effects [ffi]\n  private  unsafe function helper(value: Int) returns Int\n  do\n    return value\n  end\n  function wrap(value: Int) returns Int\n  do\n    return value\n  end\n  function callInline(value: Int) returns Int\n  do\n    let first = unsafe  do\n      unsafeAssume(value >= 0)\n      value\n    end\n    return wrap(unsafe do\n      first\n    end)\n  end\nend\n", false))
+    let report = evaluateUnsafePolicy(units, defaultUnsafePolicy(), emptyUnsafeLockfile())
+    assertEq(listLength(report.namespaces), 1)
+    assertEq(listGet(report.namespaces, 0).namespaceName, "tricky.hw")
+    assertEq(listLength(listGet(report.namespaces, 0).filePaths), 1)
+    assertEq(listGet(listGet(report.namespaces, 0).filePaths, 0), "src/tricky.sal")
+    var externCount = 0
+    var privateUnsafeCount = 0
+    var blockCount = 0
+    var assumeCount = 0
+    for index in 0..listLength(report.findings)
+      let item = listGet(report.findings, index)
+      assert(item.namespaceName != "safe.strings")
+      match item.kind
+        case UnsafeExternItem
+          externCount = externCount + 1
+        case UnsafeFunctionItem
+          privateUnsafeCount = privateUnsafeCount + 1
+        case UnsafeBlockItem
+          blockCount = blockCount + 1
+        case UnsafeAssumeItem
+          assumeCount = assumeCount + 1
+        else
+      end
+    end
+    assertEq(externCount, 1)
+    assertEq(privateUnsafeCount, 1)
+    assertEq(blockCount, 2)
+    assertEq(assumeCount, 1)
+  end
+
+  test "audit report renders comments, missing-comment hints, public unsafe warnings, assumptions, and hashes" effects [alloc]
+  do
+    let units: List<SourceUnit> = listNew()
+    listPush(units, SourceUnit("src/driver.sal", "namespace audited.driver\n  function readDma() returns Int\n  do\n    -- Pointer verified non-null by DMA ring invariant\n    unsafe do\n      return 1\n    end\n  end\n\n  function undocumented() returns Int\n  do\n    unsafe do\n      return 2\n    end\n  end\n\n  unsafe function rawEntry() returns Int\n  do\n    return 3\n  end\n\n  function checkBoard() returns Int\n  do\n    unsafe do\n      unsafeAssume(true)\n    end\n    let _ = newBoardManifest(\"plc\", \"rev1\")\n    return 0\n  end\nend\n", false))
+    let report = evaluateUnsafePolicy(units, UnsafePolicy(UnsafeNone, listNew()), emptyUnsafeLockfile())
+    let rendered = renderUnsafeAuditReport(report)
+    assert(containsText(rendered, "unsafe namespaces:"))
+    assert(containsText(rendered, "audited.driver"))
+    assert(containsText(rendered, "sha256:"))
+    assert(containsText(rendered, "safety: Pointer verified non-null by DMA ring invariant"))
+    assert(containsText(rendered, "hint: add a safety comment directly above `unsafe do`"))
+    assert(containsText(rendered, "[PUBLIC UNSAFE FUNCTION]"))
+    assert(containsText(rendered, "warning: public unsafe function exposes an unsafe API"))
+    assert(containsText(rendered, "[unsafeAssume]"))
+    assert(containsText(rendered, "[board:manifest]"))
+  end
+end
