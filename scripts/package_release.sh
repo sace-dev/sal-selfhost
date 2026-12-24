@@ -270,13 +270,15 @@ smoke_test() {
     expect_line '^PASS a failed transfer changes nothing'
     expect_line '^PASS law netIsNeverNegative'
     say "smoke: test ok (native)"
-    # `deposit` can overflow, as its comment says. The prover has to find that,
-    # and `prove` exits with 1 when anything is refuted.
+    # `deposit` can overflow and `collectFee` lacks a non-negative precondition
+    # on `withdrawal.amount`. The prover has to find both, and `prove` exits
+    # with 1 when anything is refuted.
     expect 1 "$sal" prove hello_sal.sal
     expect_line '^PROVED +netIsNeverNegative#'
+    expect_line '^REFUTED +collectFee#.*Requires'
     expect_line '^REFUTED +deposit#.*AddOverflow'
-    expect_line '^prove: .* 1 refuted, 0 unknown'
-    say "smoke: prove ok (law proved, the known overflow in deposit refuted)"
+    expect_line '^prove: .* 2 refuted, 0 unknown'
+    say "smoke: prove ok (law proved, collectFee requires and deposit overflow refuted)"
 
     # `build` writes LLVM IR. The runtime archive makes it a program.
     expect 0 "$sal" build --entry main --triple "$("$cc" -dumpmachine)" hello_sal.sal -o hello.ll

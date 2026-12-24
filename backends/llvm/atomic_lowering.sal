@@ -1,0 +1,421 @@
+namespace backends.llvm.atomic_lowering
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::hw_operations
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::calls
+
+  record CompareSwapOperands
+    address: MirExpression
+    expected: MirExpression
+    desired: MirExpression
+    order: MirExpression
+  end
+
+  private function isAtomicScalarType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeBool
+        true
+      case MirTypeInteger(width)
+        mirIntegerBits(width) <= 64
+      else
+        false
+    end
+  end
+
+  private function atomicAlignment(module: LlvmIndex, valueType: MirType) returns String effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    let alignment = llvmMemoryForBits(edit layouts, valueType, module.pointerBits).align
+    if alignment == 0
+      return "1"
+    end
+    return integerText(alignment as Int)
+  end
+
+  private function addressToPointer(edit builder: LlvmBuilder, addressExpression: MirExpression) returns String effects [alloc]
+  do
+    let addressValue = expressionValue(edit builder, addressExpression)
+    let spelling = llvmTypeForModule(builder.module, addressValue.valueType)
+    if spelling == "ptr"
+      return addressValue.operand
+    end
+    let bits = builder.module.pointerBits
+    let targetType = pointerMirIntegerType(bits)
+    let word = integerResize(edit builder, addressValue, targetType)
+    return registerValue(edit builder, "inttoptr " + pointerIntegerType(bits) + " " + word + " to ptr")
+  end
+
+  private function constantOrderTag(expression: MirExpression) returns Int64
+  do
+    return match expression.kind
+      case MirExpressionVariant(_, tag, _)
+        tag
+      case MirExpressionInteger(value)
+        value as Int64
+      case MirExpressionCast(inner)
+        constantOrderTag(unbox(inner))
+      else
+        -1 as Int64
+    end
+  end
+
+  private function llvmOrderingName(tag: Int64) returns String
+  do
+    return if tag == memoryOrderRelaxed()
+      "monotonic"
+    else if tag == memoryOrderAcquire()
+      "acquire"
+    else if tag == memoryOrderRelease()
+      "release"
+    else if tag == memoryOrderAcqRel()
+      "acq_rel"
+    else if tag == memoryOrderSeqCst()
+      "seq_cst"
+    else
+      ""
+    end
+  end
+
+  private function failureOrderingName(tag: Int64) returns String
+  do
+    return if tag == memoryOrderRelaxed() or tag == memoryOrderRelease()
+      "monotonic"
+    else if tag == memoryOrderAcquire() or tag == memoryOrderAcqRel()
+      "acquire"
+    else if tag == memoryOrderSeqCst()
+      "seq_cst"
+    else
+      ""
+    end
+  end
+
+  private function unpackCompareSwap(arguments: MirSeq<MirExpression>) returns Option<CompareSwapOperands> effects [alloc]
+  do
+    match arguments
+      case MirCons(first, tail1)
+        match unbox(tail1)
+          case MirCons(second, tail2)
+            match unbox(tail2)
+              case MirCons(third, tail3)
+                match unbox(tail3)
+                  case MirCons(fourth, tail4)
+                    match unbox(tail4)
+                      case MirNil
+                        return Some(CompareSwapOperands(unbox(first), unbox(second), unbox(third), unbox(fourth)))
+                      case MirCons(_, _)
+                        return None
+                    end
+                  case MirNil
+                    return None
+                end
+              case MirNil
+                return None
+            end
+          case MirNil
+            return None
+        end
+      case MirNil
+        return None
+    end
+  end
+
+  private function emitAtomicLoad(edit builder: LlvmBuilder, targetType: MirType, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(addressExpression, orderExpression)
+        if not isAtomicScalarType(targetType)
+          return llvmError(edit builder, "atomicLoad requires a fixed-width integer or Bool element type")
+        end
+        let tag = constantOrderTag(orderExpression)
+        let ordering = llvmOrderingName(tag)
+        if ordering == "" or tag == memoryOrderRelease() or tag == memoryOrderAcqRel()
+          return llvmError(edit builder, "atomicLoad requires Relaxed, Acquire, or SeqCst memory ordering")
+        end
+        let pointer = addressToPointer(edit builder, addressExpression)
+        if targetType == MirTypeBool
+          let byte = registerValue(edit builder, "load atomic i8, ptr " + pointer + " " + ordering + ", align 1")
+          return registerValue(edit builder, "trunc i8 " + byte + " to i1")
+        end
+        let spelling = llvmTypeForModule(builder.module, targetType)
+        let alignText = atomicAlignment(builder.module, targetType)
+        return registerValue(edit builder, "load atomic " + spelling + ", ptr " + pointer + " " + ordering + ", align " + alignText)
+      else
+        return llvmError(edit builder, "atomicLoad expects 2 arguments")
+    end
+  end
+
+  private function emitAtomicStore(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case ThreeOperands(addressExpression, valueExpression, orderExpression)
+        let tag = constantOrderTag(orderExpression)
+        let ordering = llvmOrderingName(tag)
+        if ordering == "" or tag == memoryOrderAcquire() or tag == memoryOrderAcqRel()
+          return llvmError(edit builder, "atomicStore requires Relaxed, Release, or SeqCst memory ordering")
+        end
+        let pointer = addressToPointer(edit builder, addressExpression)
+        let value = expressionValue(edit builder, valueExpression)
+        if not isAtomicScalarType(value.valueType)
+          return llvmError(edit builder, "atomicStore requires a fixed-width integer or Bool element type")
+        end
+        if value.valueType == MirTypeBool
+          let byte = registerValue(edit builder, "zext i1 " + value.operand + " to i8")
+          instruction(edit builder, "store atomic i8 " + byte + ", ptr " + pointer + " " + ordering + ", align 1")
+          return ""
+        end
+        let spelling = llvmTypeForModule(builder.module, value.valueType)
+        let alignText = atomicAlignment(builder.module, value.valueType)
+        instruction(edit builder, "store atomic " + spelling + " " + value.operand + ", ptr " + pointer + " " + ordering + ", align " + alignText)
+        return ""
+      else
+        return llvmError(edit builder, "atomicStore expects 3 arguments")
+    end
+  end
+
+  private function emitAtomicCompareSwap(
+    edit builder: LlvmBuilder,
+    targetType: MirType,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let operands = match unpackCompareSwap(arguments)
+      case Some(unpacked)
+        unpacked
+      case None
+        return llvmError(edit builder, "atomicCompareSwap expects 4 arguments")
+    end
+    if not isAtomicScalarType(targetType)
+      return llvmError(edit builder, "atomicCompareSwap requires a fixed-width integer or Bool element type")
+    end
+    let tag = constantOrderTag(operands.order)
+    let successOrder = llvmOrderingName(tag)
+    let failureOrder = failureOrderingName(tag)
+    if successOrder == "" or failureOrder == ""
+      return llvmError(edit builder, "atomicCompareSwap requires a compile-time MemoryOrder constant")
+    end
+    let pointer = addressToPointer(edit builder, operands.address)
+    let expected = expressionValue(edit builder, operands.expected)
+    let desired = expressionValue(edit builder, operands.desired)
+    if targetType == MirTypeBool
+      let expectedByte = registerValue(edit builder, "zext i1 " + expected.operand + " to i8")
+      let desiredByte = registerValue(edit builder, "zext i1 " + desired.operand + " to i8")
+      let result = registerValue(edit builder, "cmpxchg ptr " + pointer + ", i8 " + expectedByte + ", i8 " + desiredByte + " " + successOrder + " " + failureOrder + ", align 1")
+      let previous = registerValue(edit builder, "extractvalue { i8, i1 } " + result + ", 0")
+      return registerValue(edit builder, "trunc i8 " + previous + " to i1")
+    end
+    let spelling = llvmTypeForModule(builder.module, targetType)
+    let alignText = atomicAlignment(builder.module, targetType)
+    let result = registerValue(edit builder, "cmpxchg ptr " + pointer + ", " + spelling + " " + expected.operand + ", " + spelling + " " + desired.operand + " " + successOrder + " " + failureOrder + ", align " + alignText)
+    return registerValue(edit builder, "extractvalue { " + spelling + ", i1 } " + result + ", 0")
+  end
+
+  private function readModifyWriteOperator(symbol: String) returns String
+  do
+    return if symbol == atomicFetchAddSymbol()
+      "add"
+    else if symbol == atomicFetchSubtractSymbol()
+      "sub"
+    else if symbol == atomicFetchAndSymbol()
+      "and"
+    else if symbol == atomicFetchOrSymbol()
+      "or"
+    else if symbol == atomicFetchXorSymbol()
+      "xor"
+    else if symbol == atomicFetchXchgSymbol()
+      "xchg"
+    else
+      ""
+    end
+  end
+
+  private function emitAtomicFetch(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let operator = readModifyWriteOperator(request.symbol)
+    match fixedOperands(arguments)
+      case ThreeOperands(addressExpression, valueExpression, orderExpression)
+        if not isAtomicScalarType(request.target) or request.target == MirTypeBool
+          return llvmError(edit builder, "atomic fetch operation requires a fixed-width integer element type")
+        end
+        let tag = constantOrderTag(orderExpression)
+        let ordering = llvmOrderingName(tag)
+        if ordering == ""
+          return llvmError(edit builder, "atomic fetch operation requires a compile-time MemoryOrder constant")
+        end
+        let pointer = addressToPointer(edit builder, addressExpression)
+        let value = expressionValue(edit builder, valueExpression)
+        let spelling = llvmTypeForModule(builder.module, request.target)
+        let alignText = atomicAlignment(builder.module, request.target)
+        return registerValue(edit builder, "atomicrmw " + operator + " ptr " + pointer + ", " + spelling + " " + value.operand + " " + ordering + ", align " + alignText)
+      else
+        return llvmError(edit builder, "atomic fetch operation expects 3 arguments")
+    end
+  end
+
+  private function emitMemoryFence(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    let orderExpression = match fixedOperands(arguments)
+      case OneOperand(first)
+        first
+      else
+        return llvmError(edit builder, "memoryFence expects 1 argument")
+    end
+    let tag = constantOrderTag(orderExpression)
+    let ordering = llvmOrderingName(tag)
+    if ordering == "" or tag == memoryOrderRelaxed()
+      return llvmError(edit builder, "memoryFence requires Acquire, Release, AcqRel, or SeqCst memory ordering")
+    end
+    instruction(edit builder, "fence " + ordering)
+    return ""
+  end
+
+  private function literalString(expression: MirExpression) returns Option<String>
+  do
+    return match expression.kind
+      case MirExpressionString(text)
+        Some(text)
+      else
+        None
+    end
+  end
+
+  private function escapeLlvmAsmString(text: String) returns String effects [alloc]
+  do
+    let hexDigits = "0123456789ABCDEF"
+    var output = bytesNew()
+    for position in 0..stringLength(text)
+      let byte = stringByteAt(text, position)
+      if byte >= 32 and byte <= 126 and byte != 34 and byte != 92
+        let _ = bytesPush(output, byte as UInt8)
+      else
+        let _ = bytesPush(output, 92 as UInt8)
+        let _ = bytesPush(output, stringByteAt(hexDigits, byte / 16) as UInt8)
+        let _ = bytesPush(output, stringByteAt(hexDigits, byte % 16) as UInt8)
+      end
+    end
+    return bytesToString(output)
+  end
+
+  private function isValidClobberConstraints(constraints: String) returns Bool effects [alloc]
+  do
+    if constraints == ""
+      return true
+    end
+    let parts = splitText(constraints, ",")
+    for index in 0..listLength(parts)
+      let part = listGet(parts, index)
+      let length = stringLength(part)
+      if length <= 3 or not startsWith(part, "~{") or not endsWith(part, "}")
+        return false
+      end
+      for position in 2..length - 1
+        let byte = stringByteAt(part, position)
+        let allowed = byte >= 48 and byte <= 57 or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122 or byte == 95 or byte == 45 or byte == 46
+        if not allowed
+          return false
+        end
+      end
+    end
+    return true
+  end
+
+  private function emitInlineAsm(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(templateExpression, constraintsExpression)
+        let templateText = match literalString(templateExpression)
+          case Some(value)
+            value
+          case None
+            return llvmError(edit builder, "inlineAsm template must be a string literal")
+        end
+        let constraintsText = match literalString(constraintsExpression)
+          case Some(value)
+            value
+          case None
+            return llvmError(edit builder, "inlineAsm constraints must be a string literal")
+        end
+        if not isValidClobberConstraints(constraintsText)
+          return llvmError(edit builder, "inlineAsm constraints must be empty or comma-separated clobbers (~{...})")
+        end
+        let escapedTemplate = escapeLlvmAsmString(templateText)
+        let escapedConstraints = escapeLlvmAsmString(constraintsText)
+        instruction(edit builder, "call void asm sideeffect \"" + escapedTemplate + "\", \"" + escapedConstraints + "\"()")
+        return ""
+      else
+        return llvmError(edit builder, "inlineAsm expects 2 arguments")
+    end
+  end
+
+  private function emitSwitchStack(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(fromExpression, toExpression)
+        let triple = builder.module.triple
+        let supported = startsWith(triple, "arm64") or startsWith(triple, "aarch64") or startsWith(triple, "x86_64") or startsWith(triple, "thumb") or startsWith(triple, "arm") or startsWith(triple, "riscv64") or startsWith(triple, "riscv32")
+        if not supported
+          return llvmError(edit builder, "switchStack is not supported for target triple \"" + triple + "\"")
+        end
+        let fromPointer = addressToPointer(edit builder, fromExpression)
+        let toPointer = addressToPointer(edit builder, toExpression)
+        requestDeclaration(edit builder, "void @sal_rt_ctx_switch(ptr, ptr)")
+        instruction(edit builder, "call void @sal_rt_ctx_switch(ptr " + fromPointer + ", ptr " + toPointer + ") noinline")
+        return ""
+      else
+        return llvmError(edit builder, "switchStack expects 2 arguments")
+    end
+  end
+
+  -- Lowers `$hw.*` atomics, fences, inline assembly, and target-aware stack switching to LLVM IR.
+  function emitHardwareOperation(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == atomicLoadSymbol()
+      return emitAtomicLoad(edit builder, request.target, arguments)
+    end
+    if symbol == atomicStoreSymbol()
+      return emitAtomicStore(edit builder, arguments)
+    end
+    if symbol == atomicCompareSwapSymbol()
+      return emitAtomicCompareSwap(edit builder, request.target, arguments)
+    end
+    if readModifyWriteOperator(symbol) != ""
+      return emitAtomicFetch(edit builder, request, arguments)
+    end
+    if symbol == memoryFenceSymbol()
+      return emitMemoryFence(edit builder, arguments)
+    end
+    if symbol == inlineAsmSymbol()
+      return emitInlineAsm(edit builder, arguments)
+    end
+    if symbol == switchStackSymbol()
+      return emitSwitchStack(edit builder, arguments)
+    end
+    return llvmError(edit builder, "unsupported hardware intrinsic: " + symbol)
+  end
+end

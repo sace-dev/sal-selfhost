@@ -1,0 +1,259 @@
+namespace pkg.unsafe_scan
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use pkg::resolve
+
+  use pkg::unsafe_policy
+
+  use util::text
+
+  record SourceUnit
+    path: String
+    text: String
+    isDependency: Bool
+  end
+
+  choice UnsafeItemKind
+    UnsafeBlockItem
+    UnsafeFunctionItem
+    PublicUnsafeFunctionItem
+    UnsafeExternItem
+    UnsafeAssumeItem
+    BoardManifestItem
+  end
+
+  record UnsafeAuditFinding
+    namespaceName: String
+    path: String
+    lineNumber: Int
+    kind: UnsafeItemKind
+    signature: String
+    safetyComment: String
+    isDependency: Bool
+  end
+
+  private record UnitScanContext
+    path: String
+    text: String
+    lines: List<String>
+    isDependency: Bool
+  end
+
+  private record NodeScanInput
+    namespaceName: String
+    node: AstNode
+    parser: FlatParser
+  end
+
+  private function trimHorizontal(text: String) returns String effects [alloc]
+  do
+    var start = 0
+    var finish = stringLength(text)
+    while start < finish and (stringByteAt(text, start) == 32 or stringByteAt(text, start) == 9 or stringByteAt(text, start) == 13)
+      start = start + 1
+    end
+    while finish > start and (stringByteAt(text, finish - 1) == 32 or stringByteAt(text, finish - 1) == 9 or stringByteAt(text, finish - 1) == 13)
+      finish = finish - 1
+    end
+    return stringSlice(text, start, finish)
+  end
+
+  function normalizedSourcePath(path: String) returns String effects [alloc]
+  do
+    var cleaned = path
+    while startsWith(cleaned, "./")
+      cleaned = stringSlice(cleaned, 2, stringLength(cleaned))
+    end
+    return cleaned
+  end
+
+  function normalizeNewlines(text: String) returns String effects [alloc]
+  do
+    let lines = splitText(text, "\n")
+    let normalized: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if endsWith(line, "\r")
+        listPush(normalized, stringSlice(line, 0, stringLength(line) - 1))
+      else
+        listPush(normalized, line)
+      end
+    end
+    return joinText(normalized, "\n")
+  end
+
+  function isUnsafeCodeKind(kind: UnsafeItemKind) returns Bool
+  do
+    return match kind
+      case UnsafeBlockItem
+        true
+      case UnsafeFunctionItem
+        true
+      case PublicUnsafeFunctionItem
+        true
+      case UnsafeExternItem
+        true
+      else
+        false
+    end
+  end
+
+  private function lineNumberAtOffset(source: String, offset: Int) returns Int
+  do
+    let limit = if offset < stringLength(source)
+      offset
+    else
+      stringLength(source)
+    end
+    var lineNumber = 1
+    for index in 0..limit
+      if stringByteAt(source, index) == 10
+        lineNumber = lineNumber + 1
+      end
+    end
+    return lineNumber
+  end
+
+  private function sourceLineAt(lines: List<String>, lineNumber: Int) returns String effects [alloc]
+  do
+    let index = lineNumber - 1
+    if index >= 0 and index < listLength(lines)
+      return trimHorizontal(listGet(lines, index))
+    end
+    return ""
+  end
+
+  private function precedingSafetyComment(lines: List<String>, lineNumber: Int) returns String effects [alloc]
+  do
+    let collected: List<String> = listNew()
+    var index = lineNumber - 2
+    while index >= 0
+      let raw = trimHorizontal(listGet(lines, index))
+      if not startsWith(raw, "--")
+        break
+      end
+      let body = trimHorizontal(stringSlice(raw, 2, stringLength(raw)))
+      if body != ""
+        listPush(collected, body)
+      end
+      index = index - 1
+    end
+    let ordered: List<String> = listNew()
+    var position = listLength(collected)
+    while position > 0
+      position = position - 1
+      listPush(ordered, listGet(collected, position))
+    end
+    return joinText(ordered, " ")
+  end
+
+  private function calleeNameOf(parser: FlatParser, callNode: AstNode) returns String effects [alloc]
+  do
+    let targetId = leftOf(callNode)
+    if targetId <= 0
+      return ""
+    end
+    let target = nodeAt(parser.tree, targetId)
+    if nodeTag(target) != tagName()
+      return ""
+    end
+    if hasFlag(target, flagQualified())
+      return pathSpelling(parser, rightOf(target))
+    end
+    return symbolText(parser.lexer.names, rightOf(target))
+  end
+
+  private function recordAstFinding(context: UnitScanContext, input: NodeScanInput, edit findings: List<UnsafeAuditFinding>)
+    effects [alloc]
+  do
+    let tag = nodeTag(input.node)
+    var foundKind: Option<UnsafeItemKind> = None
+    if tag == tagFunction() and hasFlag(input.node, flagUnsafe())
+      if hasFlag(input.node, flagExtern())
+        foundKind = Some(UnsafeExternItem)
+      else if hasFlag(input.node, flagPrivate())
+        foundKind = Some(UnsafeFunctionItem)
+      else
+        foundKind = Some(PublicUnsafeFunctionItem)
+      end
+    else if tag == tagUnsafeBlock()
+      foundKind = Some(UnsafeBlockItem)
+    else if tag == tagCall()
+      let callee = calleeNameOf(input.parser, input.node)
+      if callee == "unsafeAssume" or endsWith(callee, "::unsafeAssume")
+        foundKind = Some(UnsafeAssumeItem)
+      else if callee == "newBoardManifest" or callee == "addBoardRegister" or endsWith(callee, "::newBoardManifest") or endsWith(callee, "::addBoardRegister")
+        foundKind = Some(BoardManifestItem)
+      end
+    end
+    match foundKind
+      case None
+      case Some(kind)
+        let lineNumber = lineNumberAtOffset(context.text, nodeOffset(input.node))
+        let signature = sourceLineAt(context.lines, lineNumber)
+        let comment = precedingSafetyComment(context.lines, lineNumber)
+        listPush(findings, UnsafeAuditFinding(input.namespaceName, context.path, lineNumber, kind, signature, comment, context.isDependency))
+    end
+  end
+
+  private function collectDeclaredNamespaces(parser: FlatParser, block: NamespaceBlock, edit namespaces: List<String>)
+    effects [alloc]
+  do
+    for index in 0..childListLength(parser.tree, block.items)
+      let id = childAt(parser.tree, block.items, index)
+      let node = nodeAt(parser.tree, id)
+      if nodeTag(node) == tagNamespace()
+        var scope = pathSpelling(parser, leftOf(node))
+        if block.scope != ""
+          scope = block.scope + "::" + scope
+        end
+        let normalized = normalizeNamespaceKey(scope)
+        if normalized != "" and not listHas(namespaces, normalized)
+          listPush(namespaces, normalized)
+        end
+        collectDeclaredNamespaces(parser, NamespaceBlock(scope, rightOf(node)), edit namespaces)
+      else if block.scope == "" and not listHas(namespaces, "<root>")
+        listPush(namespaces, "<root>")
+      end
+    end
+  end
+
+  function scanUnitAst(
+    sourceUnit: SourceUnit,
+    edit findings: List<UnsafeAuditFinding>,
+    edit declaredNamespaces: List<String>
+  )
+    effects [alloc]
+  do
+    let context = UnitScanContext(normalizedSourcePath(sourceUnit.path), sourceUnit.text, splitText(sourceUnit.text, "\n"), sourceUnit.isDependency)
+    var parser = newParser()
+    let syntax = parseFile(edit parser, sourceUnit.text, 0 as UInt32)
+    collectDeclaredNamespaces(parser, NamespaceBlock("", syntax.items), edit declaredNamespaces)
+    let items = scopedItems(parser, syntax)
+    var nextId = syntax.firstNode
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      let namespaceName = if item.scope == ""
+        "<root>"
+      else
+        normalizeNamespaceKey(item.scope)
+      end
+      if not listHas(declaredNamespaces, namespaceName)
+        listPush(declaredNamespaces, namespaceName)
+      end
+      for id in nextId..item.node + 1
+        let node = nodeAt(parser.tree, id)
+        recordAstFinding(context, NodeScanInput(namespaceName, node, parser), edit findings)
+      end
+      nextId = item.node + 1
+    end
+  end
+end
