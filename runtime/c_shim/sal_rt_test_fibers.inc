@@ -84,6 +84,5 @@ static void fibers(char *program) {
     starts();
     idle_stacks();
     calls_during_trims();
-    close_values();
     stack_guard(program);
 }

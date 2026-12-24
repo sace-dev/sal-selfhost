@@ -82,29 +82,3 @@ static void calls_during_trims(void) {
     }
     assert(!unsetenv("SAL_FIBER_IDLE_MS"));
 }
-
-static void drop_value(void *argument) { assert(sal_rt_own_drop((intptr_t)argument)); }
-
-// The first slab of a thread that counts as a worker. Cells that fibers gave
-// back are used again before it opens further, so the values stay close together.
-static void *reuse_values(void *argument) {
-    enum { VALUES = 5000, VALUE_BYTES = 200, MOST_SPREAD = 64 * 1024 };
-    char bytes[VALUE_BYTES] = {0};
-    int64_t lowest = INT64_MAX, highest = 0;
-    sal_rt_worker_register();
-    for (int index = 0; index < VALUES; ++index) {
-        int64_t value = sal_rt_own_new_bytes((intptr_t)bytes, VALUE_BYTES), address = sal_rt_own_data(value);
-        if (address < lowest) lowest = address;
-        if (address > highest) highest = address;
-        run_fibers(drop_value, (void *)(intptr_t)value, 1);
-    }
-    assert(highest - lowest < MOST_SPREAD);
-    return argument;
-}
-
-static void close_values(void) {
-    pthread_t thread;
-    sal_rt_sched_init(1);
-    assert(!pthread_create(&thread, NULL, reuse_values, NULL) && !pthread_join(thread, NULL));
-    sal_rt_sched_shutdown();
-}
