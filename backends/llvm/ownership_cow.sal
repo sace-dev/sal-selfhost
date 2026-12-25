@@ -1,0 +1,410 @@
+namespace backends.llvm.storage
+  use util::text
+
+  use util::text_index
+
+  private record FreshSlot
+    slotName: String
+    freshRegister: String
+    containerKind: String
+  end
+
+  private record CowRewriteSite
+    startIndex: Int
+    slotName: String
+    loadedRegister: String
+    cowRegister: String
+    operationName: String
+  end
+
+  private record CowAnalysis
+    candidates: List<FreshSlot>
+    candidateBySlot: TextIndex
+    candidateByFresh: TextIndex
+    loadedToCandidate: TextIndex
+    sites: List<CowRewriteSite>
+    siteAtStart: List<Int>
+    cowStoreAtLine: List<Int>
+    cowLoadedAtLine: List<Int>
+    valid: List<Bool>
+  end
+
+  private record CowSiteQuery
+    startIndex: Int
+    loadedRegister: String
+    candidate: FreshSlot
+  end
+
+  private record CowUseContext
+    lineIndex: Int
+    token: String
+    tokens: List<String>
+    candidate: FreshSlot
+  end
+
+  private function filledIndices(length: Int) returns List<Int> effects [alloc]
+  do
+    let values: List<Int> = listNew()
+    for _ in 0..length
+      listPush(values, -1)
+    end
+    return values
+  end
+
+  private function collectFreshCandidates(lines: List<String>) returns List<FreshSlot> effects [alloc]
+  do
+    var allocaSlots = newTextIndex()
+    let freshRegisters: List<String> = listNew()
+    let freshKinds: List<String> = listNew()
+    var storeIndex = newTextIndex()
+    let storeTargets: List<String> = listNew()
+    let storeCounts: List<Int> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      let slot = assignedRegister(TokenQuery(line, " = alloca i64"))
+      if slot != ""
+        let _ = indexFirstText(edit allocaSlots, slot, 1)
+        continue
+      end
+      let listRegister = assignedRegister(TokenQuery(line, " = call i64 @sal_rt_list_new()"))
+      if listRegister != ""
+        listPush(freshRegisters, listRegister)
+        listPush(freshKinds, "list")
+        continue
+      end
+      let mapRegister = assignedRegister(TokenQuery(line, " = call i64 @sal_rt_map_new()"))
+      if mapRegister != ""
+        listPush(freshRegisters, mapRegister)
+        listPush(freshKinds, "map")
+        continue
+      end
+      if startsWith(line, "  store i64 %")
+        let parts = splitText(line, ", ptr ")
+        if listLength(parts) == 2
+          let stored = stringSlice(listGet(parts, 0), 12, stringLength(listGet(parts, 0)))
+          let target = listGet(parts, 1)
+          if startsWith(target, "%")
+            let existing = indexFirstText(edit storeIndex, stored, listLength(storeTargets))
+            if existing < 0
+              listPush(storeTargets, target)
+              listPush(storeCounts, 1)
+            else
+              listSet(storeTargets, existing, target)
+              listSet(storeCounts, existing, listGet(storeCounts, existing) + 1)
+            end
+          end
+        end
+      end
+    end
+    let candidates: List<FreshSlot> = listNew()
+    for index in 0..listLength(freshRegisters)
+      let freshRegister = listGet(freshRegisters, index)
+      let storeSlot = textPosition(storeIndex, freshRegister)
+      if storeSlot >= 0 and listGet(storeCounts, storeSlot) == 1
+        let matchedSlot = listGet(storeTargets, storeSlot)
+        if textPosition(allocaSlots, matchedSlot) >= 0
+          listPush(candidates, FreshSlot(matchedSlot, freshRegister, listGet(freshKinds, index)))
+        end
+      end
+    end
+    return candidates
+  end
+
+  private function matchedOperation(query: TokenQuery, tokens: List<String>, containerKind: String) returns String effects [alloc]
+  do
+    if countTokenInList(tokens, query.token) != 1
+      return ""
+    end
+    let operations = if containerKind == "list"
+      words("list_push list_set")
+    else
+      words("map_set map_remove")
+    end
+    for index in 0..listLength(operations)
+      let operation = listGet(operations, index)
+      if containsText(query.line, " = call i64 @sal_rt_" + operation + "(i64 " + query.token + ", ")
+        return operation
+      end
+    end
+    return ""
+  end
+
+  private function matchCowSite(lines: List<String>, query: CowSiteQuery) returns Option<CowRewriteSite> effects [alloc]
+  do
+    let startIndex = query.startIndex
+    let loadedRegister = query.loadedRegister
+    let candidate = query.candidate
+    if startIndex + 5 >= listLength(lines)
+      return None
+    end
+    let cowSuffix = " = call i64 @sal_rt_" + candidate.containerKind + "_cow(i64 " + loadedRegister + ")"
+    let cowRegister = assignedRegister(TokenQuery(listGet(lines, startIndex + 1), cowSuffix))
+    if cowRegister == ""
+      return None
+    end
+    let cmpRegister = assignedRegister(TokenQuery(listGet(lines, startIndex + 2), " = icmp eq i64 " + cowRegister + ", 0"))
+    if cmpRegister == ""
+      return None
+    end
+    let selectSuffix = " = select i1 " + cmpRegister + ", i64 " + loadedRegister + ", i64 " + cowRegister
+    let selectRegister = assignedRegister(TokenQuery(listGet(lines, startIndex + 3), selectSuffix))
+    if selectRegister == ""
+      return None
+    end
+    if listGet(lines, startIndex + 4) != "  store i64 " + selectRegister + ", ptr " + candidate.slotName
+      return None
+    end
+    let callLine = listGet(lines, startIndex + 5)
+    let callTokens = lineRegisters(callLine)
+    if countTokenInList(callTokens, loadedRegister) > 0
+      return None
+    end
+    let operation = matchedOperation(TokenQuery(callLine, cowRegister), callTokens, candidate.containerKind)
+    if operation == ""
+      return None
+    end
+    return Some(CowRewriteSite(startIndex, candidate.slotName, loadedRegister, cowRegister, operation))
+  end
+
+  private function isSafeReadLine(line: String, loaded: String, tokens: List<String>) returns Bool effects [alloc]
+  do
+    if countTokenInList(tokens, loaded) != 1
+      return false
+    end
+    if containsText(line, "@__sal_list_length(i64 " + loaded + ")")
+      return true
+    end
+    let unary = words("list_len map_len")
+    for index in 0..listLength(unary)
+      if containsText(line, "@sal_rt_" + listGet(unary, index) + "(i64 " + loaded + ")")
+        return true
+      end
+    end
+    if containsText(line, "@__sal_list_word(i64 " + loaded + ", ") or containsText(line, "@__sal_list_slot(i64 " + loaded + ", ")
+      return true
+    end
+    let multi = words("list_get map_has map_get map_key_at map_val_at")
+    for index in 0..listLength(multi)
+      if containsText(line, "@sal_rt_" + listGet(multi, index) + "(i64 " + loaded + ", ")
+        return true
+      end
+    end
+    return false
+  end
+
+  private function buildCowAnalysis(lines: List<String>, candidates: List<FreshSlot>) returns CowAnalysis effects [alloc]
+  do
+    var candidateBySlot = newTextIndex()
+    var candidateByFresh = newTextIndex()
+    let valid: List<Bool> = listNew()
+    for index in 0..listLength(candidates)
+      let candidate = listGet(candidates, index)
+      let _ = indexFirstText(edit candidateByFresh, candidate.freshRegister, index)
+      let existing = indexFirstText(edit candidateBySlot, candidate.slotName, index)
+      if existing >= 0
+        listSet(valid, existing, false)
+        listPush(valid, false)
+      else
+        listPush(valid, true)
+      end
+    end
+    let lineCount = listLength(lines)
+    let sites: List<CowRewriteSite> = listNew()
+    let siteAtStart = filledIndices(lineCount)
+    let cowStoreAtLine = filledIndices(lineCount)
+    let cowLoadedAtLine = filledIndices(lineCount)
+    var loadedToCandidate = newTextIndex()
+    for lineIndex in 0..lineCount
+      let line = listGet(lines, lineIndex)
+      if not containsText(line, " = load i64, ptr %")
+        continue
+      end
+      let parts = splitText(line, " = load i64, ptr ")
+      if listLength(parts) != 2 or not startsWith(listGet(parts, 0), "  %")
+        continue
+      end
+      let loaded = stringSlice(listGet(parts, 0), 2, stringLength(listGet(parts, 0)))
+      let slot = listGet(parts, 1)
+      let candidateIndex = textPosition(candidateBySlot, slot)
+      if candidateIndex < 0
+        continue
+      end
+      let _ = indexFirstText(edit loadedToCandidate, loaded, candidateIndex)
+      let candidate = listGet(candidates, candidateIndex)
+      match matchCowSite(lines, CowSiteQuery(lineIndex, loaded, candidate))
+        case Some(site)
+          let siteIndex = listLength(sites)
+          listPush(sites, site)
+          listSet(siteAtStart, lineIndex, siteIndex)
+          listSet(cowStoreAtLine, lineIndex + 4, siteIndex)
+          listSet(cowLoadedAtLine, lineIndex + 1, siteIndex)
+          listSet(cowLoadedAtLine, lineIndex + 3, siteIndex)
+        case None
+      end
+    end
+    return CowAnalysis(candidates, candidateBySlot, candidateByFresh, loadedToCandidate, sites, siteAtStart, cowStoreAtLine, cowLoadedAtLine, valid)
+  end
+
+  private function isFirstOccurrence(tokens: List<String>, token: String, position: Int) returns Bool
+  do
+    for index in 0..position
+      if listGet(tokens, index) == token
+        return false
+      end
+    end
+    return true
+  end
+
+  private function validateLoadedUse(lines: List<String>, context: CowUseContext, analysis: CowAnalysis) returns Bool
+    effects [alloc]
+  do
+    let line = listGet(lines, context.lineIndex)
+    let loaded = context.token
+    let candidate = context.candidate
+    if line == "  " + loaded + " = load i64, ptr " + candidate.slotName
+      return true
+    end
+    let cowSiteIndex = listGet(analysis.cowLoadedAtLine, context.lineIndex)
+    if cowSiteIndex >= 0 and listGet(analysis.sites, cowSiteIndex).loadedRegister == loaded
+      return true
+    end
+    if isSafeReadLine(line, loaded, context.tokens)
+      return true
+    end
+    if endsWith(line, " = icmp sgt i64 " + loaded + ", 0")
+      return true
+    end
+    if line == "  call i64 @sal_rt_handle_release(i64 " + loaded + ", i64 0)"
+      return true
+    end
+    if line == "  store i64 " + loaded + ", ptr %result"
+      let clearLine = "  store i64 0, ptr " + candidate.slotName
+      let clearBefore = context.lineIndex > 0 and listGet(lines, context.lineIndex - 1) == clearLine
+      let clearAfter = context.lineIndex + 1 < listLength(lines) and listGet(lines, context.lineIndex + 1) == clearLine
+      return clearBefore or clearAfter
+    end
+    return false
+  end
+
+  private function validateSlotUse(line: String, context: CowUseContext, analysis: CowAnalysis) returns Bool effects [alloc]
+  do
+    let candidate = context.candidate
+    if line == "  " + candidate.slotName + " = alloca i64" or line == "  store i64 0, ptr " + candidate.slotName
+      return true
+    end
+    if line == "  store i64 " + candidate.freshRegister + ", ptr " + candidate.slotName
+      return true
+    end
+    if line == "  call void @__sal_drop_value(ptr " + candidate.slotName + ")"
+      return true
+    end
+    if assignedRegister(TokenQuery(line, " = load i64, ptr " + candidate.slotName)) != ""
+      return true
+    end
+    let storeSiteIndex = listGet(analysis.cowStoreAtLine, context.lineIndex)
+    return storeSiteIndex >= 0 and listGet(analysis.sites, storeSiteIndex).slotName == candidate.slotName
+  end
+
+  private function validateCandidates(lines: List<String>, edit analysis: CowAnalysis) effects [alloc]
+  do
+    let freshStores: List<Int> = listNew()
+    for _ in 0..listLength(analysis.candidates)
+      listPush(freshStores, 0)
+    end
+    for lineIndex in 0..listLength(lines)
+      let line = listGet(lines, lineIndex)
+      let tokens = lineRegisters(line)
+      for tokenIndex in 0..listLength(tokens)
+        let token = listGet(tokens, tokenIndex)
+        if not isFirstOccurrence(tokens, token, tokenIndex)
+          continue
+        end
+        let freshIndex = textPosition(analysis.candidateByFresh, token)
+        if freshIndex >= 0 and listGet(analysis.valid, freshIndex)
+          let candidate = listGet(analysis.candidates, freshIndex)
+          let storeLine = "  store i64 " + candidate.freshRegister + ", ptr " + candidate.slotName
+          let definitionLine = "  " + candidate.freshRegister + " = call i64 @sal_rt_" + candidate.containerKind + "_new()"
+          let hooksPrefix = "  call void @sal_rt_set_hooks(i64 " + candidate.freshRegister + ", "
+          if line == storeLine
+            listSet(freshStores, freshIndex, listGet(freshStores, freshIndex) + 1)
+          else if line != definitionLine and not startsWith(line, hooksPrefix)
+            listSet(analysis.valid, freshIndex, false)
+          end
+        end
+        let slotIndex = textPosition(analysis.candidateBySlot, token)
+        if slotIndex >= 0 and listGet(analysis.valid, slotIndex)
+          let context = CowUseContext(lineIndex, token, tokens, listGet(analysis.candidates, slotIndex))
+          if not validateSlotUse(line, context, analysis)
+            listSet(analysis.valid, slotIndex, false)
+          end
+        end
+        let loadedIndex = textPosition(analysis.loadedToCandidate, token)
+        if loadedIndex >= 0 and listGet(analysis.valid, loadedIndex)
+          let context = CowUseContext(lineIndex, token, tokens, listGet(analysis.candidates, loadedIndex))
+          if not validateLoadedUse(lines, context, analysis)
+            listSet(analysis.valid, loadedIndex, false)
+          end
+        end
+      end
+    end
+    for candidateIndex in 0..listLength(analysis.candidates)
+      if listGet(freshStores, candidateIndex) != 1
+        listSet(analysis.valid, candidateIndex, false)
+      end
+    end
+  end
+
+  -- Conservative whole-function static RC erasure: upgrades CoW `listPush`/`listSet`/
+  -- `mapSet`/`mapRemove` calls on provably unique fresh local containers to `*_unique`.
+  function eraseUniqueContainerCow(definition: String) returns String effects [alloc]
+  do
+    if not containsText(definition, "@sal_rt_list_cow(") and not containsText(definition, "@sal_rt_map_cow(")
+      return definition
+    end
+    let lines = splitText(definition, "\n")
+    let candidates = collectFreshCandidates(lines)
+    if listLength(candidates) == 0
+      return definition
+    end
+    var analysis = buildCowAnalysis(lines, candidates)
+    if listLength(analysis.sites) == 0
+      return definition
+    end
+    validateCandidates(lines, edit analysis)
+    var hasUnique = false
+    for index in 0..listLength(analysis.valid)
+      if listGet(analysis.valid, index)
+        hasUnique = true
+        break
+      end
+    end
+    if not hasUnique
+      return definition
+    end
+    let rewritten: List<String> = listNew()
+    var lineIndex = 0
+    while lineIndex < listLength(lines)
+      let siteIndex = listGet(analysis.siteAtStart, lineIndex)
+      if siteIndex >= 0
+        let site = listGet(analysis.sites, siteIndex)
+        let candidateIndex = textPosition(analysis.candidateBySlot, site.slotName)
+        if candidateIndex >= 0 and listGet(analysis.valid, candidateIndex)
+          listPush(rewritten, listGet(lines, lineIndex))
+          let needle = "@sal_rt_" + site.operationName + "(i64 " + site.cowRegister + ", "
+          let targetOperation = if site.operationName == "list_push"
+            "list_push_unique"
+          else
+            site.operationName
+          end
+          let replacement = "@sal_rt_" + targetOperation + "(i64 " + site.loadedRegister + ", "
+          listPush(rewritten, joinText(splitText(listGet(lines, lineIndex + 5), needle), replacement))
+          lineIndex = lineIndex + 6
+          continue
+        end
+      end
+      listPush(rewritten, listGet(lines, lineIndex))
+      lineIndex = lineIndex + 1
+    end
+    return joinText(rewritten, "\n")
+  end
+end

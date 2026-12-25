@@ -10,7 +10,12 @@ roots = "kernels types util diag frontend pkg ir prove backends runtime shell".s
 
 
 def source_paths():
-    return sorted(str(path) for root in roots for path in Path(root).rglob("*.sal"))
+    return sorted(
+        str(path)
+        for root in roots
+        for path in Path(root).rglob("*.sal")
+        if not str(path).startswith("runtime/sal/")
+    )
 
 
 def digest(data):

@@ -1,0 +1,420 @@
+namespace runtime.sal.time_log
+  -- Pure-SAL POSIX clock wrappers, ISO-8601 UTC formatting, duration formatting, and structured log lines.
+  -- Mirrors `runtime/stdlib_ffi/src/time_log.rs` without Rust FFI glue.
+
+  -- Safety: POSIX `clock_gettime` writes two 64-bit integers (`tv_sec`, `tv_nsec`) into a live 16-byte buffer.
+  unsafe extern function clock_gettime(clockId: Int32, timespecAddress: UInt64) returns Int32 effects [ffi]
+
+  -- Safety: POSIX `gettimeofday` writes a 16-byte `struct timeval` into `timevalAddress` when `timezoneAddress == 0`.
+  unsafe extern function gettimeofday(timevalAddress: UInt64, timezoneAddress: UInt64) returns Int32 effects [ffi]
+
+  choice LogLevel
+    LogTrace
+    LogDebug
+    LogInformation
+    LogWarn
+    LogError
+  end
+
+  record LogField
+    key: String
+    value: String
+  end
+
+  record LogMessage
+    timestampSeconds: Int64
+    level: LogLevel
+    message: String
+  end
+
+  private record CivilDate
+    year: Int64
+    month: Int64
+    day: Int64
+  end
+
+  private record PaddedDecimal
+    value: Int64
+    width: Int64
+  end
+
+  private record TimespecReading
+    seconds: Int64
+    nanoseconds: Int64
+  end
+
+  private function readClockTimespec(clockId: Int32) returns Option<TimespecReading> effects [alloc, ffi]
+  do
+    match memoryAllocate<Int64>(2 as Int64)
+      case None
+        return None
+      case Some(buffer)
+        memoryWrite(edit buffer, 0 as Int64, take 0 as Int64)
+        memoryWrite(edit buffer, 1 as Int64, take 0 as Int64)
+        let status: Int32 = unsafe do
+          -- Safety: `buffer` is a live 16-byte `Int64` allocation matching `struct timespec`.
+          clock_gettime(clockId, memoryAsRawPtr(buffer))
+        end
+        let seconds = memoryRead(buffer, 0 as Int64)
+        let nanoseconds = memoryRead(buffer, 1 as Int64)
+        memoryFree(take buffer)
+        if status != 0 as Int32
+          return None
+        end
+        return Some(TimespecReading(seconds: seconds, nanoseconds: nanoseconds))
+    end
+  end
+
+  -- Monotonic nanoseconds (`CLOCK_MONOTONIC`: id 1 on Linux, id 6 on macOS), clamped non-negative.
+  function monotonicTimeNanoseconds() returns Option<Int64> effects [alloc, ffi]
+  do
+    let reading = match readClockTimespec(1 as Int32)
+      case Some(found)
+        Some(found)
+      case None
+        readClockTimespec(6 as Int32)
+    end
+    match reading
+      case None
+        return None
+      case Some(timespec)
+        if timespec.seconds < 0 as Int64
+          return Some(0 as Int64)
+        end
+        let maximumSafeSeconds: Int64 = 9223372035 as Int64
+        if timespec.seconds > maximumSafeSeconds
+          return Some(9223372036854775807 as Int64)
+        end
+        let total = timespec.seconds * 1000000000 as Int64 + timespec.nanoseconds
+        if total < 0 as Int64
+          return Some(0 as Int64)
+        end
+        return Some(total)
+    end
+  end
+
+  -- Wall-clock Unix milliseconds (`CLOCK_REALTIME`, id 0 on both Linux and macOS).
+  function wallClockUnixMilliseconds() returns Option<Int64> effects [alloc, ffi]
+  do
+    match readClockTimespec(0 as Int32)
+      case None
+        return None
+      case Some(timespec)
+        let millis = timespec.seconds * 1000 as Int64 + timespec.nanoseconds / 1000000 as Int64
+        return Some(millis)
+    end
+  end
+
+  -- Wall-clock Unix epoch seconds via POSIX `gettimeofday`.
+  function wallClockUnixSeconds() returns Option<Int64> effects [alloc, ffi]
+  do
+    match memoryAllocate<Int64>(2 as Int64)
+      case None
+        return None
+      case Some(buffer)
+        memoryWrite(edit buffer, 0 as Int64, take 0 as Int64)
+        memoryWrite(edit buffer, 1 as Int64, take 0 as Int64)
+        let status: Int32 = unsafe do
+          -- Safety: `buffer` is a live 16-byte allocation matching `struct timeval`; timezone is null.
+          gettimeofday(memoryAsRawPtr(buffer), 0 as UInt64)
+        end
+        let seconds = memoryRead(buffer, 0 as Int64)
+        memoryFree(take buffer)
+        if status != 0 as Int32
+          return None
+        end
+        return Some(seconds)
+    end
+  end
+
+  private function floorDiv(numerator: Int64, denominator: Int64) returns Int64
+  do
+    let quotient = numerator / denominator
+    let remainder = numerator % denominator
+    if remainder < 0 as Int64
+      return quotient - 1 as Int64
+    end
+    return quotient
+  end
+
+  private function daysSinceEpochToCivil(daysSinceEpoch: Int64) returns CivilDate
+  do
+    let shiftedDays = daysSinceEpoch + 719468 as Int64
+    let era = floorDiv(shiftedDays, 146097 as Int64)
+    let dayOfEra = shiftedDays - era * 146097 as Int64
+    let yearOfEra = (dayOfEra - dayOfEra / 1460 as Int64 + dayOfEra / 36524 as Int64 - dayOfEra / 146096 as Int64) / 365 as Int64
+    let dayOfYear = dayOfEra - (365 as Int64 * yearOfEra + yearOfEra / 4 as Int64 - yearOfEra / 100 as Int64)
+    let marchMonth = (5 as Int64 * dayOfYear + 2 as Int64) / 153 as Int64
+    let day = dayOfYear - (153 as Int64 * marchMonth + 2 as Int64) / 5 as Int64 + 1 as Int64
+    let month = if marchMonth < 10 as Int64
+      marchMonth + 3 as Int64
+    else
+      marchMonth - 9 as Int64
+    end
+    let baseYear = yearOfEra + era * 400 as Int64
+    let year = if month <= 2 as Int64
+      baseYear + 1 as Int64
+    else
+      baseYear
+    end
+    return CivilDate(year: year, month: month, day: day)
+  end
+
+  private function pushAsciiString(edit output: Bytes, text: String) effects [alloc]
+  do
+    let length = stringLength(text)
+    for index in 0..length
+      let pushed = bytesPush(output, stringByteAt(text, index) as UInt8)
+    end
+  end
+
+  private function pushPaddedDecimal(edit output: Bytes, padding: PaddedDecimal) effects [alloc]
+  do
+    var scale: Int64 = 1 as Int64
+    var step: Int64 = 1 as Int64
+    while step < padding.width
+      scale = scale * 10 as Int64
+      step = step + 1 as Int64
+    end
+    while scale > 0 as Int64
+      let digit = padding.value / scale % 10 as Int64
+      let pushed = bytesPush(output, digit as UInt8 + 48 as UInt8)
+      scale = scale / 10 as Int64
+    end
+  end
+
+  private function pushUnsignedInt64(edit output: Bytes, value: UInt64) effects [alloc]
+  do
+    if value == 0 as UInt64
+      let pushed = bytesPush(output, 48 as UInt8)
+      return
+    end
+    var divisor: UInt64 = 1 as UInt64
+    let limit = value / 10 as UInt64
+    while divisor <= limit
+      divisor = divisor * 10 as UInt64
+    end
+    while divisor > 0 as UInt64
+      let digit = value / divisor % 10 as UInt64
+      let pushed = bytesPush(output, digit as UInt8 + 48 as UInt8)
+      divisor = divisor / 10 as UInt64
+    end
+  end
+
+  private function finishBytesToString(take output: Bytes) returns String effects [alloc]
+  do
+    let text = bytesToString(output)
+    let dropped = bytesDrop(output)
+    return text
+  end
+
+  -- Formats Unix epoch seconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+  function formatUtcTimestamp(epochSeconds: Int64) returns String effects [alloc]
+  do
+    let secondsPerDay: Int64 = 86400 as Int64
+    var days = epochSeconds / secondsPerDay
+    var secondOfDay = epochSeconds % secondsPerDay
+    if secondOfDay < 0 as Int64
+      days = days - 1 as Int64
+      secondOfDay = secondOfDay + secondsPerDay
+    end
+    let date = daysSinceEpochToCivil(days)
+    var output = bytesNew()
+    var yearMagnitude = date.year
+    if yearMagnitude < 0 as Int64
+      let _ = bytesPush(output, 45 as UInt8)
+      yearMagnitude = 0 as Int64 - yearMagnitude
+    end
+    if yearMagnitude < 10000 as Int64
+      pushPaddedDecimal(edit output, PaddedDecimal(value: yearMagnitude, width: 4 as Int64))
+    else
+      pushUnsignedInt64(edit output, yearMagnitude as UInt64)
+    end
+    let _ = bytesPush(output, 45 as UInt8)
+    pushPaddedDecimal(edit output, PaddedDecimal(value: date.month, width: 2 as Int64))
+    let _ = bytesPush(output, 45 as UInt8)
+    pushPaddedDecimal(edit output, PaddedDecimal(value: date.day, width: 2 as Int64))
+    let _ = bytesPush(output, 84 as UInt8)
+    pushPaddedDecimal(edit output, PaddedDecimal(value: secondOfDay / 3600 as Int64, width: 2 as Int64))
+    let _ = bytesPush(output, 58 as UInt8)
+    pushPaddedDecimal(edit output, PaddedDecimal(value: secondOfDay / 60 as Int64 % 60 as Int64, width: 2 as Int64))
+    let _ = bytesPush(output, 58 as UInt8)
+    pushPaddedDecimal(edit output, PaddedDecimal(value: secondOfDay % 60 as Int64, width: 2 as Int64))
+    let _ = bytesPush(output, 90 as UInt8)
+    return finishBytesToString(take output)
+  end
+
+  -- Formats a millisecond duration into a compact human-readable string (e.g. `0ms`, `250ms`, `1.500s`, `2m5s`, `1h2m3s`).
+  function formatDurationMilliseconds(durationMilliseconds: Int64) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    let magnitude: UInt64 = if durationMilliseconds < 0 as Int64
+      let minus = bytesPush(output, 45 as UInt8)
+      (0 as Int64 - (durationMilliseconds + 1 as Int64)) as UInt64 + 1 as UInt64
+    else
+      durationMilliseconds as UInt64
+    end
+    if magnitude < 1000 as UInt64
+      pushUnsignedInt64(edit output, magnitude)
+      pushAsciiString(edit output, "ms")
+      return finishBytesToString(take output)
+    end
+    if magnitude < 60000 as UInt64
+      let wholeSeconds = magnitude / 1000 as UInt64
+      let remainderMilliseconds = (magnitude % 1000 as UInt64) as Int64
+      pushUnsignedInt64(edit output, wholeSeconds)
+      if remainderMilliseconds > 0 as Int64
+        let dot = bytesPush(output, 46 as UInt8)
+        pushPaddedDecimal(edit output, PaddedDecimal(value: remainderMilliseconds, width: 3 as Int64))
+      end
+      let secChar = bytesPush(output, 115 as UInt8)
+      return finishBytesToString(take output)
+    end
+    let totalSeconds = magnitude / 1000 as UInt64
+    let hours = totalSeconds / 3600 as UInt64
+    let minutes = totalSeconds / 60 as UInt64 % 60 as UInt64
+    let seconds = totalSeconds % 60 as UInt64
+    if hours > 0 as UInt64
+      pushUnsignedInt64(edit output, hours)
+      let hourChar = bytesPush(output, 104 as UInt8)
+    end
+    if minutes > 0 as UInt64 or hours > 0 as UInt64
+      pushUnsignedInt64(edit output, minutes)
+      let minuteChar = bytesPush(output, 109 as UInt8)
+    end
+    pushUnsignedInt64(edit output, seconds)
+    let secChar = bytesPush(output, 115 as UInt8)
+    return finishBytesToString(take output)
+  end
+
+  function logLevelName(level: LogLevel) returns String
+  do
+    match level
+      case LogTrace
+        return "trace"
+      case LogDebug
+        return "debug"
+      case LogInformation
+        return "info"
+      case LogWarn
+        return "warn"
+      case LogError
+        return "error"
+    end
+  end
+
+  private function hexDigitByte(nibble: Int) returns UInt8
+  do
+    if nibble < 10
+      return (nibble + 48) as UInt8
+    end
+    return (nibble - 10 + 97) as UInt8
+  end
+
+  private function pushJsonEscaped(edit output: Bytes, text: String) effects [alloc]
+  do
+    let length = stringLength(text)
+    for index in 0..length
+      let byteValue = stringByteAt(text, index)
+      if byteValue == 34
+        pushAsciiString(edit output, "\\\"")
+      else if byteValue == 92
+        pushAsciiString(edit output, "\\\\")
+      else if byteValue == 10
+        pushAsciiString(edit output, "\\n")
+      else if byteValue == 13
+        pushAsciiString(edit output, "\\r")
+      else if byteValue == 9
+        pushAsciiString(edit output, "\\t")
+      else if byteValue == 8
+        pushAsciiString(edit output, "\\b")
+      else if byteValue == 12
+        pushAsciiString(edit output, "\\f")
+      else if byteValue < 32
+        pushAsciiString(edit output, "\\u00")
+        let highNibble = bytesPush(output, hexDigitByte(byteValue / 16))
+        let lowNibble = bytesPush(output, hexDigitByte(byteValue % 16))
+      else
+        let pushed = bytesPush(output, byteValue as UInt8)
+      end
+    end
+  end
+
+  function jsonEscapeString(text: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    pushJsonEscaped(edit output, text)
+    return finishBytesToString(take output)
+  end
+
+  -- Formats a structured JSON log line with ISO-8601 UTC timestamp and JSON-escaped strings.
+  function formatLogLine(entry: LogMessage, fields: List<LogField>) returns String effects [alloc]
+  do
+    let timestamp = formatUtcTimestamp(entry.timestampSeconds)
+    var output = bytesNew()
+    pushAsciiString(edit output, "{\"ts\":\"")
+    pushAsciiString(edit output, timestamp)
+    pushAsciiString(edit output, "\",\"level\":\"")
+    pushAsciiString(edit output, logLevelName(entry.level))
+    pushAsciiString(edit output, "\",\"msg\":\"")
+    pushJsonEscaped(edit output, entry.message)
+    let closeQuote = bytesPush(output, 34 as UInt8)
+    for index in 0..listLength(fields)
+      let field = listGet(fields, index)
+      pushAsciiString(edit output, ",\"")
+      pushJsonEscaped(edit output, field.key)
+      pushAsciiString(edit output, "\":\"")
+      pushJsonEscaped(edit output, field.value)
+      let fieldQuote = bytesPush(output, 34 as UInt8)
+    end
+    let closeBrace = bytesPush(output, 125 as UInt8)
+    return finishBytesToString(take output)
+  end
+
+  private function keyValueNeedsQuotes(text: String) returns Bool
+  do
+    let length = stringLength(text)
+    if length == 0
+      return true
+    end
+    for index in 0..length
+      let byteValue = stringByteAt(text, index)
+      if byteValue <= 32 or byteValue == 34 or byteValue == 61 or byteValue == 92 or byteValue == 127
+        return true
+      end
+    end
+    return false
+  end
+
+  private function pushKeyValueString(edit output: Bytes, text: String) effects [alloc]
+  do
+    if keyValueNeedsQuotes(text)
+      let openQuote = bytesPush(output, 34 as UInt8)
+      pushJsonEscaped(edit output, text)
+      let closeQuote = bytesPush(output, 34 as UInt8)
+    else
+      pushAsciiString(edit output, text)
+    end
+  end
+
+  -- Formats a structured key=value log line with ISO-8601 UTC timestamp.
+  function formatKeyValueLogLine(entry: LogMessage, fields: List<LogField>) returns String effects [alloc]
+  do
+    let timestamp = formatUtcTimestamp(entry.timestampSeconds)
+    var output = bytesNew()
+    pushAsciiString(edit output, "ts=")
+    pushAsciiString(edit output, timestamp)
+    pushAsciiString(edit output, " level=")
+    pushAsciiString(edit output, logLevelName(entry.level))
+    pushAsciiString(edit output, " msg=")
+    pushKeyValueString(edit output, entry.message)
+    for index in 0..listLength(fields)
+      let field = listGet(fields, index)
+      let space = bytesPush(output, 32 as UInt8)
+      pushKeyValueString(edit output, field.key)
+      let equals = bytesPush(output, 61 as UInt8)
+      pushKeyValueString(edit output, field.value)
+    end
+    return finishBytesToString(take output)
+  end
+end

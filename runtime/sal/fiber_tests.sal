@@ -1,0 +1,434 @@
+namespace runtime.sal.fiber_tests
+  use runtime::sal::fiber_deque
+
+  use runtime::sal::fiber_core
+
+  record ThiefWorkerContext
+    dequeEndpoint: DequeEndpoint
+    seenCountsAddress: UInt64
+    doneFlagAddress: UInt64
+    stolenTotalAddress: UInt64
+  end
+
+  private function recordTaskExecution(seenCountsAddress: UInt64, taskIdentifier: UInt64)
+  do
+    unsafe do
+      -- Safety: `seenCountsAddress` points to a live `UInt64` array indexed by `taskIdentifier`.
+      let entryAddress = wrappingAdd(seenCountsAddress, wrappingMul(taskIdentifier, 8 as UInt64))
+      let _ = atomicFetchAdd<UInt64>(entryAddress, 1 as UInt64, AcqRel)
+    end
+  end
+
+  private function runThiefWorker(workerContext: ThiefWorkerContext)
+  do
+    var finished = false
+    while not finished
+      let stealResult = unsafe do
+        -- Safety: `workerContext.dequeEndpoint` stays live until after `thiefScope` joins all fibers.
+        dequeSteal(workerContext.dequeEndpoint)
+      end
+      match stealResult
+        case StealValue(taskIdentifier)
+          recordTaskExecution(workerContext.seenCountsAddress, taskIdentifier)
+          unsafe do
+            -- Safety: `stolenTotalAddress` points to a live 8-byte aligned atomic counter.
+            let _ = atomicFetchAdd<UInt64>(workerContext.stolenTotalAddress, 1 as UInt64, AcqRel)
+          end
+        case StealRetry
+        case StealEmpty
+          let ownerFinished = unsafe do
+            -- Safety: `doneFlagAddress` points to a live 8-byte aligned atomic flag.
+            atomicLoad<UInt64>(workerContext.doneFlagAddress, Acquire) != 0 as UInt64
+          end
+          finished = ownerFinished
+      end
+    end
+  end
+
+  private function readActiveChildren(handle: ScopeHandle) returns UInt64
+  do
+    return unsafe do
+      -- Safety: Test caller guarantees `handle` references a live `FiberScope`.
+      scopeActiveChildren(handle)
+    end
+  end
+
+  private function readIsCancelled(handle: ScopeHandle) returns Bool
+  do
+    return unsafe do
+      -- Safety: Test caller guarantees `handle` references a live `FiberScope`.
+      scopeIsCancelled(handle)
+    end
+  end
+
+  private function stealOnce(endpoint: DequeEndpoint) returns StealResult
+  do
+    return unsafe do
+      -- Safety: Test caller guarantees `endpoint` references a live `ReadyDeque`.
+      dequeSteal(endpoint)
+    end
+  end
+
+  private function expectNoDeque(capacity: Int64) effects [alloc]
+  do
+    match dequeCreate(capacity)
+      case None
+      case Some(createdDeque)
+        dequeDestroy(take createdDeque)
+        assert(false)
+    end
+  end
+
+  private function expectNoScheduler(taskCapacity: Int64, dequeCapacity: Int64) effects [alloc]
+  do
+    match schedulerCreate(taskCapacity, dequeCapacity)
+      case None
+      case Some(createdScheduler)
+        schedulerDestroy(take createdScheduler)
+        assert(false)
+    end
+  end
+
+  test "ReadyDeque LIFO owner pop, FIFO thief steal, and empty/full/overflow boundaries" effects [alloc]
+  do
+    expectNoDeque(0 as Int64)
+    expectNoDeque(9223372036854775807 as Int64)
+    match dequeCreate(4 as Int64)
+      case None
+        assert(false)
+      case Some(deque)
+        let endpoint = dequeEndpoint(edit deque)
+        assert(dequePop(edit deque) == None)
+        assert(stealOnce(endpoint) == StealEmpty)
+        assert(dequePush(edit deque, 10 as UInt64))
+        assert(dequePush(edit deque, 20 as UInt64))
+        assert(dequePush(edit deque, 30 as UInt64))
+        assert(dequePush(edit deque, 40 as UInt64))
+        assert(not dequePush(edit deque, 50 as UInt64))
+        assert(stealOnce(endpoint) == StealValue(taskId: 10 as UInt64))
+        assert(dequePop(edit deque) == Some(40 as UInt64))
+        assert(stealOnce(endpoint) == StealValue(taskId: 20 as UInt64))
+        assert(dequePop(edit deque) == Some(30 as UInt64))
+        assert(dequePop(edit deque) == None)
+        assert(stealOnce(endpoint) == StealEmpty)
+        assert(dequePush(edit deque, 60 as UInt64))
+        assert(dequePush(edit deque, 70 as UInt64))
+        assert(stealOnce(endpoint) == StealValue(taskId: 60 as UInt64))
+        assert(dequePop(edit deque) == Some(70 as UInt64))
+        dequeDestroy(take deque)
+    end
+  end
+
+  test "multi-fiber concurrent ReadyDeque stress executes every task exactly once" effects [alloc, concurrent]
+  do
+    let totalTasks: Int64 = 2000 as Int64
+    let thiefCount: Int64 = 4 as Int64
+    match dequeCreate(256 as Int64)
+      case None
+        assert(false)
+      case Some(deque)
+        match memoryAllocate<UInt64>(totalTasks)
+          case None
+            dequeDestroy(take deque)
+            assert(false)
+          case Some(seenCounts)
+            match memoryAllocate<UInt64>(2 as Int64)
+              case None
+                memoryFree(take seenCounts)
+                dequeDestroy(take deque)
+                assert(false)
+              case Some(controlWords)
+                var slotIndex: Int64 = 0 as Int64
+                while slotIndex < totalTasks
+                  memoryWrite(edit seenCounts, slotIndex, take 0 as UInt64)
+                  slotIndex = slotIndex + 1 as Int64
+                end
+                memoryWrite(edit controlWords, 0 as Int64, take 0 as UInt64)
+                memoryWrite(edit controlWords, 1 as Int64, take 0 as UInt64)
+                let endpoint = dequeEndpoint(edit deque)
+                let seenCountsAddress = unsafe do
+                  -- Safety: `seenCounts` stays alive until after `thiefScope` joins all fibers.
+                  memoryAsRawPtr(seenCounts)
+                end
+                let doneFlagAddress = unsafe do
+                  -- Safety: `controlWords` word 0 is the live atomic completion flag.
+                  memoryAsRawPtr(controlWords)
+                end
+                let stolenTotalAddress = wrappingAdd(doneFlagAddress, 8 as UInt64)
+                scope thiefScope do
+                  var thiefIndex: Int64 = 0 as Int64
+                  while thiefIndex < thiefCount
+                    let workerContext = ThiefWorkerContext(
+                      dequeEndpoint: endpoint,
+                      seenCountsAddress: seenCountsAddress,
+                      doneFlagAddress: doneFlagAddress,
+                      stolenTotalAddress: stolenTotalAddress,
+                    )
+                    spawn(edit thiefScope) do
+                      runThiefWorker(workerContext)
+                    end
+                    thiefIndex = thiefIndex + 1 as Int64
+                  end
+                  var pushedCount: Int64 = 0 as Int64
+                  while pushedCount < totalTasks
+                    let pushed = dequePush(edit deque, pushedCount as UInt64)
+                    if pushed
+                      pushedCount = pushedCount + 1 as Int64
+                    end
+                    if not pushed or pushedCount % 8 as Int64 == 0 as Int64
+                      match dequePop(edit deque)
+                        case None
+                        case Some(poppedTask)
+                          recordTaskExecution(seenCountsAddress, poppedTask)
+                      end
+                    end
+                  end
+                  var draining = true
+                  while draining
+                    match dequePop(edit deque)
+                      case None
+                        draining = false
+                      case Some(poppedTask)
+                        recordTaskExecution(seenCountsAddress, poppedTask)
+                    end
+                  end
+                  unsafe do
+                    -- Safety: `doneFlagAddress` points to a live atomic completion flag.
+                    atomicStore<UInt64>(doneFlagAddress, 1 as UInt64, Release)
+                  end
+                end
+                assert(memoryRead(controlWords, 1 as Int64) > 0 as UInt64)
+                var checkIndex: Int64 = 0 as Int64
+                while checkIndex < totalTasks
+                  assertEq(memoryRead(seenCounts, checkIndex), 1 as UInt64)
+                  checkIndex = checkIndex + 1 as Int64
+                end
+                memoryFree(take controlWords)
+                memoryFree(take seenCounts)
+                dequeDestroy(take deque)
+            end
+        end
+    end
+  end
+
+  test "structured scope cancellation propagates to descendants and drains activeChildren to zero" effects [alloc]
+  do
+    match schedulerCreate(16 as Int64, 64 as Int64)
+      case None
+        assert(false)
+      case Some(scheduler)
+        match scopeCreate(1 as UInt64, 0 as UInt64)
+          case None
+            schedulerDestroy(take scheduler)
+            assert(false)
+          case Some(rootScope)
+            match scopeCreate(2 as UInt64, 1 as UInt64)
+              case None
+                scopeDestroy(take rootScope)
+                schedulerDestroy(take scheduler)
+                assert(false)
+              case Some(childScope)
+                match scopeCreate(3 as UInt64, 2 as UInt64)
+                  case None
+                    scopeDestroy(take childScope)
+                    scopeDestroy(take rootScope)
+                    schedulerDestroy(take scheduler)
+                    assert(false)
+                  case Some(grandchildScope)
+                    match scopeCreate(4 as UInt64, 0 as UInt64)
+                      case None
+                        scopeDestroy(take grandchildScope)
+                        scopeDestroy(take childScope)
+                        scopeDestroy(take rootScope)
+                        schedulerDestroy(take scheduler)
+                        assert(false)
+                      case Some(siblingScope)
+                        let rootHandle = scopeHandle(edit rootScope)
+                        let childHandle = scopeHandle(edit childScope)
+                        let grandchildHandle = scopeHandle(edit grandchildScope)
+                        let siblingHandle = scopeHandle(edit siblingScope)
+                        unsafe do
+                          -- Safety: All four `FiberScope` values stay alive until destroyed after `scheduler` finishes.
+                          assert(schedulerRegisterScope(edit scheduler, rootHandle))
+                          assert(schedulerRegisterScope(edit scheduler, childHandle))
+                          assert(schedulerRegisterScope(edit scheduler, grandchildHandle))
+                          assert(schedulerRegisterScope(edit scheduler, siblingHandle))
+                        end
+                        assert(schedulerSpawn(edit scheduler, 1 as UInt64, 5 as Int64) == Some(1 as UInt64))
+                        assert(schedulerSpawn(edit scheduler, 2 as UInt64, 5 as Int64) == Some(2 as UInt64))
+                        assert(schedulerSpawn(edit scheduler, 2 as UInt64, 5 as Int64) == Some(3 as UInt64))
+                        assert(schedulerSpawn(edit scheduler, 3 as UInt64, 5 as Int64) == Some(4 as UInt64))
+                        assert(schedulerSpawn(edit scheduler, 4 as UInt64, 2 as Int64) == Some(5 as UInt64))
+                        assert(schedulerPark(edit scheduler, 3 as UInt64))
+                        assert(schedulerPark(edit scheduler, 4 as UInt64))
+                        assertEq(readActiveChildren(rootHandle), 4 as UInt64)
+                        assertEq(readActiveChildren(childHandle), 3 as UInt64)
+                        assertEq(readActiveChildren(grandchildHandle), 1 as UInt64)
+                        assertEq(readActiveChildren(siblingHandle), 1 as UInt64)
+                        assertEq(schedulerCancelScope(edit scheduler, 1 as UInt64), 2 as Int64)
+                        assert(readIsCancelled(rootHandle))
+                        assert(readIsCancelled(childHandle))
+                        assert(readIsCancelled(grandchildHandle))
+                        assert(not readIsCancelled(siblingHandle))
+                        assertEq(schedulerRunToCompletion(edit scheduler, 64 as Int64), 6 as Int64)
+                        assert(memoryRead(scheduler.taskTable, 0 as Int64).taskState == Cancelled)
+                        assert(memoryRead(scheduler.taskTable, 1 as Int64).taskState == Cancelled)
+                        assert(memoryRead(scheduler.taskTable, 2 as Int64).taskState == Cancelled)
+                        assert(memoryRead(scheduler.taskTable, 3 as Int64).taskState == Cancelled)
+                        let finishedSibling = memoryRead(scheduler.taskTable, 4 as Int64)
+                        assert(finishedSibling.taskState == Completed)
+                        assertEq(finishedSibling.stepsExecuted, 2 as Int64)
+                        assertEq(readActiveChildren(rootHandle), 0 as UInt64)
+                        assertEq(readActiveChildren(childHandle), 0 as UInt64)
+                        assertEq(readActiveChildren(grandchildHandle), 0 as UInt64)
+                        assertEq(readActiveChildren(siblingHandle), 0 as UInt64)
+                        scopeDestroy(take siblingScope)
+                        scopeDestroy(take grandchildScope)
+                        scopeDestroy(take childScope)
+                        scopeDestroy(take rootScope)
+                        schedulerDestroy(take scheduler)
+                    end
+                end
+            end
+        end
+    end
+  end
+
+  test "cooperative scheduler round-robin execution, stack guard metadata, and park/wake ordering" effects [alloc]
+  do
+    match schedulerCreate(8 as Int64, 32 as Int64)
+      case None
+        assert(false)
+      case Some(scheduler)
+        match scopeCreate(10 as UInt64, 0 as UInt64)
+          case None
+            schedulerDestroy(take scheduler)
+            assert(false)
+          case Some(workScope)
+            let workHandle = scopeHandle(edit workScope)
+            unsafe do
+              -- Safety: `workScope` stays alive until destroyed after `scheduler` finishes.
+              assert(schedulerRegisterScope(edit scheduler, workHandle))
+            end
+            assert(schedulerSpawn(edit scheduler, 10 as UInt64, 2 as Int64) == Some(1 as UInt64))
+            assert(schedulerSpawn(edit scheduler, 10 as UInt64, 2 as Int64) == Some(2 as UInt64))
+            assert(schedulerSpawn(edit scheduler, 10 as UInt64, 2 as Int64) == Some(3 as UInt64))
+            let firstTask = memoryRead(scheduler.taskTable, 0 as Int64)
+            let secondTask = memoryRead(scheduler.taskTable, 1 as Int64)
+            assertEq(firstTask.stackSizeBytes, 65536 as Int64)
+            assertEq(firstTask.guardSizeBytes, 4096 as Int64)
+            assertEq(wrappingSub(secondTask.stackBaseAddress, firstTask.stackBaseAddress), 69632 as UInt64)
+            assert(schedulerPark(edit scheduler, 2 as UInt64))
+            assert(schedulerStep(edit scheduler) == Some(1 as UInt64))
+            assert(schedulerStep(edit scheduler) == Some(3 as UInt64))
+            assert(schedulerWake(edit scheduler, 2 as UInt64))
+            assert(schedulerWake(edit scheduler, 1 as UInt64))
+            assert(not schedulerPark(edit scheduler, 1 as UInt64))
+            assert(schedulerYield(edit scheduler, 3 as UInt64))
+            assertEq(schedulerRunToCompletion(edit scheduler, 32 as Int64), 4 as Int64)
+            assertEq(scheduler.tickCounter, 7 as UInt64)
+            assert(memoryRead(scheduler.taskTable, 0 as Int64).taskState == Completed)
+            assert(memoryRead(scheduler.taskTable, 1 as Int64).taskState == Completed)
+            assert(memoryRead(scheduler.taskTable, 2 as Int64).taskState == Completed)
+            assertEq(memoryRead(scheduler.taskTable, 0 as Int64).stepsExecuted, 2 as Int64)
+            assertEq(memoryRead(scheduler.taskTable, 1 as Int64).stepsExecuted, 2 as Int64)
+            assertEq(memoryRead(scheduler.taskTable, 2 as Int64).stepsExecuted, 2 as Int64)
+            assertEq(readActiveChildren(workHandle), 0 as UInt64)
+            scopeDestroy(take workScope)
+            schedulerDestroy(take scheduler)
+        end
+    end
+  end
+
+  test "scheduler regressions: full-ring wake/cancel, single queue entry, park after cancel, and bounds" effects [alloc]
+  do
+    expectNoScheduler(0 as Int64, 4 as Int64)
+    expectNoScheduler(4 as Int64, 3 as Int64)
+    expectNoScheduler(132458812569721 as Int64, 132458812569721 as Int64)
+    match schedulerCreate(3 as Int64, 3 as Int64)
+      case None
+        assert(false)
+      case Some(scheduler)
+        let maximumTask = 18446744073709551615 as UInt64
+        assert(not schedulerWake(edit scheduler, 0 as UInt64))
+        assert(not schedulerWake(edit scheduler, maximumTask))
+        assert(not schedulerPark(edit scheduler, 0 as UInt64))
+        assert(not schedulerPark(edit scheduler, maximumTask))
+        assert(not schedulerYield(edit scheduler, 0 as UInt64))
+        assert(not schedulerYield(edit scheduler, maximumTask))
+        assert(schedulerSpawn(edit scheduler, 999 as UInt64, 1 as Int64) == None)
+        assertEq(scheduler.taskCount, 0 as Int64)
+        match scopeCreate(1 as UInt64, 0 as UInt64)
+          case None
+            schedulerDestroy(take scheduler)
+            assert(false)
+          case Some(rootScope)
+            match scopeCreate(2 as UInt64, 1 as UInt64)
+              case None
+                scopeDestroy(take rootScope)
+                schedulerDestroy(take scheduler)
+                assert(false)
+              case Some(childScope)
+                let rootHandle = scopeHandle(edit rootScope)
+                let childHandle = scopeHandle(edit childScope)
+                var badId: UInt64 = 0 as UInt64
+                var badParent: UInt64 = 0 as UInt64
+                while badId <= 99 as UInt64
+                  match scopeCreate(badId, badParent)
+                    case None
+                      assert(false)
+                    case Some(badScope)
+                      unsafe do
+                        -- Safety: `badScope` stays alive across the rejected registration call.
+                        assert(not schedulerRegisterScope(edit scheduler, scopeHandle(edit badScope)))
+                      end
+                      scopeDestroy(take badScope)
+                  end
+                  badId = badId + 99 as UInt64
+                  badParent = 77 as UInt64
+                end
+                unsafe do
+                  -- Safety: `rootScope` and `childScope` stay alive until destroyed after `scheduler` finishes.
+                  assert(schedulerRegisterScope(edit scheduler, rootHandle))
+                  assert(schedulerRegisterScope(edit scheduler, childHandle))
+                  assert(not schedulerRegisterScope(edit scheduler, rootHandle))
+                end
+                assert(schedulerSpawn(edit scheduler, 1 as UInt64, 2 as Int64) == Some(1 as UInt64))
+                assert(schedulerSpawn(edit scheduler, 2 as UInt64, 2 as Int64) == Some(2 as UInt64))
+                assert(schedulerSpawn(edit scheduler, 2 as UInt64, 2 as Int64) == Some(3 as UInt64))
+                assert(schedulerPark(edit scheduler, 1 as UInt64))
+                assert(schedulerWake(edit scheduler, 1 as UInt64))
+                assert(schedulerPark(edit scheduler, 2 as UInt64))
+                assertEq(schedulerCancelScope(edit scheduler, 1 as UInt64), 1 as Int64)
+                assert(not schedulerPark(edit scheduler, 3 as UInt64))
+                assert(memoryRead(scheduler.taskTable, 2 as Int64).taskState == Cancelled)
+                assertEq(readActiveChildren(childHandle), 1 as UInt64)
+                assertEq(readActiveChildren(rootHandle), 2 as UInt64)
+                assertEq(schedulerRunToCompletion(edit scheduler, 16 as Int64), 2 as Int64)
+                assert(memoryRead(scheduler.taskTable, 0 as Int64).taskState == Cancelled)
+                assert(memoryRead(scheduler.taskTable, 1 as Int64).taskState == Cancelled)
+                assertEq(readActiveChildren(childHandle), 0 as UInt64)
+                assertEq(readActiveChildren(rootHandle), 0 as UInt64)
+                match scopeCreate(3 as UInt64, 1 as UInt64)
+                  case None
+                    scopeDestroy(take childScope)
+                    scopeDestroy(take rootScope)
+                    schedulerDestroy(take scheduler)
+                    assert(false)
+                  case Some(lateChildScope)
+                    let lateChildHandle = scopeHandle(edit lateChildScope)
+                    unsafe do
+                      -- Safety: `lateChildScope` stays alive until destroyed after `scheduler` finishes.
+                      assert(schedulerRegisterScope(edit scheduler, lateChildHandle))
+                    end
+                    assert(readIsCancelled(lateChildHandle))
+                    scopeDestroy(take lateChildScope)
+                    scopeDestroy(take childScope)
+                    scopeDestroy(take rootScope)
+                    schedulerDestroy(take scheduler)
+                end
+            end
+        end
+    end
+  end
+end

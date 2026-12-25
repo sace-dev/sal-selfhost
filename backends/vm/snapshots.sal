@@ -1,5 +1,9 @@
 namespace backends.vm.lists
+  use backends::vm::shared_ops
+
   use backends::vm::value
+
+  use ir::shared_operations
 
   use types::bc
 
@@ -65,11 +69,12 @@ namespace backends.vm.lists
     heap.vacantCount = vacancy + 1
   end
 
-  private function vmSnapshotItems(edit heap: VmHeap, items: List<VmValue>) returns List<VmValue> effects [alloc]
+  private function vmSnapshotItems(edit heap: VmHeap, edit sharedTable: VmSharedTable, items: List<VmValue>) returns List<VmValue>
+    effects [alloc]
   do
     let copies: List<VmValue> = listNew()
     for index in 0..listLength(items)
-      let copy = vmSnapshot(edit heap, listGet(items, index))
+      let copy = vmSnapshot(edit heap, edit sharedTable, listGet(items, index))
       listPush(copies, copy)
     end
     return copies
@@ -77,21 +82,25 @@ namespace backends.vm.lists
 
   -- Copy a value as an assignment does. A box stays shared: its contents never
   -- change in place, because every read out of a box takes a snapshot.
-  function vmSnapshot(edit heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
+  function vmSnapshot(edit heap: VmHeap, edit sharedTable: VmSharedTable, value: VmValue) returns VmValue effects [alloc]
   do
     return match value
       case VmHandle(handle)
         VmHandle(vmShareHandle(edit heap, handle))
       case VmRecord(name, fields)
-        VmRecord(name, vmSnapshotItems(edit heap, fields))
+        if name == sharedTypeName()
+          vmSharedCloneValue(edit sharedTable, value)
+        else
+          VmRecord(name, vmSnapshotItems(edit heap, edit sharedTable, fields))
+        end
       case VmChoice(name, tag, fields)
-        VmChoice(name, tag, vmSnapshotItems(edit heap, fields))
+        VmChoice(name, tag, vmSnapshotItems(edit heap, edit sharedTable, fields))
       case VmArray(items)
-        VmArray(vmSnapshotItems(edit heap, items))
+        VmArray(vmSnapshotItems(edit heap, edit sharedTable, items))
       case VmSlice(items, offset, length)
-        VmSlice(vmSnapshotItems(edit heap, items), offset, length)
+        VmSlice(vmSnapshotItems(edit heap, edit sharedTable, items), offset, length)
       case VmSecret(cell)
-        VmSecret(vmSnapshotItems(edit heap, cell))
+        VmSecret(vmSnapshotItems(edit heap, edit sharedTable, cell))
       else
         value
     end
@@ -120,7 +129,7 @@ namespace backends.vm.lists
     end
   end
 
-  private function vmReleaseSecret(edit heap: VmHeap, contents: List<VmValue>) effects [alloc]
+  private function vmReleaseSecret(edit heap: VmHeap, edit sharedTable: VmSharedTable, contents: List<VmValue>) effects [alloc]
   do
     for index in 0..listLength(contents)
       let item = listGet(contents, index)
@@ -129,31 +138,119 @@ namespace backends.vm.lists
           vmWipeHandle(edit heap, handle)
         else
       end
-      vmReleaseValue(edit heap, item)
+      vmReleaseValue(edit heap, edit sharedTable, item)
     end
   end
 
   -- Give up every handle that a dying value owns directly. Handles inside a
   -- container belong to its storage, which another container may still share.
   -- @sace-calls vmReleaseSecret
-  function vmReleaseValue(edit heap: VmHeap, value: VmValue) effects [alloc]
+  function vmReleaseValue(edit heap: VmHeap, edit sharedTable: VmSharedTable, value: VmValue) effects [alloc]
   do
     let items = match value
       case VmHandle(handle)
         vmReleaseHandle(edit heap, handle)
         return
+      case VmRecord(name, fields)
+        if name == sharedTypeName()
+          match vmSharedDropValue(edit sharedTable, value)
+            case Some(freedValue)
+              vmReleaseValue(edit heap, edit sharedTable, freedValue)
+            case None
+          end
+          return
+        end
+        fields
       case VmList(_)
         return
       case VmOwn(_)
         return
       case VmSecret(contents)
-        vmReleaseSecret(edit heap, contents)
+        vmReleaseSecret(edit heap, edit sharedTable, contents)
         return
       else
         vmFields(value)
     end
     for index in 0..listLength(items)
-      vmReleaseValue(edit heap, listGet(items, index))
+      vmReleaseValue(edit heap, edit sharedTable, listGet(items, index))
     end
+  end
+
+  private function vmDetachSharedWithHeap(edit heap: VmHeap, edit table: VmSharedTable, handleId: Int) effects [alloc]
+  do
+    let handle = listGet(table.handles, handleId)
+    let block = listGet(table.blocks, handle.blockId)
+    if block.referenceCount == 1 and not block.everShared
+      return
+    end
+    let clonedValue = vmSnapshot(edit heap, edit table, block.value)
+    let freshBlockId = listLength(table.blocks)
+    listPush(table.blocks, VmSharedBlock(1, false, true, clonedValue))
+    table.liveBlocks = table.liveBlocks + 1
+    let _ = vmDecrementBlock(edit table, handle.blockId)
+    listSet(table.handles, handleId, VmSharedHandle(freshBlockId, true))
+  end
+
+  -- Executes `Shared<item>` runtime operations with full `VmHeap` and nested-`Shared`
+  -- snapshot/release fidelity so `List`, `Map`, and nested `Shared` payloads stay alive.
+  record VmSharedCall
+    symbol: String
+    arguments: List<VmValue>
+  end
+
+  function vmRunSharedOperation(edit heap: VmHeap, edit table: VmSharedTable, call: VmSharedCall) returns VmResult
+    effects [alloc]
+  do
+    let symbol = call.symbol
+    let arguments = call.arguments
+    let argumentCount = listLength(arguments)
+    if symbol == sharedReadSymbol() and argumentCount == 1
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("sharedRead requires a live Shared handle")
+        case Some(handleId)
+          let handle = listGet(table.handles, handleId)
+          let block = listGet(table.blocks, handle.blockId)
+          return VmSuccess(vmSnapshot(edit heap, edit table, block.value))
+      end
+    end
+    if symbol == sharedDetachSymbol() and argumentCount == 1
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("sharedDetach requires a live Shared handle")
+        case Some(handleId)
+          vmDetachSharedWithHeap(edit heap, edit table, handleId)
+          return VmSuccess(VmUnit)
+      end
+    end
+    if symbol == sharedSwapSymbol() and argumentCount == 2
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("sharedSwap requires a live Shared handle")
+        case Some(handleId)
+          vmDetachSharedWithHeap(edit heap, edit table, handleId)
+          let handle = listGet(table.handles, handleId)
+          let block = listGet(table.blocks, handle.blockId)
+          let previousValue = block.value
+          listSet(table.blocks, handle.blockId, VmSharedBlock(block.referenceCount, block.everShared, true, listGet(arguments, 1)))
+          return VmSuccess(previousValue)
+      end
+    end
+    if symbol == sharedReleaseSymbol() and argumentCount == 1
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("use after release or double release of Shared handle")
+        case Some(handleId)
+          let handle = listGet(table.handles, handleId)
+          listSet(table.handles, handleId, VmSharedHandle(handle.blockId, false))
+          match vmDecrementBlock(edit table, handle.blockId)
+            case Some(freedValue)
+              vmReleaseValue(edit heap, edit table, freedValue)
+            case None
+          end
+          return VmSuccess(VmUnit)
+      end
+    end
+    return vmSharedOperation(edit table, symbol, arguments)
   end
 end
