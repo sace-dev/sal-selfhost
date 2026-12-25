@@ -21,7 +21,22 @@ namespace prove.walk_calls
 
   use prove::walk_state
 
-  use prove::callees
+  use prove::walk_congruence
+
+  private record SummaryContext
+    concrete: FirFunction
+    row: Operands
+    result: SymbolicValue
+  end
+
+  private function currentCaller(walker: Walker) returns String
+  do
+    let depth = listLength(walker.active)
+    if depth == 0
+      return walker.owner
+    end
+    return listGet(walker.active, depth - 1)
+  end
 
   -- A function body or clause ends in an exit. Its caller sees a value.
   private function returnedValues(edit walker: Walker, outcomes: List<Outcome>, valueType: FirType) returns List<Outcome>
@@ -82,19 +97,7 @@ namespace prove.walk_calls
 
   function hasEditParameter(concrete: FirFunction) returns Bool effects [alloc]
   do
-    var cursor = concrete.parameters
-    while true
-      match cursor
-        case FirNil
-          break
-        case FirCons(head, tail)
-          if unbox(head).isEdit
-            return true
-          end
-          cursor = unbox(tail)
-      end
-    end
-    return false
+    return functionHasEditParameter(concrete)
   end
 
   private function bodyOutcomes(edit walker: Walker, concrete: FirFunction, row: Operands) returns List<Outcome> effects [alloc]
@@ -150,52 +153,64 @@ namespace prove.walk_calls
     return FirTypeTuple(ordered)
   end
 
-  private function calleeIsNondeterministic(functions: MirNameIndex<FirFunction>, concrete: FirFunction) returns Bool
+  -- Bottom-up integer return range summary for same-package helpers.
+  private function applyIntraPackageSummary(edit walker: Walker, summary: SummaryContext, edit paths: List<PathFacts>)
     effects [alloc]
   do
-    let visited: List<String> = listNew()
-    listPush(visited, concrete.name)
-    var stack: FirSeq<FirExpression> = FirCons(own(concrete.body), own(FirNil))
-    while true
-      match stack
-        case FirNil
-          break
-        case FirCons(head, tail)
-          let expression = unbox(head)
-          stack = unbox(tail)
-          match expression
-            case FirExpressionCall(callee, _)
-              match indexedName(functions, callee)
-                case None
-                  if callee != "$memory.read" and callee != "$memory.as_raw_ptr"
-                    return true
-                  end
-                case Some(target)
-                  if not listHas(visited, target.name)
-                    listPush(visited, target.name)
-                    stack = FirCons(own(target.body), own(stack))
-                  end
-              end
-            else
+    match summary.result
+      case SymbolicInteger(resultTerms)
+        if not resultTerms.isExact
+          return
+        end
+        let wasRecording = enterCallee(edit walker, summary.concrete.name)
+        let outcomes = bodyOutcomes(edit walker, summary.concrete, summary.row)
+        leaveCallee(edit walker, wasRecording)
+        if listLength(outcomes) == 0
+          return
+        end
+        var lower = noBound()
+        var upper = noBound()
+        for index in 0..listLength(outcomes)
+          let outcome = listGet(outcomes, index)
+          let integerTerms = asInteger(edit walker.table, outcome.value, FirInt128)
+          let outcomeLower = intervalLower(walker.table, outcome.facts, integerTerms)
+          let outcomeUpper = intervalUpper(walker.table, outcome.facts, integerTerms)
+          if index == 0
+            lower = outcomeLower
+            upper = outcomeUpper
+          else
+            lower = Bound(lower.isKnown and outcomeLower.isKnown, min(lower.value, outcomeLower.value))
+            upper = Bound(upper.isKnown and outcomeUpper.isKnown, max(upper.value, outcomeUpper.value))
           end
-          pushChildren(edit stack, expression)
-      end
+        end
+        for index in 0..listLength(paths)
+          var updated = listGet(paths, index)
+          if lower.isKnown
+            updated = assume(edit walker.table, updated, atMost(constantLinear(lower.value), resultTerms))
+          end
+          if upper.isKnown
+            updated = assume(edit walker.table, updated, atMost(resultTerms, constantLinear(upper.value)))
+          end
+          listSet(paths, index, updated)
+        end
+      else
     end
-    return false
   end
 
   private function contractOutcomes(edit walker: Walker, concrete: FirFunction, row: Operands) returns List<Outcome>
     effects [alloc]
   do
-    let applied = if calleeIsNondeterministic(walker.functions, concrete)
+    let applied = if calleeHasEffects(walker.functions, concrete)
       freshValue(edit walker.table)
     else
-      appliedValue(edit walker.table, "call " + concrete.name, row.values)
+      let arguments = canonicalArguments(edit walker.table, row)
+      appliedValue(edit walker.table, "call " + concrete.name, arguments)
     end
     let result = typedValue(edit walker.table, applied, callReturnType(concrete))
     var paths: List<PathFacts> = listNew()
     listPush(paths, row.facts)
-    if not hasEditParameter(concrete) and not listHas(walker.active, concrete.name) and listLength(walker.active) < walker.inlineDepth + 2
+    let canRecurse = not hasEditParameter(concrete) and not listHas(walker.active, concrete.name) and listLength(walker.active) < walker.inlineDepth + 2
+    if canRecurse
       let values = listClone(row.values)
       listPush(values, result)
       let wasRecording = enterCallee(edit walker, concrete.name)
@@ -219,6 +234,10 @@ namespace prove.walk_calls
         end
       end
       leaveCallee(edit walker, wasRecording)
+      -- Propagate inferred summary ONLY within the same package, never across packages.
+      if samePackageSymbol(currentCaller(walker), concrete.name) and concrete.name != walker.owner and not concrete.hasTargetOverrides
+        applyIntraPackageSummary(edit walker, SummaryContext(concrete, row, result), edit paths)
+      end
     end
     var results: List<Outcome> = listNew()
     for index in 0..listLength(paths)
@@ -230,7 +249,8 @@ namespace prove.walk_calls
   private function expandedCall(edit walker: Walker, concrete: FirFunction, row: Operands) returns List<Outcome> effects [alloc]
   do
     let isOpen = concrete.name == walker.owner or listHas(walker.active, concrete.name)
-    if isOpen or concrete.hasTargetOverrides or hasEditParameter(concrete) or listLength(walker.active) >= walker.inlineDepth
+    let inSamePackage = samePackageSymbol(currentCaller(walker), concrete.name)
+    if not inSamePackage or isOpen or concrete.hasTargetOverrides or hasEditParameter(concrete) or listLength(walker.active) >= walker.inlineDepth
       return contractOutcomes(edit walker, concrete, row)
     end
     let wasRecording = enterCallee(edit walker, concrete.name)
@@ -249,12 +269,7 @@ namespace prove.walk_calls
         case Some(concrete)
           appendOutcomes(edit results, expandedCall(edit walker, concrete, row))
         case None
-          let value = if callee == "$memory.read" or callee == "$memory.as_raw_ptr"
-            appliedValue(edit walker.table, "call " + callee, row.values)
-          else
-            freshValue(edit walker.table)
-          end
-          listPush(results, valueOutcome(value, row.facts))
+          listPush(results, valueOutcome(freshValue(edit walker.table), row.facts))
       end
     end
     return results

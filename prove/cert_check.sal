@@ -1,0 +1,419 @@
+namespace prove.cert_check
+  use prove::terms
+
+  use prove::cert_types
+
+  use prove::cert_entail
+
+  use prove::cert_laws
+
+  use prove::cert_rules
+
+  use prove::cert_state
+
+  -- Structured loop with explicit condition, invariants, init proofs, real body, and step proofs.
+  record CertLoopPlan
+    condition: Option<CertFact>
+    invariants: List<CertFact>
+    initialCerts: List<ProofCertificate>
+    body: List<CertStatement>
+    stepCerts: List<ProofCertificate>
+  end
+
+  -- Annotated FIR/MIR statements walked once by the trusted kernel.
+  choice CertStatement
+    StatementAssign(targetAtom: Int, expression: Linear)
+    StatementAssignProduct(targetAtom: Int, leftAtom: Int, rightAtom: Int)
+    StatementAssignCall(targetAtom: Int, funcName: String, arguments: List<Linear>)
+    StatementLoop(loopPlan: CertLoopPlan)
+    StatementObligation(siteId: Int, label: String, target: CertFact, certificate: ProofCertificate)
+  end
+
+  -- Forward CFG edges in topological order (loops are structured via `StmtLoop`).
+  choice CertTermEdge
+    TermReturn
+    TermJump(targetBlock: Int)
+    TermBranch(condition: CertFact, thenBlock: Int, elseBlock: Int)
+  end
+
+  record CertBlock
+    id: Int
+    statements: List<CertStatement>
+    terminator: CertTermEdge
+  end
+
+  record CertFunction
+    name: String
+    preconditions: List<CertFact>
+    functions: List<CertFunctionMeta>
+    laws: List<CertLawMeta>
+    blocks: List<CertBlock>
+  end
+
+  private function collectModifiedAtoms(statements: List<CertStatement>, edit out: List<Int>) effects [alloc]
+  do
+    for index in 0..listLength(statements)
+      match listGet(statements, index)
+        case StatementAssign(targetAtom, _)
+          pushUniqueInteger(edit out, targetAtom)
+        case StatementAssignProduct(targetAtom, _, _)
+          pushUniqueInteger(edit out, targetAtom)
+        case StatementAssignCall(targetAtom, _, _)
+          pushUniqueInteger(edit out, targetAtom)
+        case StatementLoop(loopPlan)
+          collectModifiedAtoms(loopPlan.body, edit out)
+        case StatementObligation(_, _, _, _)
+      end
+    end
+  end
+
+  private function highestAtomInStatements(statements: List<CertStatement>, current: Int) returns Int
+  do
+    var best = current
+    for index in 0..listLength(statements)
+      match listGet(statements, index)
+        case StatementAssign(targetAtom, expression)
+          best = highestAtomInLinear(expression, largestInteger(best, targetAtom))
+        case StatementAssignProduct(targetAtom, leftAtom, rightAtom)
+          best = largestInteger(best, largestInteger(targetAtom, largestInteger(leftAtom, rightAtom)))
+        case StatementAssignCall(targetAtom, _, arguments)
+          best = largestInteger(best, targetAtom)
+          for argumentIndex in 0..listLength(arguments)
+            best = highestAtomInLinear(listGet(arguments, argumentIndex), best)
+          end
+        case StatementLoop(loopPlan)
+          match loopPlan.condition
+            case Some(condition)
+              best = highestAtomInFact(condition, best)
+            case None
+          end
+          for cursor in 0..listLength(loopPlan.invariants)
+            best = highestAtomInFact(listGet(loopPlan.invariants, cursor), best)
+          end
+          for cursor in 0..listLength(loopPlan.initialCerts)
+            best = highestAtomInCert(listGet(loopPlan.initialCerts, cursor), best)
+          end
+          for cursor in 0..listLength(loopPlan.stepCerts)
+            best = highestAtomInCert(listGet(loopPlan.stepCerts, cursor), best)
+          end
+          best = highestAtomInStatements(loopPlan.body, best)
+        case StatementObligation(_, _, target, cert)
+          best = highestAtomInCert(cert, highestAtomInFact(target, best))
+      end
+    end
+    return best
+  end
+
+  private function highestAtomInFunction(targetFunction: CertFunction) returns Int
+  do
+    var best = 0
+    for cursor in 0..listLength(targetFunction.preconditions)
+      best = highestAtomInFact(listGet(targetFunction.preconditions, cursor), best)
+    end
+    for cursor in 0..listLength(targetFunction.blocks)
+      let block = listGet(targetFunction.blocks, cursor)
+      best = highestAtomInStatements(block.statements, best)
+      match block.terminator
+        case TermBranch(condition, _, _)
+          best = highestAtomInFact(condition, best)
+        else
+      end
+    end
+    return best
+  end
+
+  private function validateCallSite(
+    functions: List<CertFunctionMeta>,
+    funcName: String,
+    arguments: List<Linear>
+  ) returns Option<String>
+    effects [alloc]
+  do
+    var found = false
+    var arity = 0
+    for index in 0..listLength(functions)
+      let meta = listGet(functions, index)
+      if meta.name == funcName
+        found = true
+        arity = meta.arity
+      end
+    end
+    if not found
+      return Some("unknown function in call: " + funcName)
+    end
+    if listLength(arguments) != arity
+      return Some("call arity mismatch for " + funcName)
+    end
+    for index in 0..listLength(arguments)
+      if not isLinearExact(listGet(arguments, index))
+        return Some("call argument overflow in " + funcName)
+      end
+    end
+    return None
+  end
+
+  private function makeEnv(targetFunction: CertFunction, state: BlockState) returns CertEnv effects [alloc]
+  do
+    return CertEnv(copyFacts(state.facts), targetFunction.functions, copyCalls(state.calls), copyProducts(state.products), targetFunction.laws)
+  end
+
+  private function verifyLoop(
+    targetFunction: CertFunction,
+    loopPlan: CertLoopPlan,
+    edit tracker: ExecTracker
+  ) returns Option<String>
+    effects [alloc]
+  do
+    let count = listLength(loopPlan.invariants)
+    if listLength(loopPlan.initialCerts) != count or listLength(loopPlan.stepCerts) != count
+      return Some("loop invariant certificate count mismatch")
+    end
+    for index in 0..count
+      if not isFactValid(listGet(loopPlan.invariants, index))
+        return Some("invalid loop invariant")
+      end
+    end
+    let negatedConditionOption: Option<CertFact> = match loopPlan.condition
+      case Some(condition)
+        match negateFact(condition)
+          case Some(neg)
+            Some(neg)
+          case None
+            return Some("invalid loop condition")
+        end
+      case None
+        None
+    end
+    let preEnv = makeEnv(targetFunction, tracker.state)
+    for index in 0..count
+      let verdict = checkCertificate(preEnv, listGet(loopPlan.initialCerts, index), listGet(loopPlan.invariants, index))
+      match verdict
+        case CertRejected(reason)
+          return Some("loop invariant init failed: " + reason)
+        case CertAccepted(_)
+          mergeVerdictAssumptions(verdict, edit tracker.assumptions)
+      end
+    end
+    var modifiedAtoms: List<Int> = listNew()
+    collectModifiedAtoms(loopPlan.body, edit modifiedAtoms)
+    let havocked = havocState(tracker.state, modifiedAtoms)
+    var bodyState = copyState(havocked)
+    for index in 0..count
+      listPush(bodyState.facts, listGet(loopPlan.invariants, index))
+    end
+    match loopPlan.condition
+      case Some(condition)
+        listPush(bodyState.facts, condition)
+      case None
+    end
+    var bodyTracker = ExecTracker(bodyState, tracker.nextFreshAtom, tracker.assumptions)
+    match execStatements(targetFunction, loopPlan.body, edit bodyTracker)
+      case Some(reason)
+        return Some(reason)
+      case None
+    end
+    tracker.nextFreshAtom = bodyTracker.nextFreshAtom
+    tracker.assumptions = bodyTracker.assumptions
+    let postBodyEnv = makeEnv(targetFunction, bodyTracker.state)
+    for index in 0..count
+      let verdict = checkCertificate(postBodyEnv, listGet(loopPlan.stepCerts, index), listGet(loopPlan.invariants, index))
+      match verdict
+        case CertRejected(reason)
+          return Some("loop invariant step failed: " + reason)
+        case CertAccepted(_)
+          mergeVerdictAssumptions(verdict, edit tracker.assumptions)
+      end
+    end
+    var exitState = copyState(havocked)
+    for index in 0..count
+      listPush(exitState.facts, listGet(loopPlan.invariants, index))
+    end
+    match negatedConditionOption
+      case Some(negatedCondition)
+        listPush(exitState.facts, negatedCondition)
+      case None
+    end
+    tracker.state = exitState
+    return None
+  end
+
+  private function execStatements(
+    targetFunction: CertFunction,
+    statements: List<CertStatement>,
+    edit tracker: ExecTracker
+  ) returns Option<String>
+    effects [alloc]
+  do
+    for statementIndex in 0..listLength(statements)
+      if tracker.nextFreshAtom >= 9223372036854774783
+        return Some("fresh atom ID budget exceeded")
+      end
+      match listGet(statements, statementIndex)
+        case StatementAssign(targetAtom, expression)
+          if not isLinearExact(expression)
+            return Some("assignment expression overflow")
+          end
+          let oldAtom = tracker.nextFreshAtom
+          tracker.nextFreshAtom = tracker.nextFreshAtom + 1
+          tracker.state = renameAtomInState(tracker.state, targetAtom, oldAtom)
+          listPush(tracker.state.facts, factEq(atomLinear(targetAtom), renameAtomInLinear(expression, targetAtom, oldAtom)))
+        case StatementAssignProduct(targetAtom, leftAtom, rightAtom)
+          let oldAtom = tracker.nextFreshAtom
+          tracker.nextFreshAtom = tracker.nextFreshAtom + 1
+          tracker.state = renameAtomInState(tracker.state, targetAtom, oldAtom)
+          let leftAtomItem = if leftAtom == targetAtom
+            oldAtom
+          else
+            leftAtom
+          end
+          let rightAtomItem = if rightAtom == targetAtom
+            oldAtom
+          else
+            rightAtom
+          end
+          listPush(tracker.state.products, AtomProduct(leftAtomItem, rightAtomItem, targetAtom))
+        case StatementAssignCall(targetAtom, funcName, arguments)
+          match validateCallSite(targetFunction.functions, funcName, arguments)
+            case Some(reason)
+              return Some(reason)
+            case None
+          end
+          let oldAtom = tracker.nextFreshAtom
+          tracker.nextFreshAtom = tracker.nextFreshAtom + 1
+          tracker.state = renameAtomInState(tracker.state, targetAtom, oldAtom)
+          let renamedArguments: List<Linear> = listNew()
+          for argumentIndex in 0..listLength(arguments)
+            listPush(renamedArguments, renameAtomInLinear(listGet(arguments, argumentIndex), targetAtom, oldAtom))
+          end
+          listPush(tracker.state.calls, CertCallSite(targetAtom, funcName, renamedArguments))
+        case StatementLoop(loopPlan)
+          match verifyLoop(targetFunction, loopPlan, edit tracker)
+            case Some(reason)
+              return Some(reason)
+            case None
+          end
+        case StatementObligation(_, label, target, certificate)
+          let verdict = checkCertificate(makeEnv(targetFunction, tracker.state), certificate, target)
+          match verdict
+            case CertRejected(reason)
+              return Some(label + ": " + reason)
+            case CertAccepted(_)
+              mergeVerdictAssumptions(verdict, edit tracker.assumptions)
+          end
+      end
+    end
+    return None
+  end
+
+  private function lawReferencesFunction(law: CertLawMeta, functionName: String) returns Bool
+  do
+    if law.name == functionName
+      return true
+    end
+    for cursor in 0..listLength(law.lawCalls)
+      if listGet(law.lawCalls, cursor).funcName == functionName
+        return true
+      end
+    end
+    for cursor in 0..listLength(law.referencedFuncs)
+      if listGet(law.referencedFuncs, cursor) == functionName
+        return true
+      end
+    end
+    return false
+  end
+
+  private function validateFunctionHeader(targetFunction: CertFunction) returns Option<String> effects [alloc]
+  do
+    let blockCount = listLength(targetFunction.blocks)
+    if blockCount == 0
+      return Some("function has no blocks")
+    end
+    for index in 0..blockCount
+      if listGet(targetFunction.blocks, index).id != index
+        return Some("function blocks are not in topological id order")
+      end
+    end
+    match validateEnvMetadata(targetFunction.functions, targetFunction.laws)
+      case Some(reason)
+        return Some(reason)
+      case None
+    end
+    for index in 0..listLength(targetFunction.laws)
+      if lawReferencesFunction(listGet(targetFunction.laws, index), targetFunction.name)
+        return Some("self-referential law references current function")
+      end
+    end
+    for index in 0..listLength(targetFunction.preconditions)
+      if not isFactValid(listGet(targetFunction.preconditions, index))
+        return Some("invalid function precondition")
+      end
+    end
+    return None
+  end
+
+  -- Walks a function's annotated blocks once in topological CFG order,
+  -- computing path-sensitive state deterministically and verifying all obligations.
+  function checkFunction(targetFunction: CertFunction) returns CertVerdict effects [alloc]
+  do
+    match validateFunctionHeader(targetFunction)
+      case Some(reason)
+        return CertRejected(reason)
+      case None
+    end
+    let highestAtom = highestAtomInFunction(targetFunction)
+    if highestAtom >= 9223372036854774783
+      return CertRejected("atom ID exceeds safe fresh-atom bound")
+    end
+    let blockCount = listLength(targetFunction.blocks)
+    var nextFreshAtom = highestAtom + 1
+    var table = BlockTable(listNew(), listNew())
+    for _ in 0..blockCount
+      listPush(table.states, BlockState(listNew(), listNew(), listNew()))
+      listPush(table.reached, false)
+    end
+    listSet(table.states, 0, BlockState(copyFacts(targetFunction.preconditions), listNew(), listNew()))
+    listSet(table.reached, 0, true)
+    var assumptions = kernelAssumptions()
+
+    for blockIndex in 0..blockCount
+      if not listGet(table.reached, blockIndex)
+        return CertRejected("unreached block in function CFG")
+      end
+      let block = listGet(targetFunction.blocks, blockIndex)
+      var tracker = ExecTracker(copyState(listGet(table.states, blockIndex)), nextFreshAtom, assumptions)
+      match execStatements(targetFunction, block.statements, edit tracker)
+        case Some(reason)
+          return CertRejected(reason)
+        case None
+      end
+      nextFreshAtom = tracker.nextFreshAtom
+      assumptions = tracker.assumptions
+      match block.terminator
+        case TermReturn
+        case TermJump(target)
+          if target <= blockIndex or target >= blockCount
+            return CertRejected("CFG jump edge violates topological order")
+          end
+          propagateEdge(edit table, target, tracker.state)
+        case TermBranch(condition, thenBlock, elseBlock)
+          if thenBlock <= blockIndex or thenBlock >= blockCount or elseBlock <= blockIndex or elseBlock >= blockCount
+            return CertRejected("CFG branch edge violates topological order")
+          end
+          let negatedCondition = match negateFact(condition)
+            case Some(neg)
+              neg
+            case None
+              return CertRejected("invalid branch condition")
+          end
+          let thenState = copyState(tracker.state)
+          listPush(thenState.facts, condition)
+          propagateEdge(edit table, thenBlock, thenState)
+          let elseState = copyState(tracker.state)
+          listPush(elseState.facts, negatedCondition)
+          propagateEdge(edit table, elseBlock, elseState)
+      end
+    end
+    return CertAccepted(assumptions)
+  end
+end
