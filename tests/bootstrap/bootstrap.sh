@@ -35,17 +35,17 @@ while (($#)); do
 done
 
 # Keep compiler tests in the source set, just like
-# tests/oracle/check_stage1_oracle.py; exclude standalone fixtures.
+# tests/oracle/check_stage1_oracle.py; exclude standalone fixtures and
+# runtime/sal/ (self-hosted runtime library, not part of the compiler).
 list_sources() {
     local folder listing
     for folder in kernels types util diag frontend/flat{,_check} frontend/fmt pkg ir prove backends runtime shell; do
         [[ -d $folder ]] || die "missing $folder/"
-        listing=$(find "$folder" -type f -name '*.sal')
+        listing=$(find "$folder" -path 'runtime/sal' -prune -o -type f -name '*.sal' -print)
         [[ -n $listing ]] || die "no SAL sources under $folder/"
         printf '%s\n' "$listing"
     done | sort
 }
-
 if $dry; then
     list_sources
     exit 0
