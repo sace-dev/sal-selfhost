@@ -3,6 +3,12 @@ namespace shell.prove_cli
 
   use diag::render
 
+  use pkg::proofs
+
+  use prove::types
+
+  use prove::keys
+
   use prove::source
 
   use prove::stages
@@ -19,6 +25,11 @@ namespace shell.prove_cli
 
   use shell::outcome
 
+  record ProveCommandResult
+    outcome: ShellOutcome
+    proofsText: String
+  end
+
   private function reportLines(report: ProveReport, outputJson: Bool) returns List<String> effects [alloc]
   do
     let rendered = if outputJson
@@ -29,20 +40,19 @@ namespace shell.prove_cli
     return splitText(stringSlice(rendered, 0, stringLength(rendered) - 1), "\n")
   end
 
-  -- Why `prove` can't take these options, or an empty text.
   private function proveRefusal(command: ShellCommand) returns String effects [alloc]
   do
-    if listLength(command.inputPaths) == 0
-      return "missing source path"
-    end
-    if command.targetName != "" and not isFormalTarget(command.targetName)
-      return "prove writes scripts for smt, smt2, lean or quint"
+    if command.targetTriple != ""
+      return "prove does not take --triple"
     end
     if command.entryName != ""
-      return "--entry does not apply to prove or to formal targets"
+      return "prove does not take --entry"
     end
-    if command.targetTriple != ""
-      return "--triple requires llvm or native"
+    if command.targetName != "" and command.targetName != "smt" and command.targetName != "lean"
+      return "prove only emits --target smt or lean"
+    end
+    if listLength(command.inputPaths) == 0
+      return "missing source path"
     end
     return ""
   end
@@ -60,6 +70,105 @@ namespace shell.prove_cli
       return Err(shellDiagnostics(files, archiveProblems(archive), command.outputJson))
     end
     return Ok(archive.checked.sources)
+  end
+
+  -- Loads `sal.proofs` (or `--proofs PATH`) from `files` when present.
+  function loadProofsFromFiles(command: ShellCommand, files: List<SourceFile>) returns Result<ProofsFile, ShellOutcome>
+    effects [alloc]
+  do
+    let targetPath = if command.proofsPath != ""
+      command.proofsPath
+    else
+      "sal.proofs"
+    end
+    var found = false
+    var content = ""
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      if file.name == targetPath or command.proofsPath == "" and endsWith(file.name, "/sal.proofs")
+        found = true
+        content = file.text
+        break
+      end
+    end
+    if not found
+      if command.proofsPath != "" and not command.writesProofs
+        return Err(shellLine("cannot read proofs file: " + command.proofsPath, 2))
+      end
+      return Ok(emptyProofsFile())
+    end
+    return match parseProofsFile(content)
+      case Ok(parsed)
+        Ok(parsed)
+      case Err(message)
+        Err(shellLine("invalid " + targetPath + ": " + message, 2))
+    end
+  end
+
+  function proofsDependenciesHash(sources: List<String>) returns String effects [alloc]
+  do
+    return computeProofDependenciesHash(ProofDependenciesInput(joinText(sources, "\n"), "", "default"))
+  end
+
+  -- Updates `existing` preserving untouched entries and upserting newly proved obligations
+  -- with extracted witness steps and non-revoked version `max(existingVersion, max(formatVersion, minimumAcceptedVersion))`.
+  function updatedProofsFile(
+    existing: ProofsFile,
+    report: ProveReport,
+    dependenciesHash: String
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let updatedIds: List<String> = listNew()
+    let merged: List<ProofEntry> = listNew()
+    let baseVersion = max(existing.formatVersion, existing.minimumAcceptedVersion)
+    for index in 0..listLength(report.results)
+      let item = listGet(report.results, index)
+      if isProved(item.verdict)
+        let obligationId = obligationText(ProofObligation(item.owner, item.site))
+        if not listHas(updatedIds, obligationId)
+          listPush(updatedIds, obligationId)
+          let existingEntry = lookupProofEntry(existing, obligationId)
+          let entryVersion = match existingEntry
+            case Some(saved)
+              max(saved.version, baseVersion)
+            case None
+              baseVersion
+          end
+          let emptySteps: List<String> = listNew()
+          let steps: List<String> = if listLength(item.witnessSteps) == 0
+            match existingEntry
+              case Some(saved)
+                listClone(saved.steps)
+              case None
+                emptySteps
+            end
+          else
+            listClone(item.witnessSteps)
+          end
+          let hintKind = match existingEntry
+            case Some(saved)
+              if listLength(item.witnessSteps) == 0
+                saved.hintKind
+              else
+                HintMultipliers
+              end
+            case None
+              HintMultipliers
+          end
+          let entry = ProofEntry(obligationId, entryVersion, dependenciesHash, hintKind, steps)
+          let _ = try validateProofEntry(entry)
+          listPush(merged, entry)
+        end
+      end
+    end
+    for index in 0..listLength(existing.entries)
+      let saved = listGet(existing.entries, index)
+      if not listHas(updatedIds, saved.obligationId)
+        listPush(merged, ProofEntry(saved.obligationId, saved.version, saved.dependenciesHash, saved.hintKind, listClone(saved.steps)))
+      end
+    end
+    return formatProofsFile(ProofsFile(existing.formatVersion, existing.minimumAcceptedVersion, merged))
   end
 
   -- The run succeeds only when every obligation is proved. With a formal
@@ -84,15 +193,52 @@ namespace shell.prove_cli
     return ShellOutcome(status, script.outputLines, messages)
   end
 
+  -- Runs Tier 0 with loaded `sal.proofs` replay and returns rendered proofs when `--write-proofs` is set.
+  function proveCommandWithProofs(command: ShellCommand, files: List<SourceFile>) returns ProveCommandResult
+    effects [alloc]
+  do
+    let loadedProofs = match loadProofsFromFiles(command, files)
+      case Err(outcome)
+        return ProveCommandResult(outcome, "")
+      case Ok(doc)
+        doc
+    end
+    return match provableSources(command, files)
+      case Err(outcome)
+        ProveCommandResult(outcome, "")
+      case Ok(sources)
+        let dependenciesHash = proofsDependenciesHash(sources)
+        var options = defaultProveOptions("")
+        options.savedProofs = loadedProofs
+        options.proofDependenciesHash = dependenciesHash
+        let report = proveLoaded(loadProofSources(sources), options)
+        let outcome = proveOutcome(report, sources, command)
+        if command.writesProofs and isAccepted(report)
+          match updatedProofsFile(loadedProofs, report, dependenciesHash)
+            case Ok(rendered)
+              ProveCommandResult(outcome, rendered)
+            case Err(message)
+              ProveCommandResult(shellLine("cannot write proofs: " + message, 2), "")
+          end
+        else
+          ProveCommandResult(outcome, "")
+        end
+    end
+  end
+
   -- Tier 0 and real runs decide every obligation in this process. No solver is
   -- started and nothing is cached, so what they leave open stays unproved.
   function proveCommand(command: ShellCommand, files: List<SourceFile>) returns ShellOutcome effects [alloc]
   do
-    return match provableSources(command, files)
-      case Err(outcome)
-        outcome
-      case Ok(sources)
-        proveOutcome(proveLoaded(loadProofSources(sources), defaultProveOptions("")), sources, command)
+    let result = proveCommandWithProofs(command, files)
+    if command.writesProofs and result.outcome.exitCode == 0 and result.proofsText != "" and command.targetName == "" and not command.outputJson
+      let outputLines = listClone(result.outcome.outputLines)
+      let proofLines = splitText(stringSlice(result.proofsText, 0, stringLength(result.proofsText) - 1), "\n")
+      for proofLineIndex in 0..listLength(proofLines)
+        listPush(outputLines, listGet(proofLines, proofLineIndex))
+      end
+      return ShellOutcome(result.outcome.exitCode, outputLines, result.outcome.errorLines)
     end
+    return result.outcome
   end
 end

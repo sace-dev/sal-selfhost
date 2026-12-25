@@ -1,0 +1,187 @@
+namespace backends.llvm.memory_range_lowering
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::memory_operations
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::calls
+
+  record CheckedOffset
+    bytes: String
+    overflowed: String
+  end
+
+  record MemoryMoveOperands
+    source: LlvmValue
+    target: LlvmValue
+    range: LlvmValue
+  end
+
+  function elementByteSize(module: LlvmIndex, elementType: MirType) returns UInt64 effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    return llvmMemoryForBits(edit layouts, elementType, module.pointerBits).size
+  end
+
+  function memoryBasePointer(edit builder: LlvmBuilder, memory: LlvmValue) returns String effects [alloc]
+  do
+    let structType = memoryStructType(builder.module.pointerBits)
+    return registerValue(edit builder, "extractvalue " + structType + " " + memory.operand + ", 0")
+  end
+
+  function indexWord(edit builder: LlvmBuilder, indexValue: LlvmValue) returns String effects [alloc]
+  do
+    let targetType = pointerMirIntegerType(builder.module.pointerBits)
+    return integerResize(edit builder, indexValue, targetType)
+  end
+
+  function rangeWord(edit builder: LlvmBuilder, rangeValue: LlvmValue, fieldIndex: String) returns String effects [alloc]
+  do
+    let rangeSpelling = llvmTypeForModule(builder.module, rangeValue.valueType)
+    let raw = registerValue(edit builder, "extractvalue " + rangeSpelling + " " + rangeValue.operand + ", " + fieldIndex)
+    return indexWord(edit builder, LlvmValue(MirTypeInteger(MirInt64), raw))
+  end
+
+  function resolveElementType(memoryType: MirType, fallbackType: MirType) returns MirType effects [alloc]
+  do
+    return match memoryElementType(memoryType)
+      case Some(element)
+        element
+      case None
+        fallbackType
+    end
+  end
+
+  function checkedByteOffset(edit builder: LlvmBuilder, countWord: String, strideText: String) returns CheckedOffset
+    effects [alloc]
+  do
+    let wordType = pointerIntegerType(builder.module.pointerBits)
+    let product = registerValue(edit builder, "call { " + wordType + ", i1 } @llvm.umul.with.overflow." + wordType + "(" + wordType + " " + countWord + ", " + wordType + " " + strideText + ")")
+    let bytes = registerValue(edit builder, "extractvalue { " + wordType + ", i1 } " + product + ", 0")
+    let overflowed = registerValue(edit builder, "extractvalue { " + wordType + ", i1 } " + product + ", 1")
+    return CheckedOffset(bytes, overflowed)
+  end
+
+  function emitRangeMove(edit builder: LlvmBuilder, operands: MemoryMoveOperands) returns String effects [alloc]
+  do
+    let elementBytes = elementByteSize(builder.module, resolveElementType(operands.source.valueType, MirTypeInteger(MirUInt8)))
+    if elementBytes == 0
+      return ""
+    end
+    let wordType = pointerIntegerType(builder.module.pointerBits)
+    let sourceBase = memoryBasePointer(edit builder, operands.source)
+    let targetBase = memoryBasePointer(edit builder, operands.target)
+    let sourceStart = rangeWord(edit builder, operands.range, "0")
+    let targetStart = rangeWord(edit builder, operands.range, "1")
+    let itemCount = rangeWord(edit builder, operands.range, "2")
+    let nonPositive = registerValue(edit builder, "icmp sle " + wordType + " " + itemCount + ", 0")
+    let copyBlock = freshName(edit builder)
+    let finishedBlock = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + nonPositive + ", label %" + finishedBlock + ", label %" + copyBlock)
+    openBlock(edit builder, copyBlock)
+    let negativeSource = registerValue(edit builder, "icmp slt " + wordType + " " + sourceStart + ", 0")
+    let negativeTarget = registerValue(edit builder, "icmp slt " + wordType + " " + targetStart + ", 0")
+    let negativeStart = registerValue(edit builder, "or i1 " + negativeSource + ", " + negativeTarget)
+    let strideText = integerText(elementBytes as Int)
+    let sourceScaled = checkedByteOffset(edit builder, sourceStart, strideText)
+    let targetScaled = checkedByteOffset(edit builder, targetStart, strideText)
+    let countScaled = checkedByteOffset(edit builder, itemCount, strideText)
+    let offsetOverflow = registerValue(edit builder, "or i1 " + sourceScaled.overflowed + ", " + targetScaled.overflowed)
+    let anyOverflow = registerValue(edit builder, "or i1 " + offsetOverflow + ", " + countScaled.overflowed)
+    let invalidRange = registerValue(edit builder, "or i1 " + negativeStart + ", " + anyOverflow)
+    trapWhen(edit builder, invalidRange, 1)
+    let sourcePointer = registerValue(edit builder, "getelementptr inbounds i8, ptr " + sourceBase + ", " + wordType + " " + sourceScaled.bytes)
+    let targetPointer = registerValue(edit builder, "getelementptr inbounds i8, ptr " + targetBase + ", " + wordType + " " + targetScaled.bytes)
+    requestDeclaration(edit builder, "void @llvm.memmove.p0.p0." + wordType + "(ptr, ptr, " + wordType + ", i1)")
+    instruction(edit builder, "call void @llvm.memmove.p0.p0." + wordType + "(ptr " + targetPointer + ", ptr " + sourcePointer + ", " + wordType + " " + countScaled.bytes + ", i1 false)")
+    jumpTo(edit builder, finishedBlock)
+    openBlock(edit builder, finishedBlock)
+    return ""
+  end
+
+  function emitMemoryZero(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(memoryExpression, rangeExpression)
+        let memoryValue = expressionValue(edit builder, memoryExpression)
+        let rangeValue = expressionValue(edit builder, rangeExpression)
+        let elementBytes = elementByteSize(builder.module, resolveElementType(memoryValue.valueType, MirTypeInteger(MirUInt8)))
+        if elementBytes == 0
+          return ""
+        end
+        let wordType = pointerIntegerType(builder.module.pointerBits)
+        let basePointer = memoryBasePointer(edit builder, memoryValue)
+        let targetStart = rangeWord(edit builder, rangeValue, "1")
+        let itemCount = rangeWord(edit builder, rangeValue, "2")
+        let nonPositive = registerValue(edit builder, "icmp sle " + wordType + " " + itemCount + ", 0")
+        let zeroBlock = freshName(edit builder)
+        let finishedBlock = freshName(edit builder)
+        finishBlock(edit builder, "br i1 " + nonPositive + ", label %" + finishedBlock + ", label %" + zeroBlock)
+        openBlock(edit builder, zeroBlock)
+        let negativeStart = registerValue(edit builder, "icmp slt " + wordType + " " + targetStart + ", 0")
+        let strideText = integerText(elementBytes as Int)
+        let targetScaled = checkedByteOffset(edit builder, targetStart, strideText)
+        let countScaled = checkedByteOffset(edit builder, itemCount, strideText)
+        let anyOverflow = registerValue(edit builder, "or i1 " + targetScaled.overflowed + ", " + countScaled.overflowed)
+        let invalidRange = registerValue(edit builder, "or i1 " + negativeStart + ", " + anyOverflow)
+        trapWhen(edit builder, invalidRange, 1)
+        let targetPointer = registerValue(edit builder, "getelementptr inbounds i8, ptr " + basePointer + ", " + wordType + " " + targetScaled.bytes)
+        requestDeclaration(edit builder, "void @llvm.memset.p0." + wordType + "(ptr, i8, " + wordType + ", i1)")
+        instruction(edit builder, "call void @llvm.memset.p0." + wordType + "(ptr " + targetPointer + ", i8 0, " + wordType + " " + countScaled.bytes + ", i1 true)")
+        jumpTo(edit builder, finishedBlock)
+        openBlock(edit builder, finishedBlock)
+        return ""
+      else
+        return llvmError(edit builder, "zeroMemory expects 2 arguments")
+    end
+  end
+
+  function emitSliceLend(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(memoryExpression, rangeExpression)
+        let memoryValue = expressionValue(edit builder, memoryExpression)
+        let rangeValue = expressionValue(edit builder, rangeExpression)
+        let bits = builder.module.pointerBits
+        let wordType = pointerIntegerType(bits)
+        let structType = memoryStructType(bits)
+        let basePointer = memoryBasePointer(edit builder, memoryValue)
+        let startWord = rangeWord(edit builder, rangeValue, "0")
+        let lengthWord = rangeWord(edit builder, rangeValue, "1")
+        let elementType = resolveElementType(memoryValue.valueType, MirTypeInteger(MirUInt8))
+        let spelling = llvmTypeForModule(builder.module, elementType)
+        let stride = elementByteSize(builder.module, elementType)
+        let slicePointer = if spelling == "void"
+          basePointer
+        else
+          registerValue(edit builder, "getelementptr inbounds " + spelling + ", ptr " + basePointer + ", " + wordType + " " + startWord)
+        end
+        let byteLength = if stride == 0
+          "0"
+        else if stride == 1
+          lengthWord
+        else
+          let scaled = checkedByteOffset(edit builder, lengthWord, integerText(stride as Int))
+          let negativeBytes = registerValue(edit builder, "icmp slt " + wordType + " " + scaled.bytes + ", 0")
+          let overflowed = registerValue(edit builder, "or i1 " + scaled.overflowed + ", " + negativeBytes)
+          trapWhen(edit builder, overflowed, 1)
+          scaled.bytes
+        end
+        let withBase = registerValue(edit builder, "insertvalue " + structType + " undef, ptr " + slicePointer + ", 0")
+        return registerValue(edit builder, "insertvalue " + structType + " " + withBase + ", " + wordType + " " + byteLength + ", 1")
+      else
+        return llvmError(edit builder, "sliceLend expects 2 arguments")
+    end
+  end
+end

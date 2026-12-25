@@ -1,0 +1,203 @@
+namespace pkg.proofs_tests
+  use util::text
+
+  use pkg::proofs
+
+  private record TestEntryTemplate
+    obligationId: String
+    version: Int
+    dependenciesHash: String
+    hintKind: ProofHintKind
+    stepCount: Int
+  end
+
+  private function makeEntry(template: TestEntryTemplate) returns ProofEntry effects [alloc]
+  do
+    let steps: List<String> = listNew()
+    for index in 0..template.stepCount
+      listPush(steps, integerText(index) + ":1")
+    end
+    return ProofEntry(template.obligationId, template.version, template.dependenciesHash, template.hintKind, steps)
+  end
+
+  test "sal.proofs round-trip parse and deterministic format" effects [alloc]
+  do
+    var file = emptyProofsFile()
+    let hashFirst = computeProofDependenciesHash(ProofDependenciesInput("fn a() -> Int", "law l1", "x86_64-linux:64"))
+    let hashSecond = computeProofDependenciesHash(ProofDependenciesInput("fn b() -> Int", "", "x86_64-linux:64"))
+    -- Insert out of order to verify deterministic sorting by obligationId.
+    let entrySecond = makeEntry(TestEntryTemplate("pkg::mod::zeta::s0", 1, hashSecond, HintCaseSplit, 2))
+    let entryFirst = makeEntry(TestEntryTemplate("pkg::mod::alpha::s0", 1, hashFirst, HintMultipliers, 3))
+    let entryThird = makeEntry(TestEntryTemplate("pkg::mod::mid::s1", 2, hashFirst, HintLoopInvariant, 0))
+    assert(isOk(upsertProofEntry(edit file, entrySecond)))
+    assert(isOk(upsertProofEntry(edit file, entryFirst)))
+    assert(isOk(upsertProofEntry(edit file, entryThird)))
+    let formatted = match formatProofsFile(file)
+      case Ok(text)
+        text
+      case Err(message)
+        assertEq(message, "")
+        ""
+    end
+    assert(containsText(formatted, "format_version = 1"))
+    assert(containsText(formatted, "min_accepted_version = 1"))
+    let lines = splitText(formatted, "\n")
+    let alphaPosition = listIndexOf(lines, "[entry.\"pkg::mod::alpha::s0\"]")
+    let midPosition = listIndexOf(lines, "[entry.\"pkg::mod::mid::s1\"]")
+    let zetaPosition = listIndexOf(lines, "[entry.\"pkg::mod::zeta::s0\"]")
+    assert(alphaPosition >= 0 and alphaPosition < midPosition and midPosition < zetaPosition)
+
+    let parsed = match parseProofsFile(formatted)
+      case Ok(doc)
+        doc
+      case Err(message)
+        assertEq(message, "")
+        emptyProofsFile()
+    end
+    assertEq(parsed.formatVersion, 1)
+    assertEq(parsed.minimumAcceptedVersion, 1)
+    assertEq(listLength(parsed.entries), 3)
+    let found = lookupProofEntry(parsed, "pkg::mod::alpha::s0")
+    assert(isSome(found))
+    match found
+      case Some(entry)
+        assertEq(entry.dependenciesHash, hashFirst)
+        assertEq(listLength(entry.steps), 3)
+        assertEq(hintKindName(entry.hintKind), "multipliers")
+      case None
+        assert(false)
+    end
+    let reformatted = match formatProofsFile(parsed)
+      case Ok(text)
+        text
+      case Err(_)
+        ""
+    end
+    assertEq(reformatted, formatted)
+  end
+
+  test "sal.proofs rejects oversized entries exceeding 256 steps" effects [alloc]
+  do
+    let hash = computeProofDependenciesHash(ProofDependenciesInput("c", "l", "t"))
+    let atLimit = makeEntry(TestEntryTemplate("pkg::ok::s0", 1, hash, HintMultipliers, maximumProofSteps()))
+    assert(isOk(validateProofEntry(atLimit)))
+    let tooBig = makeEntry(TestEntryTemplate("pkg::big::s0", 1, hash, HintMultipliers, maximumProofSteps() + 1))
+    assert(isErr(validateProofEntry(tooBig)))
+
+    -- Also verify parser rejects an oversized steps array directly.
+    var stepsText = "["
+    for index in 0..maximumProofSteps() + 1
+      if index > 0
+        stepsText = stepsText + ", "
+      end
+      stepsText = stepsText + "\"s" + integerText(index) + "\""
+    end
+    stepsText = stepsText + "]"
+    let raw = "format_version = 1\nmin_accepted_version = 1\n\n[entry.\"pkg::big::s0\"]\nversion = 1\ndeps_hash = \"" + hash + "\"\nhint_kind = \"multipliers\"\nsteps = " + stepsText + "\n"
+    match parseProofsFile(raw)
+      case Err(message)
+        assert(containsText(message, "exceeds max steps"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "sal.proofs rejects integer overflow, duplicate header keys, and duplicate entry keys" effects [alloc]
+  do
+    let overflowText = "format_version = 1\nmin_accepted_version = 99999999999999999999999999999\n"
+    match parseProofsFile(overflowText)
+      case Err(message)
+        assert(containsText(message, "overflow"))
+      case Ok(_)
+        assert(false)
+    end
+
+    let duplicateHeader = "format_version = 1\nformat_version = 1\nmin_accepted_version = 1\n"
+    match parseProofsFile(duplicateHeader)
+      case Err(message)
+        assert(containsText(message, "duplicate header key"))
+      case Ok(_)
+        assert(false)
+    end
+
+    let duplicateEntryKey = "format_version = 1\nmin_accepted_version = 1\n\n[entry.\"pkg::a::s0\"]\nversion = 1\nversion = 2\ndeps_hash = \"abc\"\nhint_kind = \"multipliers\"\nsteps = []\n"
+    match parseProofsFile(duplicateEntryKey)
+      case Err(message)
+        assert(containsText(message, "duplicate entry key"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "sal.proofs 4-step replay: exact, version revocation, stale hint, budget fallback, and package-named error" effects [alloc]
+  do
+    let hash = computeProofDependenciesHash(ProofDependenciesInput("dep", "law", "layout"))
+    let entry = makeEntry(TestEntryTemplate("my_pkg::math::clamp::s0", 2, hash, HintMultipliers, 2))
+
+    -- Step 1: exact replay succeeds when version >= min_accepted_version and deps_hash matches
+    let step1 = replayProofEntry(Some(entry), ReplayRequest("my_pkg", "my_pkg::math::clamp::s0", hash, 2, true, false, false))
+    match step1
+      case ReplayExact(used)
+        assertEq(used.obligationId, "my_pkg::math::clamp::s0")
+      else
+        assert(false)
+    end
+
+    -- Version revocation: version (2) < min_accepted_version (3) skips Step 1 even if exactReplayPassed=true,
+    -- falls back to Step 2 (untrusted hint)!
+    let revoked = replayProofEntry(Some(entry), ReplayRequest("my_pkg", "my_pkg::math::clamp::s0", hash, 3, true, true, false))
+    match revoked
+      case ReplayFromHint(_, reason)
+        assert(containsText(reason, "revoked version"))
+      else
+        assert(false)
+    end
+
+    -- Step 2: stale deps_hash skips Step 1 and succeeds via untrusted hint
+    let stale = replayProofEntry(Some(entry), ReplayRequest("my_pkg", "my_pkg::math::clamp::s0", "different_hash", 1, true, true, false))
+    match stale
+      case ReplayFromHint(_, reason)
+        assert(containsText(reason, "stale deps_hash"))
+      else
+        assert(false)
+    end
+
+    -- Step 3: hint fails, normal fixed-budget search succeeds
+    let fallback = replayProofEntry(Some(entry), ReplayRequest("my_pkg", "my_pkg::math::clamp::s0", "different_hash", 1, false, false, true))
+    match fallback
+      case ReplayFromSearch
+        assert(true)
+      else
+        assert(false)
+    end
+
+    -- Step 4: all steps fail -> clear error naming both package and obligation
+    let failed = replayProofEntry(Some(entry), ReplayRequest("my_pkg", "my_pkg::math::clamp::s0", "different_hash", 1, false, false, false))
+    match failed
+      case ReplayFailed(message)
+        assert(containsText(message, "my_pkg"))
+        assert(containsText(message, "my_pkg::math::clamp::s0"))
+      else
+        assert(false)
+    end
+  end
+
+  test "sal.proofs rejects non-ASCII strings cleanly without trapping" effects [alloc]
+  do
+    let badHash = "format_version = 1\nmin_accepted_version = 1\n\n[entry.\"pkg::fn#s0\"]\nversion = 1\ndeps_hash = \"é\"\nhint_kind = \"multipliers\"\nsteps = []\n"
+    match parseProofsFile(badHash)
+      case Err(message)
+        assert(containsText(message, "non-ASCII"))
+      case Ok(_)
+        assert(false)
+    end
+
+    let badStep = "format_version = 1\nmin_accepted_version = 1\n\n[entry.\"pkg::fn#s0\"]\nversion = 1\ndeps_hash = \"ok\"\nhint_kind = \"multipliers\"\nsteps = [\"é\"]\n"
+    match parseProofsFile(badStep)
+      case Err(message)
+        assert(containsText(message, "non-ASCII"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+end

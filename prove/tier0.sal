@@ -3,6 +3,10 @@ namespace prove.tier0
 
   use types::span
 
+  use util::text
+
+  use pkg::proofs
+
   use ir::mir_util
 
   use prove::types
@@ -21,6 +25,8 @@ namespace prove.tier0
 
   use prove::walk_state
 
+  use prove::walk_congruence
+
   use prove::walk_calls
 
   -- Tier 0 runs every path of an owner over exact linear terms and discharges
@@ -29,6 +35,16 @@ namespace prove.tier0
   record OwnerPath
     scope: Int
     row: Operands
+  end
+
+  record SavedProofContext
+    savedProofs: ProofsFile
+    dependenciesHash: String
+  end
+
+  record Tier0Bundle
+    verdicts: List<ProofVerdict>
+    witnesses: List<List<String>>
   end
 
   private function parameterPath(edit walker: Walker, bindings: FirSeq<FirBinding>) returns OwnerPath effects [alloc]
@@ -182,20 +198,37 @@ namespace prove.tier0
 
   record Tier0Result
     states: List<SiteState>
+    witnesses: List<List<String>>
+    exactHits: List<Bool>
+    hintHits: List<Bool>
     problem: String
+  end
+
+  private record BundleInputs
+    ownerName: String
+    siteCount: Int
+    context: SavedProofContext
   end
 
   private function finished(walker: Walker) returns Tier0Result effects [alloc]
   do
     if walker.problem == ""
-      return Tier0Result(listClone(walker.sites), "")
+      return Tier0Result(listClone(walker.sites), listClone(walker.witnesses), listClone(walker.exactHits), listClone(walker.hintHits), "")
     end
-    return Tier0Result(listNew(), walker.problem)
+    return Tier0Result(listNew(), listNew(), listNew(), listNew(), walker.problem)
   end
 
   private function isHeld(result: Tier0Result, site: Int) returns Bool
   do
     return site < listLength(result.states) and listGet(result.states, site) == SiteHeld
+  end
+
+  private function siteSteps(result: Tier0Result, site: Int) returns List<String> effects [alloc]
+  do
+    if isHeld(result, site) and site < listLength(result.witnesses)
+      return listGet(result.witnesses, site)
+    end
+    return listNew()
   end
 
   private function openReason(result: Tier0Result, site: Int) returns String
@@ -210,40 +243,93 @@ namespace prove.tier0
   end
 
   -- Expanding callees is precise but can run out of budget; using only their
-  -- contracts is cheap. A site proved either way is proved.
-  private function combinedVerdicts(expanded: Tier0Result, modular: Tier0Result, count: Int) returns List<ProofVerdict>
+  -- contracts is cheap. Applies 4-step `sal.proofs` replay per obligation.
+  private function combinedBundle(expanded: Tier0Result, modular: Tier0Result, inputs: BundleInputs) returns Tier0Bundle
     effects [alloc]
   do
     let verdicts: List<ProofVerdict> = listNew()
-    for site in 0..count
-      if isHeld(expanded, site) or isHeld(modular, site)
-        listPush(verdicts, VerdictProved(TrustTier0))
-      else
-        listPush(verdicts, VerdictUnknown(openReason(expanded, site)))
-      end
+    let witnesses: List<List<String>> = listNew()
+    let packageName = if symbolPackage(inputs.ownerName) == ""
+      "root"
+    else
+      symbolPackage(inputs.ownerName)
     end
-    return verdicts
+    for site in 0..inputs.siteCount
+      let heldExpanded = isHeld(expanded, site)
+      let heldModular = isHeld(modular, site)
+      let exactMatched = heldExpanded and site < listLength(expanded.exactHits) and listGet(expanded.exactHits, site) or heldModular and site < listLength(modular.exactHits) and listGet(modular.exactHits, site)
+      let hintMatched = heldExpanded and site < listLength(expanded.hintHits) and listGet(expanded.hintHits, site) or heldModular and site < listLength(modular.hintHits) and listGet(modular.hintHits, site)
+      let searchMatched = heldExpanded or heldModular
+      let obligationId = inputs.ownerName + "#s" + integerText(site)
+      let savedEntry = lookupProofEntry(inputs.context.savedProofs, obligationId)
+      let request = ReplayRequest(packageName, obligationId, inputs.context.dependenciesHash, inputs.context.savedProofs.minimumAcceptedVersion, exactMatched, hintMatched, searchMatched)
+      match replayProofEntry(savedEntry, request)
+        case ReplayExact(_)
+          listPush(verdicts, VerdictProved(TrustTier0))
+        case ReplayFromHint(_, _)
+          listPush(verdicts, VerdictProved(TrustTier0))
+        case ReplayFromSearch
+          listPush(verdicts, VerdictProved(TrustTier0))
+        case ReplayFailed(message)
+          if isSome(savedEntry)
+            listPush(verdicts, VerdictUnknown(message))
+          else
+            listPush(verdicts, VerdictUnknown(openReason(expanded, site)))
+          end
+      end
+      let steps = if heldExpanded and listLength(siteSteps(expanded, site)) > 0
+        siteSteps(expanded, site)
+      else
+        siteSteps(modular, site)
+      end
+      listPush(witnesses, steps)
+    end
+    return Tier0Bundle(verdicts, witnesses)
+  end
+
+  function tier0FunctionBundle(
+    functions: MirNameIndex<FirFunction>,
+    concrete: FirFunction,
+    context: SavedProofContext
+  ) returns Tier0Bundle
+    effects [alloc]
+  do
+    let subject = WalkSubject(concrete.name, siteCount(concrete.sites))
+    var expanded = newWalker(functions, subject, 4)
+    attachSavedProofs(edit expanded, context.savedProofs, context.dependenciesHash)
+    walkFunction(edit expanded, concrete)
+    var modular = newWalker(functions, subject, 0)
+    attachSavedProofs(edit modular, context.savedProofs, context.dependenciesHash)
+    walkFunction(edit modular, concrete)
+    return combinedBundle(finished(expanded), finished(modular), BundleInputs(concrete.name, subject.siteCount, context))
+  end
+
+  function tier0LawBundle(
+    functions: MirNameIndex<FirFunction>,
+    statement: FirLaw,
+    context: SavedProofContext
+  ) returns Tier0Bundle
+    effects [alloc]
+  do
+    let subject = WalkSubject(statement.name, siteCount(statement.sites))
+    var expanded = newWalker(functions, subject, 4)
+    attachSavedProofs(edit expanded, context.savedProofs, context.dependenciesHash)
+    walkLaw(edit expanded, statement)
+    var modular = newWalker(functions, subject, 0)
+    attachSavedProofs(edit modular, context.savedProofs, context.dependenciesHash)
+    walkLaw(edit modular, statement)
+    return combinedBundle(finished(expanded), finished(modular), BundleInputs(statement.name, subject.siteCount, context))
   end
 
   -- One verdict per site identifier.
   function tier0Function(functions: MirNameIndex<FirFunction>, concrete: FirFunction) returns List<ProofVerdict>
     effects [alloc]
   do
-    let subject = WalkSubject(concrete.name, siteCount(concrete.sites))
-    var expanded = newWalker(functions, subject, 4)
-    walkFunction(edit expanded, concrete)
-    var modular = newWalker(functions, subject, 0)
-    walkFunction(edit modular, concrete)
-    return combinedVerdicts(finished(expanded), finished(modular), subject.siteCount)
+    return tier0FunctionBundle(functions, concrete, SavedProofContext(emptyProofsFile(), "")).verdicts
   end
 
   function tier0Law(functions: MirNameIndex<FirFunction>, statement: FirLaw) returns List<ProofVerdict> effects [alloc]
   do
-    let subject = WalkSubject("", siteCount(statement.sites))
-    var expanded = newWalker(functions, subject, 4)
-    walkLaw(edit expanded, statement)
-    var modular = newWalker(functions, subject, 0)
-    walkLaw(edit modular, statement)
-    return combinedVerdicts(finished(expanded), finished(modular), subject.siteCount)
+    return tier0LawBundle(functions, statement, SavedProofContext(emptyProofsFile(), "")).verdicts
   end
 end
