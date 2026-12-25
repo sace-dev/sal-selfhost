@@ -1,0 +1,371 @@
+namespace runtime.sal.map
+  -- Open-addressed linear-probing hash map with compact 1-byte state bitmap
+  -- (`0 = empty, 1 = filled, 2 = tombstone`) + parallel key/value `Memory<Int64>` arrays.
+  -- Measured layout: 17 bytes/slot (1 + 8 + 8) vs 24 bytes/slot for `Option<MapEntry>` (29.2% less RAM).
+  -- Zero `unsafe`. Failed bucket probe or index bounds checks trap via `assert(false)`.
+  record MapEntry
+    key: Int64
+    value: Int64
+  end
+
+  must record SalMap
+    private states: Memory<UInt8>
+    private keys: Memory<Int64>
+    private values: Memory<Int64>
+    capacity: Int64
+    private count: Int64
+    private occupied: Int64
+    invariant states.capacity == capacity
+    invariant keys.capacity == capacity
+    invariant values.capacity == capacity
+    invariant capacity >= 8
+    invariant count >= 0
+    invariant occupied >= count
+    invariant occupied <= states.capacity
+  end
+
+  private function stateEmpty() returns UInt8
+  do
+    return 0
+  end
+
+  private function stateFilled() returns UInt8
+  do
+    return 1
+  end
+
+  private function stateTombstone() returns UInt8
+  do
+    return 2
+  end
+
+  private function minimumMapCapacity() returns Int64
+  do
+    return 8
+  end
+
+  private function maximumMapCapacity() returns Int64
+  do
+    return 4611686018427387904
+  end
+
+  private function nextPowerOfTwo(requested: Int64) returns Option<Int64>
+  do
+    if requested > maximumMapCapacity()
+      return None
+    end
+    var power = minimumMapCapacity()
+    while power < requested
+      if power >= maximumMapCapacity()
+        return None
+      end
+      power = power * 2
+    end
+    return Some(power)
+  end
+
+  -- SplitMix64 finalizer for strong avalanche across sequential, clustered, and negative `Int64` keys.
+  private function hashKey(key: Int64) returns UInt64
+  do
+    var mixed: UInt64 = 0
+    if key >= 0
+      mixed = key as UInt64
+    else
+      mixed = 18446744073709551615 as UInt64 - (0 - (key + 1)) as UInt64
+    end
+    mixed = wrappingMul(mixed ^ mixed >> 30 as UInt64, 13787848793156543929 as UInt64)
+    mixed = wrappingMul(mixed ^ mixed >> 27 as UInt64, 10723151780598845931 as UInt64)
+    return mixed ^ mixed >> 31 as UInt64
+  end
+
+  private function shouldRehash(nextOccupied: Int64, capacity: Int64) returns Bool
+  do
+    if capacity > 922337203685477580
+      return nextOccupied > capacity / 10 * 7
+    end
+    return nextOccupied * 10 > capacity * 7
+  end
+
+  private function shouldCompactInPlace(liveCount: Int64, capacity: Int64) returns Bool
+  do
+    if capacity > 922337203685477580
+      return liveCount <= capacity / 10 * 3
+    end
+    return liveCount * 10 <= capacity * 3
+  end
+
+  private function allocateZeroStates(capacity: Int64) returns Option<Memory<UInt8>> effects [alloc]
+  do
+    match memoryAllocate<UInt8>(capacity)
+      case None
+        return None
+      case Some(statesBuffer)
+        let fullRange = CopyRange(srcStart: 0, dstStart: 0, count: capacity)
+        zeroMemory(edit statesBuffer, fullRange)
+        return Some(take statesBuffer)
+    end
+  end
+
+  private function bucketIndexFor(hashValue: UInt64, step: Int64, capacity: Int64) returns Int64
+  do
+    let mask = (capacity - 1) as UInt64
+    let bucketIndex = (wrappingAdd(hashValue, step as UInt64) & mask) as Int64
+    if bucketIndex < 0 or bucketIndex >= capacity
+      assert(false)
+    end
+    return bucketIndex
+  end
+
+  -- Probes for `key` on read/remove. Traps on corrupt state or probe exhaustion (no empty slot).
+  private function probeBucketForRead(edit table: SalMap, key: Int64) returns Int64
+  do
+    let hashValue = hashKey(key)
+    var step: Int64 = 0
+    while step < table.capacity
+      let bucketIndex = bucketIndexFor(hashValue, step, table.capacity)
+      let slotState = memoryRead(table.states, bucketIndex)
+      if slotState == stateEmpty()
+        return -1
+      end
+      if slotState == stateFilled()
+        if memoryRead(table.keys, bucketIndex) == key
+          return bucketIndex
+        end
+      else if slotState != stateTombstone()
+        assert(false)
+      end
+
+      step = step + 1
+    end
+    -- Corrupt table: open-addressed map under 0.7 load factor must always have an empty slot.
+    assert(false)
+    return -1
+  end
+
+  -- Probes for insertion slot, reusing the first tombstone if `key` is absent.
+  -- Traps on corrupt state or probe exhaustion.
+  private function probeBucketForWrite(edit table: SalMap, key: Int64) returns Int64
+  do
+    let hashValue = hashKey(key)
+    var firstTombstone: Int64 = -1
+    var step: Int64 = 0
+    while step < table.capacity
+      let bucketIndex = bucketIndexFor(hashValue, step, table.capacity)
+      let slotState = memoryRead(table.states, bucketIndex)
+      if slotState == stateEmpty()
+        if firstTombstone >= 0
+          return firstTombstone
+        end
+        return bucketIndex
+      end
+      if slotState == stateFilled()
+        if memoryRead(table.keys, bucketIndex) == key
+          return bucketIndex
+        end
+      else
+        if slotState != stateTombstone()
+          assert(false)
+        end
+        if firstTombstone < 0
+          firstTombstone = bucketIndex
+        end
+      end
+      step = step + 1
+    end
+    if firstTombstone >= 0
+      return firstTombstone
+    end
+    -- Corrupt table: no empty or tombstone slot available.
+    assert(false)
+    return -1
+  end
+
+  private function rehashMap(edit table: SalMap, targetCapacity: Int64) returns Bool effects [alloc]
+  do
+    match nextPowerOfTwo(targetCapacity)
+      case None
+        return false
+      case Some(nextCapacity)
+        match allocateZeroStates(nextCapacity)
+          case None
+            return false
+          case Some(nextStates)
+            match memoryAllocate<Int64>(nextCapacity)
+              case None
+                memoryFree(take nextStates)
+                return false
+              case Some(nextKeys)
+                match memoryAllocate<Int64>(nextCapacity)
+                  case None
+                    memoryFree(take nextStates)
+                    memoryFree(take nextKeys)
+                    return false
+                  case Some(nextValues)
+                    var oldIndex: Int64 = 0
+                    while oldIndex < table.capacity
+                      let slotState = memoryRead(table.states, oldIndex)
+                      if slotState == stateFilled()
+                        let entryKey = memoryRead(table.keys, oldIndex)
+                        let entryValue = memoryRead(table.values, oldIndex)
+                        let hashValue = hashKey(entryKey)
+                        var step: Int64 = 0
+                        var placed = false
+                        while step < nextCapacity
+                          let bucketIndex = bucketIndexFor(hashValue, step, nextCapacity)
+                          if memoryRead(nextStates, bucketIndex) == stateEmpty()
+                            let _ = memoryTake(edit nextStates, bucketIndex)
+                            let filledFlag = stateFilled()
+                            let keyCopy = entryKey
+                            let valueCopy = entryValue
+                            memoryWrite(edit nextStates, bucketIndex, take filledFlag)
+                            memoryWrite(edit nextKeys, bucketIndex, take keyCopy)
+                            memoryWrite(edit nextValues, bucketIndex, take valueCopy)
+                            placed = true
+                            break
+                          end
+                          step = step + 1
+                        end
+                        if not placed
+                          assert(false)
+                        end
+                      end
+                      oldIndex = oldIndex + 1
+                    end
+                    let oldStates = memorySwap(edit table.states, take nextStates)
+                    let oldKeys = memorySwap(edit table.keys, take nextKeys)
+                    let oldValues = memorySwap(edit table.values, take nextValues)
+                    memoryFree(take oldStates)
+                    memoryFree(take oldKeys)
+                    memoryFree(take oldValues)
+                    table.capacity = nextCapacity
+                    table.occupied = table.count
+                    return true
+                end
+            end
+        end
+    end
+  end
+
+  function mapNew(initialCapacity: Int64) returns Option<SalMap> effects [alloc]
+  do
+    match nextPowerOfTwo(initialCapacity)
+      case None
+        return None
+      case Some(targetCapacity)
+        match allocateZeroStates(targetCapacity)
+          case None
+            return None
+          case Some(statesBuffer)
+            match memoryAllocate<Int64>(targetCapacity)
+              case None
+                memoryFree(take statesBuffer)
+                return None
+              case Some(keysBuffer)
+                match memoryAllocate<Int64>(targetCapacity)
+                  case None
+                    memoryFree(take statesBuffer)
+                    memoryFree(take keysBuffer)
+                    return None
+                  case Some(valuesBuffer)
+                    let created = SalMap(
+                      states: take statesBuffer,
+                      keys: take keysBuffer,
+                      values: take valuesBuffer,
+                      capacity: targetCapacity,
+                      count: 0,
+                      occupied: 0,
+                    )
+                    return Some(take created)
+                end
+            end
+        end
+    end
+  end
+
+  function mapLength(edit table: SalMap) returns Int64
+  do
+    return table.count
+  end
+
+  function mapCapacity(edit table: SalMap) returns Int64
+  do
+    return table.capacity
+  end
+
+  function mapInsert(edit table: SalMap, entry: MapEntry) returns Bool effects [alloc]
+  do
+    let existingBucket = probeBucketForRead(edit table, entry.key)
+    if existingBucket >= 0
+      let _ = memoryTake(edit table.values, existingBucket)
+      let valueCopy = entry.value
+      memoryWrite(edit table.values, existingBucket, take valueCopy)
+      return true
+    end
+    if shouldRehash(table.occupied + 1, table.capacity)
+      var nextCapacity = table.capacity
+      if not shouldCompactInPlace(table.count, table.capacity)
+        if table.capacity >= maximumMapCapacity()
+          return false
+        end
+        nextCapacity = table.capacity * 2
+      end
+      if not rehashMap(edit table, nextCapacity)
+        return false
+      end
+    end
+    let bucketIndex = probeBucketForWrite(edit table, entry.key)
+    let previousState = memoryRead(table.states, bucketIndex)
+    let _ = memoryTake(edit table.states, bucketIndex)
+    let filledFlag = stateFilled()
+    let keyCopy = entry.key
+    let valueCopy = entry.value
+    memoryWrite(edit table.states, bucketIndex, take filledFlag)
+    memoryWrite(edit table.keys, bucketIndex, take keyCopy)
+    memoryWrite(edit table.values, bucketIndex, take valueCopy)
+    if previousState == stateEmpty()
+      table.count = table.count + 1
+      table.occupied = table.occupied + 1
+    else if previousState == stateTombstone()
+      table.count = table.count + 1
+    end
+
+    return true
+  end
+
+  function mapGet(edit table: SalMap, key: Int64) returns Option<Int64>
+  do
+    let bucketIndex = probeBucketForRead(edit table, key)
+    if bucketIndex < 0
+      return None
+    end
+    return Some(memoryRead(table.values, bucketIndex))
+  end
+
+  function mapHas(edit table: SalMap, key: Int64) returns Bool
+  do
+    return probeBucketForRead(edit table, key) >= 0
+  end
+
+  function mapRemove(edit table: SalMap, key: Int64) returns Option<Int64>
+  do
+    let bucketIndex = probeBucketForRead(edit table, key)
+    if bucketIndex < 0
+      return None
+    end
+    let _ = memoryTake(edit table.keys, bucketIndex)
+    let removedValue = memoryTake(edit table.values, bucketIndex)
+    let _ = memoryTake(edit table.states, bucketIndex)
+    let tombstoneFlag = stateTombstone()
+    memoryWrite(edit table.states, bucketIndex, take tombstoneFlag)
+    table.count = table.count - 1
+    return Some(removedValue)
+  end
+
+  function mapFree(take table: SalMap) effects [alloc]
+  do
+    let SalMap(states: ownedStates, keys: ownedKeys, values: ownedValues, capacity: _, count: _, occupied: _) = take table
+    memoryFree(take ownedStates)
+    memoryFree(take ownedKeys)
+    memoryFree(take ownedValues)
+  end
+end

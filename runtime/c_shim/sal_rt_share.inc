@@ -108,3 +108,9 @@ int64_t sal_rt_share_promote(int64_t handle) {
     free(work.scratch);
     return work.failed ? sal_rt_set_trap(1) : handle;
 }
+
+int64_t sal_rt_share_is_unique(int64_t handle) {
+    Block *block = require_block(handle, OWN);
+    if (!block) return 0;
+    return (writable(block) && !load_count(alias_count(handle))) ? 1 : 0;
+}

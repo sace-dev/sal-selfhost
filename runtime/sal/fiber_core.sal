@@ -1,0 +1,424 @@
+namespace runtime.sal.fiber_core
+  use runtime::sal::fiber_deque
+
+  choice TaskState
+    Ready
+    Running
+    Parked
+    Completed
+    Cancelled
+  end
+
+  record ScopeHandle
+    scopeIdentifier: UInt64
+    parentIdentifier: UInt64
+    private stateAddress: UInt64
+  end
+
+  must record FiberScope
+    scopeIdentifier: UInt64
+    parentIdentifier: UInt64
+    private stateWords: Memory<UInt64>
+  end
+
+  record FiberTask
+    scopeIdentifier: UInt64
+    taskState: TaskState
+    stepsRemaining: Int64
+    stepsExecuted: Int64
+    stackBaseAddress: UInt64
+    stackSizeBytes: Int64
+    guardSizeBytes: Int64
+    wakePending: Bool
+    queued: Bool
+  end
+
+  must record FiberScheduler
+    private readyDeque: ReadyDeque
+    taskTable: Memory<FiberTask>
+    taskCount: Int64
+    private scopes: List<ScopeHandle>
+    stackArena: Memory<UInt8>
+    tickCounter: UInt64
+  end
+
+  function scopeCreate(scopeIdentifier: UInt64, parentIdentifier: UInt64) returns Option<FiberScope> effects [alloc]
+  do
+    match memoryAllocate<UInt64>(2 as Int64)
+      case None
+        return None
+      case Some(words)
+        memoryWrite(edit words, 0 as Int64, take 0 as UInt64)
+        memoryWrite(edit words, 1 as Int64, take 0 as UInt64)
+        return Some(FiberScope(scopeIdentifier: scopeIdentifier, parentIdentifier: parentIdentifier, stateWords: take words))
+    end
+  end
+
+  function scopeDestroy(take fiberScope: FiberScope) effects [alloc]
+  do
+    let FiberScope(scopeIdentifier: _, parentIdentifier: _, stateWords: ownedWords) = take fiberScope
+    memoryFree(take ownedWords)
+  end
+
+  function scopeHandle(edit fiberScope: FiberScope) returns ScopeHandle
+  do
+    return unsafe do
+      -- Safety: `stateWords` is a live 2-word 8-byte aligned `Memory<UInt64>` allocation.
+      ScopeHandle(
+        scopeIdentifier: fiberScope.scopeIdentifier,
+        parentIdentifier: fiberScope.parentIdentifier,
+        stateAddress: memoryAsRawPtr(fiberScope.stateWords),
+      )
+    end
+  end
+
+  unsafe function scopeActiveChildren(handle: ScopeHandle) returns UInt64
+  do
+    return unsafe do
+      -- Safety: Caller guarantees `handle` references a live `FiberScope`; word 0 is `activeChildren`.
+      atomicLoad<UInt64>(handle.stateAddress, Acquire)
+    end
+  end
+
+  unsafe function scopeCancel(handle: ScopeHandle)
+  do
+    unsafe do
+      -- Safety: Caller guarantees `handle` references a live `FiberScope`; word 1 is `cancelled`.
+      atomicStore<UInt64>(wrappingAdd(handle.stateAddress, 8 as UInt64), 1 as UInt64, Release)
+      memoryFence(SeqCst)
+    end
+  end
+
+  unsafe function scopeIsCancelled(handle: ScopeHandle) returns Bool
+  do
+    return unsafe do
+      -- Safety: Caller guarantees `handle` references a live `FiberScope`; word 1 is `cancelled`.
+      atomicLoad<UInt64>(wrappingAdd(handle.stateAddress, 8 as UInt64), Acquire) != 0 as UInt64
+    end
+  end
+
+  function schedulerCreate(taskCapacity: Int64, dequeCapacity: Int64) returns Option<FiberScheduler> effects [alloc]
+  do
+    if taskCapacity <= 0 as Int64 or dequeCapacity < taskCapacity or taskCapacity > 132458812569720 as Int64
+      return None
+    end
+    match dequeCreate(dequeCapacity)
+      case None
+        return None
+      case Some(createdDeque)
+        match memoryAllocate<FiberTask>(taskCapacity)
+          case None
+            dequeDestroy(take createdDeque)
+            return None
+          case Some(tasksMemory)
+            match memoryAllocate<UInt8>(taskCapacity * 69632 as Int64)
+              case None
+                memoryFree(take tasksMemory)
+                dequeDestroy(take createdDeque)
+                return None
+              case Some(arenaMemory)
+                return Some(FiberScheduler(
+                  readyDeque: take createdDeque,
+                  taskTable: take tasksMemory,
+                  taskCount: 0 as Int64,
+                  scopes: listNew(),
+                  stackArena: take arenaMemory,
+                  tickCounter: 0 as UInt64,
+                ))
+            end
+        end
+    end
+  end
+
+  function schedulerDestroy(take scheduler: FiberScheduler) effects [alloc]
+  do
+    let FiberScheduler(readyDeque: ownedDeque, taskTable: ownedTasks, taskCount: _, scopes: _, stackArena: ownedArena, tickCounter: _) = take scheduler
+    dequeDestroy(take ownedDeque)
+    memoryFree(take ownedTasks)
+    memoryFree(take ownedArena)
+  end
+
+  private function hasRegisteredScope(scopes: List<ScopeHandle>, scopeIdentifier: UInt64) returns Bool
+  do
+    for handle in scopes
+      if handle.scopeIdentifier == scopeIdentifier
+        return true
+      end
+    end
+    return false
+  end
+
+  private function adjustScopeChildren(edit scheduler: FiberScheduler, scopeIdentifier: UInt64, delta: UInt64)
+  do
+    var currentScope = scopeIdentifier
+    var remainingHops = listLength(scheduler.scopes)
+    while currentScope != 0 as UInt64 and remainingHops > 0
+      var nextParent: UInt64 = 0 as UInt64
+      for handle in scheduler.scopes
+        if handle.scopeIdentifier == currentScope
+          unsafe do
+            -- Safety: Registered `ScopeHandle` references a live `FiberScope`; word 0 is `activeChildren`.
+            let _ = atomicFetchAdd<UInt64>(handle.stateAddress, delta, AcqRel)
+          end
+          nextParent = handle.parentIdentifier
+        end
+      end
+      currentScope = nextParent
+      remainingHops = remainingHops - 1
+    end
+  end
+
+  private function isScopeCancelled(scopes: List<ScopeHandle>, scopeIdentifier: UInt64) returns Bool
+  do
+    var currentScope = scopeIdentifier
+    var remainingHops = listLength(scopes)
+    while currentScope != 0 as UInt64 and remainingHops > 0
+      var nextParent: UInt64 = 0 as UInt64
+      for handle in scopes
+        if handle.scopeIdentifier == currentScope
+          let cancelled = unsafe do
+            -- Safety: Registered `ScopeHandle` references a live `FiberScope`.
+            scopeIsCancelled(handle)
+          end
+          if cancelled
+            return true
+          end
+          nextParent = handle.parentIdentifier
+        end
+      end
+      currentScope = nextParent
+      remainingHops = remainingHops - 1
+    end
+    return false
+  end
+
+  private function enqueueTask(edit scheduler: FiberScheduler, taskIndex: Int64, taskIdentifier: UInt64) returns Bool
+  do
+    var task = memoryRead(scheduler.taskTable, taskIndex)
+    if task.queued
+      return true
+    end
+    if not dequePush(edit scheduler.readyDeque, taskIdentifier)
+      return false
+    end
+    task.queued = true
+    memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+    return true
+  end
+
+  -- Safety: The `FiberScope` backing `handle` must outlive `scheduler`'s use of it.
+  unsafe function schedulerRegisterScope(edit scheduler: FiberScheduler, handle: ScopeHandle) returns Bool effects [alloc]
+  do
+    if handle.scopeIdentifier == 0 as UInt64 or hasRegisteredScope(scheduler.scopes, handle.scopeIdentifier)
+      return false
+    end
+    if handle.parentIdentifier != 0 as UInt64 and not hasRegisteredScope(scheduler.scopes, handle.parentIdentifier)
+      return false
+    end
+    if handle.parentIdentifier != 0 as UInt64 and isScopeCancelled(scheduler.scopes, handle.parentIdentifier)
+      unsafe do
+        -- Safety: Caller guarantees `handle` references a live `FiberScope` that outlives `scheduler`'s use of it.
+        scopeCancel(handle)
+      end
+    end
+    listPush(scheduler.scopes, handle)
+    return true
+  end
+
+  function schedulerSpawn(edit scheduler: FiberScheduler, scope: UInt64, steps: Int64) returns Option<UInt64>
+  do
+    if scheduler.taskCount >= scheduler.taskTable.capacity or steps <= 0 as Int64 or not hasRegisteredScope(scheduler.scopes, scope)
+      return None
+    end
+    let taskIndex = scheduler.taskCount
+    let taskIdentifier = (taskIndex + 1 as Int64) as UInt64
+    let stackBase = unsafe do
+      -- Safety: `stackArena` is a live `Memory<UInt8>` allocation owned by `scheduler`.
+      wrappingAdd(memoryAsRawPtr(scheduler.stackArena), wrappingAdd(wrappingMul(taskIndex as UInt64, 69632 as UInt64), 4096 as UInt64))
+    end
+    let task = FiberTask(
+      scopeIdentifier: scope,
+      taskState: Ready,
+      stepsRemaining: steps,
+      stepsExecuted: 0 as Int64,
+      stackBaseAddress: stackBase,
+      stackSizeBytes: 65536 as Int64,
+      guardSizeBytes: 4096 as Int64,
+      wakePending: false,
+      queued: false,
+    )
+    memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+    if not enqueueTask(edit scheduler, taskIndex, taskIdentifier)
+      return None
+    end
+    scheduler.taskCount = taskIndex + 1 as Int64
+    adjustScopeChildren(edit scheduler, scope, 1 as UInt64)
+    return Some(taskIdentifier)
+  end
+
+  function schedulerYield(edit scheduler: FiberScheduler, taskIdentifier: UInt64) returns Bool
+  do
+    if taskIdentifier == 0 as UInt64 or taskIdentifier > scheduler.taskCount as UInt64
+      return false
+    end
+    let taskIndex = (taskIdentifier - 1 as UInt64) as Int64
+    var task = memoryRead(scheduler.taskTable, taskIndex)
+    if task.taskState != Running and task.taskState != Ready
+      return false
+    end
+    task.taskState = Ready
+    memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+    if not enqueueTask(edit scheduler, taskIndex, taskIdentifier)
+      return false
+    end
+    scheduler.tickCounter = wrappingAdd(scheduler.tickCounter, 1 as UInt64)
+    return true
+  end
+
+  function schedulerPark(edit scheduler: FiberScheduler, taskIdentifier: UInt64) returns Bool
+  do
+    if taskIdentifier == 0 as UInt64 or taskIdentifier > scheduler.taskCount as UInt64
+      return false
+    end
+    let taskIndex = (taskIdentifier - 1 as UInt64) as Int64
+    var task = memoryRead(scheduler.taskTable, taskIndex)
+    if task.taskState != Ready and task.taskState != Running
+      return false
+    end
+    if isScopeCancelled(scheduler.scopes, task.scopeIdentifier)
+      let ownerScope = task.scopeIdentifier
+      task.taskState = Cancelled
+      task.wakePending = false
+      memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+      adjustScopeChildren(edit scheduler, ownerScope, wrappingSub(0 as UInt64, 1 as UInt64))
+      return false
+    end
+    if task.wakePending
+      task.taskState = Ready
+      task.wakePending = false
+      memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+      let _ = enqueueTask(edit scheduler, taskIndex, taskIdentifier)
+      return false
+    end
+    task.taskState = Parked
+    memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+    return true
+  end
+
+  function schedulerWake(edit scheduler: FiberScheduler, taskIdentifier: UInt64) returns Bool
+  do
+    if taskIdentifier == 0 as UInt64 or taskIdentifier > scheduler.taskCount as UInt64
+      return false
+    end
+    let taskIndex = (taskIdentifier - 1 as UInt64) as Int64
+    var task = memoryRead(scheduler.taskTable, taskIndex)
+    if task.taskState == Parked
+      if not enqueueTask(edit scheduler, taskIndex, taskIdentifier)
+        return false
+      end
+      var wokenTask = memoryRead(scheduler.taskTable, taskIndex)
+      wokenTask.taskState = Ready
+      wokenTask.wakePending = false
+      memoryWrite(edit scheduler.taskTable, taskIndex, take wokenTask)
+      return true
+    end
+    if task.taskState != Ready and task.taskState != Running
+      return false
+    end
+    task.wakePending = true
+    memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+    return true
+  end
+
+  function schedulerCancelScope(edit scheduler: FiberScheduler, scopeIdentifier: UInt64) returns Int64
+  do
+    var propagated = true
+    while propagated
+      propagated = false
+      for candidate in scheduler.scopes
+        let alreadyCancelled = unsafe do
+          -- Safety: Registered `ScopeHandle` references a live `FiberScope`.
+          scopeIsCancelled(candidate)
+        end
+        if not alreadyCancelled and (candidate.scopeIdentifier == scopeIdentifier or candidate.parentIdentifier != 0 as UInt64 and isScopeCancelled(scheduler.scopes, candidate.parentIdentifier))
+          unsafe do
+            -- Safety: Registered `ScopeHandle` references a live `FiberScope`.
+            scopeCancel(candidate)
+          end
+          propagated = true
+        end
+      end
+    end
+    var wokenCount: Int64 = 0 as Int64
+    var taskIndex: Int64 = 0 as Int64
+    while taskIndex < scheduler.taskCount
+      let candidateTask = memoryRead(scheduler.taskTable, taskIndex)
+      if candidateTask.taskState == Parked and isScopeCancelled(scheduler.scopes, candidateTask.scopeIdentifier)
+        if schedulerWake(edit scheduler, (taskIndex + 1 as Int64) as UInt64)
+          wokenCount = wokenCount + 1 as Int64
+        end
+      end
+      taskIndex = taskIndex + 1 as Int64
+    end
+    return wokenCount
+  end
+
+  function schedulerStep(edit scheduler: FiberScheduler) returns Option<UInt64>
+  do
+    while true
+      let stealResult = unsafe do
+        -- Safety: `scheduler.readyDeque` is owned and live for the duration of `schedulerStep`.
+        dequeSteal(dequeEndpoint(edit scheduler.readyDeque))
+      end
+      match stealResult
+        case StealEmpty
+          return None
+        case StealRetry
+        case StealValue(taskIdentifier)
+          let taskIndex = (taskIdentifier - 1 as UInt64) as Int64
+          var task = memoryRead(scheduler.taskTable, taskIndex)
+          task.queued = false
+          if task.taskState == Ready
+            let ownerScope = task.scopeIdentifier
+            task.taskState = Running
+            memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+            var runningTask = memoryRead(scheduler.taskTable, taskIndex)
+            scheduler.tickCounter = wrappingAdd(scheduler.tickCounter, 1 as UInt64)
+            if isScopeCancelled(scheduler.scopes, ownerScope)
+              runningTask.taskState = Cancelled
+              memoryWrite(edit scheduler.taskTable, taskIndex, take runningTask)
+              adjustScopeChildren(edit scheduler, ownerScope, wrappingSub(0 as UInt64, 1 as UInt64))
+            else
+              runningTask.stepsExecuted = runningTask.stepsExecuted + 1 as Int64
+              runningTask.stepsRemaining = runningTask.stepsRemaining - 1 as Int64
+              if runningTask.stepsRemaining <= 0 as Int64
+                runningTask.taskState = Completed
+                memoryWrite(edit scheduler.taskTable, taskIndex, take runningTask)
+                adjustScopeChildren(edit scheduler, ownerScope, wrappingSub(0 as UInt64, 1 as UInt64))
+              else
+                runningTask.taskState = Ready
+                memoryWrite(edit scheduler.taskTable, taskIndex, take runningTask)
+                let _ = enqueueTask(edit scheduler, taskIndex, taskIdentifier)
+              end
+            end
+            return Some(taskIdentifier)
+          else
+            memoryWrite(edit scheduler.taskTable, taskIndex, take task)
+          end
+      end
+    end
+    return None
+  end
+
+  function schedulerRunToCompletion(edit scheduler: FiberScheduler, tickLimit: Int64) returns Int64
+  do
+    var executedSteps: Int64 = 0 as Int64
+    while executedSteps < tickLimit
+      if schedulerStep(edit scheduler) == None
+        return executedSteps
+      end
+      executedSteps = executedSteps + 1 as Int64
+    end
+    return executedSteps
+  end
+end

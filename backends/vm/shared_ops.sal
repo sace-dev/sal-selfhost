@@ -1,0 +1,330 @@
+namespace backends.vm.shared_ops
+  use backends::vm::value
+
+  use ir::shared_operations
+
+  use types::bc
+
+  use types::span
+
+  -- Refcounted payload block backing one or more `Shared<item>` handles.
+  -- `everShared` latches true once promoted across threads so `sharedIsUnique`
+  -- preserves the C runtime v1 rule of never writing previously shared blocks in place.
+  record VmSharedBlock
+    referenceCount: Int
+    everShared: Bool
+    alive: Bool
+    value: VmValue
+  end
+
+  -- Individual handle cell pointing at a `VmSharedBlock`. Detach redirects the
+  -- handle to a fresh unique block while clones retain their own handle cells.
+  record VmSharedHandle
+    blockId: Int
+    alive: Bool
+  end
+
+  record VmSharedTable
+    blocks: List<VmSharedBlock>
+    handles: List<VmSharedHandle>
+    liveBlocks: Int
+    releasedBlocks: Int
+  end
+
+  function vmSharedTableNew() returns VmSharedTable effects [alloc]
+  do
+    return VmSharedTable(listNew(), listNew(), 0, 0)
+  end
+
+  function vmSharedTrap(message: String) returns VmResult
+  do
+    return VmTrapped(VmTrap(code: Contract, site: None, message: message, isResourceLimit: false))
+  end
+
+  function vmSharedHandleValue(handleId: Int) returns VmValue effects [alloc]
+  do
+    var fields: List<VmValue> = listNew()
+    listPush(fields, VmInteger(handleId as UInt128, BytecodeInt64))
+    return VmRecord(sharedTypeName(), fields)
+  end
+
+  function vmExtractSharedHandleId(value: VmValue) returns Option<Int>
+  do
+    return match value
+      case VmRecord(name, fields)
+        if name == sharedTypeName() and listLength(fields) >= 1
+          match listGet(fields, 0)
+            case VmInteger(bits, _)
+              Some(bits as Int)
+            else
+              None
+          end
+        else
+          None
+        end
+      case VmHandle(handleId)
+        Some(handleId)
+      else
+        None
+    end
+  end
+
+  function vmResolveSharedHandle(table: VmSharedTable, handleValue: VmValue) returns Option<Int>
+  do
+    match vmExtractSharedHandleId(handleValue)
+      case None
+        return None
+      case Some(handleId)
+        if handleId < 0 or handleId >= listLength(table.handles)
+          return None
+        end
+        let handle = listGet(table.handles, handleId)
+        if not handle.alive or handle.blockId < 0 or handle.blockId >= listLength(table.blocks)
+          return None
+        end
+        let block = listGet(table.blocks, handle.blockId)
+        if not block.alive
+          return None
+        end
+        return Some(handleId)
+    end
+  end
+
+  function vmDecrementBlock(edit table: VmSharedTable, blockId: Int) returns Option<VmValue> effects [alloc]
+  do
+    let block = listGet(table.blocks, blockId)
+    if block.referenceCount <= 1
+      let freedValue = block.value
+      listSet(table.blocks, blockId, VmSharedBlock(0, block.everShared, false, VmUnit))
+      table.liveBlocks = table.liveBlocks - 1
+      table.releasedBlocks = table.releasedBlocks + 1
+      return Some(freedValue)
+    else
+      listSet(table.blocks, blockId, VmSharedBlock(block.referenceCount - 1, block.everShared, true, block.value))
+      return None
+    end
+  end
+
+  private function vmDetachHandleById(edit table: VmSharedTable, handleId: Int) returns VmResult effects [alloc]
+  do
+    let handle = listGet(table.handles, handleId)
+    let block = listGet(table.blocks, handle.blockId)
+    if block.referenceCount == 1 and not block.everShared
+      return VmSuccess(VmUnit)
+    end
+    let clonedValue = vmDeepClone(block.value)
+    let freshBlockId = listLength(table.blocks)
+    listPush(table.blocks, VmSharedBlock(1, false, true, clonedValue))
+    table.liveBlocks = table.liveBlocks + 1
+    let _ = vmDecrementBlock(edit table, handle.blockId)
+    listSet(table.handles, handleId, VmSharedHandle(freshBlockId, true))
+    return VmSuccess(VmUnit)
+  end
+
+  -- Clones a live `Shared<item>` handle during value copying; dead handles pass through unchanged.
+  function vmSharedCloneValue(edit table: VmSharedTable, handleValue: VmValue) returns VmValue effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return handleValue
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        let block = listGet(table.blocks, handle.blockId)
+        listSet(table.blocks, handle.blockId, VmSharedBlock(block.referenceCount + 1, block.everShared, true, block.value))
+        let clonedHandleId = listLength(table.handles)
+        listPush(table.handles, VmSharedHandle(handle.blockId, true))
+        return vmSharedHandleValue(clonedHandleId)
+    end
+  end
+
+  -- Drops a `Shared<item>` handle at scope exit without trapping if already explicitly released.
+  function vmSharedDropValue(edit table: VmSharedTable, handleValue: VmValue) returns Option<VmValue> effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return None
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        listSet(table.handles, handleId, VmSharedHandle(handle.blockId, false))
+        return vmDecrementBlock(edit table, handle.blockId)
+    end
+  end
+
+  -- Marks a `Shared<item>` block as having been shared across threads.
+  function vmSharedPromote(edit table: VmSharedTable, handleValue: VmValue) returns VmResult effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("sharedPromote requires a live Shared handle")
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        let block = listGet(table.blocks, handle.blockId)
+        listSet(table.blocks, handle.blockId, VmSharedBlock(block.referenceCount, true, block.alive, block.value))
+        return VmSuccess(handleValue)
+    end
+  end
+
+  private function vmSharedPromoteList(edit table: VmSharedTable, items: List<VmValue>) effects [alloc]
+  do
+    for index in 0..listLength(items)
+      vmSharedPromoteValue(edit table, listGet(items, index))
+    end
+  end
+
+  -- Recursively marks any `Shared<item>` handles reachable from a value sent across fibers.
+  function vmSharedPromoteValue(edit table: VmSharedTable, value: VmValue) effects [alloc]
+  do
+    match value
+      case VmRecord(name, fields)
+        if name == sharedTypeName()
+          match vmResolveSharedHandle(table, value)
+            case Some(handleId)
+              let handle = listGet(table.handles, handleId)
+              let block = listGet(table.blocks, handle.blockId)
+              listSet(table.blocks, handle.blockId, VmSharedBlock(block.referenceCount, true, block.alive, block.value))
+              vmSharedPromoteValue(edit table, block.value)
+            case None
+          end
+        else
+          vmSharedPromoteList(edit table, fields)
+        end
+      case VmChoice(_, _, fields)
+        vmSharedPromoteList(edit table, fields)
+      case VmArray(items)
+        vmSharedPromoteList(edit table, items)
+      case VmSlice(items, _, _)
+        vmSharedPromoteList(edit table, items)
+      case VmList(items)
+        vmSharedPromoteList(edit table, items)
+      case VmMap(keys, values)
+        vmSharedPromoteList(edit table, keys)
+        vmSharedPromoteList(edit table, values)
+      case VmOwn(cell)
+        vmSharedPromoteList(edit table, cell)
+      case VmSecret(cell)
+        vmSharedPromoteList(edit table, cell)
+      else
+        return
+    end
+  end
+
+  private function vmSharedNew(edit table: VmSharedTable, initialValue: VmValue) returns VmResult effects [alloc]
+  do
+    let blockId = listLength(table.blocks)
+    listPush(table.blocks, VmSharedBlock(1, false, true, initialValue))
+    table.liveBlocks = table.liveBlocks + 1
+    let handleId = listLength(table.handles)
+    listPush(table.handles, VmSharedHandle(blockId, true))
+    return VmSuccess(vmSharedHandleValue(handleId))
+  end
+
+  private function vmSharedClone(edit table: VmSharedTable, handleValue: VmValue) returns VmResult effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("sharedClone requires a live Shared handle")
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        let block = listGet(table.blocks, handle.blockId)
+        listSet(table.blocks, handle.blockId, VmSharedBlock(block.referenceCount + 1, block.everShared, true, block.value))
+        let clonedHandleId = listLength(table.handles)
+        listPush(table.handles, VmSharedHandle(handle.blockId, true))
+        return VmSuccess(vmSharedHandleValue(clonedHandleId))
+    end
+  end
+
+  private function vmSharedIsUnique(table: VmSharedTable, handleValue: VmValue) returns VmResult
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("sharedIsUnique requires a live Shared handle")
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        let block = listGet(table.blocks, handle.blockId)
+        return VmSuccess(VmBool(block.referenceCount == 1 and not block.everShared))
+    end
+  end
+
+  private function vmSharedDetach(edit table: VmSharedTable, handleValue: VmValue) returns VmResult effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("sharedDetach requires a live Shared handle")
+      case Some(handleId)
+        return vmDetachHandleById(edit table, handleId)
+    end
+  end
+
+  private function vmSharedRead(table: VmSharedTable, handleValue: VmValue) returns VmResult effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("sharedRead requires a live Shared handle")
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        let block = listGet(table.blocks, handle.blockId)
+        return VmSuccess(vmDeepClone(block.value))
+    end
+  end
+
+  private function vmSharedSwap(edit table: VmSharedTable, handleValue: VmValue, replacementValue: VmValue) returns VmResult
+    effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("sharedSwap requires a live Shared handle")
+      case Some(handleId)
+        match vmDetachHandleById(edit table, handleId)
+          case VmTrapped(fault)
+            return VmTrapped(fault)
+          case VmSuccess(_)
+        end
+        let handle = listGet(table.handles, handleId)
+        let block = listGet(table.blocks, handle.blockId)
+        let previousValue = block.value
+        listSet(table.blocks, handle.blockId, VmSharedBlock(block.referenceCount, block.everShared, true, replacementValue))
+        return VmSuccess(previousValue)
+    end
+  end
+
+  private function vmSharedRelease(edit table: VmSharedTable, handleValue: VmValue) returns VmResult effects [alloc]
+  do
+    match vmResolveSharedHandle(table, handleValue)
+      case None
+        return vmSharedTrap("use after release or double release of Shared handle")
+      case Some(handleId)
+        let handle = listGet(table.handles, handleId)
+        listSet(table.handles, handleId, VmSharedHandle(handle.blockId, false))
+        let _ = vmDecrementBlock(edit table, handle.blockId)
+        return VmSuccess(VmUnit)
+    end
+  end
+
+  function vmSharedOperation(edit table: VmSharedTable, symbol: String, arguments: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    let argumentCount = listLength(arguments)
+    if symbol == sharedNewSymbol() and argumentCount == 1
+      return vmSharedNew(edit table, listGet(arguments, 0))
+    end
+    if symbol == sharedCloneSymbol() and argumentCount == 1
+      return vmSharedClone(edit table, listGet(arguments, 0))
+    end
+    if symbol == sharedIsUniqueSymbol() and argumentCount == 1
+      return vmSharedIsUnique(table, listGet(arguments, 0))
+    end
+    if symbol == sharedDetachSymbol() and argumentCount == 1
+      return vmSharedDetach(edit table, listGet(arguments, 0))
+    end
+    if symbol == sharedReadSymbol() and argumentCount == 1
+      return vmSharedRead(table, listGet(arguments, 0))
+    end
+    if symbol == sharedSwapSymbol() and argumentCount == 2
+      return vmSharedSwap(edit table, listGet(arguments, 0), listGet(arguments, 1))
+    end
+    if symbol == sharedReleaseSymbol() and argumentCount == 1
+      return vmSharedRelease(edit table, listGet(arguments, 0))
+    end
+    return vmSharedTrap("unsupported Shared operation: " + symbol)
+  end
+end

@@ -1,0 +1,231 @@
+namespace runtime.sal.slab_owner
+  -- Assumption tag identifying the multi-threaded remote-free inbox memory model.
+  function slabAssumptionLabel() returns String
+  do
+    return "model:remote-inbox"
+  end
+
+  -- Aligned slab size in bytes (256 KiB), matching `SLAB_BYTES` in `sal_rt_slab.inc`.
+  function slabAlignmentBytes() returns UInt64
+  do
+    return 262144 as UInt64
+  end
+
+  -- Reserved 16-byte aligned slab header bytes at the start of every aligned slab.
+  function slabHeaderBytes() returns UInt64
+  do
+    return 64 as UInt64
+  end
+
+  -- Mask any cell address inside a 256 KiB aligned slab down to its slab header base.
+  function cellHome(cellAddress: UInt64) returns UInt64
+  do
+    return unsafe do
+      -- Safety: Pure pointer-alignment arithmetic masking the low 18 bits of a cell
+      -- address inside a 256 KiB aligned slab; performs no memory dereference.
+      let alignmentMask = wrappingSub(0 as UInt64, slabAlignmentBytes())
+      cellAddress & alignmentMask
+    end
+  end
+
+  -- Copyable cross-fiber endpoint referencing an owner's atomic control words.
+  record OwnerEndpoint
+    remoteHeadAddress: UInt64
+    heldCountAddress: UInt64
+    retiredAddress: UInt64
+  end
+
+  -- Thread-owning slab controller: fast local free list plus lock-free remote-free inbox.
+  must record SlabOwner
+    localHead: UInt64
+    localLiveCount: UInt64
+    remoteHead: Memory<UInt64>
+    heldCount: Memory<UInt64>
+    retiredFlag: Memory<UInt64>
+  end
+
+  private function allocateZeroedWord() returns Option<Memory<UInt64>> effects [alloc]
+  do
+    match memoryAllocate<UInt64>(1 as Int64)
+      case None
+        return None
+      case Some(wordMemory)
+        memoryWrite(edit wordMemory, 0 as Int64, take 0 as UInt64)
+        return Some(take wordMemory)
+    end
+  end
+
+  function ownerCreate() returns Option<SlabOwner> effects [alloc]
+  do
+    match allocateZeroedWord()
+      case None
+        return None
+      case Some(remoteHeadMemory)
+        match allocateZeroedWord()
+          case None
+            memoryFree(take remoteHeadMemory)
+            return None
+          case Some(heldCountMemory)
+            match allocateZeroedWord()
+              case None
+                memoryFree(take remoteHeadMemory)
+                memoryFree(take heldCountMemory)
+                return None
+              case Some(retiredFlagMemory)
+                return Some(SlabOwner(
+                  localHead: 0 as UInt64,
+                  localLiveCount: 0 as UInt64,
+                  remoteHead: take remoteHeadMemory,
+                  heldCount: take heldCountMemory,
+                  retiredFlag: take retiredFlagMemory,
+                ))
+            end
+        end
+    end
+  end
+
+  function ownerRemoteHeadAddress(edit owner: SlabOwner) returns UInt64
+  do
+    return unsafe do
+      -- Safety: `owner.remoteHead` is a live 1-word `Memory<UInt64>` allocation.
+      memoryAsRawPtr(owner.remoteHead)
+    end
+  end
+
+  function ownerEndpoint(edit owner: SlabOwner) returns OwnerEndpoint
+  do
+    return unsafe do
+      -- Safety: All three control words are live 8-byte aligned `Memory<UInt64>`
+      -- allocations whose addresses remain valid until the owner is reclaimed.
+      OwnerEndpoint(
+        remoteHeadAddress: memoryAsRawPtr(owner.remoteHead),
+        heldCountAddress: memoryAsRawPtr(owner.heldCount),
+        retiredAddress: memoryAsRawPtr(owner.retiredFlag),
+      )
+    end
+  end
+
+  function ownerHeldCount(edit owner: SlabOwner) returns UInt64
+  do
+    let remoteDelta = unsafe do
+      -- Safety: `owner.heldCount` is a live 8-byte aligned atomic `UInt64` word.
+      let heldAddress = memoryAsRawPtr(owner.heldCount)
+      atomicLoad<UInt64>(heldAddress, Acquire)
+    end
+    return wrappingAdd(owner.localLiveCount, remoteDelta)
+  end
+
+  function ownerIsRetired(edit owner: SlabOwner) returns Bool
+  do
+    let retiredWord = unsafe do
+      -- Safety: `owner.retiredFlag` is a live 8-byte aligned atomic `UInt64` word.
+      let retiredAddress = memoryAsRawPtr(owner.retiredFlag)
+      atomicLoad<UInt64>(retiredAddress, Acquire)
+    end
+    return retiredWord == 1 as UInt64
+  end
+
+  -- Lock-free Treiber-stack CAS push (`Release` ordering) from a remote fiber/thread.
+  function inboxSend(remoteHeadAddress: UInt64, cellAddress: UInt64)
+  do
+    unsafe do
+      -- Safety: `remoteHeadAddress` points to a live 8-byte aligned atomic `UInt64`
+      -- stack head, and `cellAddress` points to a uniquely owned free cell (>= 8 bytes).
+      var currentTop = atomicLoad<UInt64>(remoteHeadAddress, Relaxed)
+      var pushed = false
+      while not pushed
+        atomicStore<UInt64>(cellAddress, currentTop, Relaxed)
+        let observed = atomicCompareSwap<UInt64>(remoteHeadAddress, currentTop, cellAddress, Release)
+        if observed == currentTop
+          pushed = true
+        else
+          currentTop = observed
+        end
+      end
+    end
+  end
+
+  -- O(1) atomic swap (`Acquire` ordering) detaching the entire remote-free chain.
+  function inboxTakeAll(remoteHeadAddress: UInt64) returns UInt64
+  do
+    return unsafe do
+      -- Safety: `remoteHeadAddress` points to a live 8-byte aligned atomic `UInt64`
+      -- stack head; `Acquire` synchronizes with every `Release` CAS in `inboxSend`.
+      if atomicLoad<UInt64>(remoteHeadAddress, Relaxed) == 0 as UInt64
+        0 as UInt64
+      else
+        atomicFetchXchg<UInt64>(remoteHeadAddress, 0 as UInt64, Acquire)
+      end
+    end
+  end
+
+  -- Atomic `heldCount` decrement and owner retirement check.
+  -- Returns true only when `heldCount == 0 && retired == 1` (safe to reclaim memory).
+  function ownerSettle(endpoint: OwnerEndpoint) returns Bool
+  do
+    return unsafe do
+      -- Safety: `endpoint` references live atomic `heldCount` and `retiredFlag` words.
+      -- `AcqRel` on `heldCount` establishes happens-before with `ownerRetire` and
+      -- guarantees exactly one caller observes `heldCount == 0 && retired == 1`.
+      let previousHeld = atomicFetchSub<UInt64>(endpoint.heldCountAddress, 1 as UInt64, AcqRel)
+      let remainingHeld = wrappingSub(previousHeld, 1 as UInt64)
+      if remainingHeld == 0 as UInt64
+        let retiredWord = atomicLoad<UInt64>(endpoint.retiredAddress, Acquire)
+        if retiredWord == 1 as UInt64
+          memoryFence(Acquire)
+          true
+        else
+          false
+        end
+      else
+        false
+      end
+    end
+  end
+
+  -- Return a cell from a foreign fiber/thread and settle its lifetime token.
+  function ownerRemoteFree(endpoint: OwnerEndpoint, cellAddress: UInt64) returns Bool
+  do
+    inboxSend(endpoint.remoteHeadAddress, cellAddress)
+    return ownerSettle(endpoint)
+  end
+
+  -- Retire the owning thread: transfers `localLiveCount` into atomic `heldCount`.
+  -- Returns true iff all cells are already back (`heldCount == 0`), else false.
+  function ownerRetire(edit owner: SlabOwner) returns Bool
+  do
+    let alreadyRetired = unsafe do
+      -- Safety: `owner.retiredFlag` is a live 8-byte aligned atomic `UInt64` word.
+      -- CAS `0 -> 1` with `AcqRel` prevents double retirement and double reclaim.
+      let retiredAddress = memoryAsRawPtr(owner.retiredFlag)
+      atomicCompareSwap<UInt64>(retiredAddress, 0 as UInt64, 1 as UInt64, AcqRel)
+    end
+    if alreadyRetired != 0 as UInt64
+      return false
+    end
+    let transferredLive = owner.localLiveCount
+    owner.localLiveCount = 0 as UInt64
+    return unsafe do
+      -- Safety: `owner` is exclusively borrowed by its owning thread. Publishing
+      -- `retiredFlag = 1` via `AcqRel` CAS before `AcqRel` add on `heldCount` ensures
+      -- either `ownerRetire` or the final `ownerSettle` observes zero held cells.
+      let heldAddress = memoryAsRawPtr(owner.heldCount)
+      let previousHeld = atomicFetchAdd<UInt64>(heldAddress, transferredLive, AcqRel)
+      let remainingHeld = wrappingAdd(previousHeld, transferredLive)
+      if remainingHeld == 0 as UInt64
+        memoryFence(SeqCst)
+        true
+      else
+        false
+      end
+    end
+  end
+
+  function ownerDestroy(take owner: SlabOwner) effects [alloc]
+  do
+    let SlabOwner(localHead: _, localLiveCount: _, remoteHead: ownedRemoteHead, heldCount: ownedHeldCount, retiredFlag: ownedRetiredFlag) = take owner
+    memoryFree(take ownedRemoteHead)
+    memoryFree(take ownedHeldCount)
+    memoryFree(take ownedRetiredFlag)
+  end
+end

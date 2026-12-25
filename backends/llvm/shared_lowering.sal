@@ -1,0 +1,174 @@
+namespace backends.llvm.shared_lowering
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::shared_operations
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::calls
+
+  use backends::llvm::storage
+
+  -- Lowers Phase 4A-1 `Shared<item>` copy-on-write operations to 1-word runtime handles
+  -- backed by `sal_rt_own_*` and `sal_rt_share_is_unique` with element retain/drop hooks.
+  private function emitSharedNew(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(valueExpression)
+        let value = ownedExpression(edit builder, valueExpression)
+        if llvmTypeForModule(builder.module, value.valueType) == "void"
+          return emitInvocation(edit builder, "i64", "sal_rt_own_new(i64 0)")
+        end
+        return boxValue(edit builder, value)
+      else
+        return llvmError(edit builder, "sharedNew expects 1 argument")
+    end
+  end
+
+  private function emitSharedClone(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(sharedExpression)
+        let sharedValue = expressionValue(edit builder, sharedExpression)
+        return emitInvocation(edit builder, "i64", "sal_rt_own_retain(i64 " + sharedValue.operand + ")")
+      else
+        return llvmError(edit builder, "sharedClone expects 1 argument")
+    end
+  end
+
+  private function emitSharedIsUnique(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(sharedExpression)
+        let sharedValue = expressionValue(edit builder, sharedExpression)
+        requestDeclaration(edit builder, "i64 @sal_rt_share_is_unique(i64)")
+        let uniqueWord = emitInvocation(edit builder, "i64", "sal_rt_share_is_unique(i64 " + sharedValue.operand + ")")
+        return registerValue(edit builder, "icmp ne i64 " + uniqueWord + ", 0")
+      else
+        return llvmError(edit builder, "sharedIsUnique expects 1 argument")
+    end
+  end
+
+  private function emitSharedDetach(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(targetExpression)
+        let targetAddress = expressionAddress(edit builder, targetExpression)
+        let currentHandle = loadValue(edit builder, targetAddress)
+        let uniqueHandle = emitInvocation(edit builder, "i64", "sal_rt_own_make_unique(i64 " + currentHandle + ")")
+        instruction(edit builder, "store i64 " + uniqueHandle + ", ptr " + targetAddress.operand)
+        return ""
+      else
+        return llvmError(edit builder, "sharedDetach expects 1 argument")
+    end
+  end
+
+  private function emitSharedRead(edit builder: LlvmBuilder, targetType: MirType, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(sharedExpression)
+        let sharedValue = expressionValue(edit builder, sharedExpression)
+        let dataWord = emitInvocation(edit builder, "i64", "sal_rt_own_data(i64 " + sharedValue.operand + ")")
+        let dataPointer = checkedDataAddress(edit builder, dataWord)
+        let targetSpelling = llvmTypeForModule(builder.module, targetType)
+        if targetSpelling == "void"
+          return ""
+        end
+        let loaded = registerValue(edit builder, "load " + targetSpelling + ", ptr " + dataPointer + ", align 1")
+        let retained = storedValue(edit builder, LlvmValue(targetType, loaded))
+        return retained.operand
+      else
+        return llvmError(edit builder, "sharedRead expects 1 argument")
+    end
+  end
+
+  private function emitSharedSwap(edit builder: LlvmBuilder, targetType: MirType, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(targetExpression, replacementExpression)
+        let targetAddress = expressionAddress(edit builder, targetExpression)
+        let currentHandle = loadValue(edit builder, targetAddress)
+        let uniqueHandle = emitInvocation(edit builder, "i64", "sal_rt_own_make_unique(i64 " + currentHandle + ")")
+        instruction(edit builder, "store i64 " + uniqueHandle + ", ptr " + targetAddress.operand)
+        let dataWord = emitInvocation(edit builder, "i64", "sal_rt_own_data(i64 " + uniqueHandle + ")")
+        let dataPointer = checkedDataAddress(edit builder, dataWord)
+        let replacementValue = ownedExpression(edit builder, replacementExpression)
+        let itemSpelling = llvmTypeForModule(builder.module, targetType)
+        if itemSpelling == "void"
+          return ""
+        end
+        let previousValue = registerValue(edit builder, "load " + itemSpelling + ", ptr " + dataPointer + ", align 1")
+        instruction(edit builder, "store " + itemSpelling + " " + replacementValue.operand + ", ptr " + dataPointer + ", align 1")
+        return previousValue
+      else
+        return llvmError(edit builder, "sharedSwap expects 2 arguments")
+    end
+  end
+
+  private function emitSharedRelease(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(sharedExpression)
+        match sharedExpression.kind
+          case MirExpressionLocal(name)
+            let address = LlvmValue(sharedExpression.valueType, localAddress(edit builder, name))
+            let handle = loadValue(edit builder, address)
+            let cleared = clearSlot(builder.module, address)
+            instruction(edit builder, cleared)
+            instruction(edit builder, "call i64 @sal_rt_own_drop(i64 " + handle + ")")
+          case MirExpressionField(_, _)
+            let address = expressionAddress(edit builder, sharedExpression)
+            let handle = loadValue(edit builder, address)
+            let cleared = clearSlot(builder.module, address)
+            instruction(edit builder, cleared)
+            instruction(edit builder, "call i64 @sal_rt_own_drop(i64 " + handle + ")")
+          else
+            let sharedValue = ownedExpression(edit builder, sharedExpression)
+            instruction(edit builder, "call i64 @sal_rt_own_drop(i64 " + sharedValue.operand + ")")
+        end
+        return ""
+      else
+        return llvmError(edit builder, "sharedRelease expects 1 argument")
+    end
+  end
+
+  function emitSharedOperation(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == sharedNewSymbol()
+      return emitSharedNew(edit builder, arguments)
+    end
+    if symbol == sharedCloneSymbol()
+      return emitSharedClone(edit builder, arguments)
+    end
+    if symbol == sharedIsUniqueSymbol()
+      return emitSharedIsUnique(edit builder, arguments)
+    end
+    if symbol == sharedDetachSymbol()
+      return emitSharedDetach(edit builder, arguments)
+    end
+    if symbol == sharedReadSymbol()
+      return emitSharedRead(edit builder, request.target, arguments)
+    end
+    if symbol == sharedSwapSymbol()
+      return emitSharedSwap(edit builder, request.target, arguments)
+    end
+    if symbol == sharedReleaseSymbol()
+      return emitSharedRelease(edit builder, arguments)
+    end
+    return llvmError(edit builder, "unsupported Shared operation: " + symbol)
+  end
+end

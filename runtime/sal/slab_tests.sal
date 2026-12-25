@@ -1,0 +1,316 @@
+namespace runtime.sal.slab_tests
+  use runtime::sal::slab_owner
+
+  use runtime::sal::slab_core
+
+  record WorkerSlice
+    endpoint: OwnerEndpoint
+    workTableAddress: UInt64
+    reclaimCountAddress: UInt64
+    startSlot: Int64
+    slotCount: Int64
+    workerNumber: UInt64
+  end
+
+  private function runRemoteFreeWorker(workerSlice: WorkerSlice)
+  do
+    var localIndex: Int64 = 0 as Int64
+    while localIndex < workerSlice.slotCount
+      let slotIndex = workerSlice.startSlot + localIndex
+      let slotOffset = wrappingMul(slotIndex as UInt64, 8 as UInt64)
+      let cellAddress = unsafe do
+        -- Safety: `workTableAddress + slotOffset` points to a live initialized slot.
+        readCellWord(workerSlice.workTableAddress, slotOffset)
+      end
+      let expectedPayload = wrappingAdd(wrappingMul(workerSlice.workerNumber, 1000 as UInt64), localIndex as UInt64)
+      let observedPayload = unsafe do
+        -- Safety: `cellAddress` is uniquely held by this worker until `ownerRemoteFree`.
+        writeCellWord(CellWordWrite(cellAddress: cellAddress, byteOffset: 8 as UInt64, wordValue: expectedPayload))
+        readCellWord(cellAddress, 8 as UInt64)
+      end
+      assertEq(observedPayload, expectedPayload)
+      let canReclaim = ownerRemoteFree(workerSlice.endpoint, cellAddress)
+      if canReclaim
+        unsafe do
+          -- Safety: `reclaimCountAddress` points to a live 8-byte aligned atomic counter.
+          let _ = atomicFetchAdd<UInt64>(workerSlice.reclaimCountAddress, 1 as UInt64, AcqRel)
+        end
+      end
+      localIndex = localIndex + 1 as Int64
+    end
+  end
+
+  test "slab assumption label and 256 KiB cellHome alignment" effects [alloc]
+  do
+    assertEq(slabAssumptionLabel(), "model:remote-inbox")
+    match slabCreateAligned(Class64)
+      case None
+        assert(false)
+      case Some(slab)
+        let endpoint = slabEndpoint(edit slab)
+        let firstCell = slabAllocate(edit slab)
+        let secondCell = slabAllocate(edit slab)
+        assert(firstCell != 0 as UInt64)
+        assert(secondCell != 0 as UInt64)
+        assert(firstCell != secondCell)
+        assertEq(cellHome(firstCell), slab.alignedBase)
+        assertEq(cellHome(secondCell), slab.alignedBase)
+        assertEq(slabHeaderOwnerRemoteHead(cellHome(firstCell)), endpoint.remoteHeadAddress)
+        let headerEndpoint = slabHeaderEndpoint(cellHome(firstCell))
+        assertEq(headerEndpoint.remoteHeadAddress, endpoint.remoteHeadAddress)
+        assertEq(headerEndpoint.heldCountAddress, endpoint.heldCountAddress)
+        assertEq(headerEndpoint.retiredAddress, endpoint.retiredAddress)
+        assertEq(slabHeldCount(edit slab), 2 as UInt64)
+        slabFreeLocal(edit slab, secondCell)
+        slabFreeLocal(edit slab, firstCell)
+        assertEq(slabHeldCount(edit slab), 0 as UInt64)
+        assert(slabRetire(edit slab))
+        slabDestroy(take slab)
+    end
+  end
+
+  test "slab local alloc free reuse and O(1) inboxSend to inboxTakeAll batch drain" effects [alloc]
+  do
+    match slabCreate(SlabConfig(sizeClass: Class32, cellCount: 4 as Int64))
+      case None
+        assert(false)
+      case Some(slab)
+        let endpoint = slabEndpoint(edit slab)
+        let firstCell = slabAllocate(edit slab)
+        let secondCell = slabAllocate(edit slab)
+        let thirdCell = slabAllocate(edit slab)
+        let fourthCell = slabAllocate(edit slab)
+        assertEq(slabAllocate(edit slab), 0 as UInt64)
+        assertEq(slabHeldCount(edit slab), 4 as UInt64)
+        slabFreeLocal(edit slab, fourthCell)
+        let reusedCell = slabAllocate(edit slab)
+        assertEq(reusedCell, fourthCell)
+        assert(not ownerRemoteFree(endpoint, firstCell))
+        assert(not ownerRemoteFree(endpoint, secondCell))
+        assert(not ownerRemoteFree(endpoint, thirdCell))
+        assertEq(slabHeldCount(edit slab), 1 as UInt64)
+        let drainedFirst = slabAllocate(edit slab)
+        let drainedSecond = slabAllocate(edit slab)
+        let drainedThird = slabAllocate(edit slab)
+        assertEq(drainedFirst, thirdCell)
+        assertEq(drainedSecond, secondCell)
+        assertEq(drainedThird, firstCell)
+        assertEq(slabAllocate(edit slab), 0 as UInt64)
+        assertEq(slabHeldCount(edit slab), 4 as UInt64)
+        slabFreeLocal(edit slab, drainedThird)
+        slabFreeLocal(edit slab, drainedSecond)
+        slabFreeLocal(edit slab, drainedFirst)
+        slabFreeLocal(edit slab, reusedCell)
+        assertEq(slabHeldCount(edit slab), 0 as UInt64)
+        assert(slabRetire(edit slab))
+        slabDestroy(take slab)
+    end
+  end
+
+  test "ownerSettle refuses reclamation while heldCount is nonzero and reclaims on last remote cell" effects [alloc]
+  do
+    match slabCreate(SlabConfig(sizeClass: Class32, cellCount: 4 as Int64))
+      case None
+        assert(false)
+      case Some(slab)
+        let endpoint = slabEndpoint(edit slab)
+        let firstCell = slabAllocate(edit slab)
+        let secondCell = slabAllocate(edit slab)
+        let thirdCell = slabAllocate(edit slab)
+        slabFreeLocal(edit slab, firstCell)
+        assertEq(slabHeldCount(edit slab), 2 as UInt64)
+        assert(not slabRetire(edit slab))
+        assert(ownerIsRetired(edit slab.owner))
+        assert(not ownerRemoteFree(endpoint, secondCell))
+        assertEq(slabHeldCount(edit slab), 1 as UInt64)
+        assert(ownerRemoteFree(endpoint, thirdCell))
+        assertEq(slabHeldCount(edit slab), 0 as UInt64)
+        slabDestroy(take slab)
+    end
+  end
+
+  test "slab post-retire guards double retire and cellCount overflow rejection" effects [alloc]
+  do
+    -- M2: Huge, zero, and negative cellCount must return None without overflow.
+    match slabCreate(SlabConfig(sizeClass: Class64, cellCount: 9223372036854775807 as Int64))
+      case None
+        assert(true)
+      case Some(unexpected)
+        slabDestroy(take unexpected)
+        assert(false)
+    end
+    match slabCreate(SlabConfig(sizeClass: Class2048, cellCount: 4503599627370496 as Int64))
+      case None
+        assert(true)
+      case Some(unexpected)
+        slabDestroy(take unexpected)
+        assert(false)
+    end
+    match slabCreate(SlabConfig(sizeClass: Class16, cellCount: 0 as Int64))
+      case None
+        assert(true)
+      case Some(unexpected)
+        slabDestroy(take unexpected)
+        assert(false)
+    end
+
+    -- M1: Double retire returns false; post-retire alloc returns 0; post-retire local free settles.
+    match slabCreate(SlabConfig(sizeClass: Class32, cellCount: 4 as Int64))
+      case None
+        assert(false)
+      case Some(slab)
+        let firstCell = slabAllocate(edit slab)
+        let secondCell = slabAllocate(edit slab)
+        assert(firstCell != 0 as UInt64)
+        assert(secondCell != 0 as UInt64)
+        assert(not slabRetire(edit slab))
+        -- Double retire must immediately return false.
+        assert(not slabRetire(edit slab))
+        -- Post-retire allocate must refuse allocation and return 0.
+        assertEq(slabAllocate(edit slab), 0 as UInt64)
+        -- Post-retire local frees must route through ownerRemoteFree and settle heldCount to 0.
+        slabFreeLocal(edit slab, firstCell)
+        assertEq(slabHeldCount(edit slab), 1 as UInt64)
+        slabFreeLocal(edit slab, secondCell)
+        assertEq(slabHeldCount(edit slab), 0 as UInt64)
+        -- Even when heldCount is now 0, a repeat retire still returns false (no double reclaim).
+        assert(not slabRetire(edit slab))
+        slabDestroy(take slab)
+    end
+
+    -- Double retire on an already-empty slab must return true once, then false.
+    match slabCreate(SlabConfig(sizeClass: Class32, cellCount: 2 as Int64))
+      case None
+        assert(false)
+      case Some(emptySlab)
+        assert(slabRetire(edit emptySlab))
+        assert(not slabRetire(edit emptySlab))
+        assertEq(slabAllocate(edit emptySlab), 0 as UInt64)
+        slabDestroy(take emptySlab)
+    end
+  end
+
+  private function allocateWorkTable(edit slab: Slab, edit workTable: Memory<UInt64>, totalSlots: Int64)
+  do
+    var slotIndex: Int64 = 0 as Int64
+    while slotIndex < totalSlots
+      let cellAddress = slabAllocate(edit slab)
+      assert(cellAddress != 0 as UInt64)
+      memoryWrite(edit workTable, slotIndex, take cellAddress)
+      slotIndex = slotIndex + 1 as Int64
+    end
+  end
+
+  private function drainAndVerifyReclaimed(
+    edit slab: Slab,
+    edit reclaimedTable: Memory<UInt64>,
+    targetDrains: Int64
+  ) returns Int64
+  do
+    var drainedCount: Int64 = 0 as Int64
+    var spinCount: Int64 = 0 as Int64
+    while drainedCount < targetDrains and spinCount < 200000 as Int64
+      let reclaimedCell = slabAllocate(edit slab)
+      if reclaimedCell != 0 as UInt64
+        let markerValue = wrappingAdd(900000 as UInt64, drainedCount as UInt64)
+        let observedMarker = unsafe do
+          -- Safety: `reclaimedCell` is uniquely owned by the allocating thread.
+          writeCellWord(CellWordWrite(cellAddress: reclaimedCell, byteOffset: 8 as UInt64, wordValue: markerValue))
+          readCellWord(reclaimedCell, 8 as UInt64)
+        end
+        assertEq(observedMarker, markerValue)
+        memoryWrite(edit reclaimedTable, drainedCount, take reclaimedCell)
+        drainedCount = drainedCount + 1 as Int64
+      end
+      spinCount = spinCount + 1 as Int64
+    end
+    var returnIndex: Int64 = 0 as Int64
+    while returnIndex < drainedCount
+      let cellToReturn = memoryRead(reclaimedTable, returnIndex)
+      slabFreeLocal(edit slab, cellToReturn)
+      returnIndex = returnIndex + 1 as Int64
+    end
+    return drainedCount
+  end
+
+  test "multi-fiber concurrent slab stress with 12 fibers cross-fiber freeing" effects [alloc, concurrent]
+  do
+    let workerCount: Int64 = 12 as Int64
+    let cellsPerWorker: Int64 = 100 as Int64
+    let totalSlots: Int64 = workerCount * cellsPerWorker
+    let drainTarget: Int64 = 400 as Int64
+    match slabCreate(SlabConfig(sizeClass: Class32, cellCount: totalSlots))
+      case None
+        assert(false)
+      case Some(slab)
+        match memoryAllocate<UInt64>(totalSlots)
+          case None
+            slabDestroy(take slab)
+            assert(false)
+          case Some(workTable)
+            match memoryAllocate<UInt64>(drainTarget)
+              case None
+                memoryFree(take workTable)
+                slabDestroy(take slab)
+                assert(false)
+              case Some(reclaimedTable)
+                match memoryAllocate<UInt64>(1 as Int64)
+                  case None
+                    memoryFree(take reclaimedTable)
+                    memoryFree(take workTable)
+                    slabDestroy(take slab)
+                    assert(false)
+                  case Some(reclaimCounter)
+                    memoryWrite(edit reclaimCounter, 0 as Int64, take 0 as UInt64)
+                    allocateWorkTable(edit slab, edit workTable, totalSlots)
+                    let endpoint = slabEndpoint(edit slab)
+                    let workTableAddress = unsafe do
+                      -- Safety: `workTable` is fully initialized for `totalSlots` entries
+                      -- and stays alive until after `workerScope` joins all fibers.
+                      memoryAsRawPtr(workTable)
+                    end
+                    let reclaimCountAddress = unsafe do
+                      -- Safety: `reclaimCounter` is a live 8-byte aligned atomic counter.
+                      memoryAsRawPtr(reclaimCounter)
+                    end
+                    scope workerScope do
+                      var workerIndex: Int64 = 0 as Int64
+                      while workerIndex < workerCount
+                        let slice = WorkerSlice(
+                          endpoint: endpoint,
+                          workTableAddress: workTableAddress,
+                          reclaimCountAddress: reclaimCountAddress,
+                          startSlot: workerIndex * cellsPerWorker,
+                          slotCount: cellsPerWorker,
+                          workerNumber: (workerIndex + 1 as Int64) as UInt64,
+                        )
+                        spawn(edit workerScope) do
+                          runRemoteFreeWorker(slice)
+                        end
+                        workerIndex = workerIndex + 1 as Int64
+                      end
+                      let drainedCount = drainAndVerifyReclaimed(edit slab, edit reclaimedTable, drainTarget)
+                      assert(drainedCount > 0 as Int64)
+                      if slabRetire(edit slab)
+                        unsafe do
+                          -- Safety: `reclaimCountAddress` points to a live atomic counter.
+                          let _ = atomicFetchAdd<UInt64>(reclaimCountAddress, 1 as UInt64, AcqRel)
+                        end
+                      end
+                    end
+                    let finalReclaimSignals = unsafe do
+                      -- Safety: All worker fibers have joined before reading the counter.
+                      atomicLoad<UInt64>(reclaimCountAddress, Acquire)
+                    end
+                    assertEq(finalReclaimSignals, 1 as UInt64)
+                    assertEq(slabHeldCount(edit slab), 0 as UInt64)
+                    memoryFree(take reclaimCounter)
+                    memoryFree(take reclaimedTable)
+                    memoryFree(take workTable)
+                    slabDestroy(take slab)
+                end
+            end
+        end
+    end
+  end
+end

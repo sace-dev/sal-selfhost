@@ -8,11 +8,12 @@ int64_t nativeBeginEmit(int64_t count) {
 }
 
 void nativeEmitOptions(int64_t handle, const char *entry, int64_t length,
-                       const char *triple, int64_t size, _Bool calls_runtime) {
+                       const char *triple, int64_t size, _Bool calls_runtime, _Bool emit_noalias) {
     CheckBatch *paths = (CheckBatch *)(intptr_t)handle;
     paths->entry = text(entry, length);
     paths->triple = text(triple, size);
     paths->calls_runtime = calls_runtime;
+    paths->emit_noalias = emit_noalias;
 }
 
 typedef struct {
@@ -31,7 +32,7 @@ static void *compile_emit(void *argument) {
     CheckBatch *paths = request->paths;
     EmitOptions options = {text(request->entry, request->entry_size),
                            text(request->triple, request->triple_size), request->shards,
-                           paths->calls_runtime};
+                           paths->calls_runtime, paths->emit_noalias};
     EmitBatch batch = {.paths = paths, .program.options = options, .spool = tmpfile()};
     atomic_init(&batch.end, 0);
     int64_t plans = 0;
@@ -73,8 +74,8 @@ int64_t nativeParallelEmit(int64_t handle, const char *path, int64_t length, int
 #else
 int64_t nativeBeginEmit(int64_t count) { (void)count; return 0; }
 void nativeEmitOptions(int64_t batch, const char *entry, int64_t length,
-                       const char *triple, int64_t size, _Bool calls_runtime) {
-    (void)calls_runtime; (void)batch; (void)entry; (void)length; (void)triple; (void)size;
+                       const char *triple, int64_t size, _Bool calls_runtime, _Bool emit_noalias) {
+    (void)calls_runtime; (void)emit_noalias; (void)batch; (void)entry; (void)length; (void)triple; (void)size;
 }
 
 int64_t nativeParallelEmit(int64_t batch, const char *path, int64_t length, int64_t shards) {

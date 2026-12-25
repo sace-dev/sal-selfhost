@@ -1,0 +1,288 @@
+namespace runtime.sal.slab_core
+  use runtime::sal::slab_owner
+
+  -- Fixed size classes matching `inline_bytes` in `runtime/c_shim/sal_rt_slab.inc`.
+  choice SizeClass
+    Class16
+    Class32
+    Class48
+    Class64
+    Class128
+    Class256
+    Class512
+    Class1024
+    Class2048
+  end
+
+  function sizeClassStride(sizeClass: SizeClass) returns UInt64
+  do
+    return match sizeClass
+      case Class16
+        16 as UInt64
+      case Class32
+        32 as UInt64
+      case Class48
+        48 as UInt64
+      case Class64
+        64 as UInt64
+      case Class128
+        128 as UInt64
+      case Class256
+        256 as UInt64
+      case Class512
+        512 as UInt64
+      case Class1024
+        1024 as UInt64
+      case Class2048
+        2048 as UInt64
+    end
+  end
+
+  record SlabConfig
+    sizeClass: SizeClass
+    cellCount: Int64
+  end
+
+  record CellWordWrite
+    cellAddress: UInt64
+    byteOffset: UInt64
+    wordValue: UInt64
+  end
+
+  must record Slab
+    owner: SlabOwner
+    backingMemory: Memory<UInt8>
+    alignedBase: UInt64
+    strideBytes: UInt64
+    totalCells: Int64
+  end
+
+  -- Read an 8-byte word at `cellAddress + byteOffset` without atomic overhead.
+  unsafe function readCellWord(cellAddress: UInt64, byteOffset: UInt64) returns UInt64
+  do
+    return unsafe do
+      -- Safety: Caller guarantees `cellAddress + byteOffset` is 8-byte aligned and
+      -- uniquely accessible by the current fiber/thread within a live slab cell.
+      let wordAddress = wrappingAdd(cellAddress, byteOffset)
+      let wordView = memoryFromAddress<UInt64>(wordAddress, 1 as Int64)
+      let loadedWord = memoryRead(wordView, 0 as Int64)
+      memoryForget(take wordView)
+      loadedWord
+    end
+  end
+
+  -- Write an 8-byte word at `writeRequest.cellAddress + writeRequest.byteOffset`.
+  unsafe function writeCellWord(writeRequest: CellWordWrite)
+  do
+    unsafe do
+      -- Safety: Caller guarantees `cellAddress + byteOffset` is 8-byte aligned and
+      -- uniquely accessible by the current fiber/thread within a live slab cell.
+      let wordAddress = wrappingAdd(writeRequest.cellAddress, writeRequest.byteOffset)
+      var wordView = memoryFromAddress<UInt64>(wordAddress, 1 as Int64)
+      let wordValue = writeRequest.wordValue
+      memoryWrite(edit wordView, 0 as Int64, take wordValue)
+      memoryForget(take wordView)
+    end
+  end
+
+  private function readCellLink(cellAddress: UInt64) returns UInt64
+  do
+    return unsafe do
+      -- Safety: `cellAddress` points to a free slab cell owned by the current thread.
+      readCellWord(cellAddress, 0 as UInt64)
+    end
+  end
+
+  private function writeCellLink(cellAddress: UInt64, nextCellAddress: UInt64)
+  do
+    unsafe do
+      -- Safety: `cellAddress` points to a free slab cell owned by the current thread.
+      writeCellWord(CellWordWrite(cellAddress: cellAddress, byteOffset: 0 as UInt64, wordValue: nextCellAddress))
+    end
+  end
+
+  record CellChainLayout
+    firstCellAddress: UInt64
+    strideBytes: UInt64
+    cellCount: Int64
+  end
+
+  private function linkInitialFreeChain(chainLayout: CellChainLayout) returns UInt64
+  do
+    if chainLayout.cellCount <= 0 as Int64
+      return 0 as UInt64
+    end
+    var headAddress: UInt64 = 0 as UInt64
+    var remaining = chainLayout.cellCount
+    while remaining > 0 as Int64
+      let cellIndex = remaining - 1 as Int64
+      let byteOffset = wrappingMul(cellIndex as UInt64, chainLayout.strideBytes)
+      let cellAddress = wrappingAdd(chainLayout.firstCellAddress, byteOffset)
+      writeCellLink(cellAddress, headAddress)
+      headAddress = cellAddress
+      remaining = remaining - 1 as Int64
+    end
+    return headAddress
+  end
+
+  private function alignUpToSlabBoundary(rawAddress: UInt64) returns UInt64
+  do
+    let alignmentMinusOne = wrappingSub(slabAlignmentBytes(), 1 as UInt64)
+    return cellHome(wrappingAdd(rawAddress, alignmentMinusOne))
+  end
+
+  -- Allocate a 256 KiB aligned size-class slab whose header lives at `cellHome(cell)`.
+  function slabCreateAligned(sizeClass: SizeClass) returns Option<Slab> effects [alloc]
+  do
+    match ownerCreate()
+      case None
+        return None
+      case Some(createdOwner)
+        let allocationBytes = (slabAlignmentBytes() * 2 as UInt64) as Int64
+        match memoryAllocate<UInt8>(allocationBytes)
+          case None
+            ownerDestroy(take createdOwner)
+            return None
+          case Some(backing)
+            let rawBase = unsafe do
+              -- Safety: `backing` is a live 512 KiB `Memory<UInt8>` allocation.
+              memoryAsRawPtr(backing)
+            end
+            let alignedBase = alignUpToSlabBoundary(rawBase)
+            let strideBytes = sizeClassStride(sizeClass)
+            let usableBytes = wrappingSub(slabAlignmentBytes(), slabHeaderBytes())
+            let cellCount = (usableBytes / strideBytes) as Int64
+            let endpoint = ownerEndpoint(edit createdOwner)
+            unsafe do
+              -- Safety: `alignedBase` points to the 64-byte aligned header inside `backing`.
+              writeCellWord(CellWordWrite(cellAddress: alignedBase, byteOffset: 0 as UInt64, wordValue: endpoint.remoteHeadAddress))
+              writeCellWord(CellWordWrite(cellAddress: alignedBase, byteOffset: 8 as UInt64, wordValue: endpoint.heldCountAddress))
+              writeCellWord(CellWordWrite(cellAddress: alignedBase, byteOffset: 16 as UInt64, wordValue: endpoint.retiredAddress))
+            end
+            let firstCell = wrappingAdd(alignedBase, slabHeaderBytes())
+            let chainHead = linkInitialFreeChain(CellChainLayout(firstCellAddress: firstCell, strideBytes: strideBytes, cellCount: cellCount))
+            var initializedSlab = Slab(
+              owner: take createdOwner,
+              backingMemory: take backing,
+              alignedBase: alignedBase,
+              strideBytes: strideBytes,
+              totalCells: cellCount,
+            )
+            initializedSlab.owner.localHead = chainHead
+            return Some(take initializedSlab)
+        end
+    end
+  end
+
+  -- Allocate a compact size-class slab with an exact number of cells.
+  function slabCreate(config: SlabConfig) returns Option<Slab> effects [alloc]
+  do
+    let strideBytes = sizeClassStride(config.sizeClass)
+    let maximumCells = 9223372036854775807 as Int64 / strideBytes as Int64
+    if config.cellCount <= 0 as Int64 or config.cellCount > maximumCells
+      return None
+    end
+    match ownerCreate()
+      case None
+        return None
+      case Some(createdOwner)
+        let totalBytes = config.cellCount * strideBytes as Int64
+        match memoryAllocate<UInt8>(totalBytes)
+          case None
+            ownerDestroy(take createdOwner)
+            return None
+          case Some(backing)
+            let rawBase = unsafe do
+              -- Safety: `backing` is a live `Memory<UInt8>` allocation sized for `cellCount`.
+              memoryAsRawPtr(backing)
+            end
+            let chainHead = linkInitialFreeChain(CellChainLayout(firstCellAddress: rawBase, strideBytes: strideBytes, cellCount: config.cellCount))
+            var initializedSlab = Slab(
+              owner: take createdOwner,
+              backingMemory: take backing,
+              alignedBase: rawBase,
+              strideBytes: strideBytes,
+              totalCells: config.cellCount,
+            )
+            initializedSlab.owner.localHead = chainHead
+            return Some(take initializedSlab)
+        end
+    end
+  end
+
+  -- Allocate one cell: zero atomics on local fast path; O(1) `inboxTakeAll` batch refill on empty.
+  function slabAllocate(edit slab: Slab) returns UInt64
+  do
+    if ownerIsRetired(edit slab.owner)
+      return 0 as UInt64
+    end
+    let fastCell = slab.owner.localHead
+    if fastCell != 0 as UInt64
+      slab.owner.localHead = readCellLink(fastCell)
+      slab.owner.localLiveCount = wrappingAdd(slab.owner.localLiveCount, 1 as UInt64)
+      return fastCell
+    end
+    let drainedHead = inboxTakeAll(ownerRemoteHeadAddress(edit slab.owner))
+    if drainedHead == 0 as UInt64
+      return 0 as UInt64
+    end
+    slab.owner.localHead = readCellLink(drainedHead)
+    slab.owner.localLiveCount = wrappingAdd(slab.owner.localLiveCount, 1 as UInt64)
+    return drainedHead
+  end
+
+  -- Free one cell locally on its owning thread: zero atomics while active; routes through
+  -- `ownerRemoteFree` after retirement so `heldCount` settles cleanly.
+  function slabFreeLocal(edit slab: Slab, cellAddress: UInt64)
+  do
+    if ownerIsRetired(edit slab.owner)
+      let _ = ownerRemoteFree(slabEndpoint(edit slab), cellAddress)
+      return
+    end
+    writeCellLink(cellAddress, slab.owner.localHead)
+    slab.owner.localHead = cellAddress
+    slab.owner.localLiveCount = wrappingSub(slab.owner.localLiveCount, 1 as UInt64)
+  end
+
+  function slabEndpoint(edit slab: Slab) returns OwnerEndpoint
+  do
+    return ownerEndpoint(edit slab.owner)
+  end
+
+  function slabHeldCount(edit slab: Slab) returns UInt64
+  do
+    return ownerHeldCount(edit slab.owner)
+  end
+
+  function slabHeaderOwnerRemoteHead(alignedBase: UInt64) returns UInt64
+  do
+    return unsafe do
+      -- Safety: `alignedBase` points to the 64-byte aligned header of a live aligned slab.
+      readCellWord(alignedBase, 0 as UInt64)
+    end
+  end
+
+  -- Reconstruct the full cross-fiber `OwnerEndpoint` from a 256 KiB aligned slab header.
+  function slabHeaderEndpoint(alignedBase: UInt64) returns OwnerEndpoint
+  do
+    return unsafe do
+      -- Safety: `alignedBase` points to the 64-byte aligned header of a live aligned slab.
+      let remoteHeadAddress = readCellWord(alignedBase, 0 as UInt64)
+      let heldCountAddress = readCellWord(alignedBase, 8 as UInt64)
+      let retiredAddress = readCellWord(alignedBase, 16 as UInt64)
+      OwnerEndpoint(remoteHeadAddress: remoteHeadAddress, heldCountAddress: heldCountAddress, retiredAddress: retiredAddress)
+    end
+  end
+
+  function slabRetire(edit slab: Slab) returns Bool
+  do
+    return ownerRetire(edit slab.owner)
+  end
+
+  function slabDestroy(take slab: Slab) effects [alloc]
+  do
+    let Slab(owner: ownedOwner, backingMemory: ownedBacking, alignedBase: _, strideBytes: _, totalCells: _) = take slab
+    ownerDestroy(take ownedOwner)
+    memoryFree(take ownedBacking)
+  end
+end
