@@ -36,9 +36,23 @@ def build(options: argparse.Namespace, work: str, extra: list[str]) -> str:
     entry = re.search(r"@(sal_fn_\w*runSlice)\(", text)[1]
     flags = ["-O2"] if APPLE else ["-O2", "-fuse-ld=lld"]
     flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if options.sanitize else [] if options.no_lto else ["-flto=thin"]
+    abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+    triple = host_triple()
+    abi_objs = []
+    for abi in abi_modules:
+        abi_ll, abi_obj = f"{work}/sal_rt_{abi}_sal.ll", f"{work}/sal_rt_{abi}_sal.o"
+        if not os.path.exists(abi_obj):
+            subprocess.run([options.sal3, "emit", "llvm", "--elide-proved", "--triple", triple,
+                            f"{ROOT}/runtime/sal/{abi}_abi.sal", "-o", abi_ll], check=True)
+            if options.sanitize:
+                abi_text = open(abi_ll).read()
+                abi_text = re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address", abi_text, flags=re.MULTILINE)
+                open(abi_ll, "w").write(abi_text)
+            subprocess.run(["clang", "-w", *flags, "-x", "ir", "-c", abi_ll, "-o", abi_obj], check=True)
+        abi_objs.append(abi_obj)
     shim = [f"{ROOT}/runtime/c_shim/sal_rt_{part}.c" for part in ("core", "collections", "values", "os")]
     subprocess.run(["clang", "-w", "-std=c11", *flags, *extra, f"-DSAL_ENTRY={entry}", module, f"{HERE}/harness.c", *shim,
-                    "-lm", "-o", program], check=True)
+                    *abi_objs, "-lm", "-o", program], check=True)
     return program
 
 
