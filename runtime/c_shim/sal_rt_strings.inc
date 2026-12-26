@@ -1,4 +1,5 @@
 #include "sal_rt_utf8.inc"
+#include "sal_rt_containers_fast.h"
 
 int64_t sal_rt_str_from_utf8(int64_t pointer, int64_t length) {
     const void *source = (const void *)(intptr_t)pointer;
@@ -33,17 +34,15 @@ int64_t sal_rt_str_clone(int64_t handle) {
 }
 
 static int64_t SAL_COLD str_len_slow(int64_t handle) {
+    if (inline_string(handle)) return (int64_t)inline_length(handle);
     Block *block = lookup(handle);
     return block && block->kind == STRING ? (int64_t)block->length : 0;
 }
 
 int64_t SAL_HOT sal_rt_str_len(int64_t handle) {
-    if (inline_string(handle)) return (int64_t)inline_length(handle);
 #ifndef SAL_RT_CHECKED_SLOTS
-    if (SAL_LIKELY(handle > 0 && !(handle & 1))) {
-        const Block *block = (const Block *)(uintptr_t)handle;
-        if (SAL_LIKELY(block->kind == STRING)) return (int64_t)block->length;
-    }
+    int64_t fast = sal_containers_str_len((uint64_t)handle);
+    if (SAL_LIKELY(fast >= 0)) return fast;
 #endif
     return str_len_slow(handle);
 }

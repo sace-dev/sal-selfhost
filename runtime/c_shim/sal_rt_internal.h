@@ -36,7 +36,7 @@ _Static_assert(sizeof(Block) == 48, "slab cell header");
 
 // Buckets hold dense entry offsets plus one. The entry buffer owns the index.
 typedef struct {
-    uint64_t epoch : 63, has_handles : 1; // Or only integers as keys.
+    uint64_t epoch : 62, has_inline : 1, has_handles : 1; // Or only integers as keys.
     size_t mask;
     uint32_t buckets[];
 } MapIndex;

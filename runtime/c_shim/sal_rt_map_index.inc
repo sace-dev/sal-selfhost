@@ -41,7 +41,8 @@ static void add_bucket(MapIndex *table, Block *map, size_t index) {
     size_t slot = (size_t)sal_containers_find_empty_slot(
         (uint64_t)(uintptr_t)table, key_hash(entry.key, entry.managed));
     table->buckets[slot] = (uint32_t)(index + 1);
-    if (entry.managed || inline_string(entry.key)) table->has_handles = true;
+    if (entry.managed) table->has_handles = true;
+    else if (inline_string(entry.key)) table->has_inline = true;
 }
 
 static void discard_index(Block *map) {
@@ -57,7 +58,7 @@ static MapIndex *map_index(Block *map) {
     MapIndex *table = buffer->index;
     // Freezing and sharing both build the index first. Readers never install
     // or invalidate one, even after scrubbing a private key.
-    uint64_t epoch = atomic_load_explicit(&key_epoch, memory_order_relaxed);
+    uint64_t epoch = atomic_load_explicit(&key_epoch, memory_order_relaxed) & ((UINT64_C(1) << 62) - 1);
     if (is_shared(map) || map->references == UINT32_MAX || (table && table->epoch == epoch)) return table;
     discard_index(map);
     size_t count = (size_t)sal_containers_map_bucket_count((uint64_t)map->length);
@@ -97,7 +98,7 @@ static size_t probe(Block *map, int64_t key, uint64_t hash) {
 // another thread must not be followed, as that thread may free it meanwhile.
 static size_t find_key(Block *map, int64_t key) {
     MapIndex *table = map_index(map);
-    if (table && !table->has_handles)
+    if (table && !table->has_handles && !table->has_inline)
         return (size_t)sal_containers_probe_raw_key((uint64_t)(uintptr_t)map, key, key_hash(key, false));
     if (table) {
         bool managed = managed_key(key);

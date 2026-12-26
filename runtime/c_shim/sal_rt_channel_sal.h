@@ -1,0 +1,41 @@
+#ifndef SAL_RT_CHANNEL_SAL_H
+#define SAL_RT_CHANNEL_SAL_H
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef SAL_RT_CHANNEL_SAL
+// Pure-SAL channel ring-buffer ABI (compiled from runtime/sal/channel_abi.sal).
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingCapacity(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingCount(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingHead(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingTail(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingIsEmpty(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingIsFull(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelIsClosed(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelClose(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelHasSenders(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelCanSendBuffered(uint64_t state_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingPush(
+    uint64_t state_address, uint64_t value);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingPop(
+    uint64_t state_address, uint64_t out_value_address);
+#define sal_channel_ring_capacity sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingCapacity
+#define sal_channel_ring_count sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingCount
+#define sal_channel_ring_head sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingHead
+#define sal_channel_ring_tail sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingTail
+#define sal_channel_ring_is_empty sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingIsEmpty
+#define sal_channel_ring_is_full sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingIsFull
+#define sal_channel_is_closed sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelIsClosed
+#define sal_channel_close sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelClose
+#define sal_channel_has_senders sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelHasSenders
+#define sal_channel_can_send_buffered sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelCanSendBuffered
+#define sal_channel_ring_push sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingPush
+#define sal_channel_ring_pop sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingPop
+
+static inline bool sal_channel_pop_i64(uint64_t state_address, int64_t *out) {
+    uint64_t value = 0;
+    if (!sal_channel_ring_pop(state_address, (uint64_t)(uintptr_t)&value)) return false;
+    *out = (int64_t)value;
+    return true;
+}
+#endif
+#endif

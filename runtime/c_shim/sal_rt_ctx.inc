@@ -3,6 +3,16 @@
 // each fiber keeps the one it set. Written as file-scope assembly, so that
 // everything that compiles the runtime keeps its list of C files.
 typedef struct SalContext { void *stack; } SalContext;
+#ifdef SAL_RT_FIBER_CTX_SAL
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3afiber_5fctx_5fabi_3a_3afiberContextInitialize(uint64_t, uint64_t);
+extern void sal_fn_runtime_3a_3asal_3a_3afiber_5fctx_5fabi_3a_3afiberContextSwitch(uint64_t, uint64_t);
+static void sal_rt_ctx_switch(SalContext *from, const SalContext *to) {
+    sal_fn_runtime_3a_3asal_3a_3afiber_5fctx_5fabi_3a_3afiberContextSwitch((uint64_t)(uintptr_t)&from->stack, (uint64_t)(uintptr_t)&to->stack);
+}
+static SalContext new_context(void *stack_top, void (*entry)(void)) {
+    return (SalContext){(void *)(uintptr_t)sal_fn_runtime_3a_3asal_3a_3afiber_5fctx_5fabi_3a_3afiberContextInitialize((uint64_t)(uintptr_t)stack_top, (uint64_t)(uintptr_t)entry)};
+}
+#else
 __attribute__((visibility("hidden"))) void sal_rt_ctx_switch(SalContext *from, const SalContext *to);
 
 #ifdef __APPLE__
@@ -106,3 +116,4 @@ static SalContext new_context(void *stack_top, void (*entry)(void)) {
     frame[FRAME_ENTRY] = (uintptr_t)entry;
     return (SalContext){frame};
 }
+#endif

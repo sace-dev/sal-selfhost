@@ -1,11 +1,22 @@
 // Waits that end at a time of the monotonic clock.
 enum { NANOS_PER_MILLI = 1000000, NANOS_PER_SECOND = 1000000000 };
 
+#ifdef SAL_RT_OS_SAL
+// Pure-SAL OS clock and nanosleep syscall ABI (compiled from runtime/sal/os_abi.sal).
+extern int64_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockMonotonicNanos(int32_t clock_id);
+extern int64_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockWallNanos(int32_t clock_id);
+extern int32_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosSleepNanos(int64_t nanos);
+
+static int64_t now_nanos(void) {
+    return sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockMonotonicNanos((int32_t)CLOCK_MONOTONIC);
+}
+#else
 static int64_t now_nanos(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return now.tv_sec * (int64_t)NANOS_PER_SECOND + now.tv_nsec;
 }
+#endif
 
 static void init_timed_cond(pthread_cond_t *cond) {
     pthread_condattr_t clock;

@@ -1,6 +1,7 @@
 #include "sal_rt_internal.h"
+#include "sal_rt_containers_fast.h"
 
-static int64_t length_of(int64_t handle, Kind kind) {
+static int64_t SAL_COLD length_of(int64_t handle, Kind kind) {
     Block *block = require_block(handle, kind);
     return block ? (int64_t)block->length : 0;
 }
@@ -15,16 +16,22 @@ static int64_t references(int64_t handle, Kind kind) {
 }
 
 int64_t sal_rt_list_new_words(int64_t count) {
-    if (count <= 0 || (uint64_t)count > PTRDIFF_MAX / sizeof(int64_t))
-        return sal_rt_set_trap(5);
+    if (count <= 0 || (uint64_t)count > PTRDIFF_MAX / sizeof(int64_t)) return sal_rt_set_trap(5);
     return new_block(LIST, count * sizeof(int64_t));
 }
-
 int64_t sal_rt_list_new(void) { return sal_rt_list_new_words(1); }
 int64_t sal_rt_list_clone(int64_t handle) { return clone_block(handle, LIST); }
 int64_t sal_rt_list_retain(int64_t handle) { return retain_alias(handle, LIST); }
 int64_t sal_rt_list_drop(int64_t handle) { return drop_block(handle, LIST); }
-int64_t sal_rt_list_len(int64_t handle) { return length_of(handle, LIST); }
+
+int64_t SAL_HOT sal_rt_list_len(int64_t handle) {
+#ifndef SAL_RT_CHECKED_SLOTS
+    int64_t fast = sal_containers_list_len((uint64_t)handle);
+    if (SAL_LIKELY(fast >= 0)) return fast;
+#endif
+    return length_of(handle, LIST);
+}
+
 int64_t sal_rt_list_ref_count(int64_t handle) { return references(handle, LIST); }
 int64_t sal_rt_list_rc(int64_t handle) { return sal_rt_list_ref_count(handle); }
 
@@ -76,10 +83,18 @@ int64_t sal_rt_list_push_unique(int64_t handle, int64_t value) {
     return push_scalar(handle, block, value);
 }
 
-int64_t sal_rt_list_get(int64_t handle, int64_t index) {
+static int64_t SAL_COLD list_get_slow(int64_t handle, int64_t index) {
     Block *block = scalar_list(handle);
     if (!block || !in_bounds(block, index)) return 0;
     return ((int64_t *)block->data)[index];
+}
+
+int64_t SAL_HOT sal_rt_list_get(int64_t handle, int64_t index) {
+#ifndef SAL_RT_CHECKED_SLOTS
+    uint64_t slot = sal_containers_list_slot_raw((uint64_t)handle, (uint64_t)index);
+    if (SAL_LIKELY(slot != 0)) return *(const int64_t *)(uintptr_t)slot;
+#endif
+    return list_get_slow(handle, index);
 }
 
 int64_t sal_rt_list_set(int64_t handle, int64_t index, int64_t value) {
