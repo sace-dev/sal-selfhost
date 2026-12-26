@@ -11,21 +11,12 @@ static bool start_timer_thread(void) {
     return timers.running;
 }
 
-static bool make_room_for_timer(void) {
-    if (timers.count + 1 < timers.capacity) return true;
-    size_t capacity = (size_t)sal_reactor_timer_heap_next_capacity((uint64_t)timers.capacity, (uint64_t)timers.count);
-    Timer **heap = realloc(timers.heap, capacity * sizeof(*heap));
-    if (!heap) return false;
-    timers.heap = heap;
-    timers.capacity = capacity;
-    return true;
-}
-
 static bool start_timer(Timer *timer, int64_t milliseconds) {
-    int64_t now = now_nanos();
-    timer->due = sal_reactor_deadline_from_delay(now, milliseconds);
+    timer->due = sal_reactor_deadline_from_delay(now_nanos(), milliseconds);
     pthread_mutex_lock(&timers.lock);
-    bool ready = (timers.running || start_timer_thread()) && make_room_for_timer();
+    bool ready = (timers.running || start_timer_thread()) &&
+                 sal_reactor_timer_ensure_capacity(
+                     (uint64_t)(uintptr_t)&timers.heap, (uint64_t)timers.count, (uint64_t)(uintptr_t)&timers.capacity);
     if (ready) {
         settle_timer(timer, ++timers.count);
         if (timer->place == 1) pthread_cond_signal(&timers.changed);

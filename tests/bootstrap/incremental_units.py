@@ -71,7 +71,7 @@ def emitted_units(cache, key, command):
         yield f"shard_{index:04d}", body, ["-x", "ir", "-"], b""
 
 
-ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
 
 
 def runtime_units(compiler=None, shards=None):

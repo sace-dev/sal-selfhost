@@ -17,22 +17,19 @@ _Static_assert(offsetof(Slab, previous) == 0 && offsetof(Slab, owner) == 8 && of
                    offsetof(Slab, stride) == 24 && offsetof(Slab, bytes) == 32 && offsetof(Slab, home) == 40 &&
                    offsetof(Slab, unused) == 42 && offsetof(Slab, next_bucket) == 48 && offsetof(Slab, epoch) == 56,
                "Slab ABI offsets match runtime/sal/slab_abi.sal");
-_Static_assert(offsetof(Arena, head) == 0 && offsetof(Arena, spare) == 8, "Arena ABI offsets match slab_abi.sal");
+_Static_assert(sizeof(Arena) == 24 && offsetof(Arena, head) == 0 && offsetof(Arena, spare) == 8,
+               "Arena ABI offsets match slab_abi.sal");
+_Static_assert(BYTES == 3 && MAP == 2 && offsetof(Block, references) == 40 && offsetof(Block, kind) == 44 &&
+                   offsetof(Block, group) == 45 && offsetof(Block, flags) == 46,
+               "Block ABI offsets match slab_abi.sal");
 
 const size_t inline_bytes[] = {0, 16, 32, 48, 64, 128, 256, 512, 1024, 2048};
 _Static_assert(sizeof(inline_bytes) / sizeof(inline_bytes[0]) == CELL_CLASSES, "one arena per class");
 
-static inline Slab *slab_of(void *cell) {
-    return (Slab *)(uintptr_t)sal_slab_cell_home((uint64_t)(uintptr_t)cell);
-}
-
-static inline SalOwner *home_owner(Block *block) {
-    return load_flags(block) & SAL_FLAG_BUMP ? local.owner : slab_of(block)->owner;
-}
-
-static inline size_t unissued(Slab *slab) {
-    return (size_t)sal_slab_unissued_bytes((uint64_t)(uintptr_t)slab);
-}
+static inline Slab *slab_of(void *cell) { return (Slab *)(uintptr_t)sal_slab_cell_home((uint64_t)(uintptr_t)cell); }
+static inline SalOwner *home_owner(Block *block) { return load_flags(block) & SAL_FLAG_BUMP ? local.owner : slab_of(block)->owner; }
+static inline size_t unissued(Slab *slab) { return (size_t)sal_slab_unissued_bytes((uint64_t)(uintptr_t)slab); }
+static inline size_t cell_group(size_t bytes) { return (size_t)sal_slab_cell_group((uint64_t)bytes); }
 
 #include "sal_rt_registry.inc"
 #include "sal_rt_arena.inc"
@@ -47,13 +44,8 @@ static inline void *issue_cell(Arena *arena, Slab *slab, size_t stride) {
     return cell;
 }
 
-static inline void *reuse_cell(Arena *arena) {
-    return (void *)(uintptr_t)sal_slab_pop_spare((uint64_t)(uintptr_t)&arena->spare);
-}
-
-static inline void put_cell(Arena *arena, void *cell) {
-    sal_slab_push_spare((uint64_t)(uintptr_t)&arena->spare, (uint64_t)(uintptr_t)cell);
-}
+static inline void *reuse_cell(Arena *arena) { return (void *)(uintptr_t)sal_slab_pop_spare((uint64_t)(uintptr_t)&arena->spare); }
+static inline void put_cell(Arena *arena, void *cell) { sal_slab_push_spare((uint64_t)(uintptr_t)&arena->spare, (uint64_t)(uintptr_t)cell); }
 
 static Slab *new_slab(Arena *arena, size_t stride) {
     size_t home = (size_t)(arena - local.arenas);
@@ -99,4 +91,23 @@ static inline void give_cell(size_t home, void *cell) {
     else remote_free(owner, home == HANDLE_HOME ? &owner->remote_cells : &owner->remote_blocks, cell);
 }
 
-#include "sal_rt_blocks.inc"
+static inline Block *allocate_block(Kind kind, size_t width, size_t bytes) {
+    size_t group = (size_t)sal_slab_block_group((uint64_t)kind, (uint64_t)bytes);
+    bool bump = worker_eligible(kind);
+    Block *block = take_cell(block_arena(group, bump), sizeof(Block) + inline_bytes[group]);
+    if (SAL_UNLIKELY(!block)) return NULL;
+    struct { uint64_t width, bytes; uint8_t kind, group, flags; } spec = {width, bytes, (uint8_t)kind, (uint8_t)group, bump ? SAL_FLAG_BUMP : 0};
+    sal_slab_block_init((uint64_t)(uintptr_t)block, (uint64_t)(uintptr_t)&spec);
+    return block;
+}
+
+static inline void recycle(Block *block) {
+    uint8_t flags = load_flags(block);
+    if (flags & SAL_FLAG_PRIVATE) sal_rt_zeroize_mem((intptr_t)block->data, block->length);
+    if (block->data && block->data != block + 1) free_data(block);
+    atomic_store_explicit((SharedCount *)&block->references, 0, memory_order_relaxed);
+    if (flags & SAL_FLAG_BUMP) put_cell(block_arena(block->group, true), block);
+    else give_cell(block->group, block);
+}
+
+#include "sal_rt_private.inc"

@@ -1,0 +1,410 @@
+namespace runtime.sal.process_abi
+  -- Pure-SAL process, command, blocking-pool, and scheduler-start ABI (`SAL_RT_PROCESS_SAL`).
+  -- Zero traps, zero heap allocations, zero `sal_literals` entries.
+
+  c_layout record BlockingPoolState
+    firstJobAddress: UInt64
+    lastJobAddress: UInt64
+    queuedCount: Int64
+    idleCount: Int64
+    threadCount: Int64
+    stopping: Int64
+  end
+
+  private function readByteAt(address: UInt64) returns UInt8
+  do
+    return unsafe do
+      -- Safety: caller guarantees `address` points to a readable byte.
+      ptrRead<UInt8>(address)
+    end
+  end
+
+  private function readPoolState(stateAddress: UInt64) returns BlockingPoolState
+  do
+    return unsafe do
+      -- Safety: caller holds `blocking.lock` and passes a live `BlockingPoolState`.
+      ptrRead<BlockingPoolState>(stateAddress)
+    end
+  end
+
+  private function writePoolState(stateAddress: UInt64, state: BlockingPoolState)
+  do
+    unsafe do
+      -- Safety: caller holds `blocking.lock` and `stateAddress` is writable.
+      ptrWrite(stateAddress, state)
+    end
+  end
+
+  private function unsigned32ToUInt64(value: UInt32) returns UInt64
+  do
+    var result: UInt64 = 0 as UInt64
+    var sourceBit: UInt32 = 1 as UInt32
+    var targetBit: UInt64 = 1 as UInt64
+    var step: UInt64 = 0 as UInt64
+    while step < 32 as UInt64
+      if value & sourceBit != 0 as UInt32
+        result = result | targetBit
+      end
+      sourceBit = wrappingAdd(sourceBit, sourceBit)
+      targetBit = wrappingAdd(targetBit, targetBit)
+      step = wrappingAdd(step, 1 as UInt64)
+    end
+    return result
+  end
+
+  private function divideNonNegativeByMillion(nanos: Int64) returns Int64
+  do
+    if nanos <= 0 as Int64
+      return 0 as Int64
+    end
+    var quotient: Int64 = 0 as Int64
+    var remainder: Int64 = 0 as Int64
+    var current: Int64 = nanos
+    var step: Int64 = 0 as Int64
+    while step < 63 as Int64
+      remainder = wrappingAdd(remainder, remainder)
+      if current & 4611686018427387904 as Int64 != 0 as Int64
+        remainder = remainder | 1 as Int64
+      end
+      current = wrappingAdd(current, current)
+      quotient = wrappingAdd(quotient, quotient)
+      if remainder >= 1000000 as Int64
+        remainder = wrappingSub(remainder, 1000000 as Int64)
+        quotient = quotient | 1 as Int64
+      end
+      step = wrappingAdd(step, 1 as Int64)
+    end
+    return quotient
+  end
+
+  -- Converts a monotonic `(seconds, nanos)` pair into milliseconds.
+  function processClockMillis(seconds: Int64, nanos: Int64) returns Int64
+  do
+    return wrappingAdd(wrappingMul(seconds, 1000 as Int64), divideNonNegativeByMillion(nanos))
+  end
+
+  -- Computes a saturating deadline `nowMillis + timeoutMillis` for positive timeouts.
+  function processDeadlineMillis(nowMillis: Int64, timeoutMillis: Int64) returns Int64
+  do
+    if timeoutMillis <= 0 as Int64
+      return nowMillis
+    end
+    let maximumInt64: Int64 = 9223372036854775807 as Int64
+    if nowMillis >= 0 as Int64 and nowMillis > wrappingSub(maximumInt64, timeoutMillis)
+      return maximumInt64
+    end
+    return wrappingAdd(nowMillis, timeoutMillis)
+  end
+
+  -- Computes the clamped `poll(2)` timeout in milliseconds (`0` when expired, else `[1, INT_MAX]`).
+  function processPollTimeoutMillis(deadlineMillis: Int64, nowMillis: Int64) returns Int32
+  do
+    if deadlineMillis <= nowMillis
+      return 0 as Int32
+    end
+    let remaining = wrappingSub(deadlineMillis, nowMillis)
+    if remaining <= 0 as Int64 or remaining > 2147483647 as Int64
+      return 2147483647 as Int32
+    end
+    return remaining as Int32
+  end
+
+  -- Computes the next stream reservation size (`currentLength + 65536`), or `0` if over `streamLimit` or overflow.
+  function processStreamNextReserve(currentLength: UInt64, streamLimit: UInt64) returns UInt64
+  do
+    if currentLength > streamLimit
+      return 0 as UInt64
+    end
+    let nextLength = wrappingAdd(currentLength, 65536 as UInt64)
+    if nextLength < currentLength
+      return 0 as UInt64
+    end
+    return nextLength
+  end
+
+  -- Validates a NUL-separated command argument buffer and strips one optional trailing NUL byte.
+  function processCommandArgvEffectiveLength(dataAddress: UInt64, rawLength: UInt64) returns UInt64
+  do
+    if dataAddress == 0 as UInt64 or rawLength == 0 as UInt64
+      return 0 as UInt64
+    end
+    var effectiveLength = rawLength
+    if readByteAt(wrappingAdd(dataAddress, wrappingSub(rawLength, 1 as UInt64))) == 0 as UInt8
+      effectiveLength = wrappingSub(effectiveLength, 1 as UInt64)
+    end
+    if effectiveLength == 0 as UInt64 or readByteAt(dataAddress) == 0 as UInt8
+      return 0 as UInt64
+    end
+    return effectiveLength
+  end
+
+  -- Counts the `argv` pointer slots (including the trailing NULL sentinel) for a validated buffer.
+  function processCommandArgvSlotCount(dataAddress: UInt64, effectiveLength: UInt64) returns UInt64
+  do
+    if dataAddress == 0 as UInt64 or effectiveLength == 0 as UInt64
+      return 0 as UInt64
+    end
+    var slotCount: UInt64 = 2 as UInt64
+    var byteIndex: UInt64 = 0 as UInt64
+    while byteIndex < effectiveLength
+      if readByteAt(wrappingAdd(dataAddress, byteIndex)) == 0 as UInt8
+        slotCount = wrappingAdd(slotCount, 1 as UInt64)
+      end
+      byteIndex = wrappingAdd(byteIndex, 1 as UInt64)
+    end
+    return slotCount
+  end
+
+  -- Computes total allocation bytes `slotCount * 8 + effectiveLength + 1` with overflow checking.
+  function processCommandArgvBufferBytes(slotCount: UInt64, effectiveLength: UInt64) returns UInt64
+  do
+    if slotCount < 2 as UInt64 or effectiveLength == 0 as UInt64 or slotCount > 2305843009213693951 as UInt64
+      return 0 as UInt64
+    end
+    let tableBytes = wrappingMul(slotCount, 8 as UInt64)
+    let textBytes = wrappingAdd(effectiveLength, 1 as UInt64)
+    let totalBytes = wrappingAdd(tableBytes, textBytes)
+    if textBytes < effectiveLength or totalBytes < tableBytes
+      return 0 as UInt64
+    end
+    return totalBytes
+  end
+
+  -- Populates an allocated `char **` + inline NUL-terminated copy buffer and returns `slotCount`.
+  function processCommandArgvPopulate(wordsAddress: UInt64, dataAddress: UInt64, effectiveLength: UInt32) returns UInt64
+  do
+    if wordsAddress == 0 as UInt64 or dataAddress == 0 as UInt64 or effectiveLength == 0 as UInt32
+      return 0 as UInt64
+    end
+    let lengthUnsigned = unsigned32ToUInt64(effectiveLength)
+    let slotCount = processCommandArgvSlotCount(dataAddress, lengthUnsigned)
+    let copyBase = wrappingAdd(wordsAddress, wrappingMul(slotCount, 8 as UInt64))
+    var byteIndex: UInt64 = 0 as UInt64
+    var wordIndex: UInt64 = 1 as UInt64
+    unsafe do
+      -- Safety: caller allocated `processCommandArgvBufferBytes(slotCount, lengthUnsigned)` bytes.
+      ptrWrite(wordsAddress, copyBase)
+      while byteIndex < lengthUnsigned
+        let currentByte = ptrRead<UInt8>(wrappingAdd(dataAddress, byteIndex))
+        ptrWrite(wrappingAdd(copyBase, byteIndex), currentByte)
+        if currentByte == 0 as UInt8
+          let nextWordAddress = wrappingAdd(copyBase, wrappingAdd(byteIndex, 1 as UInt64))
+          ptrWrite(wrappingAdd(wordsAddress, wrappingMul(wordIndex, 8 as UInt64)), nextWordAddress)
+          wordIndex = wrappingAdd(wordIndex, 1 as UInt64)
+        end
+        byteIndex = wrappingAdd(byteIndex, 1 as UInt64)
+      end
+      ptrWrite(wrappingAdd(copyBase, lengthUnsigned), 0 as UInt8)
+      ptrWrite(wrappingAdd(wordsAddress, wrappingMul(wrappingSub(slotCount, 1 as UInt64), 8 as UInt64)), 0 as UInt64)
+    end
+    return slotCount
+  end
+
+  -- Computes the next exponential-backoff poll interval (in milliseconds, capped at 16) for `reap`.
+  function processReapNextPauseMillis(currentPause: Int32) returns Int32
+  do
+    if currentPause < 0 as Int32
+      return 0 as Int32
+    end
+    if currentPause < 16 as Int32
+      return wrappingAdd(wrappingMul(currentPause, 2 as Int32), 1 as Int32)
+    end
+    return 16 as Int32
+  end
+
+  -- Decodes a POSIX `waitpid` status into `SAL_PROC_EXITED` (0) or `SAL_PROC_SIGNALED` (1).
+  function processDecodeWaitStatus(rawWaitStatus: Int32) returns Int64
+  do
+    let lowSeven = rawWaitStatus & 127 as Int32
+    if lowSeven != 0 as Int32 and lowSeven != 127 as Int32
+      return 1 as Int64
+    end
+    return 0 as Int64
+  end
+
+  -- Decodes a POSIX `waitpid` status into its terminating signal or 8-bit exit code.
+  function processDecodeWaitDetail(rawWaitStatus: Int32) returns Int64
+  do
+    let lowSeven = rawWaitStatus & 127 as Int32
+    if lowSeven != 0 as Int32 and lowSeven != 127 as Int32
+      return lowSeven as Int64
+    end
+    return (rawWaitStatus >> 8 as UInt32 & 255 as Int32) as Int64
+  end
+
+  -- Maps a supervision error code to `SAL_PROC_TIMED_OUT` (2) or `SAL_PROC_FAILED` (4).
+  function processClassifyProblem(problemCode: Int32, timedOutCode: Int32) returns Int64
+  do
+    if problemCode == timedOutCode
+      return 2 as Int64
+    end
+    return 4 as Int64
+  end
+
+  -- Returns 1 if the blocking pool should spawn another worker thread, else 0.
+  function blockingPoolShouldSpawnThread(stateAddress: UInt64, maximumThreads: Int64) returns UInt64
+  do
+    if stateAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let state = readPoolState(stateAddress)
+    if state.queuedCount >= state.idleCount and state.threadCount < maximumThreads
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  -- Enqueues `jobAddress` onto the blocking-pool FIFO queue when at least one worker thread exists.
+  function blockingPoolEnqueue(stateAddress: UInt64, jobAddress: UInt64, nextFieldOffset: UInt32) returns UInt64
+  do
+    if stateAddress == 0 as UInt64 or jobAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let state = readPoolState(stateAddress)
+    if state.threadCount <= 0 as Int64
+      return 0 as UInt64
+    end
+    var firstJob = state.firstJobAddress
+    if firstJob != 0 as UInt64
+      let offsetBytes = unsigned32ToUInt64(nextFieldOffset)
+      unsafe do
+        -- Safety: `state.lastJobAddress` is a live `BlockingJob` with `next` at `nextFieldOffset`.
+        ptrWrite(wrappingAdd(state.lastJobAddress, offsetBytes), jobAddress)
+      end
+    else
+      firstJob = jobAddress
+    end
+    writePoolState(stateAddress, BlockingPoolState(firstJob, jobAddress, wrappingAdd(state.queuedCount, 1 as Int64), state.idleCount, state.threadCount, state.stopping))
+    return 1 as UInt64
+  end
+
+  -- Pops the head job from the blocking-pool FIFO queue, or returns 0 if empty.
+  function blockingPoolDequeue(stateAddress: UInt64, nextFieldOffset: UInt64) returns UInt64
+  do
+    if stateAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let state = readPoolState(stateAddress)
+    let jobAddress = state.firstJobAddress
+    if jobAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let nextJobAddress = unsafe do
+      -- Safety: `jobAddress` is a live `BlockingJob` with `next` at `nextFieldOffset`.
+      ptrRead<UInt64>(wrappingAdd(jobAddress, nextFieldOffset))
+    end
+    var lastJob = state.lastJobAddress
+    if nextJobAddress == 0 as UInt64
+      lastJob = 0 as UInt64
+    end
+    writePoolState(stateAddress, BlockingPoolState(nextJobAddress, lastJob, wrappingSub(state.queuedCount, 1 as Int64), state.idleCount, state.threadCount, state.stopping))
+    return jobAddress
+  end
+
+  -- Marks the blocking pool as stopping, zeroes `threadCount`, and returns the previous count to join.
+  function blockingPoolBeginShutdown(stateAddress: UInt64) returns Int64
+  do
+    if stateAddress == 0 as UInt64
+      return 0 as Int64
+    end
+    let state = readPoolState(stateAddress)
+    writePoolState(stateAddress, BlockingPoolState(state.firstJobAddress, state.lastJobAddress, state.queuedCount, state.idleCount, 0 as Int64, 1 as Int64))
+    return state.threadCount
+  end
+
+  -- Clears the blocking pool's stopping flag after all worker threads have been joined.
+  function blockingPoolFinishShutdown(stateAddress: UInt64) returns UInt64
+  do
+    if stateAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let state = readPoolState(stateAddress)
+    writePoolState(stateAddress, BlockingPoolState(state.firstJobAddress, state.lastJobAddress, state.queuedCount, state.idleCount, state.threadCount, 0 as Int64))
+    return 1 as UInt64
+  end
+
+  -- Decrements a `BlockingJob.owners` counter under lock and returns 1 when the caller must free it.
+  function blockingJobReleaseOwner(ownersAddress: UInt64) returns UInt64
+  do
+    if ownersAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let remainingOwners = unsafe do
+      -- Safety: caller holds `blocking.lock` and `ownersAddress` points to a live `Int32`.
+      let nextOwners = wrappingSub(ptrRead<Int32>(ownersAddress), 1 as Int32)
+      ptrWrite(ownersAddress, nextOwners)
+      nextOwners
+    end
+    if remainingOwners == 0 as Int32
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  private function parseWorkerEnvironmentCount(textAddress: UInt64, fallbackCount: Int64) returns Int64
+  do
+    if textAddress == 0 as UInt64
+      return fallbackCount
+    end
+    var cursor = textAddress
+    var currentByte = readByteAt(cursor)
+    while currentByte == 32 as UInt8 or currentByte >= 9 as UInt8 and currentByte <= 13 as UInt8
+      cursor = wrappingAdd(cursor, 1 as UInt64)
+      currentByte = readByteAt(cursor)
+    end
+    if currentByte == 43 as UInt8
+      cursor = wrappingAdd(cursor, 1 as UInt64)
+      currentByte = readByteAt(cursor)
+    end
+    var parsed: Int64 = 0 as Int64
+    var sawDigit = false
+    var overflowed = false
+    while currentByte >= 48 as UInt8 and currentByte <= 57 as UInt8
+      sawDigit = true
+      if parsed > 1024 as Int64
+        overflowed = true
+      else
+        parsed = wrappingAdd(wrappingMul(parsed, 10 as Int64), wrappingSub(currentByte as Int64, 48 as Int64))
+      end
+      cursor = wrappingAdd(cursor, 1 as UInt64)
+      currentByte = readByteAt(cursor)
+    end
+    if not sawDigit or currentByte != 0 as UInt8 or overflowed or parsed < 1 as Int64 or parsed > 1024 as Int64
+      return fallbackCount
+    end
+    return parsed
+  end
+
+  -- Resolves and clamps the scheduler worker count in `[1, 1024]` from request, env text, and core count.
+  function processResolveWorkerCount(
+    requestedWorkers: Int64,
+    environmentTextAddress: UInt64,
+    onlineCores: Int64
+  ) returns Int64
+  do
+    var resolved = requestedWorkers
+    if resolved < 1 as Int64
+      var defaultWorkers = onlineCores
+      if defaultWorkers < 1 as Int64
+        defaultWorkers = 1 as Int64
+      end
+      resolved = parseWorkerEnvironmentCount(environmentTextAddress, defaultWorkers)
+    end
+    if resolved < 1 as Int64
+      return 1 as Int64
+    end
+    if resolved > 1024 as Int64
+      return 1024 as Int64
+    end
+    return resolved
+  end
+
+  -- Computes total worker array allocation bytes with overflow checking for `[1, 1024]` workers.
+  function processWorkerArrayBytes(workerCount: UInt64, workerStride: UInt64) returns UInt64
+  do
+    if workerCount == 0 as UInt64 or workerCount > 1024 as UInt64 or workerStride == 0 as UInt64 or workerStride > 18014398509481983 as UInt64
+      return 0 as UInt64
+    end
+    return wrappingMul(workerCount, workerStride)
+  end
+end

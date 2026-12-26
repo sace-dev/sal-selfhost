@@ -15,10 +15,7 @@ int64_t new_block(Kind kind, size_t width) {
 
 // Remember that another thread may come to hold this handle. True if that is new.
 static bool mark_roaming(int64_t handle) {
-    _Atomic uint8_t *mark = roaming_mark(handle);
-    if (!mark || atomic_load_explicit(mark, memory_order_relaxed)) return false;
-    atomic_store_explicit(mark, 1, memory_order_relaxed);
-    return true;
+    return SAL_SLOTS_ABI(slotsMarkRoaming)((uint64_t)(uintptr_t)roaming_mark(handle)) != 0;
 }
 
 static int64_t SAL_NOINLINE bind_clone(Block *block) {

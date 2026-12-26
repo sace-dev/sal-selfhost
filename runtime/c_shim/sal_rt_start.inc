@@ -1,6 +1,11 @@
-// How the workers start and end.
+// Scheduler worker startup and shutdown.
 static pthread_mutex_t sched_changes = PTHREAD_MUTEX_INITIALIZER;
 static int64_t started_workers;
+
+extern int64_t sal_fn_runtime_3a_3asal_3a_3aprocess_5fabi_3a_3aprocessResolveWorkerCount(
+    int64_t requested_workers, uint64_t environment_text_address, int64_t online_cores);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3aprocess_5fabi_3a_3aprocessWorkerArrayBytes(
+    uint64_t worker_count, uint64_t worker_stride);
 
 static void end_workers(void) {
     atomic_store(&sched_ready, false);
@@ -19,8 +24,10 @@ static void end_workers(void) {
 
 static void start_workers(int64_t count) {
     void *memory = NULL;
-    if (posix_memalign(&memory, _Alignof(Worker), (size_t)count * sizeof(Worker))) return;
-    sched.workers = memset(memory, 0, (size_t)count * sizeof(Worker));
+    uint64_t bytes = sal_fn_runtime_3a_3asal_3a_3aprocess_5fabi_3a_3aprocessWorkerArrayBytes(
+        (uint64_t)count, (uint64_t)sizeof(Worker));
+    if (!bytes || posix_memalign(&memory, _Alignof(Worker), (size_t)bytes)) return;
+    sched.workers = memset(memory, 0, (size_t)bytes);
     sched.stopping = false;
     sched.idle = NULL;
     atomic_store(&sched.idlers, 0);
@@ -42,13 +49,13 @@ static void start_workers(int64_t count) {
 }
 
 void sal_rt_sched_init(int64_t workers) {
-    enum { MOST_WORKERS = 1024 };
     int64_t cores = sysconf(_SC_NPROCESSORS_ONLN);
-    if (workers < 1) workers = number_from_environment("SAL_FIBER_WORKERS", 1, MOST_WORKERS, cores < 1 ? 1 : cores);
+    int64_t resolved = sal_fn_runtime_3a_3asal_3a_3aprocess_5fabi_3a_3aprocessResolveWorkerCount(
+        workers, (uint64_t)(uintptr_t)getenv("SAL_FIBER_WORKERS"), cores);
     pthread_mutex_lock(&sched_changes);
     if (!atomic_load(&sched_ready)) {
         size_stacks();
-        start_workers(workers > MOST_WORKERS ? MOST_WORKERS : workers);
+        start_workers(resolved);
     }
     bool running = atomic_load(&sched_ready);
     pthread_mutex_unlock(&sched_changes);

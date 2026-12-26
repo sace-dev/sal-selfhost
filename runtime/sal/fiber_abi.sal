@@ -1,9 +1,25 @@
 namespace runtime.sal.fiber_abi
-  -- Self-contained C-callable pure-SAL Chase-Lev work-stealing deque ABI
-  -- linked into `runtime/c_shim/sal_rt_os.c` via `sal_rt_deque.inc`.
+  -- Self-contained C-callable pure-SAL Chase-Lev work-stealing deque and fiber park/wake/yield ABI
+  -- linked into `runtime/c_shim/sal_rt_os.c` via `sal_rt_fiber_sal.h`.
   -- Zero traps, zero allocations, zero `sal_literals` entries.
-  -- Field offsets match `_Static_assert`s in `runtime/c_shim/sal_rt_deque.inc`:
-  --   Deque: top=0, bottom=64, fibers=72 (1024 x 8-byte atomic pointer slots).
+  -- Field offsets match `_Static_assert`s in `runtime/c_shim/sal_rt_fiber_sal.h` and `sal_rt_fiber.inc`:
+  --   Deque:    top=0, bottom=64, fibers=72 (1024 x 8-byte atomic pointer slots).
+  --   SalFiber: state=16 (UInt32 atomic), is_thread=20 (UInt8).
+  --   Worker:   fiber=8 (UInt64), yielded=16 (UInt8).
+
+  extern function sched_yield() returns Int32 effects [ffi]
+
+  extern function sal_fiber_current_ptr() returns UInt64 effects [ffi]
+
+  extern function sal_fiber_this_worker_ptr() returns UInt64 effects [ffi]
+
+  extern function sal_fiber_park_thread(fiberAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_fiber_wake_thread(fiberAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_fiber_leave(fiberAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_fiber_schedule(fiberAddress: UInt64) returns UInt64 effects [ffi]
 
   private function fiberDequeBottomAddress(dequeAddress: UInt64) returns UInt64
   do
@@ -171,5 +187,131 @@ namespace runtime.sal.fiber_abi
       return 0 as UInt64
     end
     return difference
+  end
+
+  -- Unmangled C-ABI entrypoint for pushing a fiber onto the owner's deque.
+  export "sal_rt_deque_push" function salRtDequePush(dequeAddress: UInt64, fiberAddress: UInt64) returns Bool
+  do
+    return fiberDequePush(dequeAddress, fiberAddress) != 0 as UInt64
+  end
+
+  -- Unmangled C-ABI entrypoint for popping a fiber from the owner's deque.
+  export "sal_rt_deque_pop" function salRtDequePop(dequeAddress: UInt64) returns UInt64
+  do
+    return fiberDequePop(dequeAddress)
+  end
+
+  -- Unmangled C-ABI entrypoint for stealing a fiber from another worker's deque.
+  export "sal_rt_deque_steal" function salRtDequeSteal(dequeAddress: UInt64) returns UInt64
+  do
+    return fiberDequeSteal(dequeAddress)
+  end
+
+  -- Unmangled C-ABI entrypoint reporting whether a deque currently holds fibers.
+  export "sal_rt_deque_has_fibers" function salRtDequeHasFibers(dequeAddress: UInt64) returns Bool
+  do
+    return fiberDequeHasFibers(dequeAddress) != 0 as UInt64
+  end
+
+  -- Parks the current fiber or plain OS thread until a matching wake arrives.
+  export "sal_rt_fiber_park" function salRtFiberPark() effects [ffi]
+  do
+    let fiberAddress = unsafe do
+      -- Safety: `sal_fiber_current_ptr` returns the current `SalFiber *`.
+      callFnPtr0(functionAddress(sal_fiber_current_ptr))
+    end
+    let isThread = unsafe do
+      -- Safety: `fiberAddress` is a live `SalFiber *`; `is_thread` lies at offset 20.
+      ptrRead<UInt8>(wrappingAdd(fiberAddress, 20 as UInt64))
+    end
+    if isThread != 0 as UInt8
+      unsafe do
+        -- Safety: `fiberAddress` is a `ThreadSeat *` (`is_thread != 0`).
+        let _ = callFnPtr1(functionAddress(sal_fiber_park_thread), fiberAddress)
+      end
+      return
+    end
+    let stateAddress = wrappingAdd(fiberAddress, 16 as UInt64)
+    let observed = unsafe do
+      -- Safety: `state` is a 4-byte aligned `_Atomic uint32_t` at offset 16 (`FIBER_WOKEN=2`, `FIBER_RUNNING=1`).
+      atomicCompareSwap<UInt32>(stateAddress, 2 as UInt32, 1 as UInt32, SeqCst)
+    end
+    if observed != 2 as UInt32
+      unsafe do
+        -- Safety: Suspends the running fiber back to its worker scheduler loop.
+        let _ = callFnPtr1(functionAddress(sal_fiber_leave), fiberAddress)
+      end
+    end
+  end
+
+  -- Wakes `fiberAddress`, scheduling it if already parked or recording a pending wake if still running.
+  export "sal_rt_fiber_wake" function salRtFiberWake(fiberAddress: UInt64) effects [ffi]
+  do
+    if fiberAddress == 0 as UInt64
+      return
+    end
+    let isThread = unsafe do
+      -- Safety: `fiberAddress` is a live `SalFiber *`; `is_thread` lies at offset 20.
+      ptrRead<UInt8>(wrappingAdd(fiberAddress, 20 as UInt64))
+    end
+    if isThread != 0 as UInt8
+      unsafe do
+        -- Safety: `fiberAddress` is a `ThreadSeat *` (`is_thread != 0`).
+        let _ = callFnPtr1(functionAddress(sal_fiber_wake_thread), fiberAddress)
+      end
+      return
+    end
+    let stateAddress = wrappingAdd(fiberAddress, 16 as UInt64)
+    var state = unsafe do
+      -- Safety: `state` is a 4-byte aligned `_Atomic uint32_t` at offset 16.
+      atomicLoad<UInt32>(stateAddress, SeqCst)
+    end
+    while state == 1 as UInt32 or state == 3 as UInt32
+      let parked = state == 3 as UInt32
+      var nextState: UInt32 = 2 as UInt32
+      if parked
+        nextState = 0 as UInt32
+      end
+      let observed = unsafe do
+        -- Safety: `SeqCst` CAS transitions `FIBER_PARKED->FIBER_READY` or `FIBER_RUNNING->FIBER_WOKEN`.
+        atomicCompareSwap<UInt32>(stateAddress, state, nextState, SeqCst)
+      end
+      if observed != state
+        state = observed
+        continue
+      end
+      if parked
+        unsafe do
+          -- Safety: Enqueues the woken fiber on the current worker or global queue.
+          let _ = callFnPtr1(functionAddress(sal_fiber_schedule), fiberAddress)
+        end
+      end
+      return
+    end
+  end
+
+  -- Yields the current fiber to the back of its worker deque, or calls `sched_yield` on a plain thread.
+  export "sal_rt_fiber_yield" function salRtFiberYield() effects [ffi]
+  do
+    let workerAddress = unsafe do
+      -- Safety: `sal_fiber_this_worker_ptr` returns the current `Worker *` or null on a plain thread.
+      callFnPtr0(functionAddress(sal_fiber_this_worker_ptr))
+    end
+    if workerAddress == 0 as UInt64
+      unsafe do
+        -- Safety: Plain OS thread yields its time slice via POSIX `sched_yield`.
+        let _ = callFnPtr0(functionAddress(sched_yield))
+      end
+      return
+    end
+    let fiberAddress = unsafe do
+      -- Safety: `workerAddress` is a live `Worker *`; `fiber` lies at offset 8 and `yielded` at offset 16.
+      ptrWrite(wrappingAdd(workerAddress, 16 as UInt64), 1 as UInt8)
+      ptrRead<UInt64>(wrappingAdd(workerAddress, 8 as UInt64))
+    end
+    unsafe do
+      -- Safety: Suspends the yielding fiber back to its worker scheduler loop.
+      let _ = callFnPtr1(functionAddress(sal_fiber_leave), fiberAddress)
+    end
   end
 end

@@ -3,7 +3,8 @@
 // pinned like frozen ones. The hooks of a local container then release only what
 // it holds of other values, while its local parts wait for the sweep.
 static inline bool is_local(Block *block) {
-    return !(load_flags(block) & SAL_FLAG_ROAMING) && block->references;
+    uint8_t flags = load_flags(block);
+    return SAL_SLOTS_ABI(slotsIsLocalBlock)((uint64_t)flags, (flags & SAL_FLAG_ROAMING) ? 0u : (uint64_t)block->references) != 0;
 }
 
 static void pin_block(void *cell) {
@@ -48,8 +49,11 @@ static void reclaim_block(void *cell) {
 // that runs fibers stay, and a worker arena never holds shared ones.
 static void release_storage(void) {
     drain_remote();
-    bool ends_values = !(local.roaming & MOVES_FIBERS);
-    if (ends_values && !rewinds_cells() && atomic_load_explicit(&sharing, memory_order_relaxed)) release_others();
+    uint32_t state_bits = (rewinds_cells() ? 1u : 0u) |
+                          (atomic_load_explicit(&sharing, memory_order_relaxed) ? 2u : 0u);
+    uint64_t plan = SAL_SLOTS_ABI(slotsReclaimPlan)((uint64_t)local.roaming, state_bits);
+    bool ends_values = (plan & 1u) != 0;
+    if (plan & 2u) release_others();
     free_worker_chunks();
     if (ends_values) reclaim_handles();
     if (!local.roaming) {

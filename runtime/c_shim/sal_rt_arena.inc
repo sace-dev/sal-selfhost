@@ -24,29 +24,20 @@ void sal_rt_worker_arena_begin(void) {
 }
 
 static inline bool worker_eligible(Kind kind) {
-    // The ABI has no redaction bit for Own or Bytes. Exclude those and private strings.
-    const unsigned eligible = (1u << STRING) | (1u << LIST) | (1u << MAP) |
-                              (1u << DECIMAL) | (1u << POOL);
-    return worker.epoch && ((eligible >> kind) & 1u);
+    return SAL_SLOTS_ABI(slotsWorkerEligible)(worker.epoch, (uint64_t)kind) != 0;
 }
 
-static inline Arena *block_arena(size_t group, bool bump) {
-    return bump ? &worker.classes[group] : &cells[group];
-}
+static inline Arena *block_arena(size_t group, bool bump) { return bump ? &worker.classes[group] : &cells[group]; }
 
 static void index_chunk(Slab *slab) {
-    size_t bucket = (uintptr_t)slab / SLAB_BYTES % SLAB_BUCKETS;
-    slab->next_bucket = worker_slabs[bucket];
-    worker_slabs[bucket] = slab;
+    SAL_SLOTS_ABI(slotsWorkerIndexChunk)((uint64_t)(uintptr_t)slab, (uint64_t)(uintptr_t)worker_slabs);
 }
 
 static Slab *next_chunk(Arena *pool, size_t stride) {
     size_t group = (size_t)(pool - worker.classes);
     Slab **link = pool->head ? &pool->head->previous : &worker.first[group];
     if (!*link) {
-        // Cap growth at one index bucket so key lookup still probes two buckets.
-        size_t bytes = pool->head ? pool->head->bytes * 2 : 4 * 1024;
-        if (bytes > SLAB_BYTES) bytes = SLAB_BYTES;
+        size_t bytes = (size_t)SAL_SLOTS_ABI(slotsWorkerNextChunkBytes)(pool->head ? (uint64_t)pool->head->bytes : 0);
         Slab *slab = malloc(bytes);
         if (!slab) {
             sal_rt_set_trap(1);
@@ -57,8 +48,7 @@ static Slab *next_chunk(Arena *pool, size_t stride) {
         *link = slab;
     }
     pool->head = *link;
-    atomic_store_explicit(&pool->head->remaining, pool->head->bytes - sizeof(Slab), memory_order_relaxed);
-    pool->head->epoch = worker.epoch;
+    SAL_SLOTS_ABI(slotsWorkerActivateChunk)((uint64_t)(uintptr_t)pool->head, worker.epoch);
     return pool->head;
 }
 
@@ -81,11 +71,9 @@ void sal_rt_worker_arena_reset(void) {
 static void free_worker_chunks(void) {
     if (!worker.epoch) return;
     for (size_t group = 0; group < CELL_CLASSES; ++group) {
-        Slab *slab = worker.first[group];
-        while (slab) {
-            Slab *next = slab->previous;
+        for (Slab *slab = worker.first[group], *next; slab; slab = next) {
+            next = slab->previous;
             free(slab);
-            slab = next;
         }
     }
     memset(&worker, 0, sizeof(worker));
@@ -93,14 +81,8 @@ static void free_worker_chunks(void) {
 }
 #else
 static inline bool worker_eligible(Kind kind) { (void)kind; return false; }
-static inline Arena *block_arena(size_t group, bool bump) {
-    (void)bump;
-    return &cells[group];
-}
-static inline Slab *next_chunk(Arena *pool, size_t stride) {
-    (void)pool, (void)stride;
-    return NULL;
-}
+static inline Arena *block_arena(size_t group, bool bump) { (void)bump; return &cells[group]; }
+static inline Slab *next_chunk(Arena *pool, size_t stride) { (void)pool, (void)stride; return NULL; }
 static inline bool rewinds_cells(void) { return false; }
 static inline void free_worker_chunks(void) {}
 #endif

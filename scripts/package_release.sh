@@ -142,7 +142,7 @@ slab_elide=''
 if "$bin" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
     slab_elide=--elide-proved
 fi
-abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor)
+abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor values process slots)
 abi_flags=()
 abi_objs=()
 for abi in "${abi_modules[@]}"; do

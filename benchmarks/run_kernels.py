@@ -69,7 +69,7 @@ def main():
         module, exe = pathlib.Path(tmp) / "bench.ll", pathlib.Path(tmp) / "bench"
         shim = root / "runtime/c_shim"
         runtime = [str(shim / f"sal_rt_{unit}.c") for unit in ("core", "collections", "values", "os")]
-        abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+        abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
         triple = run_cmd(["clang", "-dumpmachine"], root, env).stdout.strip()
         # sal3 exports `name` as `sal_fn_name`; the harness calls it `name`.
         names = [f"-D{entry}=sal_fn_{entry}" for entry in ENTRIES]

@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIM = ROOT / "runtime" / "c_shim"
-ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
 SANITIZERS = {
     "address,undefined": ("sanitize_address", {"ASAN_OPTIONS": "detect_stack_use_after_return=0"}),
     "thread": ("sanitize_thread", {}),

@@ -42,12 +42,9 @@ static int64_t retire_arena(Arena *arena, SalOwner *owner) {
     for (void *cell = arena->spare; cell; memcpy(&cell, cell, sizeof(cell))) ++slab_of(cell)->unused;
     for (Slab *slab = arena->head, *previous; slab; slab = previous) {
         previous = slab->previous;
-        size_t issued = (slab->bytes - sizeof(Slab) - unissued(slab)) / slab->stride;
-        if (issued == slab->unused) {
-            free_slab(slab);
-            continue;
-        }
-        held += (int64_t)(issued - slab->unused);
+        uint64_t live = SAL_SLOTS_ABI(slotsSlabHeldCount)((uint64_t)(uintptr_t)slab, (uint64_t)unissued(slab));
+        if (!live) { free_slab(slab); continue; }
+        held += (int64_t)live;
         slab->previous = owner->slabs;
         owner->slabs = slab;
     }
