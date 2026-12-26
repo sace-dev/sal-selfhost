@@ -30,7 +30,9 @@ int64_t sal_rt_cli_argc(void) { return argument_count; }
 int64_t sal_rt_cli_argv(int64_t index) {
     if (index < 0 || index >= argument_count || !arguments || !arguments[index])
         return sal_rt_set_trap(5);
-    return sal_rt_str_from_utf8((intptr_t)arguments[index], strlen(arguments[index]));
+    return sal_rt_str_from_utf8(
+        (intptr_t)arguments[index],
+        (size_t)sal_glue_c_string_length((uint64_t)(uintptr_t)arguments[index], (uint64_t)SIZE_MAX));
 }
 
 static FILE *open_file(int64_t path, const char *mode) {

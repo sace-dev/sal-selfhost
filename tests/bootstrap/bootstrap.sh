@@ -67,6 +67,7 @@ host_triple=$(clang -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target t
 host_triple=${host_triple:-$(clang -dumpmachine)}
 runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
 slab_sal=(runtime/sal/slab_abi.sal)
+glue_sal=(runtime/sal/glue_abi.sal)
 bridge=tests/bootstrap/sal1_main.c
 auditor=tests/bootstrap/verify_determinism.py
 
@@ -87,22 +88,23 @@ clear_stage() {
     rm -f "build/$1"{,.o,.ll}
     [[ ! -L $folder ]] || die "refusing symlinked $folder"
     if [[ -d $folder ]]; then
-        rm -f "$folder"/shard_*.ll "$folder"/sal_rt_slab_sal.ll
+        rm -f "$folder"/shard_*.ll "$folder"/sal_rt_slab_sal.ll "$folder"/sal_rt_glue_sal.ll
         rmdir "$folder" || die "unexpected files in $folder"
     fi
 }
 
 link_stage() {
-    local folder=$1 use_slab=${2:-true} slab_flag=""
-    if $use_slab; then slab_flag="-DSAL_RT_SLAB_SAL"; fi
+    local folder=$1 use_slab=${2:-true} use_glue=${3:-true} extra_flags=""
+    if $use_slab; then extra_flags="$extra_flags -DSAL_RT_SLAB_SAL"; fi
+    if $use_glue; then extra_flags="$extra_flags -DSAL_RT_GLUE_SAL"; fi
     # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
     printf '%s\n' "$folder"/*.ll "$bridge" "${runtime[@]}" | xargs -P "$jobs" -n 1 bash -c '
         case $4 in
             *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -x ir -c - -o "${4%.ll}.o" < "$4" ;;
             *.c)  name=${4##*/}
-                  clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -std=c11 -pthread -DSAL_SELFHOST ${3:+"$3"} -c "$4" -o "$2/${name%.c}.o" ;;
+                  clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -std=c11 -pthread -DSAL_SELFHOST $3 -c "$4" -o "$2/${name%.c}.o" ;;
         esac
-    ' _ "$lto" "$folder" "$slab_flag"
+    ' _ "$lto" "$folder" "$extra_flags"
     (cd "$folder" && clang ${lto:+"$lto"} ${linker:+"$linker"} -O2 -pthread ./*.o -lm -o compiler)
 }
 
@@ -131,7 +133,12 @@ read_switches() {
 }
 
 can_emit_slab() {
-    "$1" emit llvm --triple "$host_triple" "${slab_sal[@]}" -o "$work/probe_slab_cap.ll" >/dev/null 2>&1
+    local sw
+    sw=$(read_slab_switches "$1")
+    "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "${slab_sal[@]}" -o "$work/probe_slab_cap.ll" >/dev/null 2>&1 &&
+        "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "${glue_sal[@]}" -o "$work/probe_glue_cap.ll" >/dev/null 2>&1 &&
+        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_slab_cap.ll" &&
+        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_glue_cap.ll"
 }
 
 check_slab_ll() {
@@ -147,7 +154,7 @@ read_slab_switches() {
 }
 
 build_stage() {
-    local compiler=$1 stage=$2 use_slab=${3:-true} folder="$work/$2" switches slab_switches
+    local compiler=$1 stage=$2 use_slab=${3:-true} use_glue=${4:-true} folder="$work/$2" switches slab_switches
     switches=$(read_switches "$1")
     local TIMEFORMAT="$2 clang + link: %3R seconds"
     rm -rf "$folder"
@@ -163,8 +170,13 @@ build_stage() {
         "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "${slab_sal[@]}" -o "$folder/sal_rt_slab_sal.ll"
         check_slab_ll "$folder/sal_rt_slab_sal.ll"
     fi
+    if $use_glue; then
+        slab_switches=$(read_slab_switches "$1")
+        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "${glue_sal[@]}" -o "$folder/sal_rt_glue_sal.ll"
+        check_slab_ll "$folder/sal_rt_glue_sal.ll"
+    fi
     printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 python3 "$auditor" --check-ll
-    time link_stage "$folder" "$use_slab"
+    time link_stage "$folder" "$use_slab" "$use_glue"
     mv "$folder/compiler" "build/$stage"
     if ((shards == 1)); then
         mv "$folder/shard_0000.ll" "build/$stage.ll"
@@ -222,10 +234,15 @@ do
 end
 SAL
     "$1" emit llvm --triple "$host_triple" --entry listMatchProbe "$work/list_match.sal" -o "$work/list_match.ll"
-    "$1" emit llvm --triple "$host_triple" "${slab_sal[@]}" -o "$work/probe_slab.ll"
+    local probe_elide
+    probe_elide=$(read_slab_switches "$1")
+    "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "${slab_sal[@]}" -o "$work/probe_slab.ll"
     check_slab_ll "$work/probe_slab.ll"
     clang -O2 -x ir -c "$work/probe_slab.ll" -o "$work/probe_slab.o"
-    clang -std=c11 -Wall -Wextra -Werror -O2 -DSAL_RT_SLAB_SAL "$work/list_match.ll" "${runtime[@]}" "$work/probe_slab.o" -lm -o "$work/list_match"
+    "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "${glue_sal[@]}" -o "$work/probe_glue.ll"
+    check_slab_ll "$work/probe_glue.ll"
+    clang -O2 -x ir -c "$work/probe_glue.ll" -o "$work/probe_glue.o"
+    clang -std=c11 -Wall -Wextra -Werror -O2 -DSAL_RT_SLAB_SAL -DSAL_RT_GLUE_SAL "$work/list_match.ll" "${runtime[@]}" "$work/probe_slab.o" "$work/probe_glue.o" -lm -o "$work/list_match"
     "$work/list_match" || die "LLVM match result lost its list or trapped"
     echo "LLVM -O2 list match probe passed"
 }
@@ -273,14 +290,14 @@ if ! grep -qF '@.sal_blk_' "$work/marker.ll" || grep -qF 'c"\66\6f\72\6d\61\74\0
         "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
 fi
 if ! can_emit_slab "$compiler"; then
-    echo "Seed cannot emit pure-SAL slab: building Stage-1 (build/sal1) with C fallback"
+    echo "Seed cannot emit pure-SAL slab/glue: building Stage-1 (build/sal1) with C fallback"
     clear_stage sal1
-    build_stage "$compiler" sal1 false
+    build_stage "$compiler" sal1 false false
     compiler=./build/sal1
-    can_emit_slab "$compiler" || die "Stage-1 compiler failed to emit ${slab_sal[*]}"
+    can_emit_slab "$compiler" || die "Stage-1 compiler failed to emit ${slab_sal[*]} / ${glue_sal[*]}"
 fi
-build_stage "$compiler" sal3 true
-build_stage ./build/sal3 sal4 true
+build_stage "$compiler" sal3 true true
+build_stage ./build/sal3 sal4 true true
 # The seed may be older than the code generator in this tree. Then only sal4 is
 # what this tree makes of itself, so it takes the place of sal3.
 if ! same_modules sal3 sal4; then

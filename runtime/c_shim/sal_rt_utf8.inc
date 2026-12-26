@@ -1,5 +1,10 @@
 static bool continuation(uint8_t byte) { return (byte & 0xc0) == 0x80; }
 
+#ifdef SAL_RT_GLUE_SAL
+static bool valid_utf8(const uint8_t *data, size_t size) {
+    return sal_glue_utf8_validate((uint64_t)(uintptr_t)data, (uint64_t)size) != 0;
+}
+#else
 static bool valid_utf8(const uint8_t *data, size_t size) {
     for (size_t index = 0; index < size;) {
         if (size - index >= sizeof(uint64_t)) {
@@ -23,3 +28,4 @@ static bool valid_utf8(const uint8_t *data, size_t size) {
     }
     return true;
 }
+#endif
