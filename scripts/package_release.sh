@@ -98,7 +98,7 @@ name=sal-$version-$os-$arch
 work=$(mktemp -d "${TMPDIR:-/tmp}/sal-package.XXXXXX")
 trap 'rm -rf "${work:?}"' EXIT
 stage=$work/$name
-mkdir -p "$stage"/{bin,lib,libexec,share/sal/runtime/c_shim} "$work/objects"
+mkdir -p "$stage"/{bin,lib,libexec,share/sal/runtime/c_shim,share/sal/runtime/sal} "$work/objects"
 
 # Writes a launcher to bin/$1. Its last lines come from standard input and may
 # use $root, the folder of the release.
@@ -136,11 +136,20 @@ exec "$root/libexec/sal" "$@"
 EOF
 
 runtime=runtime/c_shim
+host_triple=$("$cc" -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
+host_triple=${host_triple:-$("$cc" -dumpmachine)}
+slab_elide=''
+if "$bin" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
+    slab_elide=--elide-proved
+fi
+"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+    runtime/sal/slab_abi.sal -o "$work/objects/sal_rt_slab_sal.ll"
+"$cc" -O2 -x ir -c "$work/objects/sal_rt_slab_sal.ll" -o "$work/objects/sal_rt_slab_sal.o"
 for part in core collections values os; do
-    "$cc" -std=c11 -Wall -Wextra -Werror -O2 -pthread \
+    "$cc" -std=c11 -Wall -Wextra -Werror -O2 -pthread -DSAL_RT_SLAB_SAL \
         -c "$runtime/sal_rt_$part.c" -o "$work/objects/sal_rt_$part.o"
 done
-(cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" sal_rt_{core,collections,values,os}.o)
+(cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" sal_rt_{core,collections,values,os,slab_sal}.o)
 
 if [[ -z $hosted ]]; then
     hosted=${CARGO_TARGET_DIR:-runtime/stdlib_ffi/target}/release/libsal_stdlib_ffi.a
@@ -156,6 +165,7 @@ for source in "$runtime"/*.c "$runtime"/*.h "$runtime"/*.inc; do
         *) cp "$source" "$stage/share/sal/runtime/c_shim/" ;;
     esac
 done
+cp runtime/sal/slab_abi.sal "$stage/share/sal/runtime/sal/"
 find stdlib -type f -name '*.sal' | sort > "$work/stdlib"
 [[ -s $work/stdlib ]] || die "no sources under stdlib/"
 while IFS= read -r source; do

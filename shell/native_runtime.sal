@@ -5,6 +5,8 @@ namespace shell.native_entry
 
   use shell::standard_library
 
+  use shell::symbol_cache
+
   -- The compiled test runtime is kept in this folder, if there is a safe one.
   extern function nativeRuntimeCache() returns Int effects [ffi]
 
@@ -37,6 +39,87 @@ namespace shell.native_entry
     return ""
   end
 
+  -- Parameters for emitting the pure-SAL slab runtime object.
+  private record SlabEmitRequest
+    executablePath: String
+    triple: String
+    outputPath: String
+  end
+
+  -- Pure-SAL slab sources, or empty when running against a legacy runtime folder.
+  private function slabRuntimeSources(executablePath: String) returns List<String> effects [alloc, ffi]
+  do
+    let names = words("slab_abi")
+    let paths: List<String> = listNew()
+    for index in 0..listLength(names)
+      let path = runtimeFile(executablePath, "sal/" + listGet(names, index) + ".sal")
+      if path == ""
+        return listNew()
+      end
+      listPush(paths, path)
+    end
+    return paths
+  end
+
+  -- Hash of the `runtime/sal` folder containing the pure-SAL slab sources, or 0 if absent.
+  private function slabSourceHash(sources: List<String>) returns Int effects [alloc, ffi]
+  do
+    if listLength(sources) == 0
+      return 0
+    end
+    let slabFolder = parentFolder(listGet(sources, 0))
+    return nativeSourceHash(asStrSlice(slabFolder))
+  end
+
+  -- Compiler flag enabling the pure-SAL slab ABI when `slab_abi.sal` is present.
+  private function slabCompileFlag(hasSalSlab: Bool) returns String effects [alloc]
+  do
+    if hasSalSlab
+      return " -DSAL_RT_SLAB_SAL"
+    end
+    return ""
+  end
+
+  -- Command words that compile `runtime/sal/slab_{owner,core,abi}.sal` to LLVM IR.
+  private function emitSlabIrWords(request: SlabEmitRequest, sources: List<String>) returns List<String> effects [alloc]
+  do
+    let command: List<String> = listNew()
+    listPush(command, request.executablePath)
+    listPush(command, "emit")
+    listPush(command, "llvm")
+    listPush(command, "--triple")
+    listPush(command, request.triple)
+    for index in 0..listLength(sources)
+      listPush(command, listGet(sources, index))
+    end
+    listPush(command, "-o")
+    listPush(command, request.outputPath)
+    return command
+  end
+
+  -- Queues pure-SAL slab compilation into `compiles` and `join` for `useRuntime`.
+  private function stageSlabObject(
+    edit session: SymbolSession,
+    edit compiles: List<HostCommand>,
+    edit join: List<String>
+  ) returns Bool
+    effects [alloc, ffi]
+  do
+    let slabSources = slabRuntimeSources(session.build.executablePath)
+    if listLength(slabSources) == 0
+      return true
+    end
+    let slabIr = stagedObject(session.store, "sal_rt_slab_sal") + ".ll"
+    let slabPart = stagedObject(session.store, "sal_rt_slab_sal")
+    let emitWords = emitSlabIrWords(SlabEmitRequest(session.build.executablePath, session.target.triple, slabIr), slabSources)
+    if not runSymbolStep(edit session, oneCommand(emitWords))
+      return false
+    end
+    listPush(compiles, compileStep(CompileTask("-x ir -O2 --target=" + session.target.triple, slabIr, slabPart)))
+    listPush(join, slabPart)
+    return true
+  end
+
   -- One object file with the C runtime and the test runner in it. `kept` is its
   -- place in the cache, or empty when it can't be kept.
   private record RuntimeObject
@@ -61,21 +144,45 @@ namespace shell.native_entry
       folder = parentFolder(path)
       listPush(parts, path)
     end
+    let slabSources = slabRuntimeSources(build.executablePath)
+    let hasSalSlab = listLength(slabSources) > 0
     let cache = nativeRuntimeCache()
     let version = nativeSourceHash(asStrSlice(folder))
+    let slabVersion = slabSourceHash(slabSources)
+    let compiler = stampText(compilerStamp(build.executablePath))
     var kept = ""
     if cache != 0
-      kept = joinPath(nativeText(cache), "sal_test_rt-" + build.triple + "-" + integerText(version) + ".o")
+      let suffix = if hasSalSlab
+        "-" + integerText(slabVersion) + "-" + compiler
+      else
+        ""
+      end
+      kept = joinPath(nativeText(cache), "sal_test_rt-" + build.triple + "-" + integerText(version) + suffix + ".o")
     end
-    if version == 0
+    if version == 0 or hasSalSlab and slabVersion == 0
       kept = ""
     end
     if kept != "" and nativeKeptFile(asStrSlice(kept)) != 0
       return RuntimeObject(kept, listNew())
     end
-    for index in 0..listLength(parts)
+    let flags = if hasSalSlab
+      "-std=c11 -O1 -pthread -DSAL_RT_SLAB_SAL"
+    else
+      "-std=c11 -O1 -pthread"
+    end
+    if hasSalSlab
+      let slabIr = joinPath(build.folder, "sal_rt_slab_sal.ll")
+      let slabObject = joinPath(build.folder, "sal_rt_slab_sal.o")
+      let emitWords = emitSlabIrWords(SlabEmitRequest(build.executablePath, build.triple, slabIr), slabSources)
+      if not runBuildStep(edit build, oneCommand(emitWords))
+        return RuntimeObject("", listNew())
+      end
+      listPush(commands, compileStep(CompileTask("-x ir -O1", slabIr, slabObject)))
+      listPush(parts, slabObject)
+    end
+    for index in 0..listLength(sources)
       let object = joinPath(build.folder, listGet(sources, index) + ".o")
-      listPush(commands, compileStep(CompileTask("-std=c11 -O1 -pthread", listGet(parts, index), object)))
+      listPush(commands, compileStep(CompileTask(flags, listGet(parts, index), object)))
       listSet(parts, index, object)
     end
     return RuntimeObject(kept, parts)
@@ -98,5 +205,49 @@ namespace shell.native_entry
       let kept = runtime.kept
       let _ = nativeKeepFile(asStrSlice(joined), asStrSlice(kept))
     end
+  end
+
+  -- Adds the C runtime to the libraries, as one object with a key that its sources determine. `label`
+  -- tells apart objects that are made from different `names` of files.
+  -- @sace-calls takeObject
+  -- @sace-calls storeObjects
+  -- @sace-calls runtimeSources
+  private function useRuntime(edit session: SymbolSession, label: String, names: List<String>) returns Bool effects [alloc, ffi]
+  do
+    let sources = runtimeSources(edit session, names)
+    if listLength(sources) == 0
+      return false
+    end
+    let folder = parentFolder(listGet(sources, 0))
+    let slabSources = slabRuntimeSources(session.build.executablePath)
+    let hasSalSlab = listLength(slabSources) > 0
+    let slabHash = slabSourceHash(slabSources)
+    let compiler = stampText(compilerStamp(session.build.executablePath))
+    let slabPartKey = if hasSalSlab
+      "-" + integerText(slabHash) + "-" + compiler
+    else
+      ""
+    end
+    let key = label + "-" + session.target.triple + "-" + integerText(nativeSourceHash(asStrSlice(folder))) + slabPartKey
+    listPush(session.libraries, symbolObjectPath(session.build.cacheFolder, key))
+    if takeObject(edit session.store, key)
+      return true
+    end
+    var compiles: List<HostCommand> = listNew()
+    var join = words("clang -nostdlib -r --target=" + session.target.triple + " -o")
+    listPush(join, stagedObject(session.store, key))
+    if not stageSlabObject(edit session, edit compiles, edit join)
+      return false
+    end
+    for position in 0..listLength(sources)
+      let part = stagedObject(session.store, listGet(names, position))
+      let flags = "-std=c11 -O2 -pthread" + slabCompileFlag(hasSalSlab) + " --target=" + session.target.triple
+      listPush(compiles, compileStep(CompileTask(flags, listGet(sources, position), part)))
+      listPush(join, part)
+    end
+    if not runSymbolStep(edit session, compiles) or not runSymbolStep(edit session, oneCommand(join))
+      return false
+    end
+    return storeObjects(edit session, oneText(key))
   end
 end

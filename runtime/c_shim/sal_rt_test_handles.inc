@@ -30,6 +30,17 @@ static void traps(void) {
 #ifdef SAL_RT_CHECKED_SLOTS
     assert(!sal_rt_handle_release(fresh, 0));
 #endif
+    sal_rt_set_trap(1);
+    int64_t trapped = sal_rt_list_new();
+    assert(trapped && sal_rt_take_arith_error() == 1 && sal_rt_list_drop(trapped));
+    for (int step = 0; step < 32; ++step) {
+        sal_rt_set_trap(2);
+        int64_t item = sal_rt_list_new();
+        assert(item && sal_rt_take_arith_error() == 2);
+        sal_rt_set_trap(3);
+        assert(sal_rt_list_drop(item) && sal_rt_take_arith_error() == 3);
+    }
+    assert(!sal_rt_live_allocations() && !sal_rt_has_arith_error());
 }
 
 #ifdef SAL_RT_CHECKED_SLOTS

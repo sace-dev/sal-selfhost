@@ -1,14 +1,12 @@
 // Each thread owns the slabs it takes from libc. Another thread that frees one
 // of their cells pushes it onto a stack of the owner, which takes the whole
 // stack at once. An owner outlives its thread until its last cell is back.
+#include "sal_rt_slab_sal.h"
 struct Slab;
 struct SlotPage;
 typedef struct SalOwner {
     _Atomic(void *) remote_blocks, remote_cells;
-    // Handles of this owner that other threads released, and how many were text.
     _Atomic int64_t returned, returned_texts;
-    // Minus the cells pushed so far. The end of the thread adds the cells it
-    // took back and those still out. Whoever brings this to zero frees all.
     _Atomic int64_t held;
     int64_t drained;
     struct Slab *slabs;
@@ -27,13 +25,11 @@ static _Thread_local struct {
     SalOwner *owner;
     int64_t live, strings;
     Arena arenas[HANDLE_HOME + 1];
-    uint8_t roaming; // Whether others may hold cells of this thread, and why.
+    uint8_t roaming;
     bool watched;
 } local;
 #define cells (local.arenas)
 
-// Whether any thread may hold values of another one. A thread that was only
-// given some does not know that, and has to look for them at its reset.
 static _Atomic bool sharing;
 static void note_sharing(void) {
     if (!atomic_load_explicit(&sharing, memory_order_relaxed))
@@ -44,11 +40,9 @@ static void note_sharing(void) {
 
 static void end_thread(void *unused);
 #ifdef __APPLE__
-// Thread-local storage is gone when the destructors of pthread keys run.
 extern void _tlv_atexit(void (*action)(void *), void *argument);
 extern int pthread_main_np(void);
 static bool watch_thread(void) {
-    // The end of the main thread ends the process, which needs no cleanup.
     if (!pthread_main_np()) _tlv_atexit(end_thread, NULL);
     return true;
 }
@@ -71,7 +65,6 @@ static bool SAL_COLD ensure_owner(void) {
     return local.owner != NULL;
 }
 
-// A handle counts as live on the thread that issued it, whoever drops it.
 static inline void forget_handle(SalOwner *owner, bool text) {
     if (SAL_LIKELY(owner == local.owner)) {
         --local.live;
@@ -100,20 +93,15 @@ int64_t sal_rt_live_strings(void) {
 
 static void free_owner(SalOwner *owner);
 
-// The owner must not be touched after this, unless the caller holds more of it.
 static inline void settle_cell(SalOwner *owner) {
-    if (atomic_fetch_sub_explicit(&owner->held, 1, memory_order_acq_rel) == 1) free_owner(owner);
+    if (sal_slab_owner_settle((uint64_t)(uintptr_t)&owner->held)) free_owner(owner);
 }
 
 static void SAL_NOINLINE remote_free(SalOwner *owner, _Atomic(void *) *stack, void *cell) {
-    void *top = atomic_load_explicit(stack, memory_order_relaxed);
-    do memcpy(cell, &top, sizeof(top));
-    while (!atomic_compare_exchange_weak_explicit(stack, &top, cell, memory_order_release,
-                                                  memory_order_relaxed));
+    sal_slab_inbox_send((uint64_t)(uintptr_t)stack, (uint64_t)(uintptr_t)cell);
     settle_cell(owner);
 }
 
 static void *take_remote(_Atomic(void *) *stack) {
-    if (!atomic_load_explicit(stack, memory_order_relaxed)) return NULL;
-    return atomic_exchange_explicit(stack, NULL, memory_order_acquire);
+    return (void *)(uintptr_t)sal_slab_inbox_take_all((uint64_t)(uintptr_t)stack);
 }

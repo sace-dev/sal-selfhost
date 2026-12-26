@@ -62,7 +62,7 @@ static void retire_owner(void) {
     int64_t held = owner->drained + retire_handles(owner);
     for (size_t home = 0; home <= HANDLE_HOME; ++home) held += retire_arena(&local.arenas[home], owner);
     local.owner = NULL;
-    if (!(atomic_fetch_add_explicit(&owner->held, held, memory_order_acq_rel) + held)) free_owner(owner);
+    if (sal_slab_owner_retire_delta((uint64_t)(uintptr_t)&owner->held, (uint64_t)held)) free_owner(owner);
 }
 
 static void end_thread(void *unused) {

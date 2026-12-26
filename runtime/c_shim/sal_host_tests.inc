@@ -46,7 +46,7 @@ static uint64_t mix_bytes(uint64_t hash, const void *data, size_t size) {
     return hash;
 }
 
-// Names and contents of the C sources in a folder, in any order. Checkouts
+// Names and contents of the C and SAL sources in a folder, in any order. Checkouts
 // change timestamps, so those say nothing. Zero when a file can't be read.
 int64_t nativeSourceHash(const char *path, int64_t length) {
     char *folder = cache_path(path, length);
@@ -56,7 +56,7 @@ int64_t nativeSourceHash(const char *path, int64_t length) {
     int complete = !!listing;
     for (struct dirent *entry; complete && (entry = readdir(listing));) {
         const char *ending = strrchr(entry->d_name, '.');
-        if (!ending || (strcmp(ending, ".c") && strcmp(ending, ".h") && strcmp(ending, ".inc"))) continue;
+        if (!ending || (strcmp(ending, ".c") && strcmp(ending, ".h") && strcmp(ending, ".inc") && strcmp(ending, ".sal"))) continue;
         int descriptor = openat(dirfd(listing), entry->d_name, O_RDONLY | O_CLOEXEC);
         uint64_t hash = mix_bytes(UINT64_C(14695981039346656037), entry->d_name, strlen(entry->d_name) + 1);
         char bytes[16384];
