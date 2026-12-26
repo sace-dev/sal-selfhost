@@ -3,12 +3,21 @@ enum { NANOS_PER_MILLI = 1000000, NANOS_PER_SECOND = 1000000000 };
 
 #ifdef SAL_RT_OS_SAL
 // Pure-SAL OS clock and nanosleep syscall ABI (compiled from runtime/sal/os_abi.sal).
-extern int64_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockMonotonicNanos(int32_t clock_id);
-extern int64_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockWallNanos(int32_t clock_id);
-extern int32_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosSleepNanos(int64_t nanos);
+extern int64_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockMonotonicNanosInto(
+    int32_t clock_id, uint64_t timespec_address);
+extern int64_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockWallNanosInto(
+    int32_t clock_id, uint64_t timespec_address);
+extern int32_t sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosSleepNanosInto(
+    int64_t nanos, uint64_t timespec_address);
+
+_Static_assert(sizeof(struct timespec) == 16 && offsetof(struct timespec, tv_sec) == 0 &&
+                   offsetof(struct timespec, tv_nsec) == 8,
+               "CTimespec layout matches 16-byte struct timespec");
 
 static int64_t now_nanos(void) {
-    return sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockMonotonicNanos((int32_t)CLOCK_MONOTONIC);
+    struct timespec ts;
+    return sal_fn_runtime_3a_3asal_3a_3aos_5fabi_3a_3aosClockMonotonicNanosInto(
+        (int32_t)CLOCK_MONOTONIC, (uint64_t)(uintptr_t)&ts);
 }
 #else
 static int64_t now_nanos(void) {
