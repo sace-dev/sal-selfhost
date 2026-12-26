@@ -1,5 +1,6 @@
 // Included after Block and the LLVM literal ABI. Only checked builds issue
 // generation/index pairs. In direct builds, callers must own a live handle.
+#include "sal_rt_glue_sal.h"
 #ifdef SAL_RT_CHECKED_SLOTS
 typedef struct {
     Block *block;
@@ -34,7 +35,8 @@ static inline Slot *slot_at(uint32_t index) {
 }
 
 static inline Slot *match_slot(int64_t handle) {
-    uint32_t index = (uint32_t)handle, generation = (uint32_t)((uint64_t)handle >> 32);
+    uint32_t index = (uint32_t)sal_glue_handle_slot((uint64_t)handle);
+    uint32_t generation = (uint32_t)sal_glue_handle_generation((uint64_t)handle);
     SlotPage *page = page_at(index);
     if (!page || !generation) return NULL;
     Slot *slot = &page->slots[index & (PAGE_SIZE - 1)];

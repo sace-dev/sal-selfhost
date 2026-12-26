@@ -68,7 +68,7 @@ static inline int64_t bind_block(Block *block) {
     slot_at(index)->aliases = 0;
     ++local.live;
     local.strings += block->kind == STRING;
-    return ((int64_t)generation << 32) | index;
+    return (int64_t)sal_glue_handle_encode(generation, index);
 }
 
 int64_t retain_alias(int64_t handle, Kind kind) {
