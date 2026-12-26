@@ -1,0 +1,175 @@
+namespace runtime.sal.fiber_abi
+  -- Self-contained C-callable pure-SAL Chase-Lev work-stealing deque ABI
+  -- linked into `runtime/c_shim/sal_rt_os.c` via `sal_rt_deque.inc`.
+  -- Zero traps, zero allocations, zero `sal_literals` entries.
+  -- Field offsets match `_Static_assert`s in `runtime/c_shim/sal_rt_deque.inc`:
+  --   Deque: top=0, bottom=64, fibers=72 (1024 x 8-byte atomic pointer slots).
+
+  private function fiberDequeBottomAddress(dequeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(dequeAddress, 64 as UInt64)
+  end
+
+  private function fiberDequeSlotAddress(dequeAddress: UInt64, index: UInt64) returns UInt64
+  do
+    let slotIndex = index & 1023 as UInt64
+    return wrappingAdd(dequeAddress, wrappingAdd(72 as UInt64, wrappingMul(slotIndex, 8 as UInt64)))
+  end
+
+  -- Owner-only push onto the bottom of the deque. Returns 1 on success, 0 if full or null.
+  function fiberDequePush(dequeAddress: UInt64, fiberAddress: UInt64) returns UInt64
+  do
+    if dequeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let signBit: UInt64 = 9223372036854775808 as UInt64
+    let bottomAddress = fiberDequeBottomAddress(dequeAddress)
+    let bottom = unsafe do
+      -- Safety: Owner-only push on a live `Deque`; `bottom` is 8-byte aligned.
+      atomicLoad<UInt64>(bottomAddress, Relaxed)
+    end
+    let top = unsafe do
+      -- Safety: `Acquire` synchronizes with thief `SeqCst` CAS on `top`.
+      atomicLoad<UInt64>(dequeAddress, Acquire)
+    end
+    let difference = wrappingSub(bottom, top)
+    if difference & signBit == 0 as UInt64 and difference >= 1024 as UInt64
+      return 0 as UInt64
+    end
+    let slotAddress = fiberDequeSlotAddress(dequeAddress, bottom)
+    unsafe do
+      -- Safety: `slotAddress` is within `fibers[0..1024]`; `SeqCst` publish on `bottom`
+      -- orders with idle-worker lookup and thief steals.
+      atomicStore<UInt64>(slotAddress, fiberAddress, Relaxed)
+      atomicStore<UInt64>(bottomAddress, wrappingAdd(bottom, 1 as UInt64), SeqCst)
+    end
+    return 1 as UInt64
+  end
+
+  -- Owner-only LIFO pop from the bottom of the deque. Returns fiber pointer or 0 if empty/lost.
+  function fiberDequePop(dequeAddress: UInt64) returns UInt64
+  do
+    if dequeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let signBit: UInt64 = 9223372036854775808 as UInt64
+    let bottomAddress = fiberDequeBottomAddress(dequeAddress)
+    let bottom = unsafe do
+      -- Safety: Owner-only pop on a live `Deque`; decrement `bottom` with `SeqCst`
+      -- so thieves observe the claim before we load `top`.
+      let currentBottom = atomicLoad<UInt64>(bottomAddress, Relaxed)
+      let nextBottom = wrappingSub(currentBottom, 1 as UInt64)
+      atomicStore<UInt64>(bottomAddress, nextBottom, SeqCst)
+      nextBottom
+    end
+    let top = unsafe do
+      -- Safety: `SeqCst` load of `top` pairs with `SeqCst` store of `bottom`.
+      atomicLoad<UInt64>(dequeAddress, SeqCst)
+    end
+    let difference = wrappingSub(bottom, top)
+    if difference & signBit != 0 as UInt64
+      unsafe do
+        -- Safety: Deque was empty (`bottom < top`); restore `bottom` to `top`.
+        atomicStore<UInt64>(bottomAddress, wrappingAdd(bottom, 1 as UInt64), Release)
+      end
+      return 0 as UInt64
+    end
+    let fiberAddress = unsafe do
+      -- Safety: `bottom >= top`, so slot `bottom & 1023` holds a published fiber.
+      atomicLoad<UInt64>(fiberDequeSlotAddress(dequeAddress, bottom), Relaxed)
+    end
+    if difference != 0 as UInt64
+      return fiberAddress
+    end
+    let observedTop = unsafe do
+      -- Safety: Single-element race (`top == bottom`); `SeqCst` CAS on `top` decides winner.
+      atomicCompareSwap<UInt64>(dequeAddress, top, wrappingAdd(top, 1 as UInt64), SeqCst)
+    end
+    unsafe do
+      -- Safety: Restore `bottom` to `top + 1` so the deque is canonically empty.
+      atomicStore<UInt64>(bottomAddress, wrappingAdd(bottom, 1 as UInt64), Release)
+    end
+    if observedTop == top
+      return fiberAddress
+    end
+    return 0 as UInt64
+  end
+
+  -- Thief-callable FIFO steal from the top of the deque. Returns fiber pointer or 0 if empty/lost.
+  function fiberDequeSteal(dequeAddress: UInt64) returns UInt64
+  do
+    if dequeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let signBit: UInt64 = 9223372036854775808 as UInt64
+    let bottomAddress = fiberDequeBottomAddress(dequeAddress)
+    let top = unsafe do
+      -- Safety: `SeqCst` load of `top` before `bottom` matches C11 Chase-Lev protocol.
+      atomicLoad<UInt64>(dequeAddress, SeqCst)
+    end
+    let bottom = unsafe do
+      -- Safety: `SeqCst` load of `bottom` synchronizes with owner's `SeqCst` push/pop.
+      atomicLoad<UInt64>(bottomAddress, SeqCst)
+    end
+    let difference = wrappingSub(bottom, top)
+    if difference == 0 as UInt64 or difference & signBit != 0 as UInt64
+      return 0 as UInt64
+    end
+    let fiberAddress = unsafe do
+      -- Safety: Speculative relaxed read validated by `SeqCst` CAS on `top`.
+      atomicLoad<UInt64>(fiberDequeSlotAddress(dequeAddress, top), Relaxed)
+    end
+    let observedTop = unsafe do
+      -- Safety: `SeqCst` CAS claims slot `top` against owner pop and other thieves.
+      atomicCompareSwap<UInt64>(dequeAddress, top, wrappingAdd(top, 1 as UInt64), SeqCst)
+    end
+    if observedTop == top
+      return fiberAddress
+    end
+    return 0 as UInt64
+  end
+
+  -- Returns 1 if the deque currently observes at least one ready fiber, else 0.
+  function fiberDequeHasFibers(dequeAddress: UInt64) returns UInt64
+  do
+    if dequeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let signBit: UInt64 = 9223372036854775808 as UInt64
+    let top = unsafe do
+      -- Safety: `SeqCst` load of `top` on a live `Deque`.
+      atomicLoad<UInt64>(dequeAddress, SeqCst)
+    end
+    let bottom = unsafe do
+      -- Safety: `SeqCst` load of `bottom` on a live `Deque`.
+      atomicLoad<UInt64>(fiberDequeBottomAddress(dequeAddress), SeqCst)
+    end
+    let difference = wrappingSub(bottom, top)
+    if difference != 0 as UInt64 and difference & signBit == 0 as UInt64
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  -- Returns the approximate number of fibers currently in the deque (0 when empty or null).
+  function fiberDequeLength(dequeAddress: UInt64) returns UInt64
+  do
+    if dequeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let signBit: UInt64 = 9223372036854775808 as UInt64
+    let top = unsafe do
+      -- Safety: `SeqCst` load of `top` on a live `Deque`.
+      atomicLoad<UInt64>(dequeAddress, SeqCst)
+    end
+    let bottom = unsafe do
+      -- Safety: `SeqCst` load of `bottom` on a live `Deque`.
+      atomicLoad<UInt64>(fiberDequeBottomAddress(dequeAddress), SeqCst)
+    end
+    let difference = wrappingSub(bottom, top)
+    if difference & signBit != 0 as UInt64
+      return 0 as UInt64
+    end
+    return difference
+  end
+end

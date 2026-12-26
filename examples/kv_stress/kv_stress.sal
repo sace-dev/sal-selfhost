@@ -1,0 +1,252 @@
+-- Multi-fiber KV & Telemetry Cache Stress App (100% pure safe SAL).
+-- Exercises compact records, Shared<T>, Memory<T> (allocate, reallocate, copy,
+-- edit memory.at(i)), native Map/List/String, and structured multi-fiber channels.
+
+namespace examples.kv_stress
+  must record ChannelSender<t>
+    handle: Int
+  end
+
+  must record ChannelReceiver<t>
+    handle: Int
+  end
+
+  must record ChannelPair<t>
+    sender: ChannelSender<t>
+    receiver: ChannelReceiver<t>
+  end
+
+  extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]
+
+  extern function sal_rt_chan_clone_sender(channel: Int) returns Int effects [concurrent]
+
+  extern function sal_rt_chan_close_sender(channel: Int) effects [concurrent]
+
+  extern function sal_rt_chan_close_receiver(channel: Int) effects [concurrent]
+
+  function channelNew<t>(capacity: Int) returns ChannelPair<t> effects [concurrent]
+  do
+    let handle = sal_rt_chan_new(capacity)
+    return ChannelPair(ChannelSender(handle), ChannelReceiver(handle))
+  end
+
+  function senderClone<t>(edit tx: ChannelSender<t>) returns ChannelSender<t> effects [concurrent]
+  do
+    return ChannelSender(sal_rt_chan_clone_sender(tx.handle))
+  end
+
+  function closeSender<t>(take tx: ChannelSender<t>) effects [concurrent]
+  do
+    let ChannelSender(handle) = take tx
+    sal_rt_chan_close_sender(handle)
+  end
+
+  function closeReceiver<t>(take rx: ChannelReceiver<t>) effects [concurrent]
+  do
+    let ChannelReceiver(handle) = take rx
+    sal_rt_chan_close_receiver(handle)
+  end
+
+  record CacheConfig
+    workerCount: Int
+    batchesPerWorker: Int
+    framesPerBatch: Int
+    keySpace: Int
+    salt: Int64
+  end
+
+  record WorkerSummary
+    workerId: Int
+    framesProcessed: Int64
+    batchDigest: Int64
+    kvDigest: Int64
+    hotKeys: Int64
+    sampleSum: Int64
+  end
+
+  function formatDeviceKey(deviceId: Int) returns String effects [alloc]
+  do
+    let buf = bytesNew()
+    bytesPush(buf, 100 as UInt8)
+    bytesPush(buf, 101 as UInt8)
+    bytesPush(buf, 118 as UInt8)
+    bytesPush(buf, 45 as UInt8)
+    let d3 = deviceId / 1000 % 10
+    let d2 = deviceId / 100 % 10
+    let d1 = deviceId / 10 % 10
+    let d0 = deviceId % 10
+    bytesPush(buf, (48 + d3) as UInt8)
+    bytesPush(buf, (48 + d2) as UInt8)
+    bytesPush(buf, (48 + d1) as UInt8)
+    bytesPush(buf, (48 + d0) as UInt8)
+    return bytesToString(buf)
+  end
+
+  function hashDeviceKey(key: String) returns Int64
+  do
+    var acc: Int64 = 1469598103934665603 as Int64
+    let len = stringLength(key)
+    for idx in 0..len
+      let byteVal = stringByteAt(key, idx) as Int64
+      acc = wrappingMul(wrappingAdd(acc, byteVal), 1099511628211 as Int64)
+    end
+    return acc
+  end
+
+  function buildKeyTable(keySpace: Int) returns List<String> effects [alloc]
+  do
+    let keys: List<String> = listNew()
+    for idx in 0..keySpace
+      listPush(keys, formatDeviceKey(idx))
+    end
+    return keys
+  end
+
+  function updateKvFromBuffer(edit kv: Map<Int64, Int64>, edit buffer: FrameBuffer, keys: List<String>) effects [alloc]
+  do
+    var index: Int64 = 0
+    while index < buffer.count
+      invariant index >= 0 and index <= buffer.count
+      let frame = memoryRead(buffer.storage, index)
+      let key = hashDeviceKey(listGet(keys, frame.deviceId as Int))
+      let prev = if mapHas(kv, key)
+        mapGet(kv, key)
+      else
+        0 as Int64
+      end
+      let nextVal = wrappingAdd(wrappingMul(prev, 3 as Int64), frame.reading)
+      mapSet(kv, key, nextVal)
+      index = index + 1
+    end
+  end
+
+  function computeKvDigest(kv: Map<Int64, Int64>, keys: List<String>, salt: Int64) returns Int64 effects [alloc]
+  do
+    var acc = salt
+    let count = listLength(keys)
+    for idx in 0..count
+      let key = hashDeviceKey(listGet(keys, idx))
+      if mapHas(kv, key)
+        acc = mix64(acc, wrappingAdd(mapGet(kv, key), idx as Int64))
+      end
+    end
+    return acc
+  end
+
+  function runWorker(workerId: Int, take cfg: Shared<CacheConfig>) returns WorkerSummary effects [alloc]
+  do
+    let config = sharedRead(cfg)
+    let keys = buildKeyTable(config.keySpace)
+    var kv: Map<Int64, Int64> = mapNew()
+    var totalFrames: Int64 = 0
+    var batchDigest = mix64(config.salt, workerId as Int64)
+    match frameBufferNew(16 as Int64)
+      case None
+        sharedRelease(take cfg)
+        return WorkerSummary(workerId: workerId, framesProcessed: 0, batchDigest: 0, kvDigest: 0, hotKeys: 0, sampleSum: 0)
+      case Some(buffer)
+        for batchIdx in 0..config.batchesPerWorker
+          frameBufferReset(edit buffer)
+          for frameIdx in 0..config.framesPerBatch
+            let seed = FrameSeed(workerId: workerId, batchIndex: batchIdx, frameIndex: frameIdx, keySpace: config.keySpace, salt: config.salt)
+            let _ = frameBufferPush(edit buffer, makeFrame(seed))
+          end
+          let bias = ((workerId + 1) * 17 + batchIdx * 3) as Int64
+          frameBufferCalibrate(edit buffer, bias)
+          batchDigest = frameBufferSnapshotDigest(edit buffer, batchDigest)
+          updateKvFromBuffer(edit kv, edit buffer, keys)
+          totalFrames = totalFrames + buffer.count
+        end
+        frameBufferFree(take buffer)
+    end
+    let kvDigest = computeKvDigest(kv, keys, config.salt)
+    let hotKeys = mapLength(kv) as Int64
+    var sampleSum: Int64 = 0
+    let sampleLimit = min(8, config.keySpace)
+    let samples: List<Int64> = listNew()
+    for idx in 0..sampleLimit
+      let key = hashDeviceKey(listGet(keys, idx))
+      let val = if mapHas(kv, key)
+        mapGet(kv, key)
+      else
+        0 as Int64
+      end
+      listPush(samples, val)
+    end
+    for idx in 0..listLength(samples)
+      sampleSum = wrappingAdd(sampleSum, listGet(samples, idx))
+    end
+    sharedRelease(take cfg)
+    return WorkerSummary(
+      workerId: workerId,
+      framesProcessed: totalFrames,
+      batchDigest: batchDigest,
+      kvDigest: kvDigest,
+      hotKeys: hotKeys,
+      sampleSum: sampleSum,
+    )
+  end
+
+  function summaryChecksum(summary: WorkerSummary) returns Int64
+  do
+    var acc = mix64(summary.workerId as Int64, summary.framesProcessed)
+    acc = mix64(acc, summary.batchDigest)
+    acc = mix64(acc, summary.kvDigest)
+    acc = mix64(acc, summary.hotKeys)
+    return mix64(acc, summary.sampleSum)
+  end
+
+  function runTelemetryEngine(config: CacheConfig) returns Int64 effects [alloc, concurrent]
+  do
+    let workerCount = config.workerCount
+    let salt = config.salt
+    let sharedCfg = sharedNew<CacheConfig>(take config)
+    let pair = channelNew<WorkerSummary>(workerCount)
+    let ChannelPair(sender, receiver) = take pair
+    var combinedChecksum: Int64 = 0
+    let workerResults: Map<Int, Int64> = mapNew()
+    scope s do
+      for workerId in 0..workerCount
+        let tx = senderClone(edit sender)
+        let workerCfg = sharedClone(sharedCfg)
+        spawn(edit s, take tx, take workerCfg) do
+          let summary = runWorker(workerId, take workerCfg)
+          select
+            case send(edit tx, summary)
+          end
+          closeSender(take tx)
+        end
+      end
+      for _ in 0..workerCount
+        select
+          case recv(edit receiver) => summary
+            let check = summaryChecksum(summary)
+            mapSet(workerResults, summary.workerId, check)
+            combinedChecksum = wrappingAdd(combinedChecksum, check)
+        end
+      end
+    end
+    closeSender(take sender)
+    closeReceiver(take receiver)
+    sharedRelease(take sharedCfg)
+    var ordered = salt
+    for workerId in 0..workerCount
+      ordered = mix64(ordered, mapGet(workerResults, workerId))
+    end
+    return wrappingAdd(ordered, combinedChecksum)
+  end
+
+  function main() returns Int effects [alloc, concurrent, io]
+  do
+    let config = CacheConfig(
+      workerCount: 8,
+      batchesPerWorker: 256,
+      framesPerBatch: 512,
+      keySpace: 256,
+      salt: 5871781006564002453 as Int64,
+    )
+    let checksum = runTelemetryEngine(config)
+    let _ = printInt(checksum)
+    return 0
+  end
+end

@@ -1,14 +1,15 @@
+#include "sal_rt_containers_sal.h"
+
 // Growth always crosses a power-of-two boundary. Even for non-power-of-two
 // widths, the occupied capacity in bytes is more than half its class size.
 static size_t buffer_group(size_t bytes) {
-    size_t group = 6;
-    while ((UINT64_C(1) << group) < bytes) ++group;
-    return group;
+    return (size_t)sal_containers_buffer_group((uint64_t)bytes);
 }
 
 // Bucket counts are powers of two. Use the cell header for the index itself
 // so adding a header never pushes the buckets into the next size class.
 _Static_assert(sizeof(MapIndex) == sizeof(Buffer), "shared backing stride");
+_Static_assert(sizeof(Buffer) == 16, "containers_abi Buffer size");
 
 MapIndex *take_index(size_t count) {
     size_t bytes = count * sizeof(uint32_t);
@@ -47,11 +48,11 @@ void free_data(Block *block) {
 }
 
 bool grow_buffer(Block *block, size_t count) {
-    size_t limit = (PTRDIFF_MAX - sizeof(Buffer)) / block->width;
-    if (count > limit) return sal_rt_set_trap(1);
-    if ((block->kind == LIST || block->kind == MAP) && count < 8 && limit >= 8)
-        count = 8;
-    Buffer *buffer = take_buffer(count * block->width, block->width);
+    int64_t use_min_eight = (block->kind == LIST || block->kind == MAP) ? 1 : 0;
+    size_t bytes = (size_t)sal_containers_checked_growth_bytes(
+        (uint64_t)count, (uint64_t)block->width, use_min_eight);
+    if (!bytes) return sal_rt_set_trap(1);
+    Buffer *buffer = take_buffer(bytes, block->width);
     if (!buffer) return sal_rt_set_trap(1);
     if (block->length) {
         memcpy(buffer + 1, block->data, block->length * block->width);
