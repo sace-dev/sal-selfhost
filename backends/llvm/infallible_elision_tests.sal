@@ -1,0 +1,172 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use kernels::effect
+
+  use ir::mir_util
+
+  use ir::memory_operations
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::runtime_thread
+
+  private function elisionBodySlice(moduleIr: String, symbolNeedle: String) returns String effects [alloc]
+  do
+    let parts = splitText(moduleIr, symbolNeedle)
+    if listLength(parts) < 2
+      return ""
+    end
+    let chunks = splitText(listGet(parts, 1), "\n}\n")
+    return symbolNeedle + listGet(chunks, 0)
+  end
+
+  private function elisionLoopCaller(callerName: String, calleeName: String, memoryParameter: MirParameter) returns MirFunction
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let limitParameter = MirParameter("limit", word, MirModeRead)
+    let memoryValue = MirExpression(MirExpressionLocal(memoryParameter.name), memoryParameter.valueType)
+    let indexValue = MirExpression(MirExpressionLocal("index"), word)
+    let totalValue = MirExpression(MirExpressionLocal("total"), word)
+    let limitValue = MirExpression(MirExpressionLocal("limit"), word)
+    let callArguments = llvmPrepend(MirArgumentValue(memoryValue), llvmOne(MirArgumentValue(indexValue)))
+    let callValue = MirExpression(MirExpressionCall(calleeName, callArguments), word)
+    let updatedTotal = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(totalValue), own(callValue)), word)
+    let nextIndex = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(indexValue), own(llvmLiteral(1))), word)
+    let condition = MirExpression(MirExpressionBinary(MirOperatorLess, own(indexValue), own(limitValue)), MirTypeBool)
+    let loopBody = llvmPrepend(MirAssign(PlaceLocal("total", word), updatedTotal), llvmOne(MirAssign(PlaceLocal("index", word), nextIndex)))
+    let body = llvmPrepend(MirLet("total", word, llvmLiteral(0)), llvmPrepend(MirLet("index", word, llvmLiteral(0)), llvmPrepend(MirWhile(condition, loopBody), llvmOne(MirReturn(Some(totalValue))))))
+    let parameters = llvmPrepend(memoryParameter, llvmOne(limitParameter))
+    return MirFunction(callerName, parameters, word, effectNone(), body, None)
+  end
+
+  test "Post-elision infallible memoryRead + index + 1 + raw ops has canSetSticky=false and loop caller emits zero sticky checks" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let wide = MirTypeInteger(MirInt32)
+    let memoryValueType = memoryType(word)
+    let memoryParameter = MirParameter("buffer", memoryValueType, MirModeRead)
+    let indexParameter = MirParameter("index", word, MirModeRead)
+    let memoryLocal = MirExpression(MirExpressionLocal("buffer"), memoryValueType)
+    let indexLocal = MirExpression(MirExpressionLocal("index"), word)
+
+    -- Simulates post-elision MIR where Bounds and Overflow MirTrapIf guards were proved and removed:
+    --   let next = wrappingAdd(index, 1)
+    --   let item = $memory.read(buffer, next)
+    --   let narrowed = $raw.cast(item) -> Int32
+    --   let widened = $raw.cast(narrowed) -> Int64
+    --   let quotient = $raw.divide(widened, 2)
+    --   return $raw.shiftLeft(quotient, 1)
+    let nextValue = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(indexLocal), own(llvmLiteral(1))), word)
+    let readValue = MirExpression(MirExpressionRuntime(memoryReadSymbol(), llvmPrepend(memoryLocal, llvmOne(MirExpression(MirExpressionLocal("next"), word))), false), word)
+    let narrowValue = MirExpression(MirExpressionRuntime(rawSpelling(RawCast), llvmOne(MirExpression(MirExpressionLocal("item"), word)), false), wide)
+    let widenValue = MirExpression(MirExpressionRuntime(rawSpelling(RawCast), llvmOne(MirExpression(MirExpressionLocal("narrowed"), wide)), false), word)
+    let quotientValue = MirExpression(MirExpressionRuntime(rawSpelling(RawDivide), llvmPrepend(MirExpression(MirExpressionLocal("widened"), word), llvmOne(llvmLiteral(2))), false), word)
+    let shiftValue = MirExpression(MirExpressionRuntime(rawSpelling(RawShiftLeft), llvmPrepend(MirExpression(MirExpressionLocal("quotient"), word), llvmOne(llvmLiteral(1))), false), word)
+    let calleeBody = llvmPrepend(MirLet("next", word, nextValue), llvmPrepend(MirLet("item", word, readValue), llvmPrepend(MirLet("narrowed", wide, narrowValue), llvmPrepend(MirLet("widened", word, widenValue), llvmPrepend(MirLet("quotient", word, quotientValue), llvmOne(MirReturn(Some(shiftValue))))))))
+    let callee = MirFunction("elidedReadStep", llvmPrepend(memoryParameter, llvmOne(indexParameter)), word, effectNone(), calleeBody, None)
+    let caller = elisionLoopCaller("elidedReadLoop", "elidedReadStep", memoryParameter)
+    let module = MirModule(MirNil, MirNil, MirNil, llvmPrepend(callee, llvmOne(caller)), listNew())
+
+    let summary = analyzeThreadTouch(module, false)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "elidedReadStep"), true), false)
+    assertEq(unwrapOr(indexedName(summary.byName, "elidedReadStep"), true), false)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "elidedReadLoop"), true), false)
+
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    let calleeIr = elisionBodySlice(emitted.llvmText, "define i64 @sal_fn_elidedReadStep(")
+    assert(containsText(calleeIr, "sdiv i64"))
+    assert(containsText(calleeIr, "shl i64"))
+    assert(not containsText(calleeIr, "@sal_rt_set_trap"))
+    let callerIr = elisionBodySlice(emitted.llvmText, "define i64 @sal_fn_elidedReadLoop(")
+    assert(containsText(callerIr, "call i64 @sal_fn_elidedReadStep("))
+    assert(not containsText(callerIr, "@sal_rt_has_arith_error"))
+  end
+
+  test "Soundness: unproved memoryRead or unproved arithmetic keeps canSetSticky=true and caller checks sticky error" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryValueType = memoryType(word)
+    let memoryParameter = MirParameter("buffer", memoryValueType, MirModeRead)
+    let indexParameter = MirParameter("index", word, MirModeRead)
+    let memoryLocal = MirExpression(MirExpressionLocal("buffer"), memoryValueType)
+    let indexLocal = MirExpression(MirExpressionLocal("index"), word)
+
+    -- 1. Unproved memoryRead (Bounds MirTrapIf still present).
+    let boundsGuards = memoryBoundsGuards(memoryReadSymbol(), llvmPrepend(memoryLocal, llvmOne(indexLocal)))
+    let readValue = MirExpression(MirExpressionRuntime(memoryReadSymbol(), llvmPrepend(memoryLocal, llvmOne(indexLocal)), false), word)
+    let guardedReadBody = reverseOnto(orderedMir(boundsGuards), llvmOne(MirReturn(Some(readValue))))
+    let guardedRead = MirFunction("unprovedRead", llvmPrepend(memoryParameter, llvmOne(indexParameter)), word, effectNone(), guardedReadBody, None)
+    let guardedReadCaller = elisionLoopCaller("callUnprovedRead", "unprovedRead", memoryParameter)
+
+    -- 2. Unproved checked addition (MirExpressionBinary MirOperatorAdd).
+    let checkedAdd = MirExpression(MirExpressionBinary(MirOperatorAdd, own(indexLocal), own(llvmLiteral(1))), word)
+    let checkedAddFunction = MirFunction("unprovedCheckedAdd", llvmPrepend(memoryParameter, llvmOne(indexParameter)), word, effectNone(), llvmOne(MirReturn(Some(checkedAdd))), None)
+    let checkedAddCaller = elisionLoopCaller("callUnprovedCheckedAdd", "unprovedCheckedAdd", memoryParameter)
+
+    -- 3. Unproved lowered addition (MirExpressionWrapping + remaining Overflow MirTrapIf).
+    let wrapAdd = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(indexLocal), own(llvmLiteral(1))), word)
+    let overflowCondition = MirExpression(MirExpressionBinary(MirOperatorLess, own(MirExpression(MirExpressionLocal("sum"), word)), own(indexLocal)), MirTypeBool)
+    let trapAddBody = llvmPrepend(MirLet("sum", word, wrapAdd), llvmPrepend(MirTrapIf(overflowCondition, Overflow, "test:overflow"), llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("sum"), word))))))
+    let trapAddFunction = MirFunction("unprovedTrapAdd", llvmPrepend(memoryParameter, llvmOne(indexParameter)), word, effectNone(), trapAddBody, None)
+    let trapAddCaller = elisionLoopCaller("callUnprovedTrapAdd", "unprovedTrapAdd", memoryParameter)
+
+    let functions = llvmPrepend(guardedRead, llvmPrepend(guardedReadCaller, llvmPrepend(checkedAddFunction, llvmPrepend(checkedAddCaller, llvmPrepend(trapAddFunction, llvmOne(trapAddCaller))))))
+    let module = MirModule(MirNil, MirNil, MirNil, functions, listNew())
+
+    let summary = analyzeThreadTouch(module, false)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "unprovedRead"), false), true)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "unprovedCheckedAdd"), false), true)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "unprovedTrapAdd"), false), true)
+
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(elisionBodySlice(emitted.llvmText, "define i64 @sal_fn_callUnprovedRead("), "@sal_rt_has_arith_error"))
+    assert(containsText(elisionBodySlice(emitted.llvmText, "define i64 @sal_fn_callUnprovedCheckedAdd("), "@sal_rt_has_arith_error"))
+    assert(containsText(elisionBodySlice(emitted.llvmText, "define i64 @sal_fn_callUnprovedTrapAdd("), "@sal_rt_has_arith_error"))
+  end
+
+  test "Soundness: decimal raw cast, transitive sticky callee, and extern callee keep canSetSticky=true" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let inputParameter = MirParameter("value", word, MirModeRead)
+    let inputValue = MirExpression(MirExpressionLocal("value"), word)
+
+    -- 1. Decimal $raw.cast still invokes sal_rt_dec_* and checkSticky.
+    let decimalCastValue = MirExpression(MirExpressionRuntime(rawSpelling(RawCast), llvmOne(inputValue), false), MirTypeDecimal)
+    let decimalCastFunction = MirFunction("decimalRawCast", llvmOne(inputParameter), MirTypeDecimal, effectNone(), llvmOne(MirReturn(Some(decimalCastValue))), None)
+
+    -- 2. Extern callee always keeps canSetSticky=true.
+    let externDeclaration = MirExtern("c_external_probe", llvmOne(inputParameter), word)
+    let externCall = MirExpression(MirExpressionCall("c_external_probe", llvmOne(MirArgumentValue(inputValue))), word)
+    let externWrapper = MirFunction("callsExternProbe", llvmOne(inputParameter), word, effectNone(), llvmOne(MirReturn(Some(externCall))), None)
+
+    -- 3. Transitive sticky propagation through an otherwise pure wrapper.
+    let stickyLeafBody = llvmPrepend(MirTrapIf(MirExpression(MirExpressionBinary(MirOperatorLess, own(inputValue), own(llvmLiteral(0))), MirTypeBool), Bounds, "test:bounds"), llvmOne(MirReturn(Some(inputValue))))
+    let stickyLeaf = MirFunction("stickyLeaf", llvmOne(inputParameter), word, effectNone(), stickyLeafBody, None)
+    let wrapperCall = MirExpression(MirExpressionCall("stickyLeaf", llvmOne(MirArgumentValue(inputValue))), word)
+    let middleWrapper = MirFunction("middleWrapper", llvmOne(inputParameter), word, effectNone(), llvmOne(MirReturn(Some(wrapperCall))), None)
+    let topCall = MirExpression(MirExpressionCall("middleWrapper", llvmOne(MirArgumentValue(inputValue))), word)
+    let topCaller = MirFunction("topStickyCaller", llvmOne(inputParameter), word, effectNone(), llvmOne(MirReturn(Some(topCall))), None)
+
+    let functions = llvmPrepend(decimalCastFunction, llvmPrepend(externWrapper, llvmPrepend(stickyLeaf, llvmPrepend(middleWrapper, llvmOne(topCaller)))))
+    let module = MirModule(MirNil, MirNil, llvmOne(externDeclaration), functions, listNew())
+
+    let summary = analyzeThreadTouch(module, false)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "decimalRawCast"), false), true)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "callsExternProbe"), false), true)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "stickyLeaf"), false), true)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "middleWrapper"), false), true)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "topStickyCaller"), false), true)
+
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(elisionBodySlice(emitted.llvmText, "define i64 @sal_fn_topStickyCaller("), "@sal_rt_has_arith_error"))
+  end
+end

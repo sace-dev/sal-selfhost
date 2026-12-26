@@ -1,9 +1,17 @@
 namespace shell.symbol_cache_tests
+  use backends::caps
+
   use backends::llvm::symbol_emit
 
   use diag::render
 
   use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use shell::native_entry
 
   use shell::symbol_cache
 
@@ -15,9 +23,11 @@ namespace shell.symbol_cache_tests
 
   use util::text
 
+  use util::text_index
+
   private function targetAt(optimization: Int) returns SymbolTarget
   do
-    return SymbolTarget("x86_64-pc-linux-gnu", optimization, "test", false, false)
+    return SymbolTarget("x86_64-pc-linux-gnu", optimization, "test", false, false, false)
   end
 
   private function fingerprintsOf(texts: List<String>) returns List<SymbolFingerprint> effects [alloc]
@@ -217,5 +227,74 @@ namespace shell.symbol_cache_tests
     assertEq(listLength(plain), 1)
     assertEq(listLength(compact), 1)
     assert(listGet(plain, 0).signatureHash != listGet(compact, 0).signatureHash)
+  end
+
+  private function lowerElisionGraph(source: String) returns ElisionGraph effects [alloc]
+  do
+    let files: List<SourceFile> = listNew()
+    listPush(files, SourceFile("app.sal", source))
+    var program = checkFlatSources(files, false)
+    assertEq(listLength(program.diagnostics), 0)
+    let entries: List<String> = listNew()
+    listPush(entries, "app::main")
+    let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let target = SymbolTarget("x86_64-pc-linux-gnu", 2, "test", false, false, true)
+    let sealedDigest = cacheDigest(prove::invariant_elision::sealedRecordsDigest(program.index, lowered.module))
+    return buildElisionGraph(symbolProgram(lowered.module, target), lowered.module.functions, sealedDigest)
+  end
+
+  test "transitive elision cache invalidates 2-hop callers across deep edits and clean relinks" effects [alloc]
+  do
+    let clamped = "namespace app\n  function deep(value: Int) returns Int\n  do\n    if value < 0\n      return 0\n    end\n    if value > 50\n      return 50\n    end\n    return value\n  end\n  function middle(value: Int) returns Int\n  do\n    return deep(value)\n  end\n  function top(value: Int) returns Int\n  do\n    return middle(value) + 1\n  end\n  function clean(value: Int) returns Int\n  do\n    return value + 1\n  end\n  function main() returns Int\n  do\n    return top(5) + clean(5)\n  end\nend\n"
+    let unclamped = "namespace app\n  function deep(value: Int) returns Int\n  do\n    return value\n  end\n  function middle(value: Int) returns Int\n  do\n    return deep(value)\n  end\n  function top(value: Int) returns Int\n  do\n    return middle(value) + 1\n  end\n  function clean(value: Int) returns Int\n  do\n    return value + 1\n  end\n  function main() returns Int\n  do\n    return top(5) + clean(5)\n  end\nend\n"
+    let plan = planDirtySymbols(rowsOf(filesOf(unclamped)), rowsOf(filesOf(clamped)))
+    assertEq(joinText(plan.dirty, " "), "app::deep")
+    let graphBefore = lowerElisionGraph(clamped)
+    let graphAfter = lowerElisionGraph(unclamped)
+    let emptyDirty = newTextIndex()
+    var dirtyDeep = newTextIndex()
+    let _ = indexFirstText(edit dirtyDeep, "app::deep", 0)
+    let topBeforeIndex = textPosition(graphBefore.positions, "app::top")
+    let topAfterIndex = textPosition(graphAfter.positions, "app::top")
+    let cleanBeforeIndex = textPosition(graphBefore.positions, "app::clean")
+    let cleanAfterIndex = textPosition(graphAfter.positions, "app::clean")
+    assert(topBeforeIndex >= 0 and topAfterIndex >= 0 and cleanBeforeIndex >= 0 and cleanAfterIndex >= 0)
+    assertEq(listGet(graphBefore.units, topBeforeIndex).objectKey, listGet(graphAfter.units, topAfterIndex).objectKey)
+    let topBefore = elisionClosure(graphBefore, topBeforeIndex, emptyDirty)
+    let topDirty = elisionClosure(graphAfter, topAfterIndex, dirtyDeep)
+    let topCleanAfter = elisionClosure(graphAfter, topAfterIndex, emptyDirty)
+    assert(not topBefore.isDirty)
+    assert(topDirty.isDirty)
+    assert(topDirty.transitiveKey != topBefore.transitiveKey)
+    assert(not topCleanAfter.isDirty)
+    assert(topCleanAfter.transitiveKey != topBefore.transitiveKey)
+    let cleanBefore = elisionClosure(graphBefore, cleanBeforeIndex, emptyDirty)
+    let cleanDuring = elisionClosure(graphAfter, cleanAfterIndex, dirtyDeep)
+    assert(not cleanDuring.isDirty)
+    assertEq(cleanDuring.transitiveKey, cleanBefore.transitiveKey)
+  end
+
+  test "negative C3: unsealing a record in main invalidates unedited readR elision cache key" effects [alloc]
+  do
+    let sealedSource = "namespace app\n  record R\n    private count: Int64\n    invariant count >= 0\n  end\n  function readR(edit value: R) returns Int64\n  do\n    return value.count\n  end\n  function main() returns Int64\n  do\n    var r = R(count: 1)\n    return readR(edit r)\n  end\nend\n"
+    let unsealedSource = "namespace app\n  record R\n    private count: Int64\n    invariant count >= 0\n  end\n  function readR(edit value: R) returns Int64\n  do\n    return value.count\n  end\n  function main() returns Int64\n  do\n    var r = R(count: 1)\n    r.count = -7\n    return readR(edit r)\n  end\nend\n"
+    let plan = planDirtySymbols(rowsOf(filesOf(unsealedSource)), rowsOf(filesOf(sealedSource)))
+    assertEq(joinText(plan.dirty, " "), "app::main")
+    let graphBefore = lowerElisionGraph(sealedSource)
+    let graphAfter = lowerElisionGraph(unsealedSource)
+    let emptyDirty = newTextIndex()
+    var dirtyMain = newTextIndex()
+    let _ = indexFirstText(edit dirtyMain, "app::main", 0)
+    let readBeforeIndex = textPosition(graphBefore.positions, "app::readR")
+    let readAfterIndex = textPosition(graphAfter.positions, "app::readR")
+    assert(readBeforeIndex >= 0 and readAfterIndex >= 0)
+    assertEq(listGet(graphBefore.units, readBeforeIndex).objectKey, listGet(graphAfter.units, readAfterIndex).objectKey)
+    let readBefore = elisionClosure(graphBefore, readBeforeIndex, emptyDirty)
+    let readAfter = elisionClosure(graphAfter, readAfterIndex, dirtyMain)
+    assert(not readBefore.isDirty)
+    assert(not readAfter.isDirty)
+    assert(readAfter.transitiveKey != readBefore.transitiveKey)
   end
 end

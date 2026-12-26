@@ -1,0 +1,204 @@
+namespace prove.invariant_elision
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use kernels::elide
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use ir::elide_apply
+
+  use ir::mir_util
+
+  use prove::elision
+
+  use prove::invariant_privacy
+
+  private function recordHasExternOrigin(types: MirTypeIndex, executable: MirModule, recordName: String) returns Bool
+    effects [alloc]
+  do
+    var cursor = executable.externs
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let externDeclaration = unbox(head)
+          if mirTypeMentionsRecord(types, externDeclaration.returnType, recordName)
+            return true
+          end
+          var parameterCursor = externDeclaration.parameters
+          while true
+            match parameterCursor
+              case MirNil
+                break
+              case MirCons(parameterHead, parameterTail)
+                if mirTypeMentionsRecord(types, unbox(parameterHead).valueType, recordName)
+                  return true
+                end
+                parameterCursor = unbox(parameterTail)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private record SealContext
+    index: FlatIndex
+    executable: MirModule
+    routines: MirNameIndex<MirFunction>
+    types: MirTypeIndex
+  end
+
+  private function recordIsEntrySealed(context: SealContext, row: DeclarationRow, recordName: String) returns Bool effects [alloc]
+  do
+    if not recordInvariantsAllPrivate(context.index, row) or recordHasExternOrigin(context.types, context.executable, recordName)
+      return false
+    end
+    let hasCall = recordInvariantsHaveCall(context.index, row)
+    var cursor = context.executable.functions
+    while true
+      match cursor
+        case MirNil
+          return true
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let env = ScanEnv(recordName, context.routines, context.types, hasCall, directEditParameters(routine, recordName))
+          var scan = newRecordScan()
+          scanStatements(env, edit scan, routine.body)
+          if scan.callAfterMutate or scan.sawUnsafeMemory or scan.unsafeMutation
+            return false
+          end
+          if scan.mutated and not hasExitTrapForRecord(routine.body, recordName)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function entrySealedRecords(context: SealContext) returns List<String> effects [alloc]
+  do
+    let sealed: List<String> = listNew()
+    for declaration in 1..listLength(context.index.declarations)
+      let row = listGet(context.index.declarations, declaration)
+      if declarationKind(row) == declaredRecord() and row.path != 0 and row.node != 0
+        let recordName = pathName(context.index.types, row.path, "::")
+        if recordIsEntrySealed(context, row, recordName)
+          listPush(sealed, recordName)
+        end
+      end
+    end
+    return sealed
+  end
+
+  function sealedRecordsDigest(index: FlatIndex, executable: MirModule) returns String effects [alloc]
+  do
+    let routines = indexFunctions(executable.functions)
+    let types = indexMirTypes(executable)
+    let sealed = entrySealedRecords(SealContext(index, executable, routines, types))
+    let order = sortIndicesByText(sealed)
+    let sorted: List<String> = listNew()
+    for position in 0..listLength(order)
+      listPush(sorted, listGet(sealed, listGet(order, position)))
+    end
+    return joinText(sorted, "\n")
+  end
+
+  private function recordNameHasCallInInvariant(index: FlatIndex, recordName: String) returns Bool effects [alloc]
+  do
+    for declaration in 1..listLength(index.declarations)
+      let row = listGet(index.declarations, declaration)
+      if declarationKind(row) == declaredRecord() and row.path != 0 and row.node != 0
+        if pathName(index.types, row.path, "::") == recordName
+          return recordInvariantsHaveCall(index, row)
+        end
+      end
+    end
+    return true
+  end
+
+  private function invariantElideQuery() returns ElideQuery
+  do
+    return ElideQuery(
+      trust: FactCertified,
+      target: ElideEnsuresClause,
+      allowSmt: false,
+      signatureValid: true,
+      firHashMatch: true,
+      isGeneric: false,
+      ownClauseProved: true,
+      isExported: true,
+      allModuleCurrent: false,
+      allCallersProved: false,
+      entriesResolved: false,
+      hasKeptRequires: true,
+      callSiteProved: false,
+      keptEnsuresOld: false,
+      bodyAligned: true,
+      siteElidable: false,
+      variantClause: false,
+    )
+  end
+
+  function collectInvariantElisionSites(index: FlatIndex, executable: MirModule) returns MirSeq<ProvedSite>
+    effects [alloc]
+  do
+    let routines = indexFunctions(executable.functions)
+    let types = indexMirTypes(executable)
+    let sealed = entrySealedRecords(SealContext(index, executable, routines, types))
+    let query = invariantElideQuery()
+    var sites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let isGeneric = containsText(routine.name, "<") or startsWith(routine.name, "__sal_m_")
+          if not isGeneric
+            var trapScan = TrapScan(Contract, MirNil, 0, 0)
+            scanTraps(edit trapScan, routine.body)
+            var trapCursor = orderedMir(trapScan.reverse)
+            while true
+              match trapCursor
+                case MirNil
+                  break
+                case MirCons(trapHead, trapTail)
+                  let trap = unbox(trapHead)
+                  var allow = false
+                  if startsWith(trap.origin, "invariant_entry:")
+                    let recordName = stringSlice(trap.origin, 16, stringLength(trap.origin))
+                    allow = listHas(sealed, recordName)
+                  else if startsWith(trap.origin, "invariant_exit:")
+                    let recordName = stringSlice(trap.origin, 15, stringLength(trap.origin))
+                    let hasCall = recordNameHasCallInInvariant(index, recordName)
+                    let env = ScanEnv(recordName, routines, types, hasCall, directEditParameters(routine, recordName))
+                    var mutationScan = newRecordScan()
+                    scanStatements(env, edit mutationScan, routine.body)
+                    allow = not mutationScan.mutated
+                  end
+                  if allow
+                    sites = MirCons(own(ProvedSite(routine.name, trap.index, trap.statement, query)), own(sites))
+                  end
+                  trapCursor = unbox(trapTail)
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(sites)
+  end
+end
