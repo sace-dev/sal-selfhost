@@ -2,7 +2,6 @@
 #define SAL_RT_CHANNEL_SAL_H
 #include <stdbool.h>
 #include <stdint.h>
-#ifdef SAL_RT_CHANNEL_SAL
 // Pure-SAL channel ring-buffer ABI (compiled from runtime/sal/channel_abi.sal).
 extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingCapacity(uint64_t state_address);
 extern uint64_t sal_fn_runtime_3a_3asal_3a_3achannel_5fabi_3a_3achannelRingCount(uint64_t state_address);
@@ -37,5 +36,4 @@ static inline bool sal_channel_pop_i64(uint64_t state_address, int64_t *out) {
     *out = (int64_t)value;
     return true;
 }
-#endif
 #endif

@@ -13,11 +13,7 @@ static bool start_timer_thread(void) {
 
 static bool make_room_for_timer(void) {
     if (timers.count + 1 < timers.capacity) return true;
-#ifdef SAL_RT_REACTOR_SAL
     size_t capacity = (size_t)sal_reactor_timer_heap_next_capacity((uint64_t)timers.capacity, (uint64_t)timers.count);
-#else
-    size_t capacity = timers.capacity ? 2 * timers.capacity : 64;
-#endif
     Timer **heap = realloc(timers.heap, capacity * sizeof(*heap));
     if (!heap) return false;
     timers.heap = heap;
@@ -27,12 +23,7 @@ static bool make_room_for_timer(void) {
 
 static bool start_timer(Timer *timer, int64_t milliseconds) {
     int64_t now = now_nanos();
-#ifdef SAL_RT_REACTOR_SAL
     timer->due = sal_reactor_deadline_from_delay(now, milliseconds);
-#else
-    int64_t most = (INT64_MAX - now) / NANOS_PER_MILLI;
-    timer->due = now + (milliseconds > most ? most : milliseconds) * NANOS_PER_MILLI;
-#endif
     pthread_mutex_lock(&timers.lock);
     bool ready = (timers.running || start_timer_thread()) && make_room_for_timer();
     if (ready) {

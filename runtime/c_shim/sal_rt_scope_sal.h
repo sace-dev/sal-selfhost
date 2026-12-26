@@ -1,7 +1,6 @@
 #ifndef SAL_RT_SCOPE_SAL_H
 #define SAL_RT_SCOPE_SAL_H
 #include <stdint.h>
-#ifdef SAL_RT_SCOPE_SAL
 // Pure-SAL structured concurrency scope ABI (compiled from runtime/sal/scope_abi.sal).
 extern void sal_fn_runtime_3a_3asal_3a_3ascope_5fabi_3a_3ascopeSetOwner(uint64_t, uint64_t);
 extern void sal_fn_runtime_3a_3asal_3a_3ascope_5fabi_3a_3ascopeSetOuter(uint64_t, uint64_t);
@@ -37,9 +36,7 @@ extern uint64_t sal_fn_runtime_3a_3asal_3a_3ascope_5fabi_3a_3ascopeOwner(uint64_
 #define sal_scope_inner sal_fn_runtime_3a_3asal_3a_3ascope_5fabi_3a_3ascopeInner
 #define sal_scope_later sal_fn_runtime_3a_3asal_3a_3ascope_5fabi_3a_3ascopeLater
 #define sal_scope_owner sal_fn_runtime_3a_3asal_3a_3ascope_5fabi_3a_3ascopeOwner
-#endif
 #ifdef SAL_RT_SCOPE_IMPL
-#ifdef SAL_RT_SCOPE_SAL
 static inline void scope_init(SalScope *s, SalFiber *o, SalScope *p) {
     sal_scope_set_owner((uint64_t)(uintptr_t)s, (uint64_t)(uintptr_t)o);
     sal_scope_set_outer((uint64_t)(uintptr_t)s, (uint64_t)(uintptr_t)p);
@@ -61,30 +58,5 @@ static inline SalScope *scope_outer(SalScope *s) { return (SalScope *)(uintptr_t
 static inline SalScope *scope_inner(SalScope *s) { return (SalScope *)(uintptr_t)sal_scope_inner((uint64_t)(uintptr_t)s); }
 static inline SalScope *scope_later(SalScope *s) { return (SalScope *)(uintptr_t)sal_scope_later((uint64_t)(uintptr_t)s); }
 static inline SalFiber *scope_owner(SalScope *s) { return (SalFiber *)(uintptr_t)sal_scope_owner((uint64_t)(uintptr_t)s); }
-#else
-static inline void scope_init(SalScope *s, SalFiber *o, SalScope *p) { s->owner = o; s->outer = p; }
-static inline void scope_attach_child(SalScope *p, SalScope *c) {
-    c->later = p->inner;
-    if (c->later) c->later->earlier = c;
-    p->inner = c;
-    atomic_store(&c->cancel_flag, atomic_load(&p->cancel_flag));
-}
-static inline void scope_detach_child(SalScope *p, SalScope *c) {
-    if (c->later) c->later->earlier = c->earlier;
-    if (c->earlier) c->earlier->later = c->later;
-    else p->inner = c->later;
-}
-static inline void scope_child_acquire(SalScope *s) { ++s->live; }
-static inline uint64_t scope_child_release(SalScope *s) { return --s->live; }
-static inline bool scope_should_wait(SalScope *s) { return s->live != 0; }
-static inline void scope_mark_cancelled(SalScope *s) { atomic_store(&s->cancel_flag, 1); }
-static inline int64_t scope_is_cancelled(SalScope *s) { return s && atomic_load(&s->cancel_flag); }
-static inline void scope_record_trap(SalScope *s, int64_t t) { if (!s->trap) s->trap = t; }
-static inline int64_t scope_trap(SalScope *s) { return s->trap; }
-static inline SalScope *scope_outer(SalScope *s) { return s->outer; }
-static inline SalScope *scope_inner(SalScope *s) { return s->inner; }
-static inline SalScope *scope_later(SalScope *s) { return s->later; }
-static inline SalFiber *scope_owner(SalScope *s) { return s->owner; }
-#endif
 #endif
 #endif

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ SHIM = Path(__file__).resolve().parent
 ROOT = SHIM.parents[1]
 BOOTSTRAP = ROOT / "tests/bootstrap"
 sys.path[:0] = [str(BOOTSTRAP), str(ROOT / "tests/oracle")]
-from incremental_units import host_triple
+from incremental_units import ABI_MODULES, host_triple
 from native_oracle import invoke
 from oracle_parse import resolve_compiler
 
@@ -71,10 +72,22 @@ int main(void) {
 }
 ''')
     binary = directory / "recursive_drop"
+    compiler, triple = resolve_compiler("sal3"), host_triple()
+    abi_objs = []
+    for abi in ABI_MODULES:
+        abi_ll = directory / f"sal_rt_{abi}_sal.ll"
+        abi_obj = directory / f"sal_rt_{abi}_sal.o"
+        invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", triple,
+                ROOT / f"runtime/sal/{abi}_abi.sal", "-o", abi_ll])
+        abi_ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address",
+                                 abi_ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
+        invoke(["clang", "-O2", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-x", "ir", "-c", abi_ll, "-o", abi_obj])
+        abi_objs.append(abi_obj)
     shims = [SHIM / f"sal_rt_{unit}.c" for unit in ("core", "collections", "values", "os")]
     invoke(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-g",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", SHIM,
-            module, driver, *shims, "-lm", "-o", binary])
+            module, driver, *shims, *abi_objs, "-lm", "-o", binary])
     print(invoke([binary]).stdout.decode().strip())
 
 

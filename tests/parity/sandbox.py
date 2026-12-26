@@ -5,8 +5,9 @@ import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
-SHIM = Path(__file__).resolve().parents[2] / "runtime/c_shim"
-UNITS = ("core", "collections", "values", "os")
+ROOT = Path(__file__).resolve().parents[2]
+SHIM, UNITS = ROOT / "runtime/c_shim", ("core", "collections", "values", "os")
+ABIS = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
 TIMEOUT = 120
 VM_TRAP = re.compile(rb"^main: trap ([1-6]):", re.MULTILINE)
 DRIVER = r"""
@@ -74,14 +75,23 @@ def clang(sanitize):
     return ["clang", "-O2", "-Wno-override-module", *flags, "-I", SHIM]
 
 
-def build_runtime(directory, sanitize):
-    """Compile the C runtime and driver once; every native case links these objects."""
+def build_runtime(directory, sanitize, compiler=None):
+    """Compile the C runtime, 9 pure-SAL ABIs, and driver once; every native case links these objects."""
     driver = directory / "driver.c"
     driver.write_text(DRIVER, encoding="utf-8")
     sources = [driver, *(SHIM / f"sal_rt_{unit}.c" for unit in UNITS)]
     objects = [directory / f"{source.stem}.o" for source in sources]
     for source, target in zip(sources, objects):
         require(invoke([*clang(sanitize), "-std=c11", "-c", source, "-o", target]), "runtime build")
+    for abi in ABIS:
+        ll, obj = directory / f"sal_rt_{abi}_sal.ll", directory / f"sal_rt_{abi}_sal.o"
+        require(invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", host_triple(),
+                        ROOT / "runtime/sal" / f"{abi}_abi.sal", "-o", ll]), f"emit {abi}_abi")
+        if sanitize:
+            ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address",
+                                 ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
+        require(invoke([*clang(sanitize), "-x", "ir", "-c", ll, "-o", obj]), f"compile {abi}_abi")
+        objects.append(obj)
     return objects
 
 

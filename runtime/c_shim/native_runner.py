@@ -88,13 +88,23 @@ def native(options, module, case):
 
 
 def build_runtime(options, directory):
+    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if options.asan else []
     for name in ("core", "collections", "values", "os"):
-        source = options.runtime / f"sal_rt_{name}.c"
         target = directory / f"{name}.o"
-        flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if options.asan else []
         invoke(["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-DSAL_TEST_SCRUB", *flags, "-c", source, "-o", target])
+                "-DSAL_TEST_SCRUB", *flags, "-c", options.runtime / f"sal_rt_{name}.c", "-o", target])
         options.shims.append(target)
+    probe = invoke(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "/dev/null"]).stdout.decode()
+    triple = next((l.split("\"")[1] for l in probe.splitlines() if l.startswith("target triple =")), "")
+    for abi in ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor"):
+        ll, obj = directory / f"sal_rt_{abi}_sal.ll", directory / f"sal_rt_{abi}_sal.o"
+        invoke([options.sal, "emit", "llvm", "--elide-proved", "--triple", triple,
+                options.runtime.parent / "sal" / f"{abi}_abi.sal", "-o", ll])
+        if options.asan:
+            ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address",
+                                 ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
+        invoke(["clang", "-O2", *flags, "-x", "ir", "-c", ll, "-o", obj])
+        options.shims.append(obj)
 
 
 def report(jobs, failures, directory):

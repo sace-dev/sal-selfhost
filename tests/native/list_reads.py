@@ -9,7 +9,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.append(str(ROOT / "tests" / "fibers"))
-from sanitizers import LEVELS, SANITIZERS, SHIM, invoke
+from sanitizers import LEVELS, SANITIZERS, SHIM, abi_objects, invoke
 
 UNITS = [SHIM / f"sal_rt_{unit}.c" for unit in ("core", "collections", "values", "os")]
 MODES = {"direct": [], "checked": ["-DSAL_RT_CHECKED_SLOTS=1"]}
@@ -106,8 +106,8 @@ def main():
             for mode, flags in MODES.items():
                 for level, words in {"-O0": ["-O0"], "-O2": ["-O2"], "ThinLTO": LEVELS["ThinLTO"]}.items():
                     program = folder / f"reads.{attribute}.{mode}{level}"
-                    built(["clang", "-std=c11", "-Wno-override-module", "-Wall", "-Wextra", "-Werror", *words, "-g", *flags,
-                           *sanitizer, "-I", SHIM, HERE / "list_reads.c", marked, *UNITS, "-pthread", "-lm", "-o", program])
+                    built(["clang", "-std=c11", "-Wno-override-module", "-Wall", "-Wextra", "-Werror", *words, "-g", *flags, *sanitizer,
+                           "-I", SHIM, HERE / "list_reads.c", marked, *UNITS, *abi_objects(options.compiler, folder, kind, [w for w in words if w.startswith("-flto")]), "-pthread", "-lm", "-o", program])
                     process = invoke([program], environment)
                     failures += process.returncode != 0
                     print(f"{'FAIL' if process.returncode else 'PASS'} list reads: {mode} slots {level} {kind}".rstrip())

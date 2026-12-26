@@ -93,7 +93,7 @@ def main():
         print(cases[0].source)
     with tempfile.TemporaryDirectory(prefix="sal-parity-") as temporary, ThreadPoolExecutor(options.jobs) as pool:
         options.directory = Path(temporary)
-        options.objects = build_runtime(options.directory, options.sanitize) if options.native else []
+        options.objects = build_runtime(options.directory, options.sanitize, options.compiler) if options.native else []
         problems = list(pool.map(lambda case: attempt(lambda: check_case(options, case, case.index in chosen)), cases))
         gaps = GAPS if options.native and options.only is None else ()
         reasons = list(pool.map(lambda gap: replay_gap(options, gap), gaps))

@@ -46,7 +46,26 @@ def print_rates(mode, results):
 def sanitize(options, folder, expected):
     """Full runs under ASan with UBSan, and under TSan. A report or another checksum ends the script."""
     units = [SHIM / f"sal_rt_{unit}.c" for unit in ("core", "collections", "values", "os")]
+    abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
     triple = invoke(["clang", "-dumpmachine"]).stdout.strip()
+    abi_irs = {}
+    for abi in abi_modules:
+        abi_ll = folder / f"sal_rt_{abi}_sal.ll"
+        checked([options.compiler, "emit", "llvm", "--elide-proved", "--triple", triple,
+                 HERE.parent.parent / f"runtime/sal/{abi}_abi.sal", "-o", abi_ll])
+        abi_irs[abi] = abi_ll.read_text(encoding="utf-8")
+    abi_objs_by_attr = {}
+    for kind, (attribute, _) in SANITIZERS.items():
+        objs = []
+        for abi in abi_modules:
+            abi_marked = folder / f"sal_rt_{abi}_sal.{attribute}.ll"
+            abi_obj = folder / f"sal_rt_{abi}_sal.{attribute}.o"
+            abi_marked.write_text(re.sub(r"^(attributes #\d+ = \{)", rf"\1 {attribute}",
+                                         abi_irs[abi], flags=re.MULTILINE), encoding="utf-8")
+            checked(["clang", "-Wno-override-module", "-O2", "-g", f"-fsanitize={kind}",
+                     "-fno-sanitize-recover=all", "-x", "ir", "-c", abi_marked, "-o", abi_obj])
+            objs.append(abi_obj)
+        abi_objs_by_attr[attribute] = objs
     for name in NAMES:
         module = folder / f"{name}.ll"
         checked([options.compiler, "emit", "llvm", "--triple", triple, "-o", module, *sources(name)])
@@ -56,7 +75,8 @@ def sanitize(options, folder, expected):
             marked.write_text(re.sub(r"^(attributes #\d+ = \{)", rf"\1 {attribute}", text, flags=re.MULTILINE),
                               encoding="utf-8")
             checked(["clang", "-std=c11", "-Wno-override-module", "-O2", "-g", f"-fsanitize={kind}",
-                     "-fno-sanitize-recover=all", marked, *units, "-pthread", "-lm", "-o", program])
+                     "-fno-sanitize-recover=all", marked, *units, *abi_objs_by_attr[attribute],
+                     "-pthread", "-lm", "-o", program])
             for workers in options.workers:
                 run = readings(checked([program], {**environment, "SAL_FIBER_WORKERS": str(workers)}))
                 if run["checksum"] != expected[name]:

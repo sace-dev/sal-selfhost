@@ -1,0 +1,300 @@
+-- Zero-heap StackPacket64 binary packet framing, Vec4f + Vec16u8 SIMD scoring,
+-- and Memory<Float32> dynamic score buffer with zero-annotation loop elision.
+
+namespace examples.full_stack_stress
+  record PacketSpec
+    workerId: Int
+    batchIndex: Int
+    packetIndex: Int
+    markerByte: UInt8
+    salt: Int64
+  end
+
+  record PacketScan
+    packetHash: Int64
+    patternHits: Int64
+    signalScore: Float32
+    tagValue: UInt8
+  end
+
+  record StackPacket64
+    bytes: Array<UInt8, 64>
+    length: Int64
+    invariant length >= 0 as Int64 and length <= 64 as Int64
+  end
+
+  must record ScoreBuffer
+    private storage: Memory<Float32>
+    count: Int64
+    initialized: Int64
+    invariant count >= 0
+    invariant count <= initialized
+    invariant initialized <= storage.capacity
+  end
+
+  function hashStep64(accumulator: Int64, value: Int64) returns Int64
+  do
+    let shifted = wrappingMul(accumulator, 6364136223846793005 as Int64)
+    let added = wrappingAdd(shifted, 1442695040888963407 as Int64)
+    return wrappingAdd(added, wrappingMul(value, 2654435761 as Int64))
+  end
+
+  export "sal_fs_classify_tag" function classifyTag(urgent: Bool, tag: UInt8, bias: Int8) returns UInt8
+  do
+    let base = tag as Int + bias as Int
+    let boost = if urgent
+      17
+    else
+      3
+    end
+    let combined = base + boost
+    let wrapped = (combined % 256 + 256) % 256
+    return wrapped as UInt8
+  end
+
+  function packetFrameNew() returns StackPacket64
+  do
+    return StackPacket64([0 as UInt8; 64], 0 as Int64)
+  end
+
+  function packetFramePushByte(edit buffer: StackPacket64, value: UInt8) returns Bool
+  do
+    if buffer.length < 0 as Int64 or buffer.length >= 64 as Int64
+      return false
+    end
+    arraySet(edit buffer.bytes, buffer.length, value)
+    buffer.length = buffer.length + 1 as Int64
+    return true
+  end
+
+  function packetFramePushU16Be(edit buffer: StackPacket64, value: UInt16) returns Bool
+  do
+    let raw = value as Int64
+    let high = (raw / 256 % 256) as UInt8
+    let low = (raw % 256) as UInt8
+    return packetFramePushByte(edit buffer, high) and packetFramePushByte(edit buffer, low)
+  end
+
+  function packetFramePushU32Be(edit buffer: StackPacket64, value: UInt32) returns Bool
+  do
+    let raw = value as Int64
+    let b0 = (raw / 16777216 % 256) as UInt8
+    let b1 = (raw / 65536 % 256) as UInt8
+    let b2 = (raw / 256 % 256) as UInt8
+    let b3 = (raw % 256) as UInt8
+    return packetFramePushByte(edit buffer, b0) and packetFramePushByte(edit buffer, b1) and packetFramePushByte(edit buffer, b2) and packetFramePushByte(edit buffer, b3)
+  end
+
+  function packetFramePushU64Be(edit buffer: StackPacket64, value: UInt64) returns Bool
+  do
+    let high = (value >> 32 as UInt64 & 4294967295 as UInt64) as UInt32
+    let low = (value & 4294967295 as UInt64) as UInt32
+    return packetFramePushU32Be(edit buffer, high) and packetFramePushU32Be(edit buffer, low)
+  end
+
+  function packetFrameReadU16Be(buffer: StackPacket64, offset: Int64) returns UInt16
+  do
+    if offset < 0 as Int64 or offset + 2 as Int64 > buffer.length or offset + 2 as Int64 > 64 as Int64
+      return 0 as UInt16
+    end
+    let high = arrayGet(buffer.bytes, offset) as Int64
+    let low = arrayGet(buffer.bytes, offset + 1 as Int64) as Int64
+    return (high * 256 + low) as UInt16
+  end
+
+  function packetFrameReadU32Be(buffer: StackPacket64, offset: Int64) returns UInt32
+  do
+    if offset < 0 as Int64 or offset + 4 as Int64 > buffer.length or offset + 4 as Int64 > 64 as Int64
+      return 0 as UInt32
+    end
+    let b0 = arrayGet(buffer.bytes, offset) as Int64
+    let b1 = arrayGet(buffer.bytes, offset + 1 as Int64) as Int64
+    let b2 = arrayGet(buffer.bytes, offset + 2 as Int64) as Int64
+    let b3 = arrayGet(buffer.bytes, offset + 3 as Int64) as Int64
+    return (b0 * 16777216 + b1 * 65536 + b2 * 256 + b3) as UInt32
+  end
+
+  function packetFrameReadU64Be(buffer: StackPacket64, offset: Int64) returns UInt64
+  do
+    let high = packetFrameReadU32Be(buffer, offset) as UInt64
+    let low = packetFrameReadU32Be(buffer, offset + 4 as Int64) as UInt64
+    return high << 32 as UInt64 | low
+  end
+
+  function countMaskBits(mask: UInt32) returns Int64
+  do
+    var remaining = mask as Int64
+    var hits: Int64 = 0
+    var bit: Int64 = 0
+    while bit < 16
+      if remaining % 2 != 0
+        hits = hits + 1
+      end
+      remaining = remaining / 2
+      bit = bit + 1
+    end
+    return hits
+  end
+
+  function encodePacket(spec: PacketSpec) returns StackPacket64
+  do
+    var frame = packetFrameNew()
+    let magic = 42405 as UInt16
+    let headerWord = (spec.workerId * 65536 + spec.batchIndex * 256 + spec.packetIndex % 256) as UInt32
+    let sequence = (spec.batchIndex * 4096 + spec.packetIndex + spec.workerId * 17) as UInt64
+    let _ = packetFramePushU16Be(edit frame, magic)
+    let _ = packetFramePushU32Be(edit frame, headerWord)
+    let _ = packetFramePushU64Be(edit frame, sequence)
+    let seed = hashStep64(spec.salt, (spec.workerId * 131 + spec.batchIndex * 31 + spec.packetIndex) as Int64)
+    let p0 = if spec.packetIndex % 5 == 0
+      spec.markerByte
+    else
+      ((seed % 64 + 64) % 64) as UInt8
+    end
+    let p1 = ((seed / 7 % 32 + 32) % 32) as UInt8
+    let p2 = if (spec.packetIndex + spec.workerId) % 7 == 0
+      spec.markerByte
+    else
+      ((seed / 13 % 32 + 32) % 32) as UInt8
+    end
+    let p3 = ((seed / 19 % 32 + 32) % 32) as UInt8
+    let _ = packetFramePushByte(edit frame, p0)
+    let _ = packetFramePushByte(edit frame, p1)
+    let _ = packetFramePushByte(edit frame, p2)
+    let _ = packetFramePushByte(edit frame, p3)
+    return frame
+  end
+
+  function scoreSignalSimd(packet: StackPacket64) returns Float32
+  do
+    let lane0 = (arrayGet(packet.bytes, 14 as Int64) as Int % 16) as Float32 * 0.25
+    let lane1 = (arrayGet(packet.bytes, 15 as Int64) as Int % 16) as Float32 * 0.25
+    let lane2 = (arrayGet(packet.bytes, 16 as Int64) as Int % 16) as Float32 * 0.25
+    let lane3 = (arrayGet(packet.bytes, 17 as Int64) as Int % 16) as Float32 * 0.25
+    let samples = vec4fNew(lane0, lane1, lane2, lane3)
+    let weights = vec4fNew(1.0, 0.5, 0.75, 0.25)
+    let offsets = vec4fNew(0.25, 0.5, 0.25, 0.5)
+    let fused = vec4fFma(samples, weights, offsets)
+    let dotScore = vec4fDot(fused, weights)
+    let sumScore = vec4fSum(fused)
+    return dotScore + sumScore
+  end
+
+  function scanPacket(packet: StackPacket64, markerByte: UInt8) returns PacketScan
+  do
+    let magic = packetFrameReadU16Be(packet, 0 as Int64) as Int64
+    let headerWord = packetFrameReadU32Be(packet, 2 as Int64) as Int64
+    let sequence = packetFrameReadU64Be(packet, 6 as Int64) as Int64
+    var window = vec16u8Splat(0 as UInt8)
+    var lane: Int64 = 0
+    while lane < 16
+      window = vec16u8Set(window, lane, arrayGet(packet.bytes, lane + 2 as Int64))
+      lane = lane + 1
+    end
+    let eqMask = vec16u8EqMask(window, vec16u8Splat(markerByte))
+    let hits = countMaskBits(eqMask)
+    let signalScore = scoreSignalSimd(packet)
+    let urgent = hits > 0
+    let rawTag = arrayGet(packet.bytes, 14 as Int64)
+    let bias = (arrayGet(packet.bytes, 15 as Int64) as Int % 15 - 7) as Int8
+    let tagValue = classifyTag(urgent, rawTag, bias)
+    var hash = hashStep64(magic, headerWord)
+    hash = hashStep64(hash, sequence)
+    hash = hashStep64(hash, eqMask as Int64)
+    return PacketScan(packetHash: hash, patternHits: hits, signalScore: signalScore, tagValue: tagValue)
+  end
+
+  function replaceScore(edit slot: Float32, value: Float32)
+  do
+    slot = value
+  end
+
+  function scaleScore(edit slot: Float32, gain: Float32)
+  do
+    slot = slot * gain + 0.25
+  end
+
+  function scoreBufferNew(initialCapacity: Int64) returns Option<ScoreBuffer>
+    effects [alloc]
+    requires initialCapacity > 0
+  do
+    return match memoryAllocate<Float32>(initialCapacity)
+      case None
+        None
+      case Some(allocated)
+        Some(ScoreBuffer(storage: take allocated, count: 0, initialized: 0))
+    end
+  end
+
+  function scoreBufferReset(edit buffer: ScoreBuffer)
+  do
+    buffer.count = 0
+  end
+
+  function scoreBufferGrow(edit buffer: ScoreBuffer) returns Bool effects [alloc]
+  do
+    let oldCap = buffer.storage.capacity
+    let nextCap = if oldCap < 16
+      16 as Int64
+    else
+      oldCap * 2
+    end
+    return memoryReallocate(edit buffer.storage, nextCap)
+  end
+
+  function scoreBufferPush(edit buffer: ScoreBuffer, score: Float32) returns Bool effects [alloc]
+  do
+    if buffer.count == buffer.storage.capacity
+      if not scoreBufferGrow(edit buffer)
+        return false
+      end
+    end
+    let index = buffer.count
+    if index < buffer.initialized
+      replaceScore(edit buffer.storage.at(index), score)
+    else
+      let owned = score
+      memoryWrite(edit buffer.storage, index, take owned)
+      buffer.initialized = buffer.initialized + 1
+    end
+    buffer.count = index + 1
+    return true
+  end
+
+  function scoreBufferCalibrate(edit buffer: ScoreBuffer, gain: Float32)
+  do
+    var index: Int64 = 0
+    while index < buffer.count
+      scaleScore(edit buffer.storage.at(index), gain)
+      index = index + 1
+    end
+  end
+
+  function scoreBufferSnapshotDigest(edit buffer: ScoreBuffer, salt: Int64) returns Int64 effects [alloc]
+  do
+    if buffer.count == 0
+      return salt
+    end
+    match memoryAllocate<Float32>(buffer.count)
+      case None
+        return salt
+      case Some(snapshot)
+        memoryCopy(buffer.storage, edit snapshot, CopyRange(srcStart: 0 as Int64, dstStart: 0 as Int64, count: buffer.count))
+        var acc = salt
+        var index: Int64 = 0
+        while index < buffer.count
+          let scaled = (memoryRead(snapshot, index) * 16.0) as Int64
+          acc = hashStep64(acc, scaled)
+          index = index + 1
+        end
+        memoryFree(take snapshot)
+        return acc
+    end
+  end
+
+  function scoreBufferFree(take buffer: ScoreBuffer) effects [alloc]
+  do
+    let ScoreBuffer(storage: ownedStorage, count: _, initialized: _) = take buffer
+    memoryFree(take ownedStorage)
+  end
+end
