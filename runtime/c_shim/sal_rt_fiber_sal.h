@@ -1,0 +1,18 @@
+#ifndef SAL_RT_FIBER_SAL_H
+#define SAL_RT_FIBER_SAL_H
+#include <stdint.h>
+#ifdef SAL_RT_FIBER_SAL
+// Pure-SAL Chase-Lev fiber deque ABI (compiled from runtime/sal/fiber_abi.sal).
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequePush(
+    uint64_t deque_address, uint64_t fiber_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequePop(uint64_t deque_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequeSteal(uint64_t deque_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequeHasFibers(uint64_t deque_address);
+extern uint64_t sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequeLength(uint64_t deque_address);
+#define sal_fiber_deque_push sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequePush
+#define sal_fiber_deque_pop sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequePop
+#define sal_fiber_deque_steal sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequeSteal
+#define sal_fiber_deque_has_fibers sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequeHasFibers
+#define sal_fiber_deque_length sal_fn_runtime_3a_3asal_3a_3afiber_5fabi_3a_3afiberDequeLength
+#endif
+#endif

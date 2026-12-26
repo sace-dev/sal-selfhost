@@ -50,11 +50,7 @@ static void SAL_NOINLINE destroy_block(Block *block);
 int64_t sal_rt_hash_init(void) { return (int64_t)UINT64_C(14695981039346656037); }
 
 int64_t sal_rt_hash_mix(int64_t accumulator, int64_t word) {
-    uint64_t bits = (uint64_t)accumulator * UINT64_C(1099511628211);
-    bits ^= (uint64_t)word + UINT64_C(0x9e3779b97f4a7c15);
-    bits = (bits ^ (bits >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-    bits = (bits ^ (bits >> 27)) * UINT64_C(0x94d049bb133111eb);
-    return (int64_t)(bits ^ (bits >> 31));
+    return (int64_t)sal_containers_hash_mix((uint64_t)accumulator, (uint64_t)word);
 }
 
 int64_t sal_rt_io_print_i64(int64_t value) {
