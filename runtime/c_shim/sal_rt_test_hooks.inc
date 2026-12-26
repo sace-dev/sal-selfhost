@@ -16,7 +16,7 @@ static void static_strings(void) {
     int64_t literal = (int64_t)(uintptr_t)&descriptors[1] | INT64_MIN;
     assert(literal_block(literal) == &descriptors[1]);
     assert(!literal_block(literal + 8));
-    assert(!literal_block(literal + (int64_t)sizeof(Block)));
+    assert(!literal_block((int64_t)(uintptr_t)literal_stop | INT64_MIN));
     int64_t alias = sal_rt_str_clone(literal);
     sal_rt_retain_value(&alias);
     assert(alias == literal && sal_rt_str_len(alias) == 3);
