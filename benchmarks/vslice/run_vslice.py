@@ -36,7 +36,7 @@ def build(options: argparse.Namespace, work: str, extra: list[str]) -> str:
     entry = re.search(r"@(sal_fn_\w*runSlice)\(", text)[1]
     flags = ["-O2"] if APPLE else ["-O2", "-fuse-ld=lld"]
     flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if options.sanitize else [] if options.no_lto else ["-flto=thin"]
-    abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+    abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
     triple = host_triple()
     abi_objs = []
     for abi in abi_modules:

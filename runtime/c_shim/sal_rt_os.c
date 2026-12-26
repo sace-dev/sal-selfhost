@@ -100,3 +100,20 @@ void sal_rt_exit(int64_t code) {
 
 #include "sal_rt_command.inc"
 #include "sal_rt_fiber.inc"
+
+uint64_t sal_fiber_park_thread(SalFiber *fiber) {
+    ThreadSeat *seat = (ThreadSeat *)fiber;
+    pthread_mutex_lock(&seat->lock);
+    while (atomic_load(&fiber->state) != FIBER_WOKEN) pthread_cond_wait(&seat->woken, &seat->lock);
+    atomic_store(&fiber->state, FIBER_RUNNING);
+    pthread_mutex_unlock(&seat->lock);
+    return 0;
+}
+uint64_t sal_fiber_wake_thread(SalFiber *fiber) {
+    ThreadSeat *seat = (ThreadSeat *)fiber;
+    pthread_mutex_lock(&seat->lock);
+    atomic_store(&fiber->state, FIBER_WOKEN);
+    pthread_cond_signal(&seat->woken);
+    pthread_mutex_unlock(&seat->lock);
+    return 0;
+}

@@ -46,7 +46,7 @@ def print_rates(mode, results):
 def sanitize(options, folder, expected):
     """Full runs under ASan with UBSan, and under TSan. A report or another checksum ends the script."""
     units = [SHIM / f"sal_rt_{unit}.c" for unit in ("core", "collections", "values", "os")]
-    abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+    abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
     triple = invoke(["clang", "-dumpmachine"]).stdout.strip()
     abi_irs = {}
     for abi in abi_modules:

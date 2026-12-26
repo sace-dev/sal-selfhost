@@ -1,7 +1,7 @@
 #ifndef SAL_RT_REACTOR_SAL_H
 #define SAL_RT_REACTOR_SAL_H
 #include <stdint.h>
-// Pure-SAL reactor timer, deadline, and slot-matching ABI (compiled from runtime/sal/reactor_abi.sal).
+// Pure-SAL reactor timer, deadline, slot-table, and wait ABI (runtime/sal/reactor_abi.sal).
 extern int64_t sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorDeadlineFromDelay(
     int64_t now_nanos, int64_t delay_millis);
 extern int64_t sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorRemainingNanos(
@@ -25,6 +25,19 @@ extern int64_t sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorWaitStatus
     uint64_t handle_matches, int64_t deadline_nanos, int64_t now_nanos);
 extern uint64_t sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorTimerHeapNextCapacity(
     uint64_t current_capacity, uint64_t current_count);
+
+extern int64_t sal_reactor_due_after(int64_t now_nanos, int64_t delay_millis);
+extern int64_t sal_reactor_winner_status(int64_t winner);
+extern uint64_t sal_reactor_timer_ensure_capacity(uint64_t heap_ptr_address, uint64_t count, uint64_t capacity_address);
+extern uint64_t sal_reactor_find_slot(uint64_t pages_address, uint64_t slot_size, int64_t handle);
+extern uint64_t sal_reactor_hold_slot(uint64_t pages_address, uint64_t slot_size, int64_t handle);
+extern void sal_reactor_release_slot(
+    uint64_t slot_address, uint64_t reactor_lock_address, uint64_t free_head_address, uint64_t unwatch_fn);
+extern uint64_t sal_reactor_take_slot(
+    uint64_t pages_address, uint64_t count_address, uint64_t free_head_address, uint64_t slot_size);
+extern void sal_reactor_destroy_pages(
+    uint64_t pages_address, uint64_t count_address, uint64_t free_head_address, uint64_t slot_size, uint64_t free_fn);
+
 #define sal_reactor_deadline_from_delay sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorDeadlineFromDelay
 #define sal_reactor_remaining_nanos sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorRemainingNanos
 #define sal_reactor_wait_millis sal_fn_runtime_3a_3asal_3a_3areactor_5fabi_3a_3areactorWaitMillis

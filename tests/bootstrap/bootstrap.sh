@@ -66,7 +66,7 @@ $skip_rungs || python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
 host_triple=$(clang -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
 host_triple=${host_triple:-$(clang -dumpmachine)}
 runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
-abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor)
+abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor values process slots)
 bridge=tests/bootstrap/sal1_main.c
 auditor=tests/bootstrap/verify_determinism.py
 

@@ -96,7 +96,7 @@ def build_runtime(options, directory):
         options.shims.append(target)
     probe = invoke(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "/dev/null"]).stdout.decode()
     triple = next((l.split("\"")[1] for l in probe.splitlines() if l.startswith("target triple =")), "")
-    for abi in ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor"):
+    for abi in ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots"):
         ll, obj = directory / f"sal_rt_{abi}_sal.ll", directory / f"sal_rt_{abi}_sal.o"
         invoke([options.sal, "emit", "llvm", "--elide-proved", "--triple", triple,
                 options.runtime.parent / "sal" / f"{abi}_abi.sal", "-o", ll])

@@ -3,7 +3,7 @@
 // workers once its registers are saved. The protocols between threads use the
 // default order of C atomics, which ThreadSanitizer follows. It ignores fences.
 #include "sal_rt_asan.h"
-#include "sal_rt_ctx.inc"
+#include "sal_rt_fiber_sal.h"
 #ifdef SAL_ADDRESS_SANITIZER
 #include <sanitizer/common_interface_defs.h>
 #endif
@@ -30,8 +30,8 @@ struct SalFiber {
     SalFiber *earlier, *later; // In its scope.
     void *fake_stack, *sanitizer; // What ASan and TSan know the fiber by.
 };
-
-#include "sal_rt_deque.inc"
+_Static_assert(offsetof(SalFiber, state) == 16 && offsetof(SalFiber, is_thread) == 20,
+               "SalFiber park/wake offsets match fiber_abi.sal");
 
 typedef struct Worker {
     SalContext context;
@@ -49,6 +49,8 @@ typedef struct Worker {
     pthread_t thread;
     Deque deque;
 } Worker;
+_Static_assert(offsetof(Worker, fiber) == 8 && offsetof(Worker, yielded) == 16,
+               "Worker yield offsets match fiber_abi.sal");
 
 // Stands in for a thread that is no worker, so that it can wait like a fiber.
 typedef struct {
@@ -92,10 +94,8 @@ static SAL_NOINLINE uint64_t next_random(void) {
 
 #include "sal_rt_switch.inc"
 #include "sal_rt_sched.inc"
-#include "sal_rt_clock.inc"
 #include "sal_rt_trim.inc"
 #include "sal_rt_rest.inc"
-#include "sal_rt_park.inc"
 #include "sal_rt_scope.inc"
 #include "sal_rt_worker.inc"
 #include "sal_rt_chan.inc"
@@ -103,3 +103,8 @@ static SAL_NOINLINE uint64_t next_random(void) {
 #include "sal_rt_select.inc"
 #include "sal_rt_start.inc"
 #include "sal_rt_net.inc"
+
+SalFiber *sal_fiber_current_ptr(void) { return sal_rt_fiber_current(); }
+SAL_NOINLINE struct Worker *sal_fiber_this_worker_ptr(void) { return this_worker(); }
+uint64_t sal_fiber_leave(SalFiber *fiber) { leave_fiber(fiber, false); return 0; }
+uint64_t sal_fiber_schedule(SalFiber *fiber) { schedule(this_worker(), fiber); return 0; }

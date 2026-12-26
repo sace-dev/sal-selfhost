@@ -21,9 +21,7 @@ int64_t drop_block(int64_t handle, Kind kind) {
 // Leave a page without handles to the next thread that needs one. Slots keep
 // their generations, for a stale handle or a raw map key may still look there.
 static void vacate_page(SlotPage *page) {
-    memset((void *)page->roaming, 0, page->issued);
-    page->owner = NULL;
-    if (page->floor < INT32_MAX) atomic_store_explicit(&page->vacant, 1, memory_order_release);
+    SAL_SLOTS_ABI(slotsVacatePage)((uint64_t)(uintptr_t)page);
 }
 
 static void visit_handles(void (*visit)(Block *block, uint32_t *aliases)) {
@@ -56,15 +54,8 @@ static int64_t retire_handles(SalOwner *owner) {
     for (uint32_t index = first_free; index; index = slot_at(index)->next) ++page_at(index)->unused;
     for (SlotPage *page = slot_page, *previous; page; page = previous) {
         previous = page->previous;
-        uint32_t out = page->issued - (page->number == 0) - page->exhausted - page->unused;
-        page->floor = highest_generation > page->floor ? highest_generation : page->floor;
-        if (!out) {
-            vacate_page(page);
-            continue;
-        }
-        held += out;
-        page->previous = owner->pages;
-        owner->pages = page;
+        held += (int64_t)SAL_SLOTS_ABI(slotsRetirePage)((uint64_t)(uintptr_t)page, highest_generation,
+                                                        (uint64_t)(uintptr_t)&owner->pages);
     }
     slot_page = NULL;
     first_free = 0;

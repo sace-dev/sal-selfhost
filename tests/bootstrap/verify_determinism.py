@@ -47,10 +47,11 @@ def hygiene(data):
             name = unescape(definition[1].strip(b'"'))
             if name in definitions:
                 yield number, f"duplicate global {name!r} (first at line {definitions[name]})"
-            elif previous is not None and name < previous:
+            elif name != b"llvm.used" and previous is not None and name < previous:
                 yield number, f"unsorted global {name!r} after {previous!r}"
             definitions.setdefault(name, number)
-            previous = name
+            if name != b"llvm.used":
+                previous = name
 
 
 def difference(left, right):

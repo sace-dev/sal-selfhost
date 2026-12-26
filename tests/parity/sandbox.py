@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIM, UNITS = ROOT / "runtime/c_shim", ("core", "collections", "values", "os")
-ABIS = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor")
+ABIS = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
 TIMEOUT = 120
 VM_TRAP = re.compile(rb"^main: trap ([1-6]):", re.MULTILINE)
 DRIVER = r"""

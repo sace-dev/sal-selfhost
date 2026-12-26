@@ -1,5 +1,6 @@
 #include "sal_rt_internal.h"
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 
 typedef __int128 Wide;
@@ -22,9 +23,29 @@ static int64_t make_decimal(Wide mantissa, int scale) {
     return copy_buffer(DECIMAL, &result, sizeof(result));
 }
 
+_Static_assert(sizeof(Wide) == 16 && offsetof(Decimal, scale) == 16, "glue_abi Decimal layout");
+extern uint64_t sal_glue_dec_truncate(uint64_t pointer, uint64_t is_unsigned, uint64_t out_address);
+
+int64_t sal_rt_dec_from_u64(int64_t bits) { return make_decimal((uint64_t)bits, 0); }
+
+int64_t sal_rt_dec_neg(int64_t handle) {
+    Decimal *value = decimal(handle);
+    return value ? make_decimal(-value->mantissa, value->scale) : 0;
+}
+
+static int64_t truncated(int64_t handle, uint64_t is_unsigned) {
+    Decimal *value = decimal(handle);
+    uint64_t out = 0;
+    if (!value) return 0;
+    return sal_glue_dec_truncate((uint64_t)(uintptr_t)value, is_unsigned, (uint64_t)(uintptr_t)&out)
+               ? (int64_t)out : sal_rt_set_trap(3);
+}
+
+int64_t sal_rt_dec_to_int(int64_t handle) { return truncated(handle, 0); }
+int64_t sal_rt_dec_to_u64(int64_t handle) { return truncated(handle, 1); }
+
 #include "sal_rt_conversions.inc"
 #include "sal_rt_wide.inc"
-#include "sal_rt_integers.inc"
 
 // Compare without multiplying a 34-digit coefficient by up to 10^28.
 static int compare(Decimal coarse, Decimal fine) {

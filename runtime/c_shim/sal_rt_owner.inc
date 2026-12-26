@@ -2,6 +2,8 @@
 // of their cells pushes it onto a stack of the owner, which takes the whole
 // stack at once. An owner outlives its thread until its last cell is back.
 #include "sal_rt_slab_sal.h"
+uint64_t sal_slab_malloc(uint64_t size) { return (uint64_t)(uintptr_t)malloc((size_t)size); }
+void sal_slab_free(uint64_t address) { free((void *)(uintptr_t)address); }
 struct Slab;
 struct SlotPage;
 typedef struct SalOwner {
@@ -27,7 +29,9 @@ static _Thread_local struct {
     Arena arenas[HANDLE_HOME + 1];
     uint8_t roaming;
     bool watched;
+    uint64_t snapshot;
 } local;
+uint64_t sal_slab_snapshot_addr(uint64_t unused) { (void)unused; return (uint64_t)(uintptr_t)&local.snapshot; }
 #define cells (local.arenas)
 
 static _Atomic bool sharing;

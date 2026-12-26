@@ -1,6 +1,5 @@
-// Scopes and the fibers in them. A lock of the scope guards its lists. Whoever
-// wakes a fiber holds a lock that this fiber has to pass before it can end.
-// Threads that need several of these locks take the outer scope first.
+// Scopes and the fibers in them. Pure-SAL `runtime/sal/scope_abi.sal` owns all
+// scope tree, cancellation, trap propagation, and fiber-list mechanics.
 struct SalScope {
     SalScope *outer, *inner; // The scope around it, and the first one inside.
     SalScope *earlier, *later;
@@ -15,67 +14,43 @@ _Static_assert(offsetof(SalScope, outer) == 0 && offsetof(SalScope, inner) == 8 
                    offsetof(SalScope, earlier) == 16 && offsetof(SalScope, later) == 24 &&
                    offsetof(SalScope, owner) == 32 && offsetof(SalScope, fibers) == 40 &&
                    offsetof(SalScope, live) == 48 && offsetof(SalScope, trap) == 56 &&
-                   offsetof(SalScope, cancel_flag) == 64 && sizeof(SalScope *) == 8 && sizeof(SalFiber *) == 8,
-               "SalScope ABI offsets match scope_abi.sal");
-#define SAL_RT_SCOPE_IMPL
+                   offsetof(SalScope, cancel_flag) == 64 && offsetof(SalScope, lock) == 72 &&
+                   sizeof(SalScope *) == 8 && sizeof(SalFiber *) == 8 &&
+                   offsetof(SalFiber, later) == offsetof(SalFiber, earlier) + 8 &&
+                   offsetof(SalFiber, earlier) - offsetof(SalFiber, trap) == 48,
+               "SalScope and SalFiber ABI offsets match scope_abi.sal");
 #include "sal_rt_scope_sal.h"
-#undef SAL_RT_SCOPE_IMPL
+
+void sal_scope_wake_fiber(uint64_t fiber) { sal_rt_fiber_wake((SalFiber *)(uintptr_t)fiber); }
+void sal_scope_park_fiber(void) { sal_rt_fiber_park(); }
+void sal_scope_free(uint64_t address) { free((void *)(uintptr_t)address); }
 
 SalScope *sal_rt_scope_enter(void) {
     SalFiber *owner = sal_rt_fiber_current();
-    SalScope *scope = calloc(1, sizeof(*scope)), *outer = owner->scope;
+    SalScope *scope = calloc(1, sizeof(*scope));
     if (!scope) {
         raise_trap(1);
         return NULL;
     }
     pthread_mutex_init(&scope->lock, NULL);
-    scope_init(scope, owner, outer);
-    if (outer) {
-        pthread_mutex_lock(&outer->lock);
-        scope_attach_child(outer, scope);
-        pthread_mutex_unlock(&outer->lock);
-    }
-    return owner->scope = scope;
+    sal_scope_enter_setup((uint64_t)(uintptr_t)scope, (uint64_t)(uintptr_t)owner, (uint64_t)offsetof(SalFiber, scope));
+    return scope;
 }
 
-static void cancel_waiters(SalScope *scope) {
-    scope_mark_cancelled(scope);
-    sal_rt_fiber_wake(scope_owner(scope));
-    for (SalFiber *fiber = scope->fibers; fiber; fiber = fiber->later) sal_rt_fiber_wake(fiber);
-}
-
-// Walks the scopes inside without recursion, holding locks from outer to inner.
 void sal_rt_scope_cancel(SalScope *root) {
-    if (!root) return;
-    pthread_mutex_lock(&root->lock);
-    for (SalScope *scope = scope_is_cancelled(root) ? NULL : root, *next; scope; scope = next) {
-        cancel_waiters(scope);
-        next = scope_inner(scope);
-        while (!next && scope != root) {
-            SalScope *done = scope;
-            next = scope_later(done);
-            scope = scope_outer(done);
-            pthread_mutex_unlock(&done->lock);
-        }
-        if (!next) break;
-        pthread_mutex_lock(&next->lock);
-    }
-    pthread_mutex_unlock(&root->lock);
+    sal_scope_cancel_tree((uint64_t)(uintptr_t)root, (uint64_t)offsetof(SalFiber, later));
 }
 
-int64_t sal_rt_fiber_is_cancelled(void) { return scope_is_cancelled(sal_rt_fiber_current()->scope); }
+int64_t sal_rt_fiber_is_cancelled(void) {
+    return (int64_t)sal_scope_is_cancelled((uint64_t)(uintptr_t)sal_rt_fiber_current()->scope);
+}
 
 int64_t sal_rt_fiber_spawn(SalScope *scope, void (*entry)(void *), void *argument) {
     if (!atomic_load_explicit(&sched_ready, memory_order_acquire)) sal_rt_sched_init(0);
     SalFiber *fiber = scope && atomic_load(&sched_ready) ? calloc(1, sizeof(*fiber)) : NULL;
     if (!fiber) return raise_trap(1);
     *fiber = (SalFiber){.entry = entry, .argument = argument, .scope = scope};
-    pthread_mutex_lock(&scope->lock);
-    fiber->later = scope->fibers;
-    if (fiber->later) fiber->later->earlier = fiber;
-    scope->fibers = fiber;
-    scope_child_acquire(scope);
-    pthread_mutex_unlock(&scope->lock);
+    sal_scope_attach_fiber((uint64_t)(uintptr_t)scope, (uint64_t)(uintptr_t)fiber, (uint64_t)offsetof(SalFiber, earlier));
     schedule(this_worker(), fiber);
     return 1;
 }
@@ -84,36 +59,14 @@ int64_t sal_rt_fiber_spawn(SalScope *scope, void (*entry)(void *), void *argumen
 static void finish_fiber(Worker *worker, SalFiber *fiber) {
     SalScope *scope = fiber->scope;
     if (fiber->trap) sal_rt_scope_cancel(scope);
-    pthread_mutex_lock(&scope->lock);
-    scope_record_trap(scope, fiber->trap);
-    if (fiber->later) fiber->later->earlier = fiber->earlier;
-    if (fiber->earlier) fiber->earlier->later = fiber->later;
-    else scope->fibers = fiber->later;
-    if (!scope_child_release(scope)) sal_rt_fiber_wake(scope_owner(scope));
-    pthread_mutex_unlock(&scope->lock);
+    sal_scope_detach_fiber((uint64_t)(uintptr_t)scope, (uint64_t)(uintptr_t)fiber, (uint64_t)offsetof(SalFiber, earlier));
     retire_fiber(worker, fiber);
 }
 
 int64_t sal_rt_scope_exit(SalScope *scope) {
     if (!scope) return 0;
     if (pending_trap()) sal_rt_scope_cancel(scope);
-    pthread_mutex_lock(&scope->lock);
-    while (scope_should_wait(scope)) {
-        pthread_mutex_unlock(&scope->lock);
-        sal_rt_fiber_park();
-        pthread_mutex_lock(&scope->lock);
-    }
-    pthread_mutex_unlock(&scope->lock);
-    SalScope *outer = scope_outer(scope);
-    if (outer) {
-        pthread_mutex_lock(&outer->lock);
-        scope_detach_child(outer, scope);
-        pthread_mutex_unlock(&outer->lock);
-    }
-    scope_owner(scope)->scope = outer;
-    int64_t trap = scope_trap(scope);
-    pthread_mutex_destroy(&scope->lock);
-    free(scope);
+    int64_t trap = sal_scope_exit_drain((uint64_t)(uintptr_t)scope, (uint64_t)offsetof(SalFiber, scope));
     if (!trap) return 0;
     raise_trap(trap); // Unless one in the body came first.
     return pending_trap();

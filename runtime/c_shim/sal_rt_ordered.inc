@@ -1,3 +1,6 @@
+extern uint64_t sal_values_queue_front(uint64_t data, uint64_t length);
+extern uint64_t sal_values_queue_pop(uint64_t data, uint64_t length_ptr, uint64_t out_ptr);
+
 // A Set is a Map whose values stay zero, so both share keys, order and index.
 int64_t sal_rt_set_new(void) { return sal_rt_map_new(); }
 int64_t sal_rt_set_clone(int64_t handle) { return sal_rt_map_clone(handle); }
@@ -32,7 +35,7 @@ int64_t sal_rt_queue_rc(int64_t handle) { return sal_rt_list_rc(handle); }
 int64_t sal_rt_queue_ref_count(int64_t handle) { return sal_rt_list_rc(handle); }
 
 static size_t queue_front(Block *queue) {
-    return queue->length ? 1 + (size_t)-*(int64_t *)queue->data : 0;
+    return (size_t)sal_values_queue_front((uint64_t)(uintptr_t)queue->data, (uint64_t)queue->length);
 }
 
 int64_t sal_rt_queue_len(int64_t handle) {
@@ -62,15 +65,10 @@ int64_t sal_rt_queue_pop(int64_t handle) {
     if (!filled_queue(handle)) return 0;
     Block *queue = detach(handle, LIST);
     if (!queue) return 0;
-    int64_t *words = queue->data;
-    size_t front = queue_front(queue);
-    int64_t value = words[front];
-    words[front] = 0;
-    --words[0];
-    if (++front * 2 > queue->length) {
-        queue->length -= front - 1;
-        memmove(words + 1, words + front, (queue->length - 1) * sizeof(int64_t));
-        words[0] = 0;
-    }
-    return value;
+    uint64_t length = (uint64_t)queue->length;
+    uint64_t value = 0;
+    sal_values_queue_pop((uint64_t)(uintptr_t)queue->data, (uint64_t)(uintptr_t)&length,
+                         (uint64_t)(uintptr_t)&value);
+    queue->length = (size_t)length;
+    return (int64_t)value;
 }

@@ -1,3 +1,6 @@
+extern uint64_t sal_values_rest_unlink_idle(uint64_t head_ptr, uint64_t worker_ptr,
+                                            uint64_t next_offset);
+
 // How a worker without work goes to sleep.
 static bool work_left(void) {
     if (atomic_load(&sched.queued)) return true;
@@ -36,9 +39,9 @@ static bool rest(Worker *worker) {
     pthread_mutex_lock(&sched.lock);
     if (!found) await_call(worker);
     if (!worker->called) {
-        Worker **link = &sched.idle;
-        while (*link != worker) link = &(*link)->next_idle;
-        *link = worker->next_idle;
+        sal_values_rest_unlink_idle((uint64_t)(uintptr_t)&sched.idle,
+                                    (uint64_t)(uintptr_t)worker,
+                                    (uint64_t)offsetof(Worker, next_idle));
         atomic_fetch_sub(&sched.idlers, 1);
         atomic_fetch_add(&sched.searchers, 1);
     }
