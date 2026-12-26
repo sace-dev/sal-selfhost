@@ -111,7 +111,7 @@ def main():
         if options.sanitize or options.module:
             module, written = directory / "sanitized.ll", options.module or emit_program(options, directory)
             module.write_text(written.read_text(encoding="utf-8"), encoding="utf-8")
-            failures += sum(sanitize(module, kind) for kind in SANITIZERS)
+            failures += sum(sanitize(module, kind, options.compiler) for kind in SANITIZERS)
     print(f"{failures} failed" if failures else "all passed")
     return 1 if failures else 0
 

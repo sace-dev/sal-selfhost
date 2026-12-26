@@ -63,26 +63,11 @@ static void complete_arm(SalSelectArm *arm, int64_t status) {
     sal_rt_fiber_wake(arm->waiter->fiber);
 }
 
-#ifdef SAL_RT_CHANNEL_SAL
 #define CHAN_STATE(c) ((uint64_t)(uintptr_t)&(c)->senders)
 static bool chan_push(SalChannel *c, int64_t v) { return sal_channel_ring_push(CHAN_STATE(c), (uint64_t)v) != 0; }
 static bool chan_pop(SalChannel *c, int64_t *out) { return sal_channel_pop_i64(CHAN_STATE(c), out); }
 static bool chan_closed(SalChannel *c) { return sal_channel_is_closed(CHAN_STATE(c)) != 0; }
 static bool chan_has_senders(SalChannel *c) { return sal_channel_has_senders(CHAN_STATE(c)) != 0; }
-#else
-static bool chan_push(SalChannel *c, int64_t v) {
-    if (c->count >= c->capacity) return false;
-    c->ring[(c->next + c->count++) % c->capacity] = v;
-    return true;
-}
-static bool chan_pop(SalChannel *c, int64_t *out) {
-    if (c->count <= 0) return false;
-    *out = c->ring[c->next]; c->next = (c->next + 1) % c->capacity; --c->count;
-    return true;
-}
-static bool chan_closed(SalChannel *c) { return c->closed; }
-static bool chan_has_senders(SalChannel *c) { return c->senders != 0; }
-#endif
 
 // Both return false if the arm has to wait.
 static bool receive_now(SalChannel *channel, SalSelectArm *arm) {

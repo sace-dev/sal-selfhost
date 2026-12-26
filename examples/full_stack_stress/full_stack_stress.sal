@@ -1,0 +1,182 @@
+-- Phase 6-8 Cross-Feature Intersection Stress App (100% pure safe SAL).
+-- Combines c_layout align(64) records, Shared<T>, Vec4f + Vec16u8 SIMD,
+-- zero-heap StackPacket64 framing, Memory<Float32> reallocation + copy,
+-- zero-annotation loop elision, structured multi-fiber scope/spawn/Channel,
+-- and live C-ABI extern/export calls with signext/zeroext.
+
+namespace examples.full_stack_stress
+  must record ChannelSender<t>
+    handle: Int
+  end
+
+  must record ChannelReceiver<t>
+    handle: Int
+  end
+
+  must record MetricsChannel<t>
+    sender: ChannelSender<t>
+    receiver: ChannelReceiver<t>
+  end
+
+  extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]
+
+  extern function sal_rt_chan_clone_sender(channel: Int) returns Int effects [concurrent]
+
+  extern function sal_rt_chan_close_sender(channel: Int) effects [concurrent]
+
+  extern function sal_rt_chan_close_receiver(channel: Int) effects [concurrent]
+
+  extern function abs(value: Int32) returns Int32 effects [ffi]
+
+  record PipelineConfig
+    workerCount: Int
+    batchesPerWorker: Int
+    packetsPerBatch: Int
+    markerByte: UInt8
+    salt: Int64
+  end
+
+  c_layout align(64) record WorkerMetrics
+    workerId: Int64
+    packetsProcessed: Int64
+    patternHits: Int64
+    scoreHash: Int64
+    packetHash: Int64
+    tagChecksum: Int64
+    batchDigest: Int64
+    reserved: Int64
+  end
+
+  function openMetricsChannel<t>(capacity: Int) returns MetricsChannel<t> effects [concurrent]
+  do
+    let handle = sal_rt_chan_new(capacity)
+    return MetricsChannel(ChannelSender(handle), ChannelReceiver(handle))
+  end
+
+  function cloneMetricsSender<t>(edit tx: ChannelSender<t>) returns ChannelSender<t> effects [concurrent]
+  do
+    return ChannelSender(sal_rt_chan_clone_sender(tx.handle))
+  end
+
+  function closeMetricsSender<t>(take tx: ChannelSender<t>) effects [concurrent]
+  do
+    let ChannelSender(handle) = take tx
+    sal_rt_chan_close_sender(handle)
+  end
+
+  function closeMetricsReceiver<t>(take rx: ChannelReceiver<t>) effects [concurrent]
+  do
+    let ChannelReceiver(handle) = take rx
+    sal_rt_chan_close_receiver(handle)
+  end
+
+  function runWorker(workerId: Int, take sharedCfg: Shared<PipelineConfig>) returns WorkerMetrics effects [alloc]
+  do
+    let config = sharedRead(sharedCfg)
+    var totalPackets: Int64 = 0
+    var totalHits: Int64 = 0
+    var packetHash = hashStep64(config.salt, workerId as Int64)
+    var scoreHash: Int64 = 17
+    var tagChecksum: Int64 = 0
+    var batchDigest: Int64 = 31
+    match scoreBufferNew(16 as Int64)
+      case None
+        sharedRelease(take sharedCfg)
+        return WorkerMetrics(workerId as Int64, 0, 0, 0, 0, 0, 0, 0)
+      case Some(buffer)
+        for batchIndex in 0..config.batchesPerWorker
+          scoreBufferReset(edit buffer)
+          for packetIndex in 0..config.packetsPerBatch
+            let spec = PacketSpec(
+              workerId: workerId,
+              batchIndex: batchIndex,
+              packetIndex: packetIndex,
+              markerByte: config.markerByte,
+              salt: config.salt,
+            )
+            let frame = encodePacket(spec)
+            let scan = scanPacket(frame, config.markerByte)
+            let _ = scoreBufferPush(edit buffer, scan.signalScore)
+            totalPackets = totalPackets + 1
+            totalHits = totalHits + scan.patternHits
+            packetHash = hashStep64(packetHash, scan.packetHash)
+            tagChecksum = wrappingAdd(tagChecksum, scan.tagValue as Int64)
+          end
+          scoreBufferCalibrate(edit buffer, 0.5)
+          let snap = scoreBufferSnapshotDigest(edit buffer, config.salt + batchIndex as Int64)
+          scoreHash = hashStep64(scoreHash, snap)
+          batchDigest = wrappingAdd(batchDigest, snap)
+        end
+        scoreBufferFree(take buffer)
+    end
+    sharedRelease(take sharedCfg)
+    return WorkerMetrics(workerId as Int64, totalPackets, totalHits, scoreHash, packetHash, tagChecksum, batchDigest, 0 as Int64)
+  end
+
+  function metricsChecksum(metrics: WorkerMetrics) returns Int64
+  do
+    var acc = hashStep64(metrics.workerId, metrics.packetsProcessed)
+    acc = hashStep64(acc, metrics.patternHits)
+    acc = hashStep64(acc, metrics.scoreHash)
+    acc = hashStep64(acc, metrics.packetHash)
+    acc = hashStep64(acc, metrics.tagChecksum)
+    return hashStep64(acc, metrics.batchDigest)
+  end
+
+  function runSignalPipeline(config: PipelineConfig) returns Int64 effects [alloc, concurrent]
+  do
+    let workerCount = config.workerCount
+    let salt = config.salt
+    let sharedCfg = sharedNew<PipelineConfig>(take config)
+    let pair = openMetricsChannel<WorkerMetrics>(workerCount)
+    let MetricsChannel(sender, receiver) = take pair
+    var combinedChecksum: Int64 = 0
+    let workerResults: Map<Int, Int64> = mapNew()
+    scope s do
+      for workerId in 0..workerCount
+        let tx = cloneMetricsSender(edit sender)
+        let workerCfg = sharedClone(sharedCfg)
+        spawn(edit s, take tx, take workerCfg) do
+          let metrics = runWorker(workerId, take workerCfg)
+          select
+            case send(edit tx, metrics)
+          end
+          closeMetricsSender(take tx)
+        end
+      end
+      for _ in 0..workerCount
+        select
+          case recv(edit receiver) => metrics
+            let check = metricsChecksum(metrics)
+            mapSet(workerResults, metrics.workerId as Int, check)
+            combinedChecksum = wrappingAdd(combinedChecksum, check)
+        end
+      end
+    end
+    closeMetricsSender(take sender)
+    closeMetricsReceiver(take receiver)
+    sharedRelease(take sharedCfg)
+    var ordered = salt
+    for workerId in 0..workerCount
+      ordered = hashStep64(ordered, mapGet(workerResults, workerId))
+    end
+    return wrappingAdd(ordered, combinedChecksum)
+  end
+
+  function main() returns Int effects [alloc, concurrent, ffi, io]
+  do
+    let config = PipelineConfig(
+      workerCount: 8,
+      batchesPerWorker: 2048,
+      packetsPerBatch: 256,
+      markerByte: 165 as UInt8,
+      salt: 5871781006564002453 as Int64,
+    )
+    let pipelineDigest = runSignalPipeline(config)
+    let signedFold = -(pipelineDigest % 1000000) as Int32
+    let cAbiFold = abs(signedFold) as Int64
+    let finalChecksum = hashStep64(pipelineDigest, cAbiFold)
+    let _ = printInt(finalChecksum)
+    return 0
+  end
+end
