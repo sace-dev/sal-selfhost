@@ -15,6 +15,8 @@ namespace shell.native_entry
 
   use ir::pipeline
 
+  use prove::release_elision
+
   use shell::native_tests
 
   use shell::standard_library
@@ -22,6 +24,8 @@ namespace shell.native_entry
   use shell::symbol_cache
 
   use util::text
+
+  use util::text_index
 
   -- What the steps share. `libraries` are objects behind those of the program. `hosted` is the archive
   -- behind the hosted standard library, or empty if the program does not call it.
@@ -52,7 +56,7 @@ namespace shell.native_entry
     end
     let report = SymbolBuildReport("", listNew(), 0, listNew(), listNew(), 0, listNew(), false)
     let stamp = stampText(compilerStamp(request.executablePath))
-    let target = SymbolTarget(request.triple, request.optimization, compilerMark(request, stamp), request.isRelease, request.emitNoalias)
+    let target = SymbolTarget(request.triple, request.optimization, compilerMark(request, stamp), request.isRelease, request.emitNoalias, request.elideProved)
     let store = emptyStore(request.cacheFolder)
     return SymbolSession(request, target, listNew(), "", report, store, nativeJobs())
   end
@@ -123,6 +127,11 @@ namespace shell.native_entry
       "noalias"
     else
       "default"
+    end)
+    listPush(parts, if session.target.elideProved
+      "elide:" + elisionProverVersion()
+    else
+      "elide:none"
     end)
     listPush(parts, session.build.entryName)
     listPush(parts, session.build.outputPath)
@@ -207,9 +216,18 @@ namespace shell.native_entry
           break
         case MirCons(head, tail)
           let piece = planSymbolUnit(program, unbox(head))
-          listPush(objects, SymbolObject(piece.name, piece.objectKey))
-          if not takeObject(edit session.store, piece.objectKey)
-            session.report.failure = queueSymbol(edit queue, piece, emitSymbolUnit(program, piece, head))
+          let cachedElided = if session.target.elideProved
+            savedStamp(session.store, "elide-run:" + piece.name)
+          else
+            ""
+          end
+          if cachedElided != "" and takeObject(edit session.store, cachedElided)
+            listPush(objects, SymbolObject(piece.name, cachedElided))
+          else
+            listPush(objects, SymbolObject(piece.name, piece.objectKey))
+            if not takeObject(edit session.store, piece.objectKey)
+              session.report.failure = queueSymbol(edit queue, piece, emitSymbolUnit(program, piece, head))
+            end
           end
           if listLength(queue.objects) >= 256
             let _ = flushSymbols(edit session, edit queue)
@@ -220,22 +238,168 @@ namespace shell.native_entry
     if session.report.failure != "" or not flushSymbols(edit session, edit queue)
       return listNew()
     end
+    if session.target.elideProved and listLength(session.report.compiled) == 0 and session.store.staging != ""
+      saveStamps(session.store)
+    end
     session.report.objectCount = listLength(objects)
     return objects
   end
 
+  record ElisionGraph
+    units: List<SymbolUnit>
+    positions: TextIndex
+    sealedDigest: String
+  end
+
+  record ElisionClosure
+    transitiveKey: String
+    isDirty: Bool
+  end
+
+  function buildElisionGraph(
+    program: SymbolProgram,
+    functions: MirSeq<MirFunction>,
+    sealedDigest: String
+  ) returns ElisionGraph
+    effects [alloc]
+  do
+    let units: List<SymbolUnit> = listNew()
+    var positions = newTextIndex()
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let piece = planSymbolUnit(program, unbox(head))
+          let _ = indexFirstText(edit positions, piece.name, listLength(units))
+          listPush(units, piece)
+          cursor = unbox(tail)
+      end
+    end
+    return ElisionGraph(units, positions, sealedDigest)
+  end
+
+  function elisionClosure(graph: ElisionGraph, start: Int, dirty: TextIndex) returns ElisionClosure effects [alloc]
+  do
+    let count = listLength(graph.units)
+    let visited: List<Bool> = listNew()
+    for position in 0..count
+      listPush(visited, false)
+    end
+    let queue: List<Int> = listNew()
+    listSet(visited, start, true)
+    listPush(queue, start)
+    var isDirty = false
+    var cursor = 0
+    while cursor < listLength(queue)
+      let current = listGet(graph.units, listGet(queue, cursor))
+      cursor = cursor + 1
+      if textPosition(dirty, current.name) >= 0
+        isDirty = true
+      end
+      for calleeIndex in 0..listLength(current.callees)
+        let callee = listGet(current.callees, calleeIndex)
+        if textPosition(dirty, callee) >= 0
+          isDirty = true
+        end
+        let target = textPosition(graph.positions, callee)
+        if target >= 0 and not listGet(visited, target)
+          listSet(visited, target, true)
+          listPush(queue, target)
+        end
+      end
+    end
+    let root = listGet(graph.units, start)
+    let parts: List<String> = listNew()
+    listPush(parts, "sealed=" + graph.sealedDigest)
+    listPush(parts, root.name + "=" + root.objectKey)
+    for position in 0..count
+      if position != start and listGet(visited, position)
+        let callee = listGet(graph.units, position)
+        listPush(parts, callee.name + "=" + callee.objectKey)
+      end
+    end
+    return ElisionClosure(cacheDigest(joinText(parts, "\n")), isDirty)
+  end
+
+  -- Proves and elides only symbols whose post-elision object is not already cached and clean.
+  private function elideUncachedSymbols(
+    edit session: SymbolSession,
+    edit program: CheckedFlatProgram,
+    take module: MirModule
+  ) returns MirModule
+    effects [alloc, ffi]
+  do
+    var dirty = newTextIndex()
+    for position in 0..listLength(session.report.dirtySymbols)
+      let _ = indexFirstText(edit dirty, listGet(session.report.dirtySymbols, position), position)
+    end
+    let sealedDigest = cacheDigest(prove::invariant_elision::sealedRecordsDigest(program.index, module))
+    let graph = buildElisionGraph(symbolProgram(module, session.target), module.functions, sealedDigest)
+    let uncached: List<String> = listNew()
+    let transitiveKeys: List<String> = listNew()
+    for position in 0..listLength(graph.units)
+      let piece = listGet(graph.units, position)
+      let closure = elisionClosure(graph, position, dirty)
+      var reused = ""
+      if not closure.isDirty
+        let candidate = savedStamp(session.store, "elide:" + closure.transitiveKey)
+        if candidate != "" and takeObject(edit session.store, candidate)
+          reused = candidate
+        end
+      end
+      setStamp(edit session.store, "elide-run:" + piece.name, reused)
+      if reused == ""
+        listPush(uncached, piece.name)
+        listPush(transitiveKeys, closure.transitiveKey)
+      else
+        listPush(transitiveKeys, "")
+      end
+    end
+    if listLength(uncached) == 0
+      return module
+    end
+    let elideRequest = ReleaseElisionRequest(uncached, capabilitiesFor(TargetLlvm), module)
+    let elidedModule = elideReleaseModule(edit program, take elideRequest)
+    let elided = symbolProgram(elidedModule, session.target)
+    var postCursor = elidedModule.functions
+    var position = 0
+    while position < listLength(transitiveKeys)
+      match postCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let transitiveKey = listGet(transitiveKeys, position)
+          if transitiveKey != ""
+            let postPiece = planSymbolUnit(elided, unbox(head))
+            setStamp(edit session.store, "elide:" + transitiveKey, postPiece.objectKey)
+          end
+          position = position + 1
+          postCursor = unbox(tail)
+      end
+    end
+    return elidedModule
+  end
+
   -- Lowers what the entry reaches. An empty module comes with a failure.
   private function lowerForSymbols(edit session: SymbolSession, edit program: CheckedFlatProgram) returns MirModule
-    effects [alloc]
+    effects [alloc, ffi]
   do
     let entries: List<String> = listNew()
     listPush(entries, session.build.entryName)
-    let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
+    let request = LowerRequest(listClone(entries), capabilitiesFor(TargetLlvm), ExecutableMir)
     let lowered = lowerFlatCheckedProgram(edit program, take request)
     if listLength(lowered.errors) > 0
       session.report.failure = joinText(lowered.errors, "\n")
+      return lowered.module
     else if not ir::verify::verifyNativeDeclarations(lowered.module)
       session.report.failure = "the compiler made declarations that contradict each other"
+      return lowered.module
+    end
+    if session.build.elideProved
+      let module = lowered.module
+      return elideUncachedSymbols(edit session, edit program, take module)
     end
     return lowered.module
   end

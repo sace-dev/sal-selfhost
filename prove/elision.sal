@@ -25,12 +25,12 @@ namespace prove.elision
 
   use prove::driver
 
-  -- Turns a report into the facts `ir::elide_apply` accepts. Only `ensures`
-  -- checks are offered: they are explicit traps in lowered MIR, and the callee
-  -- still checks its own `requires` on entry.
+  -- Turns a proof report into the facts `ir::elide_apply` accepts. Traps are
+  -- matched strictly by explicit provenance (`origin`) against proved FIR
+  -- obligation sites — never by array position or trap count.
   record ContractTrap
     index: Int
-    block: Int
+    origin: String
     statement: MirStatement
   end
 
@@ -56,9 +56,8 @@ namespace prove.elision
   end
 
   -- One-based preorder over every statement, as `ir::elide_apply` counts them.
-  private function scanTraps(edit scan: TrapScan, body: MirSeq<MirStatement>) effects [alloc]
+  function scanTraps(edit scan: TrapScan, body: MirSeq<MirStatement>) effects [alloc]
   do
-    let block = scan.position
     var cursor = body
     while true
       match cursor
@@ -68,9 +67,9 @@ namespace prove.elision
           let statement = unbox(head)
           scan.position = scan.position + 1
           match statement
-            case MirTrapIf(_, code)
+            case MirTrapIf(_, code, origin)
               if code == scan.targetCode
-                scan.reverse = MirCons(own(ContractTrap(scan.position, block, statement)), own(scan.reverse))
+                scan.reverse = MirCons(own(ContractTrap(scan.position, origin, statement)), own(scan.reverse))
                 scan.count = scan.count + 1
               end
             case MirIf(_, thenBody, elseBody)
@@ -89,41 +88,17 @@ namespace prove.elision
     end
   end
 
-  private function ensuresQuery(trust: kernels::elide::FactTrust, isGeneric: Bool) returns ElideQuery
-  do
-    return ElideQuery(
-      trust: trust,
-      target: ElideEnsuresClause,
-      allowSmt: false,
-      signatureValid: true,
-      firHashMatch: true,
-      isGeneric: isGeneric,
-      ownClauseProved: true,
-      isExported: true,
-      allModuleCurrent: false,
-      allCallersProved: false,
-      entriesResolved: false,
-      hasKeptRequires: true,
-      callSiteProved: false,
-      keptEnsuresOld: false,
-      bodyAligned: true,
-      siteElidable: false,
-      variantClause: false,
-    )
-  end
-
   record ProvedRoutine
     concrete: FirFunction
     trust: kernels::elide::FactTrust
+    facts: List<ProvedFact>
   end
 
-  -- Lowering checks each `requires` once on entry and every `ensures`, in
-  -- order, before each return. Any other shape yields no site.
-  private function boundsQuery(trust: kernels::elide::FactTrust, isGeneric: Bool) returns ElideQuery
+  private function elideQuery(trust: kernels::elide::FactTrust, target: ElideTarget, isGeneric: Bool) returns ElideQuery
   do
     return ElideQuery(
       trust: trust,
-      target: ElideBodySite,
+      target: target,
       allowSmt: false,
       signatureValid: true,
       firHashMatch: true,
@@ -137,49 +112,136 @@ namespace prove.elision
       callSiteProved: false,
       keptEnsuresOld: false,
       bodyAligned: true,
-      siteElidable: true,
+      siteElidable: target == ElideBodySite,
       variantClause: false,
     )
   end
 
-  private function boundsSites(proved: ProvedRoutine, body: MirSeq<MirStatement>) returns MirSeq<ProvedSite> effects [alloc]
+  private function siteMatchesTrap(kind: SiteKind, code: TrapCode) returns Bool
   do
-    if proved.trust != FactCertified
+    return match code
+      case Contract
+        kind == SiteEnsures
+      case Bounds
+        kind == SiteArrayBounds or kind == SiteSliceBounds
+      case Overflow
+        kind == SiteAddOverflow or kind == SiteSubtractOverflow or kind == SiteMultiplyOverflow or kind == SiteDivideOverflow or kind == SiteRemainderOverflow or kind == SiteNegateOverflow or kind == SiteShiftCount or kind == SiteRotateCount or kind == SiteOverflow
+      case DivZero
+        kind == SiteDivideByZero or kind == SiteRemainderByZero
+      case Cast
+        kind == SiteCastOverflow
+      else
+        false
+    end
+  end
+
+  private function hasCertifiedFact(facts: List<ProvedFact>, siteId: UInt32) returns Bool
+  do
+    for index in 0..listLength(facts)
+      let fact = listGet(facts, index)
+      if fact.site == siteId and (fact.trust == TrustTier0 or fact.trust == TrustKernel)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function originCertifiedCount(proved: ProvedRoutine, origin: String, code: TrapCode) returns Int effects [alloc]
+  do
+    if origin == ""
+      return 0
+    end
+    var count = 0
+    var cursor = proved.concrete.sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.origin == origin and siteMatchesTrap(site.kind, code)
+            if not hasCertifiedFact(proved.facts, site.id)
+              return 0
+            end
+            count = count + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  private function originTrapCount(traps: MirSeq<ContractTrap>, origin: String) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = traps
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).origin == origin
+            total = total + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  -- Proof-only checks (`SiteContract`, `SiteRequires`, `SiteRuntime`) do not
+  -- guarantee a runtime trap in executable MIR. If any such site is unproved,
+  -- `checkOutcomes` may have assumed its condition or pruned the path, so no
+  -- downstream body trap in the function may be elided.
+  private function allProofOnlySitesCertified(proved: ProvedRoutine) returns Bool effects [alloc]
+  do
+    var cursor = proved.concrete.sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let proofOnly = site.kind == SiteContract or site.kind == SiteRequires or site.kind == SiteRuntime
+          if proofOnly and not hasCertifiedFact(proved.facts, site.id)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function bodyTrapSites(proved: ProvedRoutine, body: MirSeq<MirStatement>, code: TrapCode) returns MirSeq<ProvedSite>
+    effects [alloc]
+  do
+    if listLength(proved.facts) == 0 or not allProofOnlySitesCertified(proved)
       return MirNil
     end
-    var scan = TrapScan(Bounds, MirNil, 0, 0)
+    var scan = TrapScan(code, MirNil, 0, 0)
     scanTraps(edit scan, body)
     if scan.count == 0
       return MirNil
     end
-    var modeledBounds = 0
-    var siteCursor = proved.concrete.sites
-    while true
-      match siteCursor
-        case FirNil
-          break
-        case FirCons(head, tail)
-          if unbox(head).kind == SiteArrayBounds
-            modeledBounds = modeledBounds + 1
-          end
-          siteCursor = unbox(tail)
-      end
-    end
-    if scan.count != modeledBounds
-      return MirNil
-    end
     let name = proved.concrete.name
     let isGeneric = containsText(name, "<") or startsWith(name, "__sal_m_")
-    let query = boundsQuery(proved.trust, isGeneric)
+    let orderedTraps = orderedMir(scan.reverse)
     var sites: MirSeq<ProvedSite> = MirNil
-    var cursor = orderedMir(scan.reverse)
+    var cursor = orderedTraps
     while true
       match cursor
         case MirNil
           break
         case MirCons(head, tail)
           let trap = unbox(head)
-          sites = MirCons(own(ProvedSite(name, trap.index, trap.statement, query)), own(sites))
+          let firCount = originCertifiedCount(proved, trap.origin, code)
+          let execCount = originTrapCount(orderedTraps, trap.origin)
+          if firCount > 0 and (execCount == firCount or execCount <= firCount * 2 and (code == Cast and startsWith(trap.origin, "cast:") or code == Bounds and startsWith(trap.origin, "mem_range:") or code == Overflow and startsWith(trap.origin, "arith:Bin(mul:i")))
+            let query = elideQuery(FactCertified, ElideBodySite, isGeneric)
+            if decideElide(query).allow
+              sites = MirCons(own(ProvedSite(name, trap.index, trap.statement, query)), own(sites))
+            end
+          end
           cursor = unbox(tail)
       end
     end
@@ -188,48 +250,27 @@ namespace prove.elision
 
   private function ensuresSites(proved: ProvedRoutine, body: MirSeq<MirStatement>) returns MirSeq<ProvedSite> effects [alloc]
   do
-    var entry = 0
-    var requiresCursor = proved.concrete.requiresClauses
-    while true
-      match requiresCursor
-        case FirNil
-          break
-        case FirCons(head, tail)
-          if unbox(head).index < prove::refined_params::syntheticClauseBase()
-            entry = entry + 1
-          end
-          requiresCursor = unbox(tail)
-      end
-    end
-    let exits = firCount(proved.concrete.ensuresClauses)
     var scan = TrapScan(Contract, MirNil, 0, 0)
     scanTraps(edit scan, body)
-    if exits == 0 or scan.count <= entry or (scan.count - entry) % exits != 0
+    if scan.count == 0
       return MirNil
     end
     let name = proved.concrete.name
     let isGeneric = containsText(name, "<") or startsWith(name, "__sal_m_")
-    let query = ensuresQuery(proved.trust, isGeneric)
     var sites: MirSeq<ProvedSite> = MirNil
     var cursor = orderedMir(scan.reverse)
-    var slot = 0
-    var block = 0
     while true
       match cursor
         case MirNil
           break
         case MirCons(head, tail)
           let trap = unbox(head)
-          if slot == 0 or slot >= entry and (slot - entry) % exits == 0
-            block = trap.block
+          if originCertifiedCount(proved, trap.origin, Contract) > 0
+            let query = elideQuery(proved.trust, ElideEnsuresClause, isGeneric)
+            if decideElide(query).allow
+              sites = MirCons(own(ProvedSite(name, trap.index, trap.statement, query)), own(sites))
+            end
           end
-          if trap.block != block
-            return MirNil
-          end
-          if slot >= entry
-            sites = MirCons(own(ProvedSite(name, trap.index, trap.statement, query)), own(sites))
-          end
-          slot = slot + 1
           cursor = unbox(tail)
       end
     end
@@ -241,24 +282,31 @@ namespace prove.elision
     position: Int
   end
 
-  -- Facts come in module order. A function counts only when every one of its
-  -- obligations is proved, and it's no better than its weakest proof.
-  private function routineTrust(edit cursor: FactCursor, concrete: FirFunction) returns kernels::elide::FactTrust effects [alloc]
+  private function takeRoutineFacts(edit cursor: FactCursor, name: String) returns List<ProvedFact> effects [alloc]
   do
-    var trust = FactCertified
-    var proved = 0
+    let owned: List<ProvedFact> = listNew()
     while cursor.position < listLength(cursor.facts)
       let fact = listGet(cursor.facts, cursor.position)
-      if fact.owner.kind != OwnerFunction or fact.owner.name != concrete.name
+      if fact.owner.kind != OwnerFunction or fact.owner.name != name
         break
       end
-      if fact.trust == TrustSmt
-        trust = FactSmtChecked
-      end
-      proved = proved + 1
+      listPush(owned, fact)
       cursor.position = cursor.position + 1
     end
-    if proved != firCount(concrete.sites)
+    return owned
+  end
+
+  -- A function counts as whole-routine proved only when every one of its
+  -- obligations is proved, and it's no better than its weakest proof.
+  private function routineTrust(facts: List<ProvedFact>, concrete: FirFunction) returns kernels::elide::FactTrust effects [alloc]
+  do
+    var trust = FactCertified
+    for index in 0..listLength(facts)
+      if listGet(facts, index).trust == TrustSmt
+        trust = FactSmtChecked
+      end
+    end
+    if listLength(facts) != firCount(concrete.sites)
       return FactUnproved
     end
     return trust
@@ -282,14 +330,25 @@ namespace prove.elision
           break
         case FirCons(head, tail)
           let concrete = unbox(head)
-          let trust = routineTrust(edit facts, concrete)
+          let ownedFacts = takeRoutineFacts(edit facts, concrete.name)
+          let trust = routineTrust(ownedFacts, concrete)
           match indexedName(routines, concrete.name)
             case Some(routine)
-              if trust != FactUnproved
-                let provedRoutine = ProvedRoutine(concrete, trust)
-                let contractFound = ensuresSites(provedRoutine, routine.body)
-                let boundsFound = boundsSites(provedRoutine, routine.body)
-                let found = reverseOnto(orderedMir(contractFound), boundsFound)
+              if listLength(ownedFacts) > 0
+                let provedRoutine = ProvedRoutine(concrete, trust, ownedFacts)
+                let contractFound = if trust != FactUnproved
+                  ensuresSites(provedRoutine, routine.body)
+                else
+                  MirNil
+                end
+                let boundsFound = bodyTrapSites(provedRoutine, routine.body, Bounds)
+                let overflowFound = bodyTrapSites(provedRoutine, routine.body, Overflow)
+                let divZeroFound = bodyTrapSites(provedRoutine, routine.body, DivZero)
+                let castFound = bodyTrapSites(provedRoutine, routine.body, Cast)
+                var found = reverseOnto(orderedMir(contractFound), boundsFound)
+                found = reverseOnto(orderedMir(found), overflowFound)
+                found = reverseOnto(orderedMir(found), divZeroFound)
+                found = reverseOnto(orderedMir(found), castFound)
                 let placed = placesText(found)
                 if placed != ""
                   listPush(hashes, framedField("function", concrete.name) + framedField("hash", firFunctionHash(inputs.moduleValue, concrete)))
@@ -316,7 +375,7 @@ namespace prove.elision
     executable: MirModule
   end
 
-  function contractTrapCount(executable: MirModule) returns Int effects [alloc]
+  function trapCount(executable: MirModule, targetCode: TrapCode) returns Int effects [alloc]
   do
     var total = 0
     var cursor = executable.functions
@@ -325,13 +384,18 @@ namespace prove.elision
         case MirNil
           break
         case MirCons(head, tail)
-          var scan = TrapScan(Contract, MirNil, 0, 0)
+          var scan = TrapScan(targetCode, MirNil, 0, 0)
           scanTraps(edit scan, unbox(head).body)
           total = total + scan.count
           cursor = unbox(tail)
       end
     end
     return total
+  end
+
+  function contractTrapCount(executable: MirModule) returns Int effects [alloc]
+  do
+    return trapCount(executable, Contract)
   end
 
   private function placesText(sites: MirSeq<ProvedSite>) returns String effects [alloc]
