@@ -1,11 +1,15 @@
 namespace prove.invariant_elision
   use types::mir
 
+  use types::fir
+
   use types::span
 
   use util::text
 
   use kernels::elide
+
+  use frontend::flat::ast
 
   use frontend::flat_check::declared_kinds
 
@@ -17,9 +21,15 @@ namespace prove.invariant_elision
 
   use ir::mir_util
 
+  use prove::driver
+
   use prove::elision
 
   use prove::invariant_privacy
+
+  use prove::keys
+
+  use prove::types
 
   private function recordHasExternOrigin(types: MirTypeIndex, executable: MirModule, recordName: String) returns Bool
     effects [alloc]
@@ -57,6 +67,13 @@ namespace prove.invariant_elision
     executable: MirModule
     routines: MirNameIndex<MirFunction>
     types: MirTypeIndex
+  end
+
+  record InvariantElisionInputs
+    index: FlatIndex
+    moduleValue: FirModule
+    report: ProveReport
+    executable: MirModule
   end
 
   private function recordIsEntrySealed(context: SealContext, row: DeclarationRow, recordName: String) returns Bool effects [alloc]
@@ -128,6 +145,90 @@ namespace prove.invariant_elision
     return true
   end
 
+  private function routineFactsForName(facts: List<ProvedFact>, routineName: String) returns List<ProvedFact> effects [alloc]
+  do
+    let owned: List<ProvedFact> = listNew()
+    for index in 0..listLength(facts)
+      let fact = listGet(facts, index)
+      if fact.owner.kind == OwnerFunction and fact.owner.name == routineName
+        listPush(owned, fact)
+      end
+    end
+    return owned
+  end
+
+  private function recordInvariantCount(index: FlatIndex, recordName: String) returns Int effects [alloc]
+  do
+    for declaration in 1..listLength(index.declarations)
+      let row = listGet(index.declarations, declaration)
+      if declarationKind(row) == declaredRecord() and row.path != 0 and row.node != 0
+        if pathName(index.types, row.path, "::") == recordName
+          let invariants = partOf(index.tree, rightOf(nodeAt(index.tree, row.node)), 2)
+          if invariants == 0
+            return 0
+          end
+          return childListLength(index.tree, invariants)
+        end
+      end
+    end
+    return -1
+  end
+
+  private record ExitProofContext
+    index: FlatIndex
+    firRoutines: MirNameIndex<FirFunction>
+    facts: List<ProvedFact>
+    routineName: String
+    editParameterCount: Int
+    execTrapCount: Int
+  end
+
+  private function exitInvariantProved(context: ExitProofContext, recordName: String) returns Bool effects [alloc]
+  do
+    if context.editParameterCount <= 0 or context.execTrapCount <= 0
+      return false
+    end
+    let clauseCount = recordInvariantCount(context.index, recordName)
+    if clauseCount <= 0
+      return false
+    end
+    let requiredClauses = clauseCount * context.editParameterCount
+    match indexedName(context.firRoutines, context.routineName)
+      case None
+        return false
+      case Some(concrete)
+        let ownedFacts = routineFactsForName(context.facts, context.routineName)
+        if listLength(ownedFacts) == 0
+          return false
+        end
+        let proved = ProvedRoutine(concrete, FactCertified, ownedFacts)
+        if not allProofOnlySitesCertified(proved)
+          return false
+        end
+        var matched = 0
+        var cursor = concrete.sites
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let site = unbox(head)
+              if site.kind == SiteEnsures and startsWith(site.origin, "invariant_exit:")
+                let siteRecord = stringSlice(site.origin, 15, stringLength(site.origin))
+                if recordNameMatches(siteRecord, recordName)
+                  if originCertifiedCount(proved, site.origin, Contract) == 0
+                    return false
+                  end
+                  matched = matched + 1
+                end
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return matched == requiredClauses and context.execTrapCount % matched == 0
+    end
+  end
+
   private function invariantElideQuery() returns ElideQuery
   do
     return ElideQuery(
@@ -151,15 +252,15 @@ namespace prove.invariant_elision
     )
   end
 
-  function collectInvariantElisionSites(index: FlatIndex, executable: MirModule) returns MirSeq<ProvedSite>
-    effects [alloc]
+  function collectInvariantElisionSites(inputs: InvariantElisionInputs) returns MirSeq<ProvedSite> effects [alloc]
   do
-    let routines = indexFunctions(executable.functions)
-    let types = indexMirTypes(executable)
-    let sealed = entrySealedRecords(SealContext(index, executable, routines, types))
+    let routines = indexFunctions(inputs.executable.functions)
+    let types = indexMirTypes(inputs.executable)
+    let sealed = entrySealedRecords(SealContext(inputs.index, inputs.executable, routines, types))
+    let firRoutines = indexFirFunctions(inputs.moduleValue.functions)
     let query = invariantElideQuery()
     var sites: MirSeq<ProvedSite> = MirNil
-    var cursor = executable.functions
+    var cursor = inputs.executable.functions
     while true
       match cursor
         case MirNil
@@ -170,7 +271,8 @@ namespace prove.invariant_elision
           if not isGeneric
             var trapScan = TrapScan(Contract, MirNil, 0, 0)
             scanTraps(edit trapScan, routine.body)
-            var trapCursor = orderedMir(trapScan.reverse)
+            let orderedTraps = orderedMir(trapScan.reverse)
+            var trapCursor = orderedTraps
             while true
               match trapCursor
                 case MirNil
@@ -183,11 +285,17 @@ namespace prove.invariant_elision
                     allow = listHas(sealed, recordName)
                   else if startsWith(trap.origin, "invariant_exit:")
                     let recordName = stringSlice(trap.origin, 15, stringLength(trap.origin))
-                    let hasCall = recordNameHasCallInInvariant(index, recordName)
-                    let env = ScanEnv(recordName, routines, types, hasCall, directEditParameters(routine, recordName))
+                    let hasCall = recordNameHasCallInInvariant(inputs.index, recordName)
+                    let directEdits = directEditParameters(routine, recordName)
+                    let env = ScanEnv(recordName, routines, types, hasCall, directEdits)
                     var mutationScan = newRecordScan()
                     scanStatements(env, edit mutationScan, routine.body)
                     allow = not mutationScan.mutated
+                    if not allow and listHas(sealed, recordName)
+                      let execCount = originTrapCount(orderedTraps, trap.origin)
+                      let proofContext = ExitProofContext(inputs.index, firRoutines, inputs.report.facts, routine.name, listLength(directEdits), execCount)
+                      allow = exitInvariantProved(proofContext, recordName)
+                    end
                   end
                   if allow
                     sites = MirCons(own(ProvedSite(routine.name, trap.index, trap.statement, query)), own(sites))

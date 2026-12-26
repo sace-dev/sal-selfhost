@@ -57,38 +57,7 @@ int64_t sal_rt_map_len(int64_t handle) { return length_of(handle, MAP); }
 int64_t sal_rt_map_ref_count(int64_t handle) { return references(handle, MAP); }
 int64_t sal_rt_map_rc(int64_t handle) { return sal_rt_map_ref_count(handle); }
 
-int64_t sal_rt_map_set(int64_t handle, int64_t key, int64_t value) {
-    Block *map = detach(handle, MAP);
-    if (!map) return 0;
-    size_t index = find_key(map, key);
-    if (index == map->length) {
-        if (!reserve(map, index + 1)) return 0;
-        Entry entry = {key, value, managed_key(key)};
-        if (!copy_key(&entry)) return 0;
-        if (map->retain) map->retain(&entry.value);
-        ((Entry *)map->data)[map->length++] = entry;
-        index_last(map);
-    } else {
-        int64_t *destination = &((Entry *)map->data)[index].value;
-        if (map->retain) map->retain(&value);
-        if (map->drop) map->drop(destination);
-        *destination = value;
-    }
-    return 1;
-}
-
-int64_t sal_rt_map_get(int64_t handle, int64_t key) {
-    Block *map = require_block(handle, MAP);
-    if (!map) return 0;
-    size_t index = find_key(map, key);
-    if (index == map->length) return sal_rt_set_trap(1);
-    return ((Entry *)map->data)[index].value;
-}
-
-int64_t sal_rt_map_has(int64_t handle, int64_t key) {
-    Block *map = require_block(handle, MAP);
-    return map && find_key(map, key) < map->length;
-}
+#include "sal_rt_map_fast.inc"
 
 int64_t sal_rt_map_remove(int64_t handle, int64_t key) {
     Block *map = require_block(handle, MAP);

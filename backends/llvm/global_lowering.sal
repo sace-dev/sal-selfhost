@@ -1,0 +1,350 @@
+namespace backends.llvm.global_lowering
+  use types::mir
+
+  use util::text
+
+  use ir::global_operations
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::calls
+
+  use backends::llvm::emit_expr
+
+  -- LLVM lowering for `global var` and `thread_local var` storage, reads, and writes.
+  function llvmGlobalSymbol(name: String, isThreadLocal: Bool) returns String effects [alloc]
+  do
+    if isThreadLocal
+      return "sal_tls_" + llvmName(name)
+    end
+    return "sal_glob_" + llvmName(name)
+  end
+
+  private function globalAlignment(module: LlvmIndex, valueType: MirType) returns Int effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    let align = llvmMemoryForBits(edit layouts, valueType, module.pointerBits).align as Int
+    if align < 1
+      return 1
+    end
+    return align
+  end
+
+  private function llvmConstantRecord(module: LlvmIndex, name: String, initializers: MirSeq<MirFieldInitializer>) returns String
+    effects [alloc]
+  do
+    match indexedName(module.records, name)
+      case None
+        return "zeroinitializer"
+      case Some(item)
+        var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+        let physical = recordPhysicalLayoutForBits(edit layouts, item, module.pointerBits)
+        var parts: List<String> = listNew()
+        var cursor = physical.fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let field = unbox(head)
+              if field.padBefore > 0
+                listPush(parts, "[" + integerText(field.padBefore) + " x i8] zeroinitializer")
+              end
+              let fieldType = llvmTypeForModule(module, field.valueType)
+              let fieldValue = constantFieldSpelling(module, initializers, field.name)
+              listPush(parts, fieldType + " " + fieldValue)
+              cursor = unbox(tail)
+          end
+        end
+        if physical.tailPad > 0
+          listPush(parts, "[" + integerText(physical.tailPad) + " x i8] zeroinitializer")
+        end
+        return "{ " + joinText(parts, ", ") + " }"
+    end
+  end
+
+  private function findInitializerValue(
+    initializers: MirSeq<MirFieldInitializer>,
+    fieldName: String
+  ) returns Option<MirExpression>
+    effects [alloc]
+  do
+    var cursor = initializers
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let entry = unbox(head)
+          if entry.name == fieldName
+            return Some(entry.value)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function constantFieldSpelling(
+    module: LlvmIndex,
+    initializers: MirSeq<MirFieldInitializer>,
+    fieldName: String
+  ) returns String
+    effects [alloc]
+  do
+    match findInitializerValue(initializers, fieldName)
+      case Some(expression)
+        return llvmConstantValue(module, expression)
+      case None
+        return "zeroinitializer"
+    end
+  end
+
+  private function llvmFloatConstant(value: Float64, targetType: MirType) returns String effects [alloc]
+  do
+    if targetType == MirTypeFloat32
+      return llvmFloat(value)
+    end
+    return llvmDouble(value)
+  end
+
+  private function llvmConstantValueTyped(module: LlvmIndex, expression: MirExpression, targetType: MirType) returns String
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionInteger(value)
+        return llvmInteger(value)
+      case MirExpressionFloat(value)
+        return llvmFloatConstant(value, targetType)
+      case MirExpressionBool(value)
+        if value
+          return "true"
+        end
+        return "false"
+      case MirExpressionZero
+        return "zeroinitializer"
+      case MirExpressionCast(operand)
+        return llvmConstantValueTyped(module, unbox(operand), targetType)
+      case MirExpressionUnary(operator, operand)
+        if operator == MirOperatorNegate
+          match unbox(operand).kind
+            case MirExpressionInteger(value)
+              return llvmInteger(0 - value)
+            case MirExpressionFloat(value)
+              if value == 0.0
+                return "-0.0"
+              end
+              return llvmFloatConstant(0.0 - value, targetType)
+            else
+              return "zeroinitializer"
+          end
+        end
+        return "zeroinitializer"
+      case MirExpressionArrayLiteral(elements)
+        var parts: List<String> = listNew()
+        var cursor = elements
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let element = unbox(head)
+              let spelling = llvmTypeForModule(module, element.valueType)
+              listPush(parts, spelling + " " + llvmConstantValue(module, element))
+              cursor = unbox(tail)
+          end
+        end
+        return "[" + joinText(parts, ", ") + "]"
+      case MirExpressionRecord(name, fields)
+        return llvmConstantRecord(module, name, fields)
+      else
+        return "zeroinitializer"
+    end
+  end
+
+  function llvmConstantValue(module: LlvmIndex, expression: MirExpression) returns String effects [alloc]
+  do
+    return llvmConstantValueTyped(module, expression, expression.valueType)
+  end
+
+  private function initialExpressionOf(body: MirSeq<MirStatement>) returns Option<MirExpression> effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirReturn(value)
+              match value
+                case Some(expression)
+                  match expression.kind
+                    case MirExpressionLocal(localName)
+                      var search = body
+                      while true
+                        match search
+                          case MirNil
+                            break
+                          case MirCons(entryHead, entryTail)
+                            match unbox(entryHead)
+                              case MirLet(boundName, _, boundValue)
+                                if boundName == localName
+                                  return Some(boundValue)
+                                end
+                              else
+                            end
+                            search = unbox(entryTail)
+                        end
+                      end
+                    else
+                  end
+                  return Some(expression)
+                case None
+                  return None
+              end
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function llvmGlobalDefinition(module: LlvmIndex, item: MirFunction) returns String effects [alloc]
+  do
+    let isThreadLocal = isTlsInitializerFunction(item.name)
+    let globalName = globalNameFromInitializer(item.name)
+    let symbol = llvmGlobalSymbol(globalName, isThreadLocal)
+    let spelling = llvmTypeForModule(module, item.returnType)
+    let align = globalAlignment(module, item.returnType)
+    let qualifier = if isThreadLocal
+      "thread_local global "
+    else
+      "global "
+    end
+    let initializer = match initialExpressionOf(item.body)
+      case Some(expression)
+        llvmConstantValueTyped(module, expression, item.returnType)
+      case None
+        "zeroinitializer"
+    end
+    return "@" + symbol + " = " + qualifier + spelling + " " + initializer + ", align " + integerText(align) + "\n\n"
+  end
+
+  function llvmGlobalExternal(module: LlvmIndex, item: MirFunction) returns String effects [alloc]
+  do
+    let isThreadLocal = isTlsInitializerFunction(item.name)
+    let globalName = globalNameFromInitializer(item.name)
+    let symbol = llvmGlobalSymbol(globalName, isThreadLocal)
+    let spelling = llvmTypeForModule(module, item.returnType)
+    let qualifier = if isThreadLocal
+      "external thread_local global "
+    else
+      "external global "
+    end
+    return "@" + symbol + " = " + qualifier + spelling + "\n"
+  end
+
+  private function extractGlobalTarget(arguments: MirSeq<MirExpression>) returns Option<String> effects [alloc]
+  do
+    match arguments
+      case MirCons(head, tail)
+        let nameValue = unbox(head)
+        match unbox(tail)
+          case MirCons(second, _)
+            let tlsValue = unbox(second)
+            match nameValue.kind
+              case MirExpressionString(name)
+                match tlsValue.kind
+                  case MirExpressionBool(isThreadLocal)
+                    return Some(llvmGlobalSymbol(name, isThreadLocal))
+                  else
+                    return None
+                end
+              else
+                return None
+            end
+          case MirNil
+            return None
+        end
+      case MirNil
+        return None
+    end
+  end
+
+  private function thirdArgument(arguments: MirSeq<MirExpression>) returns Option<MirExpression> effects [alloc]
+  do
+    match arguments
+      case MirCons(_, tail)
+        match unbox(tail)
+          case MirCons(_, rest)
+            match unbox(rest)
+              case MirCons(third, _)
+                return Some(unbox(third))
+              case MirNil
+                return None
+            end
+          case MirNil
+            return None
+        end
+      case MirNil
+        return None
+    end
+  end
+
+  function emitGlobalOperation(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = match extractGlobalTarget(arguments)
+      case Some(value)
+        value
+      case None
+        return llvmError(edit builder, "malformed global operation arguments")
+    end
+    if builder.sharded
+      match arguments
+        case MirCons(head, tail)
+          match unbox(tail)
+            case MirCons(second, _)
+              match unbox(head).kind
+                case MirExpressionString(globalName)
+                  match unbox(second).kind
+                    case MirExpressionBool(isThreadLocal)
+                      listPush(builder.demands, LlvmDemand(-4, globalInitializerName(globalName, isThreadLocal)))
+                    else
+                  end
+                else
+              end
+            case MirNil
+          end
+        case MirNil
+      end
+    end
+    if request.symbol == globalLoadSymbol()
+      let spelling = llvmTypeForModule(builder.module, request.target)
+      let align = globalAlignment(builder.module, request.target)
+      return registerValue(edit builder, "load " + spelling + ", ptr @" + symbol + ", align " + integerText(align))
+    end
+    match thirdArgument(arguments)
+      case Some(valueExpression)
+        let operand = emitOperand(edit builder, valueExpression)
+        let spelling = llvmTypeForModule(builder.module, valueExpression.valueType)
+        let align = globalAlignment(builder.module, valueExpression.valueType)
+        instruction(edit builder, "store " + spelling + " " + operand + ", ptr @" + symbol + ", align " + integerText(align))
+        return ""
+      case None
+        return llvmError(edit builder, "missing value for global store")
+    end
+  end
+end

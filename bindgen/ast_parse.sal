@@ -1,0 +1,432 @@
+namespace bindgen.ast_parse
+  use bindgen::types
+
+  use bindgen::type_map
+
+  use bindgen::json_scan
+
+  use bindgen::ast_inspect
+
+  -- Clang JSON AST walker: extracts functions, structs, enums, and typedefs with sticky file filtering.
+
+  record DeclarationBundle
+    document: AstJsonDocument
+    context: TypeMappingContext
+  end
+
+  record RecordCandidate
+    name: String
+    nodeIndex: Int
+  end
+
+  record CollectedAstContext
+    context: TypeMappingContext
+    candidates: List<RecordCandidate>
+  end
+
+  function parseRecordDeclaration(bundle: DeclarationBundle, recordIndex: Int, overrideName: String) returns CStruct
+    effects [alloc]
+  do
+    let document = bundle.document
+    var rawName = overrideName
+    if stringLength(rawName) == 0
+      rawName = memberText(document, recordIndex, "name")
+    end
+    let structName = toSalTypeName(rawName)
+    let opaqueReason = checkRecordOpaqueReason(document, recordIndex)
+    let fields: List<CField> = listNew()
+    if stringLength(opaqueReason) > 0
+      return CStruct(name: structName, fields: fields, opaqueReason: opaqueReason, explicitAlign: 0)
+    end
+    let explicitAlign = extractRecordAlignment(document, recordIndex)
+    if explicitAlign < 0
+      return CStruct(name: structName, fields: fields, opaqueReason: "unsupported alignment", explicitAlign: 0)
+    end
+    let innerIndex = findMember(document, recordIndex, "inner")
+    if innerIndex >= 0
+      var fieldIndex = 0
+      var child = listGet(document.nodes, innerIndex).firstChild
+      while child >= 0
+        if memberText(document, child, "kind") == "FieldDecl"
+          let rawFieldName = memberText(document, child, "name")
+          let fieldName = sanitizeIdentifier(rawFieldName, fieldIndex)
+          let typeIndex = findMember(document, child, "type")
+          let qualType = memberText(document, typeIndex, "qualType")
+          let desugaredType = memberText(document, typeIndex, "desugaredQualType")
+          let salType = mapCType(qualType, desugaredType, bundle.context)
+          if stringLength(salType) == 0
+            let emptyFields: List<CField> = listNew()
+            return CStruct(name: structName, fields: emptyFields, opaqueReason: "unsupported by-value type: " + qualType, explicitAlign: 0)
+          end
+          listPush(fields, CField(name: fieldName, salType: salType, originalType: qualType))
+          fieldIndex = fieldIndex + 1
+        end
+        child = listGet(document.nodes, child).nextSibling
+      end
+    end
+    if listLength(fields) == 0
+      return CStruct(name: structName, fields: fields, opaqueReason: "empty struct", explicitAlign: 0)
+    end
+    return CStruct(name: structName, fields: fields, opaqueReason: "", explicitAlign: explicitAlign)
+  end
+
+  function parseEnumDeclaration(document: AstJsonDocument, enumIndex: Int) returns CEnum effects [alloc]
+  do
+    let enumName = memberText(document, enumIndex, "name")
+    let constants: List<CEnumConstant> = listNew()
+    let innerIndex = findMember(document, enumIndex, "inner")
+    if innerIndex >= 0
+      let maxInt64: Int64 = 9223372036854775807
+      var nextValue: Int64 = 0
+      var hasValidNext = true
+      var child = listGet(document.nodes, innerIndex).firstChild
+      while child >= 0
+        if memberText(document, child, "kind") == "EnumConstantDecl"
+          let constantName = sanitizeValueName(memberText(document, child, "name"))
+          if enumConstantHasInitializer(document, child)
+            match extractEnumConstantValue(document, child)
+              case Some(explicitValue)
+                listPush(constants, CEnumConstant(name: constantName, value: explicitValue))
+                if explicitValue < maxInt64
+                  nextValue = explicitValue + 1
+                  hasValidNext = true
+                else
+                  hasValidNext = false
+                end
+              case None
+                hasValidNext = false
+            end
+          else if hasValidNext
+            listPush(constants, CEnumConstant(name: constantName, value: nextValue))
+            if nextValue < maxInt64
+              nextValue = nextValue + 1
+            else
+              hasValidNext = false
+            end
+          end
+        end
+        child = listGet(document.nodes, child).nextSibling
+      end
+    end
+    return CEnum(name: enumName, constants: constants)
+  end
+
+  function parseFunctionDeclaration(bundle: DeclarationBundle, functionIndex: Int) returns CFunction effects [alloc]
+  do
+    let document = bundle.document
+    let rawFunctionName = memberText(document, functionIndex, "name")
+    let functionName = sanitizeValueName(rawFunctionName)
+    let typeIndex = findMember(document, functionIndex, "type")
+    let qualType = memberText(document, typeIndex, "qualType")
+    let desugaredType = memberText(document, typeIndex, "desugaredQualType")
+    let variadic = memberBool(document, functionIndex, "variadic") or containsSubstring(qualType, "...")
+    let storageClass = memberText(document, functionIndex, "storageClass")
+    let isInline = memberBool(document, functionIndex, "inline")
+    let rawReturnType = extractFunctionReturnType(qualType)
+    let desugaredReturnType = extractFunctionReturnType(desugaredType)
+    let parameters: List<CParameter> = listNew()
+    if storageClass == "static" or isInline
+      return CFunction(
+        name: functionName,
+        returnType: "",
+        originalReturnType: rawReturnType,
+        parameters: parameters,
+        variadic: variadic,
+        skipReason: "static/inline function",
+      )
+    end
+    let returnType = mapCReturnType(rawReturnType, desugaredReturnType, bundle.context)
+    var skipReason = ""
+    if not variadic and stringLength(returnType) == 0
+      skipReason = "unsupported by-value type: " + rawReturnType
+    else if not variadic and returnType != "Unit" and not isCScalarSalType(returnType)
+      skipReason = "by-value struct ABI"
+    end
+    let innerIndex = findMember(document, functionIndex, "inner")
+    if innerIndex >= 0
+      var parameterIndex = 0
+      var child = listGet(document.nodes, innerIndex).firstChild
+      while child >= 0
+        if memberText(document, child, "kind") == "ParmVarDecl"
+          let rawParameterName = memberText(document, child, "name")
+          let parameterName = sanitizeIdentifier(rawParameterName, parameterIndex)
+          let parameterTypeIndex = findMember(document, child, "type")
+          let parameterQualType = memberText(document, parameterTypeIndex, "qualType")
+          let parameterDesugared = memberText(document, parameterTypeIndex, "desugaredQualType")
+          let salType = mapCType(parameterQualType, parameterDesugared, bundle.context)
+          if not variadic and stringLength(skipReason) == 0
+            if stringLength(salType) == 0
+              skipReason = "unsupported by-value type: " + parameterQualType
+            else if not isCScalarSalType(salType)
+              skipReason = "by-value struct ABI"
+            end
+          end
+          listPush(parameters, CParameter(name: parameterName, salType: salType, originalType: parameterQualType))
+          parameterIndex = parameterIndex + 1
+        end
+        child = listGet(document.nodes, child).nextSibling
+      end
+    end
+    return CFunction(
+      name: functionName,
+      returnType: returnType,
+      originalReturnType: rawReturnType,
+      parameters: parameters,
+      variadic: variadic,
+      skipReason: skipReason,
+    )
+  end
+
+  function recordHasUnsupportedField(
+    document: AstJsonDocument,
+    recordIndex: Int,
+    context: TypeMappingContext
+  ) returns Bool
+    effects [alloc]
+  do
+    let innerIndex = findMember(document, recordIndex, "inner")
+    if innerIndex < 0
+      return true
+    end
+    var child = listGet(document.nodes, innerIndex).firstChild
+    while child >= 0
+      if memberText(document, child, "kind") == "FieldDecl"
+        let typeIndex = findMember(document, child, "type")
+        let qualType = memberText(document, typeIndex, "qualType")
+        let desugaredType = memberText(document, typeIndex, "desugaredQualType")
+        if stringLength(mapCType(qualType, desugaredType, context)) == 0
+          return true
+        end
+      end
+      child = listGet(document.nodes, child).nextSibling
+    end
+    return false
+  end
+
+  function collectContextWithCandidates(document: AstJsonDocument, innerIndex: Int) returns CollectedAstContext
+    effects [alloc]
+  do
+    let typedefs: List<CTypedef> = listNew()
+    let opaqueNames: List<String> = listNew()
+    var definedStructs: List<String> = listNew()
+    let candidates: List<RecordCandidate> = listNew()
+    var pendingAnonymousRecord = -1
+    var child = listGet(document.nodes, innerIndex).firstChild
+    while child >= 0
+      if not memberBool(document, child, "isImplicit")
+        let kind = memberText(document, child, "kind")
+        if kind == "TypedefDecl"
+          let aliasName = memberText(document, child, "name")
+          let typeIndex = findMember(document, child, "type")
+          let qualType = memberText(document, typeIndex, "qualType")
+          let desugaredType = memberText(document, typeIndex, "desugaredQualType")
+          if stringLength(aliasName) > 0
+            if hasLayoutAttrChild(document, child)
+              listPush(opaqueNames, aliasName)
+            else
+              listPush(typedefs, CTypedef(name: aliasName, targetType: qualType, desugaredType: desugaredType))
+              if typedefMatchesAnonymousRecord(document, child, pendingAnonymousRecord, aliasName, qualType)
+                let reason = checkRecordOpaqueReason(document, pendingAnonymousRecord)
+                if stringLength(reason) > 0
+                  listPush(opaqueNames, aliasName)
+                else
+                  listPush(definedStructs, aliasName)
+                  listPush(candidates, RecordCandidate(name: aliasName, nodeIndex: pendingAnonymousRecord))
+                end
+              end
+            end
+          end
+          pendingAnonymousRecord = -1
+        else if kind == "RecordDecl"
+          let recordName = memberText(document, child, "name")
+          let complete = memberBool(document, child, "completeDefinition")
+          if stringLength(recordName) == 0 and complete
+            pendingAnonymousRecord = child
+          else
+            pendingAnonymousRecord = -1
+            if stringLength(recordName) > 0
+              if complete
+                let reason = checkRecordOpaqueReason(document, child)
+                if stringLength(reason) > 0
+                  listPush(opaqueNames, recordName)
+                else
+                  listPush(definedStructs, recordName)
+                  listPush(candidates, RecordCandidate(name: recordName, nodeIndex: child))
+                end
+              else
+                listPush(opaqueNames, recordName)
+              end
+            end
+          end
+        else if kind == "EnumDecl"
+          pendingAnonymousRecord = -1
+          let enumName = memberText(document, child, "name")
+          if stringLength(enumName) > 0
+            if hasLayoutAttrChild(document, child)
+              listPush(opaqueNames, "enum " + enumName)
+            else
+              let uQual = inferEnumUnderlyingCType(document, child)
+              if stringLength(uQual) > 0
+                listPush(typedefs, CTypedef(name: "enum " + enumName, targetType: uQual, desugaredType: ""))
+              end
+            end
+          end
+        else
+          pendingAnonymousRecord = -1
+        end
+      end
+      child = listGet(document.nodes, child).nextSibling
+    end
+    let finalOpaque: List<String> = listNew()
+    for index in 0..listLength(opaqueNames)
+      let candidate = listGet(opaqueNames, index)
+      if not stringListContains(definedStructs, candidate) and not stringListContains(finalOpaque, candidate)
+        listPush(finalOpaque, candidate)
+      end
+    end
+    var changed = true
+    while changed
+      changed = false
+      let currentContext = TypeMappingContext(typedefs: typedefs, opaqueNames: finalOpaque, definedStructs: definedStructs)
+      for index in 0..listLength(candidates)
+        let entry = listGet(candidates, index)
+        if stringListContains(definedStructs, entry.name)
+          if recordHasUnsupportedField(document, entry.nodeIndex, currentContext)
+            definedStructs = filterStringListWithout(definedStructs, entry.name)
+            if not stringListContains(finalOpaque, entry.name)
+              listPush(finalOpaque, entry.name)
+            end
+            changed = true
+          end
+        end
+      end
+    end
+    let context = TypeMappingContext(typedefs: typedefs, opaqueNames: finalOpaque, definedStructs: definedStructs)
+    return CollectedAstContext(context: context, candidates: candidates)
+  end
+
+  function collectContextFromAst(document: AstJsonDocument, innerIndex: Int) returns TypeMappingContext effects [alloc]
+  do
+    return collectContextWithCandidates(document, innerIndex).context
+  end
+
+  function prependTransitiveStructs(
+    bundle: DeclarationBundle,
+    candidates: List<RecordCandidate>,
+    edit seenStructs: List<String>,
+    structs: List<CStruct>,
+    functions: List<CFunction>
+  ) returns List<CStruct>
+    effects [alloc]
+  do
+    let extras: List<CStruct> = listNew()
+    let combined: List<CStruct> = listNew()
+    for copyIndex in 0..listLength(structs)
+      listPush(combined, listGet(structs, copyIndex))
+    end
+    var added = true
+    while added
+      added = false
+      let refs = collectReferencedTypes(combined, functions)
+      for index in 0..listLength(candidates)
+        let entry = listGet(candidates, index)
+        if not stringListContains(seenStructs, entry.name)
+          let salName = toSalTypeName(entry.name)
+          if stringListContains(refs, salName)
+            listPush(seenStructs, entry.name)
+            let parsed = parseRecordDeclaration(bundle, entry.nodeIndex, entry.name)
+            listPush(extras, parsed)
+            listPush(combined, parsed)
+            added = true
+          end
+        end
+      end
+    end
+    if listLength(extras) == 0
+      return structs
+    end
+    let ordered: List<CStruct> = listNew()
+    for index in 0..listLength(extras)
+      listPush(ordered, listGet(extras, index))
+    end
+    for index in 0..listLength(structs)
+      listPush(ordered, listGet(structs, index))
+    end
+    return ordered
+  end
+
+  function parseClangAst(clangJson: String, options: BindgenOptions) returns Result<ParsedHeader, String> effects [alloc]
+  do
+    let document = try parseAstJson(clangJson)
+    let rootKind = memberText(document, document.rootIndex, "kind")
+    if rootKind != "TranslationUnitDecl"
+      return Err("expected TranslationUnitDecl root in Clang JSON AST")
+    end
+    let innerIndex = findMember(document, document.rootIndex, "inner")
+    var header = emptyParsedHeader()
+    if innerIndex < 0
+      return Ok(header)
+    end
+    let collected = collectContextWithCandidates(document, innerIndex)
+    let context = collected.context
+    header.typedefs = context.typedefs
+    header.opaqueNames = context.opaqueNames
+    let bundle = DeclarationBundle(document: document, context: context)
+    var seenStructs: List<String> = listNew()
+    let seenFunctions: List<String> = listNew()
+    var currentFile = ""
+    var pendingAnonymousRecord = -1
+    var child = listGet(document.nodes, innerIndex).firstChild
+    while child >= 0
+      let nodeFile = extractNodeFile(document, child)
+      if stringLength(nodeFile) > 0
+        currentFile = nodeFile
+      end
+      if not memberBool(document, child, "isImplicit") and matchesHeaderFilter(currentFile, options.headerFilter)
+        let kind = memberText(document, child, "kind")
+        if kind == "RecordDecl"
+          let recordName = memberText(document, child, "name")
+          let complete = memberBool(document, child, "completeDefinition")
+          if stringLength(recordName) == 0 and complete
+            pendingAnonymousRecord = child
+          else
+            pendingAnonymousRecord = -1
+            if complete and stringLength(recordName) > 0 and not stringListContains(seenStructs, recordName)
+              listPush(seenStructs, recordName)
+              listPush(header.structs, parseRecordDeclaration(bundle, child, ""))
+            end
+          end
+        else if kind == "TypedefDecl"
+          let aliasName = memberText(document, child, "name")
+          let typeIndex = findMember(document, child, "type")
+          let qualType = memberText(document, typeIndex, "qualType")
+          if not hasLayoutAttrChild(document, child) and typedefMatchesAnonymousRecord(document, child, pendingAnonymousRecord, aliasName, qualType)
+            if not stringListContains(seenStructs, aliasName)
+              listPush(seenStructs, aliasName)
+              listPush(header.structs, parseRecordDeclaration(bundle, pendingAnonymousRecord, aliasName))
+            end
+          end
+          pendingAnonymousRecord = -1
+        else if kind == "EnumDecl"
+          pendingAnonymousRecord = -1
+          let parsedEnum = parseEnumDeclaration(document, child)
+          if listLength(parsedEnum.constants) > 0
+            listPush(header.enums, parsedEnum)
+          end
+        else if kind == "FunctionDecl"
+          pendingAnonymousRecord = -1
+          let functionName = memberText(document, child, "name")
+          if stringLength(functionName) > 0 and not stringListContains(seenFunctions, functionName)
+            listPush(seenFunctions, functionName)
+            listPush(header.functions, parseFunctionDeclaration(bundle, child))
+          end
+        else
+          pendingAnonymousRecord = -1
+        end
+      end
+      child = listGet(document.nodes, child).nextSibling
+    end
+    header.structs = prependTransitiveStructs(bundle, collected.candidates, edit seenStructs, header.structs, header.functions)
+    return Ok(header)
+  end
+end

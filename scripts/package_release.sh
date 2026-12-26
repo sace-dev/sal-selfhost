@@ -142,23 +142,21 @@ slab_elide=''
 if "$bin" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
     slab_elide=--elide-proved
 fi
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
-    runtime/sal/slab_abi.sal -o "$work/objects/sal_rt_slab_sal.ll"
-"$cc" -O2 -x ir -c "$work/objects/sal_rt_slab_sal.ll" -o "$work/objects/sal_rt_slab_sal.o"
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
-    runtime/sal/glue_abi.sal -o "$work/objects/sal_rt_glue_sal.ll"
-"$cc" -O2 -x ir -c "$work/objects/sal_rt_glue_sal.ll" -o "$work/objects/sal_rt_glue_sal.o"
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
-    runtime/sal/fiber_abi.sal -o "$work/objects/sal_rt_fiber_sal.ll"
-"$cc" -O2 -x ir -c "$work/objects/sal_rt_fiber_sal.ll" -o "$work/objects/sal_rt_fiber_sal.o"
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
-    runtime/sal/containers_abi.sal -o "$work/objects/sal_rt_containers_sal.ll"
-"$cc" -O2 -x ir -c "$work/objects/sal_rt_containers_sal.ll" -o "$work/objects/sal_rt_containers_sal.o"
+abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor)
+abi_flags=()
+abi_objs=()
+for abi in "${abi_modules[@]}"; do
+    "$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+        "runtime/sal/${abi}_abi.sal" -o "$work/objects/sal_rt_${abi}_sal.ll"
+    "$cc" -O2 -x ir -c "$work/objects/sal_rt_${abi}_sal.ll" -o "$work/objects/sal_rt_${abi}_sal.o"
+    abi_flags+=("-DSAL_RT_$(printf '%s' "$abi" | tr '[:lower:]' '[:upper:]')_SAL")
+    abi_objs+=("sal_rt_${abi}_sal.o")
+done
 for part in core collections values os; do
-    "$cc" -std=c11 -Wall -Wextra -Werror -O2 -pthread -DSAL_RT_SLAB_SAL -DSAL_RT_GLUE_SAL -DSAL_RT_FIBER_SAL -DSAL_RT_CONTAINERS_SAL \
+    "$cc" -std=c11 -Wall -Wextra -Werror -O2 -pthread "${abi_flags[@]}" \
         -c "$runtime/sal_rt_$part.c" -o "$work/objects/sal_rt_$part.o"
 done
-(cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" sal_rt_{core,collections,values,os,slab_sal,glue_sal,fiber_sal,containers_sal}.o)
+(cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" sal_rt_{core,collections,values,os}.o "${abi_objs[@]}")
 
 if [[ -z $hosted ]]; then
     hosted=${CARGO_TARGET_DIR:-runtime/stdlib_ffi/target}/release/libsal_stdlib_ffi.a
@@ -174,7 +172,9 @@ for source in "$runtime"/*.c "$runtime"/*.h "$runtime"/*.inc; do
         *) cp "$source" "$stage/share/sal/runtime/c_shim/" ;;
     esac
 done
-cp runtime/sal/slab_abi.sal runtime/sal/glue_abi.sal runtime/sal/fiber_abi.sal runtime/sal/containers_abi.sal "$stage/share/sal/runtime/sal/"
+for abi in "${abi_modules[@]}"; do
+    cp "runtime/sal/${abi}_abi.sal" "$stage/share/sal/runtime/sal/"
+done
 find stdlib -type f -name '*.sal' | sort > "$work/stdlib"
 [[ -s $work/stdlib ]] || die "no sources under stdlib/"
 while IFS= read -r source; do

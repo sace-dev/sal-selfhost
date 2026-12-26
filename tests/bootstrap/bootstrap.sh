@@ -39,7 +39,7 @@ done
 # runtime/sal/ (self-hosted runtime library, not part of the compiler).
 list_sources() {
     local folder listing
-    for folder in kernels types util diag frontend/flat{,_check} frontend/fmt pkg ir prove backends runtime shell; do
+    for folder in kernels types util diag frontend/flat{,_check} frontend/fmt pkg ir prove backends bindgen runtime shell; do
         [[ -d $folder ]] || die "missing $folder/"
         listing=$(find "$folder" -path 'runtime/sal' -prune -o -type f -name '*.sal' -print)
         [[ -n $listing ]] || die "no SAL sources under $folder/"
@@ -66,12 +66,13 @@ $skip_rungs || python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
 host_triple=$(clang -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
 host_triple=${host_triple:-$(clang -dumpmachine)}
 runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
-slab_sal=(runtime/sal/slab_abi.sal)
-glue_sal=(runtime/sal/glue_abi.sal)
-fiber_sal=(runtime/sal/fiber_abi.sal)
-containers_sal=(runtime/sal/containers_abi.sal)
+abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor)
 bridge=tests/bootstrap/sal1_main.c
 auditor=tests/bootstrap/verify_determinism.py
+
+abi_flag() {
+    printf '%s' "-DSAL_RT_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_SAL"
+}
 
 # Do not purge unrelated build products or reuse stale stages on a failed run.
 [[ ! -L build ]] || die "refusing symlinked build directory"
@@ -86,21 +87,25 @@ if [[ $seed -ef build/sal3 || $seed -ef build/sal4 ]]; then
 fi
 
 clear_stage() {
-    local folder="build/${1}_shards"
+    local folder="build/${1}_shards" abi
     rm -f "build/$1"{,.o,.ll}
     [[ ! -L $folder ]] || die "refusing symlinked $folder"
     if [[ -d $folder ]]; then
-        rm -f "$folder"/shard_*.ll "$folder"/sal_rt_slab_sal.ll "$folder"/sal_rt_glue_sal.ll "$folder"/sal_rt_fiber_sal.ll "$folder"/sal_rt_containers_sal.ll
+        rm -f "$folder"/shard_*.ll
+        for abi in "${abi_modules[@]}"; do
+            rm -f "$folder/sal_rt_${abi}_sal.ll"
+        done
         rmdir "$folder" || die "unexpected files in $folder"
     fi
 }
 
 link_stage() {
-    local folder=$1 use_slab=${2:-true} use_glue=${3:-true} use_fiber=${4:-true} use_containers=${5:-true} extra_flags=""
-    if $use_slab; then extra_flags="$extra_flags -DSAL_RT_SLAB_SAL"; fi
-    if $use_glue; then extra_flags="$extra_flags -DSAL_RT_GLUE_SAL"; fi
-    if $use_fiber; then extra_flags="$extra_flags -DSAL_RT_FIBER_SAL"; fi
-    if $use_containers; then extra_flags="$extra_flags -DSAL_RT_CONTAINERS_SAL"; fi
+    local folder=$1 use_abis=${2:-true} extra_flags="" abi
+    if $use_abis; then
+        for abi in "${abi_modules[@]}"; do
+            extra_flags="$extra_flags $(abi_flag "$abi")"
+        done
+    fi
     # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
     printf '%s\n' "$folder"/*.ll "$bridge" "${runtime[@]}" | xargs -P "$jobs" -n 1 bash -c '
         case $4 in
@@ -137,16 +142,12 @@ read_switches() {
 }
 
 can_emit_slab() {
-    local sw
+    local sw abi
     sw=$(read_slab_switches "$1")
-    "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "${slab_sal[@]}" -o "$work/probe_slab_cap.ll" >/dev/null 2>&1 &&
-        "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "${glue_sal[@]}" -o "$work/probe_glue_cap.ll" >/dev/null 2>&1 &&
-        "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "${fiber_sal[@]}" -o "$work/probe_fiber_cap.ll" >/dev/null 2>&1 &&
-        "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "${containers_sal[@]}" -o "$work/probe_containers_cap.ll" >/dev/null 2>&1 &&
-        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_slab_cap.ll" &&
-        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_glue_cap.ll" &&
-        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_fiber_cap.ll" &&
-        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_containers_cap.ll"
+    for abi in "${abi_modules[@]}"; do
+        "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$work/probe_${abi}_cap.ll" >/dev/null 2>&1 || return 1
+        ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_${abi}_cap.ll" || return 1
+    done
 }
 
 check_slab_ll() {
@@ -156,13 +157,13 @@ check_slab_ll() {
 }
 
 read_slab_switches() {
-    if "$1" emit llvm --elide-proved --triple "$host_triple" "${slab_sal[@]}" >/dev/null 2>&1; then
+    if "$1" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
         echo --elide-proved
     fi
 }
 
 build_stage() {
-    local compiler=$1 stage=$2 use_slab=${3:-true} use_glue=${4:-true} use_fiber=${5:-true} use_containers=${6:-true} folder="$work/$2" switches slab_switches
+    local compiler=$1 stage=$2 use_abis=${3:-true} folder="$work/$2" switches slab_switches abi
     switches=$(read_switches "$1")
     local TIMEFORMAT="$2 clang + link: %3R seconds"
     rm -rf "$folder"
@@ -173,28 +174,15 @@ build_stage() {
     else
         "$compiler" emit llvm ${switches:+"$switches"} --shards "$shards" --triple "$host_triple" "${sources[@]}" | split_shards "$folder"
     fi
-    if $use_slab; then
+    if $use_abis; then
         slab_switches=$(read_slab_switches "$1")
-        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "${slab_sal[@]}" -o "$folder/sal_rt_slab_sal.ll"
-        check_slab_ll "$folder/sal_rt_slab_sal.ll"
-    fi
-    if $use_glue; then
-        slab_switches=$(read_slab_switches "$1")
-        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "${glue_sal[@]}" -o "$folder/sal_rt_glue_sal.ll"
-        check_slab_ll "$folder/sal_rt_glue_sal.ll"
-    fi
-    if $use_fiber; then
-        slab_switches=$(read_slab_switches "$1")
-        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "${fiber_sal[@]}" -o "$folder/sal_rt_fiber_sal.ll"
-        check_slab_ll "$folder/sal_rt_fiber_sal.ll"
-    fi
-    if $use_containers; then
-        slab_switches=$(read_slab_switches "$1")
-        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "${containers_sal[@]}" -o "$folder/sal_rt_containers_sal.ll"
-        check_slab_ll "$folder/sal_rt_containers_sal.ll"
+        for abi in "${abi_modules[@]}"; do
+            "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$folder/sal_rt_${abi}_sal.ll"
+            check_slab_ll "$folder/sal_rt_${abi}_sal.ll"
+        done
     fi
     printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 python3 "$auditor" --check-ll
-    time link_stage "$folder" "$use_slab" "$use_glue" "$use_fiber" "$use_containers"
+    time link_stage "$folder" "$use_abis"
     mv "$folder/compiler" "build/$stage"
     if ((shards == 1)); then
         mv "$folder/shard_0000.ll" "build/$stage.ll"
@@ -252,21 +240,17 @@ do
 end
 SAL
     "$1" emit llvm --triple "$host_triple" --entry listMatchProbe "$work/list_match.sal" -o "$work/list_match.ll"
-    local probe_elide
+    local probe_elide abi
+    local probe_flags=() probe_objs=()
     probe_elide=$(read_slab_switches "$1")
-    "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "${slab_sal[@]}" -o "$work/probe_slab.ll"
-    check_slab_ll "$work/probe_slab.ll"
-    clang -O2 -x ir -c "$work/probe_slab.ll" -o "$work/probe_slab.o"
-    "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "${glue_sal[@]}" -o "$work/probe_glue.ll"
-    check_slab_ll "$work/probe_glue.ll"
-    clang -O2 -x ir -c "$work/probe_glue.ll" -o "$work/probe_glue.o"
-    "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "${fiber_sal[@]}" -o "$work/probe_fiber.ll"
-    check_slab_ll "$work/probe_fiber.ll"
-    clang -O2 -x ir -c "$work/probe_fiber.ll" -o "$work/probe_fiber.o"
-    "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "${containers_sal[@]}" -o "$work/probe_containers.ll"
-    check_slab_ll "$work/probe_containers.ll"
-    clang -O2 -x ir -c "$work/probe_containers.ll" -o "$work/probe_containers.o"
-    clang -std=c11 -Wall -Wextra -Werror -O2 -DSAL_RT_SLAB_SAL -DSAL_RT_GLUE_SAL -DSAL_RT_FIBER_SAL -DSAL_RT_CONTAINERS_SAL "$work/list_match.ll" "${runtime[@]}" "$work/probe_slab.o" "$work/probe_glue.o" "$work/probe_fiber.o" "$work/probe_containers.o" -lm -o "$work/list_match"
+    for abi in "${abi_modules[@]}"; do
+        "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$work/probe_${abi}.ll"
+        check_slab_ll "$work/probe_${abi}.ll"
+        clang -O2 -x ir -c "$work/probe_${abi}.ll" -o "$work/probe_${abi}.o"
+        probe_flags+=("$(abi_flag "$abi")")
+        probe_objs+=("$work/probe_${abi}.o")
+    done
+    clang -std=c11 -Wall -Wextra -Werror -O2 "${probe_flags[@]}" "$work/list_match.ll" "${runtime[@]}" "${probe_objs[@]}" -lm -o "$work/list_match"
     "$work/list_match" || die "LLVM match result lost its list or trapped"
     echo "LLVM -O2 list match probe passed"
 }
@@ -314,14 +298,14 @@ if ! grep -qF '@.sal_blk_' "$work/marker.ll" || grep -qF 'c"\66\6f\72\6d\61\74\0
         "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
 fi
 if ! can_emit_slab "$compiler"; then
-    echo "Seed cannot emit pure-SAL slab/glue/fiber/containers: building Stage-1 (build/sal1) with C fallback"
+    echo "Seed cannot emit all pure-SAL runtime ABIs (${abi_modules[*]}): building Stage-1 (build/sal1) with C fallback"
     clear_stage sal1
-    build_stage "$compiler" sal1 false false false false
+    build_stage "$compiler" sal1 false
     compiler=./build/sal1
-    can_emit_slab "$compiler" || die "Stage-1 compiler failed to emit ${slab_sal[*]} / ${glue_sal[*]} / ${fiber_sal[*]} / ${containers_sal[*]}"
+    can_emit_slab "$compiler" || die "Stage-1 compiler failed to emit pure-SAL runtime ABIs (${abi_modules[*]})"
 fi
-build_stage "$compiler" sal3 true true true true
-build_stage ./build/sal3 sal4 true true true true
+build_stage "$compiler" sal3 true
+build_stage ./build/sal3 sal4 true
 # The seed may be older than the code generator in this tree. Then only sal4 is
 # what this tree makes of itself, so it takes the place of sal3.
 if ! same_modules sal3 sal4; then

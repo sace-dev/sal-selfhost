@@ -1,0 +1,306 @@
+namespace runtime.sal.scope_abi
+  -- Self-contained C-callable pure-SAL structured concurrency scope ABI
+  -- linked into `runtime/c_shim/sal_rt_os.c` via `sal_rt_scope.inc` under `SAL_RT_SCOPE_SAL`.
+  -- Zero traps, zero heap allocations, zero `sal_literals` entries.
+  -- Field offsets match `_Static_assert`s in `runtime/c_shim/sal_rt_scope.inc`:
+  --   SalScope: outer=0, inner=8, earlier=16, later=24, owner=32, fibers=40,
+  --             live=48 (atomic UInt64), trap=56 (Int64), cancel_flag=64 (atomic UInt32).
+
+  private function scopeInnerAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 8 as UInt64)
+  end
+
+  private function scopeEarlierAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 16 as UInt64)
+  end
+
+  private function scopeLaterAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 24 as UInt64)
+  end
+
+  private function scopeOwnerAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 32 as UInt64)
+  end
+
+  private function scopeLiveAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 48 as UInt64)
+  end
+
+  private function scopeTrapAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 56 as UInt64)
+  end
+
+  private function scopeCancelAddress(scopeAddress: UInt64) returns UInt64
+  do
+    return wrappingAdd(scopeAddress, 64 as UInt64)
+  end
+
+  -- Sets `scope->owner` on a live `SalScope`.
+  function scopeSetOwner(scopeAddress: UInt64, ownerAddress: UInt64)
+  do
+    if scopeAddress == 0 as UInt64
+      return
+    end
+    unsafe do
+      -- Safety: `scopeAddress` points to a live, 8-byte aligned `SalScope`.
+      ptrWrite(scopeOwnerAddress(scopeAddress), ownerAddress)
+    end
+  end
+
+  -- Sets `scope->outer` on a live `SalScope`.
+  function scopeSetOuter(scopeAddress: UInt64, outerAddress: UInt64)
+  do
+    if scopeAddress == 0 as UInt64
+      return
+    end
+    unsafe do
+      -- Safety: `scopeAddress` points to a live, 8-byte aligned `SalScope`.
+      ptrWrite(scopeAddress, outerAddress)
+    end
+  end
+
+  -- Links `childAddress` at the head of `outerAddress->inner` and inherits `outer->cancel_flag`.
+  -- Caller holds `outer->lock`.
+  function scopeAttachChild(outerAddress: UInt64, childAddress: UInt64)
+  do
+    if outerAddress == 0 as UInt64 or childAddress == 0 as UInt64
+      return
+    end
+    unsafe do
+      -- Safety: Caller holds `outer->lock`; both addresses point to live `SalScope` structs.
+      let previousInner = ptrRead<UInt64>(scopeInnerAddress(outerAddress))
+      ptrWrite(scopeLaterAddress(childAddress), previousInner)
+      if previousInner != 0 as UInt64
+        ptrWrite(scopeEarlierAddress(previousInner), childAddress)
+      end
+      ptrWrite(scopeInnerAddress(outerAddress), childAddress)
+      let outerCancelled = atomicLoad<UInt32>(scopeCancelAddress(outerAddress), SeqCst)
+      atomicStore<UInt32>(scopeCancelAddress(childAddress), outerCancelled, SeqCst)
+    end
+  end
+
+  -- Unlinks `childAddress` from `outerAddress->inner`.
+  -- Caller holds `outer->lock`.
+  function scopeDetachChild(outerAddress: UInt64, childAddress: UInt64)
+  do
+    if outerAddress == 0 as UInt64 or childAddress == 0 as UInt64
+      return
+    end
+    unsafe do
+      -- Safety: Caller holds `outer->lock`; both addresses point to live `SalScope` structs.
+      let earlier = ptrRead<UInt64>(scopeEarlierAddress(childAddress))
+      let later = ptrRead<UInt64>(scopeLaterAddress(childAddress))
+      if later != 0 as UInt64
+        ptrWrite(scopeEarlierAddress(later), earlier)
+      end
+      if earlier != 0 as UInt64
+        ptrWrite(scopeLaterAddress(earlier), later)
+      else
+        ptrWrite(scopeInnerAddress(outerAddress), later)
+      end
+      ptrWrite(scopeEarlierAddress(childAddress), 0 as UInt64)
+      ptrWrite(scopeLaterAddress(childAddress), 0 as UInt64)
+    end
+  end
+
+  -- Atomically increments active child fiber count and returns the new count.
+  -- Returns 0 if `scopeAddress` is null.
+  function scopeChildAcquire(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let previousCount = unsafe do
+      -- Safety: `live` is an 8-byte aligned `_Atomic uint64_t` at offset 48.
+      atomicFetchAdd<UInt64>(scopeLiveAddress(scopeAddress), 1 as UInt64, AcqRel)
+    end
+    return wrappingAdd(previousCount, 1 as UInt64)
+  end
+
+  -- Atomically decrements active child fiber count (saturating at 0) and returns the new count.
+  -- A return value of 0 indicates all children have drained and the scope owner should be woken.
+  function scopeChildRelease(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let liveAddress = scopeLiveAddress(scopeAddress)
+    var done = false
+    var remaining: UInt64 = 0 as UInt64
+    while not done
+      let current = unsafe do
+        -- Safety: `liveAddress` points to an 8-byte aligned `_Atomic uint64_t`.
+        atomicLoad<UInt64>(liveAddress, Acquire)
+      end
+      if current == 0 as UInt64
+        remaining = 0 as UInt64
+        done = true
+      else
+        let nextCount = wrappingSub(current, 1 as UInt64)
+        let observed = unsafe do
+          -- Safety: `AcqRel` CAS synchronizes child completion with owner drain check.
+          atomicCompareSwap<UInt64>(liveAddress, current, nextCount, AcqRel)
+        end
+        if observed == current
+          remaining = nextCount
+          done = true
+        end
+      end
+    end
+    return remaining
+  end
+
+  -- Atomically reads the active child fiber count (`Acquire`). Returns 0 if null.
+  function scopeActiveCount(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `live` is an 8-byte aligned `_Atomic uint64_t` at offset 48.
+      atomicLoad<UInt64>(scopeLiveAddress(scopeAddress), Acquire)
+    end
+  end
+
+  -- Returns 1 if the scope still has active child fibers and the exiting owner must wait, else 0.
+  function scopeShouldWait(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeActiveCount(scopeAddress) != 0 as UInt64
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  -- Idempotently marks `scopeAddress` cancelled (`0 -> 1`, `SeqCst`).
+  -- Returns 1 if this call performed the transition, 0 if already cancelled or null.
+  function scopeMarkCancelled(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let previous = unsafe do
+      -- Safety: `cancel_flag` is a 4-byte aligned `_Atomic uint32_t` at offset 64.
+      atomicCompareSwap<UInt32>(scopeCancelAddress(scopeAddress), 0 as UInt32, 1 as UInt32, SeqCst)
+    end
+    if previous == 0 as UInt32
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  -- Returns 1 if `scopeAddress` is cancelled (`SeqCst` load), else 0.
+  function scopeIsCancelled(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let flag = unsafe do
+      -- Safety: `cancel_flag` is a 4-byte aligned `_Atomic uint32_t` at offset 64.
+      atomicLoad<UInt32>(scopeCancelAddress(scopeAddress), SeqCst)
+    end
+    if flag != 0 as UInt32
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  -- Propagates cancellation from `outerAddress` to `childAddress` if `outerAddress` is cancelled.
+  -- Returns 1 if `childAddress` transitioned from uncancelled to cancelled, else 0.
+  function scopePropagateCancel(outerAddress: UInt64, childAddress: UInt64) returns UInt64
+  do
+    if outerAddress == 0 as UInt64 or childAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    if scopeIsCancelled(outerAddress) != 0 as UInt64
+      return scopeMarkCancelled(childAddress)
+    end
+    return 0 as UInt64
+  end
+
+  -- Records the first non-zero child trap code on `scopeAddress`. Caller holds `scope->lock`.
+  function scopeRecordTrap(scopeAddress: UInt64, trapCode: Int64) returns Int64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as Int64
+    end
+    let trapAddress = scopeTrapAddress(scopeAddress)
+    let existing = unsafe do
+      -- Safety: Caller holds `scope->lock`; `trap` is an 8-byte aligned `int64_t` at offset 56.
+      ptrRead<Int64>(trapAddress)
+    end
+    if existing == 0 as Int64 and trapCode != 0 as Int64
+      unsafe do
+        -- Safety: Caller holds `scope->lock`; first non-zero trap wins.
+        ptrWrite(trapAddress, trapCode)
+      end
+      return trapCode
+    end
+    return existing
+  end
+
+  -- Reads the recorded trap code on `scopeAddress`. Returns 0 if null.
+  function scopeTrap(scopeAddress: UInt64) returns Int64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as Int64
+    end
+    return unsafe do
+      -- Safety: `trap` is an 8-byte aligned `int64_t` at offset 56.
+      ptrRead<Int64>(scopeTrapAddress(scopeAddress))
+    end
+  end
+
+  -- Reads `scope->outer`. Returns 0 if null.
+  function scopeOuter(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `outer` is an 8-byte aligned pointer at offset 0.
+      ptrRead<UInt64>(scopeAddress)
+    end
+  end
+
+  -- Reads `scope->inner`. Returns 0 if null.
+  function scopeInner(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `inner` is an 8-byte aligned pointer at offset 8.
+      ptrRead<UInt64>(scopeInnerAddress(scopeAddress))
+    end
+  end
+
+  -- Reads `scope->later`. Returns 0 if null.
+  function scopeLater(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `later` is an 8-byte aligned pointer at offset 24.
+      ptrRead<UInt64>(scopeLaterAddress(scopeAddress))
+    end
+  end
+
+  -- Reads `scope->owner`. Returns 0 if null.
+  function scopeOwner(scopeAddress: UInt64) returns UInt64
+  do
+    if scopeAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `owner` is an 8-byte aligned pointer at offset 32.
+      ptrRead<UInt64>(scopeOwnerAddress(scopeAddress))
+    end
+  end
+end

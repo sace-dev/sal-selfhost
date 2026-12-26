@@ -1,8 +1,9 @@
-// The reactor. One thread watches all sockets and wakes the fibers that wait
-// for them. Sockets live in a table that never moves. A handle is the place in
-// it below a serial number that is never used again, so whatever still carries
-// an old handle, such as a late event, finds that it no longer fits.
+// The reactor watches sockets in a fixed table; handles pair a unique serial with a slot place.
+#include "sal_rt_reactor_sal.h"
 enum { PLACE_BITS = 20, SLOTS_PER_PAGE = 1024, MOST_PAGES = (1 << PLACE_BITS) / SLOTS_PER_PAGE };
+_Static_assert(PLACE_BITS == 20 && SLOTS_PER_PAGE == 1024 && MOST_PAGES == 1024 &&
+                   SAL_NET_CLOSED == -4 && SAL_NET_TIMED_OUT == -2 && FOREVER == -1,
+               "Reactor ABI constants match reactor_abi.sal");
 
 typedef struct NetSlot {
     pthread_mutex_t lock;
@@ -24,9 +25,9 @@ static struct {
 } reactor = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static NetSlot *find_slot(int64_t handle) {
-    int64_t place = handle & ((1 << PLACE_BITS) - 1);
-    NetSlot *page = handle > 0 ? atomic_load(&reactor.pages[place / SLOTS_PER_PAGE]) : NULL;
-    return page ? &page[place % SLOTS_PER_PAGE] : NULL;
+    int64_t page_index = sal_reactor_handle_page_index(handle);
+    NetSlot *page = page_index >= 0 ? atomic_load(&reactor.pages[page_index]) : NULL;
+    return page ? &page[sal_reactor_handle_slot_index(handle)] : NULL;
 }
 
 // A woken fiber needs the lock that the caller holds before it can go on.
@@ -39,7 +40,7 @@ static void report_change(int64_t handle, IoSide side) {
     NetSlot *slot = find_slot(handle);
     if (!slot) return;
     pthread_mutex_lock(&slot->lock);
-    if (slot->handle == handle) {
+    if (sal_reactor_slot_matches_handle(slot->handle, handle)) {
         atomic_fetch_add(&slot->changes[side], 1);
         wake_side(slot, side, WAIT_DONE);
     }
@@ -61,7 +62,7 @@ static NetSlot *hold_socket(int64_t handle) {
     NetSlot *slot = find_slot(handle);
     if (!slot) return NULL;
     pthread_mutex_lock(&slot->lock);
-    bool open = slot->handle == handle;
+    bool open = sal_reactor_slot_matches_handle(slot->handle, handle) != 0;
     if (open) ++slot->users;
     pthread_mutex_unlock(&slot->lock);
     return open ? slot : NULL;
@@ -84,7 +85,8 @@ static int64_t wait_for_change(IoCall *call) {
     NetSlot *slot = call->slot;
     call->waiter = (SelectWaiter){.fiber = sal_rt_fiber_current(), .winner = NOBODY_WON};
     pthread_mutex_lock(&slot->lock);
-    int64_t status = slot->handle != call->handle ? SAL_NET_CLOSED : is_over(call->due) ? SAL_NET_TIMED_OUT : 0;
+    (void)is_over;
+    int64_t status = sal_reactor_wait_status(sal_reactor_slot_matches_handle(slot->handle, call->handle), call->due, now_nanos());
     bool waits = !status && atomic_load(&slot->changes[call->side]) == call->seen;
     if (waits) {
         call->next = slot->waiting[call->side];
@@ -115,5 +117,4 @@ static int64_t run_call(IoCall *call, IoStep *step) {
     let_go(call->slot);
     return status ? status : result;
 }
-
 #include "sal_rt_reactor_start.inc"
