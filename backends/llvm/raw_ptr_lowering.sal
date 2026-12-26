@@ -1,0 +1,293 @@
+namespace backends.llvm.raw_ptr_lowering
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::hw_operations
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::calls
+
+  private function rawAlignment(module: LlvmIndex, valueType: MirType) returns String effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    let alignment = llvmMemoryForBits(edit layouts, valueType, module.pointerBits).align
+    if alignment == 0
+      return "1"
+    end
+    return integerText(alignment as Int)
+  end
+
+  private function rawAddressToPointer(edit builder: LlvmBuilder, addressExpression: MirExpression) returns String effects [alloc]
+  do
+    let addressValue = expressionValue(edit builder, addressExpression)
+    let spelling = llvmTypeForModule(builder.module, addressValue.valueType)
+    if spelling == "ptr"
+      return addressValue.operand
+    end
+    let bits = builder.module.pointerBits
+    let targetType = pointerMirIntegerType(bits)
+    let word = integerResize(edit builder, addressValue, targetType)
+    return registerValue(edit builder, "inttoptr " + pointerIntegerType(bits) + " " + word + " to ptr")
+  end
+
+  private function isArm64Triple(triple: String) returns Bool
+  do
+    return startsWith(triple, "arm64") or startsWith(triple, "aarch64")
+  end
+
+  private function isSysvX86Triple(triple: String) returns Bool
+  do
+    return startsWith(triple, "x86_64") and not isWindowsTriple(triple)
+  end
+
+  private function contextSwitchAsm(triple: String) returns String
+  do
+    if isArm64Triple(triple)
+      return "sub sp, sp, #176\\0Astp x19, x20, [sp]\\0Astp x21, x22, [sp, #16]\\0Astp x23, x24, [sp, #32]\\0Astp x25, x26, [sp, #48]\\0Astp x27, x28, [sp, #64]\\0Astp x29, x30, [sp, #80]\\0Astp d8, d9, [sp, #96]\\0Astp d10, d11, [sp, #112]\\0Astp d12, d13, [sp, #128]\\0Astp d14, d15, [sp, #144]\\0Amrs x9, fpcr\\0Astr x9, [sp, #160]\\0Amov x10, sp\\0Astr x10, [x0]\\0Aldr x10, [x1]\\0Amov sp, x10\\0Aldr x10, [sp, #160]\\0Acmp x9, x10\\0Ab.eq 1f\\0Amsr fpcr, x10\\0A1:\\0Aldp x19, x20, [sp]\\0Aldp x21, x22, [sp, #16]\\0Aldp x23, x24, [sp, #32]\\0Aldp x25, x26, [sp, #48]\\0Aldp x27, x28, [sp, #64]\\0Aldp x29, x30, [sp, #80]\\0Aldp d8, d9, [sp, #96]\\0Aldp d10, d11, [sp, #112]\\0Aldp d12, d13, [sp, #128]\\0Aldp d14, d15, [sp, #144]\\0Aadd sp, sp, #176\\0Aret\\0A"
+    end
+    if isSysvX86Triple(triple)
+      return "pushq %rbp\\0Apushq %rbx\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Asubq $$8, %rsp\\0Astmxcsr (%rsp)\\0Afnstcw 4(%rsp)\\0Amovq %rsp, (%rdi)\\0Amovq (%rsi), %rsp\\0Aldmxcsr (%rsp)\\0Afldcw 4(%rsp)\\0Aaddq $$8, %rsp\\0Apopq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %rbx\\0Apopq %rbp\\0Aret\\0A"
+    end
+    return ""
+  end
+
+  function requestContextSwitchHelper(edit builder: LlvmBuilder) effects [alloc]
+  do
+    if builder.planning
+      listPush(builder.demands, LlvmDemand(-9, "__sal_ctx_switch"))
+    else if util::text_index::indexFirstText(edit builder.callees, "__sal_ctx_switch", 0) < 0
+      let asmBody = contextSwitchAsm(builder.module.triple)
+      if asmBody != ""
+        let header = "define internal void @__sal_ctx_switch(ptr %0, ptr %1) naked noinline {\nentry:\n"
+        let body = "  call void asm sideeffect \"" + asmBody + "\", \"\"()\n  unreachable\n}\n\n"
+        appendLlvmText(edit builder.globals, header + body)
+      end
+    end
+  end
+
+  private function emitPointerRead(
+    edit builder: LlvmBuilder,
+    targetType: MirType,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(addressExpression)
+        let pointer = rawAddressToPointer(edit builder, addressExpression)
+        let spelling = llvmTypeForModule(builder.module, targetType)
+        if spelling == "void"
+          return ""
+        end
+        let alignment = rawAlignment(builder.module, targetType)
+        return registerValue(edit builder, "load " + spelling + ", ptr " + pointer + ", align " + alignment)
+      else
+        return llvmError(edit builder, "ptrRead expects 1 argument")
+    end
+  end
+
+  private function emitPointerWrite(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(addressExpression, valueExpression)
+        let pointer = rawAddressToPointer(edit builder, addressExpression)
+        let value = expressionValue(edit builder, valueExpression)
+        let spelling = llvmTypeForModule(builder.module, value.valueType)
+        if spelling == "void"
+          return ""
+        end
+        let alignment = rawAlignment(builder.module, value.valueType)
+        instruction(edit builder, "store " + spelling + " " + value.operand + ", ptr " + pointer + ", align " + alignment)
+        return ""
+      else
+        return llvmError(edit builder, "ptrWrite expects 2 arguments")
+    end
+  end
+
+  private function expectedFunctionPointerArity(symbol: String) returns Int
+  do
+    if symbol == callFunctionPointer0Symbol()
+      return 0
+    end
+    if symbol == callFunctionPointer1Symbol()
+      return 1
+    end
+    if symbol == callFunctionPointer2Symbol()
+      return 2
+    end
+    if symbol == callFunctionPointer3Symbol()
+      return 3
+    end
+    return -1
+  end
+
+  private function emitCallFunctionPointer(
+    edit builder: LlvmBuilder,
+    symbol: String,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let arity = expectedFunctionPointerArity(symbol)
+    if arity < 0
+      return llvmError(edit builder, "callFnPtr argument count mismatch")
+    end
+    match arguments
+      case MirNil
+        return llvmError(edit builder, "callFnPtr expects a function address")
+      case MirCons(first, rest)
+        let functionPointer = rawAddressToPointer(edit builder, unbox(first))
+        var parts: List<String> = listNew()
+        var cursor = unbox(rest)
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let argumentValue = expressionValue(edit builder, unbox(head))
+              let word = integerResize(edit builder, argumentValue, MirTypeInteger(MirUInt64))
+              listPush(parts, "i64 " + word)
+              cursor = unbox(tail)
+          end
+        end
+        if listLength(parts) != arity
+          return llvmError(edit builder, "callFnPtr argument count mismatch")
+        end
+        return registerValue(edit builder, "call i64 " + functionPointer + "(" + joinText(parts, ", ") + ")")
+    end
+  end
+
+  private function emitFunctionAddress(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case OneOperand(symbolExpression)
+        let targetName = match symbolExpression.kind
+          case MirExpressionString(value)
+            value
+          else
+            return llvmError(edit builder, "functionAddress requires a concrete function symbol")
+        end
+        let llvmSymbol = llvmCallee(builder.module, targetName)
+        let isExported = isSome(indexedName(builder.module.exports, targetName))
+        let internal = not isSome(indexedName(builder.module.externals, targetName)) and (isExported or not startsWith(targetName, "sal_rt_"))
+        if internal and builder.sharded
+          listPush(builder.demands, LlvmDemand(-4, targetName))
+        end
+        if builder.module.pointerBits == 32
+          let narrowed = registerValue(edit builder, "ptrtoint ptr @" + llvmSymbol + " to i32")
+          return registerValue(edit builder, "zext i32 " + narrowed + " to i64")
+        end
+        return registerValue(edit builder, "ptrtoint ptr @" + llvmSymbol + " to i64")
+      else
+        return llvmError(edit builder, "functionAddress expects 1 argument")
+    end
+  end
+
+  private function emitCompilerSwitchStack(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(fromExpression, toExpression)
+        let triple = builder.module.triple
+        let supported = isArm64Triple(triple) or startsWith(triple, "x86_64") or startsWith(triple, "thumb") or startsWith(triple, "arm") or startsWith(triple, "riscv64") or startsWith(triple, "riscv32")
+        if not supported
+          return llvmError(edit builder, "switchStack is not supported for target triple \"" + triple + "\"")
+        end
+        let fromPointer = rawAddressToPointer(edit builder, fromExpression)
+        let toPointer = rawAddressToPointer(edit builder, toExpression)
+        if isArm64Triple(triple) or isSysvX86Triple(triple)
+          requestContextSwitchHelper(edit builder)
+          instruction(edit builder, "call void @__sal_ctx_switch(ptr " + fromPointer + ", ptr " + toPointer + ") noinline")
+          return ""
+        end
+        requestDeclaration(edit builder, "void @sal_rt_ctx_switch(ptr, ptr)")
+        instruction(edit builder, "call void @sal_rt_ctx_switch(ptr " + fromPointer + ", ptr " + toPointer + ") noinline")
+        return ""
+      else
+        return llvmError(edit builder, "switchStack expects 2 arguments")
+    end
+  end
+
+  private function emitInitializeFiberStack(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(stackTopExpression, entryExpression)
+        let triple = builder.module.triple
+        let topValue = expressionValue(edit builder, stackTopExpression)
+        let topWord = integerResize(edit builder, topValue, MirTypeInteger(MirUInt64))
+        let entryValue = expressionValue(edit builder, entryExpression)
+        let entryWord = integerResize(edit builder, entryValue, MirTypeInteger(MirUInt64))
+        let alignedTop = registerValue(edit builder, "and i64 " + topWord + ", -16")
+        if isArm64Triple(triple)
+          let frameAddr = registerValue(edit builder, "sub i64 " + alignedTop + ", 176")
+          let framePointer = registerValue(edit builder, "inttoptr i64 " + frameAddr + " to ptr")
+          requestDeclaration(edit builder, "void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+          instruction(edit builder, "call void @llvm.memset.p0.i64(ptr align 16 " + framePointer + ", i8 0, i64 176, i1 false)")
+          let fpcr = registerValue(edit builder, "call i64 asm sideeffect \"mrs $0, fpcr\", \"=r\"()")
+          let fpcrSlot = registerValue(edit builder, "getelementptr i8, ptr " + framePointer + ", i64 160")
+          instruction(edit builder, "store i64 " + fpcr + ", ptr " + fpcrSlot + ", align 8")
+          let entrySlot = registerValue(edit builder, "getelementptr i8, ptr " + framePointer + ", i64 88")
+          instruction(edit builder, "store i64 " + entryWord + ", ptr " + entrySlot + ", align 8")
+          return frameAddr
+        end
+        if isSysvX86Triple(triple)
+          let frameAddr = registerValue(edit builder, "sub i64 " + alignedTop + ", 72")
+          let framePointer = registerValue(edit builder, "inttoptr i64 " + frameAddr + " to ptr")
+          requestDeclaration(edit builder, "void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+          instruction(edit builder, "call void @llvm.memset.p0.i64(ptr align 8 " + framePointer + ", i8 0, i64 72, i1 false)")
+          let fcwSlot = registerValue(edit builder, "getelementptr i8, ptr " + framePointer + ", i64 4")
+          instruction(edit builder, "call void asm sideeffect \"stmxcsr ($0)\\0Afnstcw ($1)\", \"r,r,~{memory}\"(ptr " + framePointer + ", ptr " + fcwSlot + ")")
+          let mxcsr = registerValue(edit builder, "load i32, ptr " + framePointer + ", align 4")
+          let mxcsrClean = registerValue(edit builder, "and i32 " + mxcsr + ", -64")
+          instruction(edit builder, "store i32 " + mxcsrClean + ", ptr " + framePointer + ", align 4")
+          let entrySlot = registerValue(edit builder, "getelementptr i8, ptr " + framePointer + ", i64 56")
+          instruction(edit builder, "store i64 " + entryWord + ", ptr " + entrySlot + ", align 8")
+          return frameAddr
+        end
+        return llvmError(edit builder, "initFiberStack is not supported for target triple \"" + triple + "\"")
+      else
+        return llvmError(edit builder, "initFiberStack expects 2 arguments")
+    end
+  end
+
+  -- Lowers raw pointer, C function pointer, and compiler-owned fiber stack intrinsics.
+  function emitRawPointerOrFiberOperation(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == pointerReadSymbol()
+      return emitPointerRead(edit builder, request.target, arguments)
+    end
+    if symbol == pointerWriteSymbol()
+      return emitPointerWrite(edit builder, arguments)
+    end
+    if expectedFunctionPointerArity(symbol) >= 0
+      return emitCallFunctionPointer(edit builder, symbol, arguments)
+    end
+    if symbol == functionAddressSymbol()
+      return emitFunctionAddress(edit builder, arguments)
+    end
+    if symbol == switchStackSymbol()
+      return emitCompilerSwitchStack(edit builder, arguments)
+    end
+    if symbol == initializeFiberStackSymbol()
+      return emitInitializeFiberStack(edit builder, arguments)
+    end
+    return llvmError(edit builder, "unsupported raw pointer or fiber intrinsic: " + symbol)
+  end
+end

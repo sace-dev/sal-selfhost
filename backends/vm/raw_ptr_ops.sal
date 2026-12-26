@@ -1,0 +1,264 @@
+namespace backends.vm.raw_ptr_ops
+  use types::span
+
+  use kernels::layout
+
+  use backends::vm::integer
+
+  use backends::vm::memory_heap
+
+  use backends::vm::value
+
+  private record VmRawTarget
+    backing: VmMemoryAllocation
+    slotIndex: Int
+  end
+
+  private record VmRawReadRequest
+    address: Int
+    explicitStride: Int
+    scalarKind: Int
+  end
+
+  private record VmRawWriteRequest
+    address: Int
+    value: VmValue
+    explicitStride: Int
+  end
+
+  private choice VmRawLookup
+    VmRawFound(target: VmRawTarget)
+    VmRawMissing(fault: VmResult)
+  end
+
+  private function vmRawAllocationStride() returns Int
+  do
+    return 4294967296
+  end
+
+  private function vmValueLayout(value: VmValue) returns Layout
+  do
+    return match value
+      case VmBool(_)
+        Layout(1, 1)
+      case VmUnit
+        Layout(0, 1)
+      case VmInteger(_, width)
+        let size = types::bc::bytecodeIntegerBits(width) as UInt64 / 8
+        Layout(size, size)
+      case VmFloat(_, width)
+        match width
+          case types::bc::BytecodeFloat32
+            Layout(4, 4)
+          else
+            Layout(8, 8)
+        end
+      case VmRecord(name, fields)
+        if ir::simd_operations::isSimdTypeName(name)
+          let bytes = ir::simd_operations::simdTypeBytes(name) as UInt64
+          return Layout(bytes, bytes)
+        end
+        var prefix = Layout(0, 1)
+        for index in 0..listLength(fields)
+          let field = vmValueLayout(listGet(fields, index))
+          let step = recordFieldStep(prefix, field)
+          prefix = Layout(step.nextSize, step.nextAlign)
+        end
+        Layout(alignUp(prefix.size, prefix.align), prefix.align)
+      case VmArray(items)
+        if listLength(items) == 0
+          Layout(0, 1)
+        else
+          let item = vmValueLayout(listGet(items, 0))
+          Layout(item.size * listLength(items) as UInt64, item.align)
+        end
+      else
+        Layout(8, 8)
+    end
+  end
+
+  private function vmValueByteStride(value: VmValue) returns Int
+  do
+    return vmValueLayout(value).size as Int
+  end
+
+  private function inferBackingStride(slots: List<VmSlotState>) returns Int
+  do
+    for index in 0..listLength(slots)
+      match listGet(slots, index)
+        case SlotFilled(stored)
+          return vmValueByteStride(stored)
+        else
+      end
+    end
+    return 8
+  end
+
+  private function vmScalarWidthFromKind(scalarKind: Int) returns Option<types::bc::BytecodeIntegerWidth>
+  do
+    return match scalarKind
+      case -8
+        Some(types::bc::BytecodeInt8)
+      case 8
+        Some(types::bc::BytecodeUInt8)
+      case -16
+        Some(types::bc::BytecodeInt16)
+      case 16
+        Some(types::bc::BytecodeUInt16)
+      case -32
+        Some(types::bc::BytecodeInt32)
+      case 32
+        Some(types::bc::BytecodeUInt32)
+      case -64
+        Some(types::bc::BytecodeInt64)
+      case 64
+        Some(types::bc::BytecodeUInt64)
+      case -128
+        Some(types::bc::BytecodeInt128)
+      case 128
+        Some(types::bc::BytecodeUInt128)
+      else
+        None
+    end
+  end
+
+  private function vmTruncateRawRead(stored: VmValue, scalarKind: Int) returns VmValue
+  do
+    if scalarKind == 0
+      return stored
+    end
+    let rawBits: UInt128 = match stored
+      case VmInteger(bits, _)
+        bits
+      case VmBool(flag)
+        if flag
+          1
+        else
+          0
+        end
+      else
+        return stored
+    end
+    if scalarKind == 1
+      return VmBool(rawBits & 1 != 0)
+    end
+    return match vmScalarWidthFromKind(scalarKind)
+      case Some(width)
+        VmInteger(rawBits & vmMask(width), width)
+      case None
+        stored
+    end
+  end
+
+  private function resolveRawPointer(heap: VmMemoryHeap, address: Int, explicitStride: Int) returns VmRawLookup
+  do
+    if address <= 0
+      return VmRawMissing(vmMemoryTrap(Contract, "raw pointer access on null or invalid address"))
+    end
+    let regionStride = vmRawAllocationStride()
+    let candidateId = address / regionStride - 1
+    let offset = address % regionStride
+    if candidateId < 0 or candidateId >= listLength(heap.allocations)
+      return VmRawMissing(vmMemoryTrap(Bounds, "raw pointer address out of bounds"))
+    end
+    let handle = listGet(heap.allocations, candidateId)
+    if not handle.isLive
+      return VmRawMissing(vmMemoryTrap(Contract, "raw pointer access on freed memory"))
+    end
+    if handle.backingId < 0 or handle.backingId >= listLength(heap.allocations)
+      return VmRawMissing(vmMemoryTrap(Bounds, "raw pointer backing allocation missing"))
+    end
+    let backing = listGet(heap.allocations, handle.backingId)
+    if not backing.isLive
+      return VmRawMissing(vmMemoryTrap(Contract, "raw pointer access on freed memory"))
+    end
+    let rawStride = if explicitStride > 0
+      explicitStride
+    else
+      inferBackingStride(backing.slots)
+    end
+    let stride = if rawStride > 0
+      rawStride
+    else
+      1
+    end
+    if offset != 0 and offset % stride != 0
+      return VmRawMissing(vmMemoryTrap(Bounds, "raw pointer offset misaligned or out of bounds"))
+    end
+    let slotIndex = if offset == 0
+      0
+    else
+      offset / stride
+    end
+    if slotIndex < 0 or slotIndex >= listLength(backing.slots)
+      return VmRawMissing(vmMemoryTrap(Bounds, "raw pointer slot out of bounds"))
+    end
+    return VmRawFound(VmRawTarget(backing: backing, slotIndex: slotIndex))
+  end
+
+  private function vmRawPointerRead(heap: VmMemoryHeap, request: VmRawReadRequest) returns VmResult
+  do
+    return match resolveRawPointer(heap, request.address, request.explicitStride)
+      case VmRawMissing(fault)
+        fault
+      case VmRawFound(target)
+        match listGet(target.backing.slots, target.slotIndex)
+          case SlotFilled(stored)
+            VmSuccess(vmTruncateRawRead(stored, request.scalarKind))
+          case SlotEmpty
+            vmMemoryTrap(Contract, "ptrRead on uninitialized empty slot")
+          case SlotLent(_)
+            vmMemoryTrap(Contract, "ptrRead on lent slot")
+        end
+    end
+  end
+
+  private function vmRawPointerWrite(edit heap: VmMemoryHeap, request: VmRawWriteRequest) returns VmResult effects [alloc]
+  do
+    if not vmIsPlainData(request.value)
+      return vmMemoryTrap(Contract, "ptrWrite requires a plain POD value")
+    end
+    let stride = if request.explicitStride > 0
+      request.explicitStride
+    else
+      vmValueByteStride(request.value)
+    end
+    match resolveRawPointer(heap, request.address, stride)
+      case VmRawMissing(fault)
+        return fault
+      case VmRawFound(target)
+        match listGet(target.backing.slots, target.slotIndex)
+          case SlotLent(_)
+            return vmMemoryTrap(Contract, "ptrWrite on lent slot")
+          else
+            var updatedSlots = listClone(target.backing.slots)
+            listSet(updatedSlots, target.slotIndex, SlotFilled(request.value))
+            vmStoreAllocation(edit heap, vmReplaceAllocationSlots(target.backing, updatedSlots))
+            return VmSuccess(VmUnit)
+        end
+    end
+  end
+
+  -- Dispatches VM sanitizer checks for `$hw.ptr_read` and `$hw.ptr_write`.
+  function vmRawPointerOperation(edit heap: VmMemoryHeap, symbol: String, arguments: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    let count = listLength(arguments)
+    if symbol == "$hw.ptr_read" and count == 1
+      return vmRawPointerRead(heap, VmRawReadRequest(vmSignedWord(listGet(arguments, 0)), 0, 0))
+    end
+    if symbol == "$hw.ptr_read" and count == 2
+      return vmRawPointerRead(heap, VmRawReadRequest(vmSignedWord(listGet(arguments, 0)), vmSignedWord(listGet(arguments, 1)), 0))
+    end
+    if symbol == "$hw.ptr_read" and count == 3
+      return vmRawPointerRead(heap, VmRawReadRequest(vmSignedWord(listGet(arguments, 0)), vmSignedWord(listGet(arguments, 1)), vmSignedWord(listGet(arguments, 2))))
+    end
+    if symbol == "$hw.ptr_write" and count == 2
+      return vmRawPointerWrite(edit heap, VmRawWriteRequest(vmSignedWord(listGet(arguments, 0)), listGet(arguments, 1), 0))
+    end
+    if symbol == "$hw.ptr_write" and count == 3
+      return vmRawPointerWrite(edit heap, VmRawWriteRequest(vmSignedWord(listGet(arguments, 0)), listGet(arguments, 1), vmSignedWord(listGet(arguments, 2))))
+    end
+    return vmMemoryTrap(Contract, "unsupported raw pointer operation: " + symbol)
+  end
+end

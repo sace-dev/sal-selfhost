@@ -1,0 +1,253 @@
+namespace backends.llvm.phase6_syntax_verify
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::mir_util
+
+  use ir::pipeline
+
+  use backends::caps
+
+  use backends::llvm::abi
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_emit
+
+  use backends::vm::integer
+
+  use backends::vm::layout
+
+  use backends::vm::value
+
+  private function compilePhase6Mir(source: String) returns MirModule effects [alloc]
+  do
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let entries: List<String> = listNew()
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), noProvedFacts())
+    return match lowerFlatMir(edit checked, take request)
+      case MirReady(module)
+        module
+      case MirFailed(_, _)
+        assert(false)
+        MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+  end
+
+  private function findRecord(records: MirSeq<MirRecordDeclaration>, name: String) returns Option<MirRecordDeclaration>
+    effects [alloc]
+  do
+    var cursor = records
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == name
+            return Some(item)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function findFunction(functions: MirSeq<MirFunction>, name: String) returns Option<MirFunction> effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == name
+            return Some(item)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function objectKeyFor(source: String, functionName: String) returns String effects [alloc]
+  do
+    let module = compilePhase6Mir(source)
+    let target = SymbolTarget("arm64-apple-darwin", 2, "test", false, false, false, false)
+    let program = symbolProgram(module, target)
+    match findFunction(module.functions, functionName)
+      case Some(item)
+        return planSymbolUnit(program, item).objectKey
+      case None
+        assert(false)
+        return ""
+    end
+  end
+
+  test "global var and thread_local var lower to LLVM globals and run with fiber isolation on VM" effects [alloc]
+  do
+    let source = "global var counter: Int = 10\nglobal var fiberObserved: Int = 0\nthread_local var tlsSlot: Int = 1\n\nfunction bumpGlobal() returns Int\ndo\n  var value: Int = 0\n  unsafe do\n    counter = counter + 5\n    value = counter\n  end\n  return value\nend\n\nfunction entry() returns Int effects [alloc, concurrent]\ndo\n  let first = bumpGlobal()\n  let second = bumpGlobal()\n  var mainTls: Int = 0\n  unsafe do\n    tlsSlot = 77\n    mainTls = tlsSlot\n  end\n  scope work do\n    spawn(edit work) do\n      unsafe do\n        tlsSlot = tlsSlot + 100\n        fiberObserved = tlsSlot\n      end\n    end\n  end\n  var fromFiber: Int = 0\n  var afterMain: Int = 0\n  unsafe do\n    fromFiber = fiberObserved\n    afterMain = tlsSlot\n  end\n  return first + second + mainTls + fromFiber + afterMain\nend\n"
+    var checked = checkFlatSource(source)
+    if listLength(checked.diagnostics) > 0
+      assertEq(listGet(checked.diagnostics, 0).message, "")
+    end
+    let module = compilePhase6Mir(source)
+    let emitted = emitMirModuleToLlvm(module)
+    if listLength(emitted.errors) > 0
+      assertEq(listGet(emitted.errors, 0), "")
+    end
+    assert(containsText(emitted.llvmText, "@sal_glob_counter = global i64 10, align 8"))
+    assert(containsText(emitted.llvmText, "@sal_tls_tlsSlot = thread_local global i64 1, align 8"))
+    assert(containsText(emitted.llvmText, "load i64, ptr @sal_glob_counter, align 8"))
+    assert(containsText(emitted.llvmText, "ptr @sal_glob_counter, align 8"))
+    assert(containsText(emitted.llvmText, "load i64, ptr @sal_tls_tlsSlot, align 8"))
+    assert(containsText(emitted.llvmText, "ptr @sal_tls_tlsSlot, align 8"))
+    match runSourceOnVm(source, "entry", listNew())
+      case RunSuccess(value)
+        -- first=15, second=20, mainTls=77, fromFiber=101 (isolated from main's 77!), afterMain=77
+        assertEq(vmSignedWord(value), 15 + 20 + 77 + 101 + 77)
+      case RunTrapped(trap)
+        assertEq(trap.message, "unexpected trap")
+      case RunCheckFailed(diagnostics)
+        assertEq(listGet(diagnostics, 0).message, "unexpected check fail")
+      case RunPipelineFailed(_, _)
+        assertEq("pipeline failed", "")
+    end
+  end
+
+  test "export C symbol emits unmangled LLVM define and call and executes on VM" effects [alloc]
+  do
+    let source = "export \"sal_rt_custom_add\" function addPair(left: Int, right: Int) returns Int\ndo\n  return left + right\nend\n\nfunction entry() returns Int\ndo\n  return addPair(20, 22)\nend\n"
+    let module = compilePhase6Mir(source)
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "define i64 @sal_rt_custom_add(i64 %"))
+    assert(containsText(emitted.llvmText, "call i64 @sal_rt_custom_add("))
+    assert(not containsText(emitted.llvmText, "@sal_fn_addPair"))
+    match runSourceOnVm(source, "entry", listNew())
+      case RunSuccess(value)
+        assertEq(vmSignedWord(value), 42)
+      else
+        assert(false)
+    end
+  end
+
+  test "c_layout and align(64) produce exact C offsets, padded LLVM struct, align 64 alloca, and VM parity" effects [alloc]
+  do
+    let source = "c_layout record CStat\n  first: UInt8\n  second: Int64\n  third: UInt8\nend\n\nalign(64) record CacheLine\n  word: Int64\nend\n\nc_layout align(64) record AlignedStat\n  tag: UInt8\n  value: Int64\nend\n\nfunction entry() returns Int\ndo\n  let stat = CStat(1, 30, 2)\n  let line = CacheLine(10)\n  let aligned = AlignedStat(3, 5)\n  return stat.second + line.word + aligned.value + stat.first as Int + stat.third as Int\nend\n"
+    let module = compilePhase6Mir(source)
+    match findRecord(module.records, "CStat")
+      case Some(item)
+        assert(item.cLayout)
+        assertEq(item.explicitAlign as Int, 0)
+        assertEq(item.size as Int, 24)
+        assertEq(item.align as Int, 8)
+        assertEq(vmRecordByteSize(module, item), 24)
+      case None
+        assert(false)
+    end
+    match findRecord(module.records, "CacheLine")
+      case Some(item)
+        assert(not item.cLayout)
+        assertEq(item.explicitAlign as Int, 64)
+        assertEq(item.size as Int, 64)
+        assertEq(item.align as Int, 64)
+        assertEq(vmRecordByteSize(module, item), 64)
+      case None
+        assert(false)
+    end
+    match findRecord(module.records, "AlignedStat")
+      case Some(item)
+        assert(item.cLayout)
+        assertEq(item.explicitAlign as Int, 64)
+        assertEq(item.size as Int, 64)
+        assertEq(item.align as Int, 64)
+        assertEq(vmRecordByteSize(module, item), 64)
+      case None
+        assert(false)
+    end
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "%sal_rec_CacheLine = type { i64, [56 x i8] }"))
+    assert(containsText(emitted.llvmText, "%sal_rec_AlignedStat = type { i8, [7 x i8], i64, [48 x i8] }"))
+    assert(containsText(emitted.llvmText, "alloca %sal_rec_CacheLine, align 64"))
+    match runSourceOnVm(source, "entry", listNew())
+      case RunSuccess(value)
+        assertEq(vmSignedWord(value), 48)
+      else
+        assert(false)
+    end
+  end
+
+  test "symbol_emit objectKey changes when c_layout, align(N), or export C symbol changes" effects [alloc]
+  do
+    let plain = "record Pair\n  word: Int64\nend\nfunction readPair(item: Pair) returns Int\ndo\n  return item.word\nend\n"
+    let withCLayout = "c_layout record Pair\n  word: Int64\nend\nfunction readPair(item: Pair) returns Int\ndo\n  return item.word\nend\n"
+    let withAlign = "c_layout align(64) record Pair\n  word: Int64\nend\nfunction readPair(item: Pair) returns Int\ndo\n  return item.word\nend\n"
+    let withExportA = "c_layout align(64) record Pair\n  word: Int64\nend\nexport \"sym_a\" function readPair(value: Int) returns Int\ndo\n  let item = Pair(value)\n  return item.word\nend\n"
+    let withExportB = "c_layout align(64) record Pair\n  word: Int64\nend\nexport \"sym_b\" function readPair(value: Int) returns Int\ndo\n  let item = Pair(value)\n  return item.word\nend\n"
+    let keyPlain = objectKeyFor(plain, "readPair")
+    let keyCLayout = objectKeyFor(withCLayout, "readPair")
+    let keyAlign = objectKeyFor(withAlign, "readPair")
+    let keyExportA = objectKeyFor(withExportA, "readPair")
+    let keyExportB = objectKeyFor(withExportB, "readPair")
+    assert(keyPlain != keyCLayout)
+    assert(keyCLayout != keyAlign)
+    assert(keyAlign != keyExportA)
+    assert(keyExportA != keyExportB)
+  end
+
+  test "nested c_layout align(16) record emits explicit padding and negative zero global preserves sign" effects [alloc]
+  do
+    let source = "global var negZero: Float64 = -0.0\n\nc_layout align(16) record A\n  a: Int64\nend\n\nc_layout record B\n  x: UInt8\n  a: A\n  y: UInt8\nend\n\nfunction readB(b: B) returns Int64\ndo\n  return b.x as Int64 + b.a.a + b.y as Int64\nend\n"
+    let module = compilePhase6Mir(source)
+    match findRecord(module.records, "B")
+      case Some(item)
+        assertEq(item.size as Int, 48)
+        assertEq(item.align as Int, 16)
+      case None
+        assert(false)
+    end
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "@sal_glob_negZero = global double -0.0, align 8"))
+    assert(containsText(emitted.llvmText, "%sal_rec_B = type { i8, [15 x i8], %sal_rec_A, i8, [15 x i8] }"))
+  end
+
+  test "Float32 globals and thread_local emit valid single-precision LLVM float constants" effects [alloc]
+  do
+    let source = "global var y: Float32 = 0.1\nglobal var z: Float32 = -0.1\nthread_local var t: Float32 = 0.1\nglobal var nz: Float32 = -0.0\nfunction readFloats() returns Float32\ndo\n  unsafe do\n    return y + z + t + nz\n  end\nend\n"
+    let module = compilePhase6Mir(source)
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "@sal_glob_y = global float 0x3fb99999a0000000, align 4"))
+    assert(containsText(emitted.llvmText, "@sal_glob_z = global float 0xbfb99999a0000000, align 4"))
+    assert(containsText(emitted.llvmText, "@sal_tls_t = thread_local global float 0x3fb99999a0000000, align 4"))
+    assert(containsText(emitted.llvmText, "@sal_glob_nz = global float -0.0, align 4"))
+  end
+
+  test "C-ABI signext and zeroext attributes on narrow integers and Bool for extern and export" effects [alloc]
+  do
+    let source = "extern function c_narrow(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Bool) returns Int8 effects [ffi]\nextern function c_bool(x: Bool) returns Bool effects [ffi]\nexport \"sal_narrow\" function salNarrow(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Bool) returns UInt8 effects [ffi]\ndo\n  let _ = c_narrow(a, b, c, d, e)\n  let _ = c_bool(e)\n  return b\nend\nexport \"sal_bool\" function salBool(x: Bool) returns Bool\ndo\n  return x\nend\nfunction caller(a: Int8, b: UInt8, c: Int16, d: UInt16, e: Bool) returns Bool effects [ffi]\ndo\n  let _ = salNarrow(a, b, c, d, e)\n  return salBool(e)\nend\n"
+    let module = compilePhase6Mir(source)
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "declare signext i8 @c_narrow(i8 signext, i8 zeroext, i16 signext, i16 zeroext, i1 zeroext)"))
+    assert(containsText(emitted.llvmText, "declare zeroext i1 @c_bool(i1 zeroext)"))
+    assert(containsText(emitted.llvmText, "call signext i8 @c_narrow(i8 signext %"))
+    assert(containsText(emitted.llvmText, "call zeroext i1 @c_bool(i1 zeroext %"))
+    assert(containsText(emitted.llvmText, "define zeroext i8 @sal_narrow(i8 signext %"))
+    assert(containsText(emitted.llvmText, "define zeroext i1 @sal_bool(i1 zeroext %"))
+    assert(containsText(emitted.llvmText, "call zeroext i8 @sal_narrow(i8 signext %"))
+    assert(containsText(emitted.llvmText, "call zeroext i1 @sal_bool(i1 zeroext %"))
+  end
+end
