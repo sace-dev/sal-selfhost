@@ -6,7 +6,7 @@ This repository is the SAL compiler written in SAL. The compiler is called `sal3
 
 It is a work in progress. [What is proved and what is tested](#what-is-proved-vs-what-is-tested) says exactly what you can rely on.
 
-See [`docs/TENETS.md`](./docs/TENETS.md) for SAL's core design tenets, hard nos, and feature proposal gate, and [`docs/THINKING_IN_SAL.md`](./docs/THINKING_IN_SAL.md) for writing idiomatic SAL.
+See [`docs/TENETS.md`](./docs/TENETS.md) for SAL's core design tenets, hard nos, and feature proposal gate, [`docs/RUST_BRAIN.md`](./docs/RUST_BRAIN.md) for shaking off Rust muscle memory, and [`docs/THINKING_IN_SAL.md`](./docs/THINKING_IN_SAL.md) for writing idiomatic SAL. For what comes next, see [`docs/FEATURE_COMPLETE_PLAN.md`](./docs/FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./docs/GPU_ARCHITECTURE_PLAN.md).
 
 ## A Taste of SAL
 

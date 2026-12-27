@@ -1,6 +1,6 @@
 # SAL Stage 1 Self-Hosted Compiler (`sal-selfhost`)
 
-**Follow [`docs/TENETS.md`](docs/TENETS.md)** (core philosophy, hard nos, and the 4-question feature gate) and **design SAL code with [`docs/THINKING_IN_SAL.md`](docs/THINKING_IN_SAL.md)**.
+**Follow [`docs/TENETS.md`](docs/TENETS.md)** (core philosophy, hard nos, and the 4-question feature gate), **avoid Rust muscle memory with [`docs/RUST_BRAIN.md`](docs/RUST_BRAIN.md)**, and **design SAL code with [`docs/THINKING_IN_SAL.md`](docs/THINKING_IN_SAL.md)**. Long-term plans live in [`docs/FEATURE_COMPLETE_PLAN.md`](docs/FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](docs/GPU_ARCHITECTURE_PLAN.md).
 
 ## Workflow & SACE Rules
 - Edit and commit directly on SACE `main` via `sgp`. Skip raw disk edits and Git worktrees.
