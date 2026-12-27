@@ -5,6 +5,8 @@ namespace backends.vm.lists
 
   use backends::vm::containers
 
+  use backends::vm::shared_ops
+
   use types::bc
 
   use types::span
@@ -13,19 +15,63 @@ namespace backends.vm.lists
 
   use util::text
 
+  choice VmHeapKind
+    VmHeapEmpty
+    VmHeapList
+    VmHeapBytes
+    VmHeapPool
+    VmHeapOther
+  end
+
   -- Host copies of VmValue are not guest copies: they repeat the handle index
   -- and only lend the container. A guest copy gets another index that shares
   -- the storage. `references` counts the indices of each storage.
+  -- Lists and byte buffers sit in top-level lists so an exclusive edit can swap
+  -- a buffer out, mutate it at host refcount 1 in amortized O(1), and swap back.
   record VmHeapSlot
     storage: Int
+    kind: VmHeapKind
     value: VmValue
   end
 
   record VmHeap
     slots: List<VmHeapSlot>
+    listBuffers: List<List<VmValue>>
+    byteBuffers: List<List<UInt8>>
+    poolStores: List<VmPoolStore>
+    emptyItems: List<VmValue>
+    emptyBytes: List<UInt8>
+    emptyPool: VmPoolStore
     references: List<Int>
     vacant: List<Int>
     vacantCount: Int
+  end
+
+  record VmHeapCall
+    operation: BytecodeOperation
+    items: List<VmValue>
+  end
+
+  function vmHeapNew() returns VmHeap effects [alloc]
+  do
+    return VmHeap(listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), vmEmptyPoolStore(), listNew(), listNew(), 0)
+  end
+
+  function vmSlotValue(heap: VmHeap, handle: Int) returns VmValue
+  do
+    let slot = listGet(heap.slots, handle)
+    return match slot.kind
+      case VmHeapList
+        VmList(listGet(heap.listBuffers, handle))
+      case VmHeapBytes
+        VmBytes(listGet(heap.byteBuffers, handle))
+      case VmHeapPool
+        VmUnit
+      case VmHeapOther
+        slot.value
+      case VmHeapEmpty
+        VmUnit
+    end
   end
 
   function vmImportValue(edit heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
@@ -45,8 +91,25 @@ namespace backends.vm.lists
   function vmAllocate(edit heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
   do
     let handle = listLength(heap.slots)
-    listPush(heap.slots, VmHeapSlot(listLength(heap.references), value))
+    let storage = listLength(heap.references)
     listPush(heap.references, 1)
+    match value
+      case VmList(items)
+        listPush(heap.slots, VmHeapSlot(storage, VmHeapList, VmUnit))
+        listPush(heap.listBuffers, items)
+        listPush(heap.byteBuffers, heap.emptyBytes)
+        listPush(heap.poolStores, heap.emptyPool)
+      case VmBytes(data)
+        listPush(heap.slots, VmHeapSlot(storage, VmHeapBytes, VmUnit))
+        listPush(heap.listBuffers, heap.emptyItems)
+        listPush(heap.byteBuffers, data)
+        listPush(heap.poolStores, heap.emptyPool)
+      else
+        listPush(heap.slots, VmHeapSlot(storage, VmHeapOther, value))
+        listPush(heap.listBuffers, heap.emptyItems)
+        listPush(heap.byteBuffers, heap.emptyBytes)
+        listPush(heap.poolStores, heap.emptyPool)
+    end
     return VmHandle(handle)
   end
 
@@ -102,7 +165,7 @@ namespace backends.vm.lists
   do
     return match value
       case VmHandle(handle)
-        vmExportValue(heap, listGet(heap.slots, handle).value)
+        vmExportValue(heap, vmSlotValue(heap, handle))
       case VmList(items)
         VmList(vmExportItems(heap, items))
       case VmRecord(name, fields)
@@ -130,7 +193,7 @@ namespace backends.vm.lists
     return match value
       case VmHandle(handle)
         if indexInBounds(listLength(heap.slots), handle)
-          listGet(heap.slots, handle).value
+          vmSlotValue(heap, handle)
         else
           VmUnit
         end
@@ -159,29 +222,81 @@ namespace backends.vm.lists
     end
   end
 
+  function vmDetachStorage(edit heap: VmHeap, handle: Int) returns Int effects [alloc]
+  do
+    let slot = listGet(heap.slots, handle)
+    let count = listGet(heap.references, slot.storage)
+    if count <= 1
+      return slot.storage
+    end
+    listSet(heap.references, slot.storage, count - 1)
+    let freshStorage = listLength(heap.references)
+    listPush(heap.references, 1)
+    listSet(heap.slots, handle, VmHeapSlot(freshStorage, slot.kind, slot.value))
+    return freshStorage
+  end
+
   function vmUpdateHandle(edit heap: VmHeap, handle: Int, outcome: VmResult) returns VmResult effects [alloc]
   do
     match outcome
       case VmSuccess(value)
-        var storage = listGet(heap.slots, handle).storage
-        let count = listGet(heap.references, storage)
-        if count > 1
-          listSet(heap.references, storage, count - 1)
-          storage = listLength(heap.references)
-          listPush(heap.references, 1)
+        let storage = vmDetachStorage(edit heap, handle)
+        match value
+          case VmList(items)
+            listSet(heap.slots, handle, VmHeapSlot(storage, VmHeapList, VmUnit))
+            listSet(heap.listBuffers, handle, items)
+            listSet(heap.byteBuffers, handle, heap.emptyBytes)
+          case VmBytes(data)
+            listSet(heap.slots, handle, VmHeapSlot(storage, VmHeapBytes, VmUnit))
+            listSet(heap.listBuffers, handle, heap.emptyItems)
+            listSet(heap.byteBuffers, handle, data)
+          else
+            listSet(heap.slots, handle, VmHeapSlot(storage, VmHeapOther, value))
+            listSet(heap.listBuffers, handle, heap.emptyItems)
+            listSet(heap.byteBuffers, handle, heap.emptyBytes)
         end
-        listSet(heap.slots, handle, VmHeapSlot(storage, value))
         return VmSuccess(VmHandle(handle))
       else
         return outcome
     end
   end
 
+  private function vmHeapAsSlice(heap: VmHeap, handle: Int) returns VmResult effects [alloc]
+  do
+    let slot = listGet(heap.slots, handle)
+    return match slot.kind
+      case VmHeapList
+        let items = listGet(heap.listBuffers, handle)
+        VmSuccess(VmSlice(listClone(items), 0, listLength(items)))
+      case VmHeapBytes
+        let data = listGet(heap.byteBuffers, handle)
+        let values: List<VmValue> = listNew()
+        for index in 0..listLength(data)
+          listPush(values, vmNumber(listGet(data, index) as Int128, BytecodeUInt8))
+        end
+        VmSuccess(VmSlice(values, 0, listLength(values)))
+      else
+        vmView(slot.value, 0, vmLength(slot.value))
+    end
+  end
+
   -- Like Stage 0 and native code, a list write out of bounds answers `false` and keeps the
   -- list, and a push answers the new length. Only out-of-bounds reads trap.
-  function vmHeapOperation(edit heap: VmHeap, operation: BytecodeOperation, items: List<VmValue>) returns Option<VmResult>
+  function vmHeapOperation(
+    edit heap: VmHeap,
+    edit sharedTable: VmSharedTable,
+    call: VmHeapCall
+  ) returns Option<VmResult>
     effects [alloc]
   do
+    let symbol = vmHeapSymbol(call.operation)
+    let items = call.items
+    if symbol == "sal_rt_pool_new" and listLength(items) == 0
+      return Some(vmPoolCreate(edit heap, false, 0))
+    end
+    if symbol == "sal_rt_pool_new_bounded" and listLength(items) == 1
+      return Some(vmPoolCreate(edit heap, true, vmIndex(listGet(items, 0))))
+    end
     if listLength(items) == 0
       return None
     end
@@ -191,9 +306,13 @@ namespace backends.vm.lists
           return Some(vmFault(Contract))
         end
         let slot = listGet(heap.slots, handle)
-        let symbol = vmHeapSymbol(operation)
         if slot.storage < 0
           return Some(vmFault(Contract))
+        end
+        match call.operation
+          case BytecodeAsSlice
+            return Some(vmHeapAsSlice(heap, handle))
+          else
         end
         let isRetain = symbol == "sal_rt_list_retain" or symbol == "sal_rt_map_retain"
         if isRetain or symbol == "sal_rt_list_clone" or symbol == "sal_rt_map_clone"
@@ -204,67 +323,44 @@ namespace backends.vm.lists
           return Some(VmSuccess(vmNumber(count as Int128, BytecodeInt64)))
         end
         if symbol == "sal_rt_list_drop" or symbol == "sal_rt_map_drop" or symbol == "sal_rt_bytes_drop"
-          let count = listGet(heap.references, slot.storage)
-          listSet(heap.references, slot.storage, count - 1)
-          listSet(heap.slots, handle, VmHeapSlot(-1, VmUnit))
+          vmDropHandle(edit heap, edit sharedTable, handle)
           return Some(VmSuccess(VmBool(true)))
         end
         if symbol == "sal_rt_list_len" or symbol == "sal_rt_map_len" or symbol == "sal_rt_bytes_len"
-          return Some(VmSuccess(vmNumber(vmLength(slot.value) as Int128, BytecodeInt64)))
+          let size = match slot.kind
+            case VmHeapList
+              listLength(listGet(heap.listBuffers, handle))
+            case VmHeapBytes
+              listLength(listGet(heap.byteBuffers, handle))
+            else
+              vmLength(slot.value)
+          end
+          return Some(VmSuccess(vmNumber(size as Int128, BytecodeInt64)))
         end
         if symbol == "sal_rt_map_insert" or symbol == "sal_rt_list_pop" or symbol == "sal_rt_list_peek"
-          return Some(vmOrderedOperation(edit heap, symbol, items))
+          return Some(vmOrderedOperation(edit heap, edit sharedTable, call))
+        end
+        if startsWith(symbol, "sal_rt_pool_")
+          return Some(vmPoolOperation(edit heap, edit sharedTable, call))
         end
         if startsWith(symbol, "sal_rt_bytes_")
           return Some(vmBytesOperation(edit heap, symbol, items))
         end
         if startsWith(symbol, "sal_rt_map_")
-          let collection = slot.value
-          let outcome = vmMapCall(symbol, take collection, items)
-          if symbol != "sal_rt_map_set" and symbol != "sal_rt_map_remove"
-            return Some(outcome)
+          if symbol == "sal_rt_map_set" or symbol == "sal_rt_map_remove"
+            return Some(vmMapMutate(edit heap, edit sharedTable, call))
           end
-          match outcome
-            case VmSuccess(updated)
-              if symbol == "sal_rt_map_remove" and vmLength(updated) == vmLength(slot.value)
-                return Some(VmSuccess(VmBool(false)))
-              end
-              let _ = vmUpdateHandle(edit heap, handle, outcome)
-              if symbol == "sal_rt_map_remove"
-                return Some(VmSuccess(VmBool(true)))
-              end
-              return Some(VmSuccess(vmNumber(1, BytecodeInt64)))
-            else
-              return Some(outcome)
-          end
+          let collection = vmSlotValue(heap, handle)
+          return Some(vmMapCall(symbol, take collection, items))
         end
         if symbol == "sal_rt_list_get" and listLength(items) == 2
-          return Some(vmAt(slot.value, vmIndex(listGet(items, 1))))
+          return Some(vmAt(vmSlotValue(heap, handle), vmIndex(listGet(items, 1))))
         end
         if (symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique") and listLength(items) == 2
-          let collection = slot.value
-          let outcome = vmAppend(take collection, listGet(items, 1))
-          match vmUpdateHandle(edit heap, handle, outcome)
-            case VmSuccess(_)
-              let count = vmLength(listGet(heap.slots, handle).value)
-              return Some(VmSuccess(vmNumber(count as Int128, BytecodeInt64)))
-            else
-              return Some(outcome)
-          end
+          return Some(vmListPushOperation(edit heap, edit sharedTable, items))
         end
         if symbol == "sal_rt_list_set" and listLength(items) == 3
-          let position = vmIndex(listGet(items, 1))
-          if not indexInBounds(vmLength(slot.value), position)
-            return Some(VmSuccess(VmBool(false)))
-          end
-          let collection = slot.value
-          let outcome = vmWrite(take collection, position, listGet(items, 2))
-          match vmUpdateHandle(edit heap, handle, outcome)
-            case VmSuccess(_)
-              return Some(VmSuccess(VmBool(true)))
-            else
-              return Some(outcome)
-          end
+          return Some(vmListSetOperation(edit heap, edit sharedTable, items))
         end
       else
         return None
