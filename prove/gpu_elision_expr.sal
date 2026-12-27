@@ -1,0 +1,318 @@
+namespace prove.gpu_elision_expr
+  use types::fir
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use prove::atoms
+
+  use prove::entail
+
+  use prove::formula
+
+  use prove::terms
+
+  use prove::types
+
+  use prove::gpu_elision_types
+
+  use prove::gpu_elision_state
+
+  record AccessCheckInput
+    nodeId: Int
+    accessKind: GpuAccessKind
+    bufferName: String
+    indexTerms: Linear
+    boundTerms: Linear
+  end
+
+  record ConditionAssumption
+    nodeId: Int
+    positive: Bool
+  end
+
+  private record ComparisonPair
+    operator: Int
+    left: Linear
+    right: Linear
+  end
+
+  function recordBoundsCheck(context: GpuShaderContext, edit state: GpuWalkState, check: AccessCheckInput) effects [alloc]
+  do
+    let verdict = if not check.indexTerms.isExact or not check.boundTerms.isExact
+      VerdictUnknown("non-linear GPU index or bound")
+    else
+      let lowerDecision = decide(edit state.table, state.facts, atMost(constantLinear(0), check.indexTerms))
+      let upperDecision = decide(edit state.table, state.facts, lessThan(check.indexTerms, check.boundTerms))
+      if lowerDecision == DecisionHolds and upperDecision == DecisionHolds
+        VerdictProved(TrustTier0)
+      else
+        let indexLower = intervalLower(state.table, state.facts, check.indexTerms)
+        let indexUpper = intervalUpper(state.table, state.facts, check.indexTerms)
+        let boundLower = intervalLower(state.table, state.facts, check.boundTerms)
+        let witnessIndex = if lowerDecision != DecisionHolds and indexLower.isKnown
+          integerText(indexLower.value as Int)
+        else if indexUpper.isKnown
+          integerText(indexUpper.value as Int)
+        else
+          "0"
+        end
+        let witnessBound = if boundLower.isKnown
+          integerText(boundLower.value as Int)
+        else
+          "0"
+        end
+        VerdictRefuted(check.bufferName + " index=" + witnessIndex + ", bound=" + witnessBound)
+      end
+    end
+    let elidable = isProved(verdict)
+    for position in 0..listLength(state.obligations)
+      var existing = listGet(state.obligations, position)
+      if existing.nodeId == check.nodeId
+        if not elidable
+          existing.verdict = verdict
+          existing.elidable = false
+          listSet(state.obligations, position, existing)
+        end
+        return
+      end
+    end
+    let accessIndex = state.nextAccessIndex
+    state.nextAccessIndex = accessIndex + 1
+    let origin = "gpu_bounds:" + context.functionName + "#" + integerText(accessIndex)
+    listPush(state.obligations, GpuBoundsObligation(context.functionName, accessIndex, check.nodeId, check.accessKind, check.bufferName, origin, verdict, elidable))
+  end
+
+  private function accessKindOfCallName(name: String) returns Option<GpuAccessKind>
+  do
+    if name == "storageReadAt"
+      return Some(GpuStorageRead)
+    end
+    if name == "storageReadWriteAt"
+      return Some(GpuStorageReadWrite)
+    end
+    if name == "storageWriteAt"
+      return Some(GpuStorageWrite)
+    end
+    if name == "workgroupReadAt"
+      return Some(GpuWorkgroupRead)
+    end
+    if name == "workgroupWriteAt"
+      return Some(GpuWorkgroupWrite)
+    end
+    if name == "arrayGet" or name == "arraySet"
+      return Some(GpuFixedArrayIndex)
+    end
+    return None
+  end
+
+  private function evaluateCallLinear(context: GpuShaderContext, edit state: GpuWalkState, callNodeId: Int) returns Linear
+    effects [alloc]
+  do
+    let name = calleeShortName(context.index, callNodeId)
+    if name == "localInvocationIndex"
+      let atom = atomLinear(freshAtom(edit state.table))
+      state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), atom))
+      if context.stageKind == gpuStageCompute() and context.workgroup.isValid
+        state.facts = assume(edit state.table, state.facts, lessThan(atom, constantLinear(context.workgroup.totalInvocations as Int128)))
+      end
+      return atom
+    end
+    if name == "vec3uGet"
+      let vectorKind = vectorKindOfNode(context, state, callArgumentId(context.index.tree, callNodeId, 0))
+      let laneLinear = evaluateLinear(context, edit state, callArgumentId(context.index.tree, callNodeId, 1))
+      if vectorKind != 0 and isConstant(laneLinear)
+        return vectorLaneLinear(context, edit state, VectorLaneQuery(vectorKind, laneLinear.offset as Int))
+      end
+      let unknownLane = atomLinear(freshAtom(edit state.table))
+      state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), unknownLane))
+      return unknownLane
+    end
+    match accessKindOfCallName(name)
+      case Some(accessKind)
+        let bufferName = identifierTextOf(context.index, callArgumentId(context.index.tree, callNodeId, 0))
+        let indexTerms = evaluateLinear(context, edit state, callArgumentId(context.index.tree, callNodeId, 1))
+        if name == "storageWriteAt" or name == "workgroupWriteAt" or name == "arraySet"
+          let _ = evaluateLinear(context, edit state, callArgumentId(context.index.tree, callNodeId, 2))
+        end
+        match getBufferBound(state, bufferName)
+          case Some(boundTerms)
+            recordBoundsCheck(context, edit state, AccessCheckInput(callNodeId, accessKind, bufferName, indexTerms, boundTerms))
+          case None
+            let fallback = atomLinear(freshAtom(edit state.table))
+            state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), fallback))
+            recordBoundsCheck(context, edit state, AccessCheckInput(callNodeId, accessKind, bufferName, indexTerms, fallback))
+        end
+        return inexactLinear()
+      case None
+    end
+    let node = nodeAt(context.index.tree, callNodeId)
+    let list = rightOf(node)
+    for position in nodeExtra(node)..childListLength(context.index.tree, list)
+      let childId = childAt(context.index.tree, list, position)
+      let _ = evaluateLinear(context, edit state, childId)
+    end
+    return inexactLinear()
+  end
+
+  function evaluateLinear(context: GpuShaderContext, edit state: GpuWalkState, nodeId: Int) returns Linear effects [alloc]
+  do
+    let inner = unwrapArgumentNode(context.index.tree, nodeId)
+    if inner == 0
+      return inexactLinear()
+    end
+    let node = nodeAt(context.index.tree, inner)
+    let tag = nodeTag(node)
+    if tag == tagInteger()
+      return constantLinear(integerLiteralValue(context.index, node))
+    end
+    if tag == tagName()
+      let name = symbolText(context.index.types.names, rightOf(node))
+      return match getVariableTerm(state, name)
+        case Some(terms)
+          terms
+        case None
+          inexactLinear()
+      end
+    end
+    if tag == tagCast() or tag == tagUnitWrap()
+      return evaluateLinear(context, edit state, leftOf(node))
+    end
+    if tag == tagUnary()
+      let operand = evaluateLinear(context, edit state, leftOf(node))
+      if nodeOperator(node) == kindMinus()
+        return scaledLinear(operand, -1)
+      end
+      return inexactLinear()
+    end
+    if tag == tagBinary()
+      let left = evaluateLinear(context, edit state, leftOf(node))
+      let right = evaluateLinear(context, edit state, rightOf(node))
+      let operator = nodeOperator(node)
+      if operator == kindPlus()
+        return linearSum(left, right)
+      end
+      if operator == kindMinus()
+        return linearDifference(left, right)
+      end
+      if operator == kindStar()
+        if isConstant(left)
+          return scaledLinear(right, left.offset)
+        end
+        if isConstant(right)
+          return scaledLinear(left, right.offset)
+        end
+      end
+      return inexactLinear()
+    end
+    if tag == tagFieldAccess()
+      let fieldName = symbolText(context.index.types.names, rightOf(node))
+      let vectorKind = vectorKindOfNode(context, state, leftOf(node))
+      if vectorKind != 0
+        let lane = if fieldName == "x"
+          0
+        else if fieldName == "y"
+          1
+        else
+          2
+        end
+        return vectorLaneLinear(context, edit state, VectorLaneQuery(vectorKind, lane))
+      end
+      let baseName = identifierTextOf(context.index, leftOf(node))
+      let uniformSource = uniformSourceOf(state, baseName)
+      if uniformSource != ""
+        return resolveUniformFieldTerm(edit state, "$uniform:" + uniformSource + "." + fieldName)
+      end
+      return inexactLinear()
+    end
+    if tag == tagIndex()
+      let bufferName = identifierTextOf(context.index, leftOf(node))
+      let indexTerms = evaluateLinear(context, edit state, rightOf(node))
+      match getBufferBound(state, bufferName)
+        case Some(boundTerms)
+          recordBoundsCheck(context, edit state, AccessCheckInput(inner, GpuFixedArrayIndex, bufferName, indexTerms, boundTerms))
+        case None
+      end
+      return inexactLinear()
+    end
+    if tag == tagCall()
+      return evaluateCallLinear(context, edit state, inner)
+    end
+    return inexactLinear()
+  end
+
+  private function comparisonFormula(pair: ComparisonPair) returns Option<Formula> effects [alloc]
+  do
+    if not pair.left.isExact or not pair.right.isExact
+      return None
+    end
+    if pair.operator == kindLess()
+      return Some(lessThan(pair.left, pair.right))
+    end
+    if pair.operator == kindLessEqual()
+      return Some(atMost(pair.left, pair.right))
+    end
+    if pair.operator == kindGreater()
+      return Some(lessThan(pair.right, pair.left))
+    end
+    if pair.operator == kindGreaterEqual()
+      return Some(atMost(pair.right, pair.left))
+    end
+    if pair.operator == kindEqualEqual()
+      return Some(equalTo(pair.left, pair.right))
+    end
+    if pair.operator == kindNotEqual()
+      return Some(negated(equalTo(pair.left, pair.right)))
+    end
+    return None
+  end
+
+  function assumeCondition(context: GpuShaderContext, edit state: GpuWalkState, query: ConditionAssumption)
+    effects [alloc]
+  do
+    let inner = unwrapArgumentNode(context.index.tree, query.nodeId)
+    if inner == 0
+      return
+    end
+    let node = nodeAt(context.index.tree, inner)
+    let tag = nodeTag(node)
+    if tag == tagUnary() and nodeOperator(node) == kindNot()
+      assumeCondition(context, edit state, ConditionAssumption(leftOf(node), not query.positive))
+      return
+    end
+    if tag == tagBinary()
+      let operator = nodeOperator(node)
+      if operator == kindAnd() and query.positive
+        assumeCondition(context, edit state, ConditionAssumption(leftOf(node), true))
+        assumeCondition(context, edit state, ConditionAssumption(rightOf(node), true))
+        return
+      end
+      if operator == kindOr() and not query.positive
+        assumeCondition(context, edit state, ConditionAssumption(leftOf(node), false))
+        assumeCondition(context, edit state, ConditionAssumption(rightOf(node), false))
+        return
+      end
+      let left = evaluateLinear(context, edit state, leftOf(node))
+      let right = evaluateLinear(context, edit state, rightOf(node))
+      match comparisonFormula(ComparisonPair(operator, left, right))
+        case Some(predicate)
+          let chosen = if query.positive
+            predicate
+          else
+            negated(predicate)
+          end
+          state.facts = assume(edit state.table, state.facts, chosen)
+        case None
+      end
+    end
+  end
+end

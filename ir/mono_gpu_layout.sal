@@ -1,0 +1,416 @@
+namespace ir.mono_gpu_layout
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  use ir::mono_derive
+
+  use util::text
+
+  use kernels::effect
+
+  record GpuTypeMetrics
+    std140Size: Int
+    std140Align: Int
+    std430Size: Int
+    std430Align: Int
+    metalSize: Int
+    isValid: Bool
+    reason: String
+  end
+
+  record GpuFieldLayout
+    name: String
+    mirType: MirType
+    std140Offset: Int
+    std430Offset: Int
+    metalOffset: Int
+    size: Int
+    alignment: Int
+    paddingBefore: Int
+  end
+
+  record GpuRecordLayout
+    name: String
+    fields: MirSeq<GpuFieldLayout>
+    fieldCount: Int
+    std140Size: Int
+    std430Size: Int
+    metalSize: Int
+    alignment: Int
+    isValid: Bool
+    isPortable: Bool
+    reason: String
+  end
+
+  function gpuAlignUp(offset: Int, alignment: Int) returns Int
+  do
+    if alignment <= 1 or offset % alignment == 0
+      return offset
+    end
+    return offset + (alignment - offset % alignment)
+  end
+
+  function gpuFieldAt(fields: MirSeq<GpuFieldLayout>, targetIndex: Int) returns Option<GpuFieldLayout> effects [alloc]
+  do
+    var cursor = fields
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          if position == targetIndex
+            return Some(unbox(head))
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function badMetrics(reason: String) returns GpuTypeMetrics
+  do
+    return GpuTypeMetrics(0, 0, 0, 0, 0, false, reason)
+  end
+
+  private function badRecordLayout(name: String, reason: String) returns GpuRecordLayout
+  do
+    return GpuRecordLayout(name, MirNil, 0, 0, 0, 0, 0, false, false, reason)
+  end
+
+  function gpuBuiltinMetrics(name: String) returns GpuTypeMetrics
+  do
+    if name == "Float16"
+      return GpuTypeMetrics(2, 2, 2, 2, 2, true, "")
+    else if name == "Vec2h"
+      return GpuTypeMetrics(4, 4, 4, 4, 4, true, "")
+    else if name == "Vec4h" or name == "Vec2f" or name == "Vec2i" or name == "Vec2u"
+      return GpuTypeMetrics(8, 8, 8, 8, 8, true, "")
+    else if name == "Vec3f" or name == "Vec3i" or name == "Vec3u"
+      return GpuTypeMetrics(12, 16, 12, 16, 16, true, "")
+    else if name == "Vec4f" or name == "Vec4i" or name == "Vec4u"
+      return GpuTypeMetrics(16, 16, 16, 16, 16, true, "")
+    else if name == "Mat2f"
+      return GpuTypeMetrics(32, 16, 16, 8, 16, true, "")
+    else if name == "Mat3f"
+      return GpuTypeMetrics(48, 16, 48, 16, 48, true, "")
+    else if name == "Mat4f"
+      return GpuTypeMetrics(64, 16, 64, 16, 64, true, "")
+    end
+    return badMetrics("")
+  end
+
+  private function gpuTypeMetricsDepth(layouts: LayoutIndex, valueType: MirType, depth: Int) returns GpuTypeMetrics
+    effects [alloc]
+  do
+    if depth <= 0
+      return badMetrics("recursive GPU record layout exceeds nesting depth")
+    end
+    match valueType
+      case MirTypeFloat32
+        return GpuTypeMetrics(4, 4, 4, 4, 4, true, "")
+      case MirTypeInteger(width)
+        if width == MirInt32 or width == MirUInt32
+          return GpuTypeMetrics(4, 4, 4, 4, 4, true, "")
+        end
+        return badMetrics("only Int32 and UInt32 integer scalars are GPU buffer safe")
+      case MirTypeBool
+        return badMetrics("Bool has no portable GPU buffer layout; use UInt32 instead")
+      case MirTypeSecret(_)
+        return badMetrics("Secret<T> cannot be placed in a GPU buffer")
+      case MirTypeContainer(name, _)
+        let builtin = gpuBuiltinMetrics(name)
+        if builtin.isValid
+          return builtin
+        end
+        return badMetrics("container `" + name + "` cannot be placed in a GPU buffer")
+      case MirTypeArray(element, length)
+        let count = length as Int
+        if count <= 0
+          return badMetrics("GPU buffer arrays must have a positive fixed length")
+        end
+        let inner = gpuTypeMetricsDepth(layouts, unbox(element), depth - 1)
+        if not inner.isValid
+          return inner
+        end
+        let std140Align = max(inner.std140Align, 16)
+        return GpuTypeMetrics(gpuAlignUp(inner.std140Size, std140Align) * count, std140Align, gpuAlignUp(inner.std430Size, inner.std430Align) * count, inner.std430Align, gpuAlignUp(inner.metalSize, inner.std430Align) * count, true, "")
+      case MirTypeRecord(name)
+        let builtin = gpuBuiltinMetrics(name)
+        if builtin.isValid
+          return builtin
+        end
+        let nested = gpuRecordLayoutDepth(layouts, name, depth - 1)
+        if not nested.isValid
+          return badMetrics(nested.reason)
+        end
+        let std140Align = max(nested.alignment, 16)
+        return GpuTypeMetrics(gpuAlignUp(nested.std140Size, std140Align), std140Align, nested.std430Size, nested.alignment, nested.metalSize, true, "")
+      case MirTypeChoice(name)
+        match indexedName(layouts.choices, name)
+          case None
+            return badMetrics("unknown choice `" + name + "` in GPU layout")
+          case Some(declaration)
+            var variants = declaration.variants
+            var count = 0
+            while true
+              match variants
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  match unbox(head).fields
+                    case MirCons(_, _)
+                      return badMetrics("payload-bearing choice `" + name + "` cannot be placed in a GPU buffer")
+                    else
+                  end
+                  count = count + 1
+                  variants = unbox(tail)
+              end
+            end
+            if count > 0
+              return GpuTypeMetrics(4, 4, 4, 4, 4, true, "")
+            end
+            return badMetrics("empty choice `" + name + "` cannot be placed in a GPU buffer")
+        end
+      else
+        return badMetrics("type `" + aggregateKey(valueType) + "` cannot be placed in a GPU buffer")
+    end
+  end
+
+  function gpuTypeMetrics(layouts: LayoutIndex, valueType: MirType) returns GpuTypeMetrics effects [alloc]
+  do
+    return gpuTypeMetricsDepth(layouts, valueType, 16)
+  end
+
+  private function gpuRecordLayoutDepth(layouts: LayoutIndex, recordName: String, depth: Int) returns GpuRecordLayout
+    effects [alloc]
+  do
+    if depth <= 0
+      return badRecordLayout(recordName, "recursive GPU record `" + recordName + "` exceeds nesting depth")
+    end
+    let declaration = match indexedName(layouts.records, recordName)
+      case Some(found)
+        found
+      case None
+        return badRecordLayout(recordName, "missing MIR record declaration `" + recordName + "`")
+    end
+    var reverseFields: MirSeq<GpuFieldLayout> = MirNil
+    var fieldCount = 0
+    var std140Cursor = 0
+    var std430Cursor = 0
+    var metalCursor = 0
+    var std140Align = 1
+    var std430Align = 1
+    var previousName = ""
+    var isPortable = true
+    var reason = ""
+    var remaining = declaration.fields
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let metrics = gpuTypeMetricsDepth(layouts, field.valueType, depth - 1)
+          if not metrics.isValid
+            return badRecordLayout(recordName, "field `" + field.name + "`: " + metrics.reason)
+          end
+          let std140Offset = gpuAlignUp(std140Cursor, metrics.std140Align)
+          let std430Offset = gpuAlignUp(std430Cursor, metrics.std430Align)
+          let metalOffset = gpuAlignUp(metalCursor, metrics.std430Align)
+          if isPortable and metalOffset != std430Offset
+            isPortable = false
+            reason = "field `" + field.name + "` diverges between std430 offset " + integerText(std430Offset) + " and Metal offset " + integerText(metalOffset) + " after `" + previousName + "`"
+          else if isPortable and (metrics.std140Size != metrics.std430Size or metrics.std140Align != metrics.std430Align or std140Offset != std430Offset)
+            isPortable = false
+            reason = "field `" + field.name + "` diverges between std140 and std430"
+          end
+          reverseFields = MirCons(own(GpuFieldLayout(field.name, field.valueType, std140Offset, std430Offset, metalOffset, metrics.std430Size, metrics.std430Align, std430Offset - std430Cursor)), own(reverseFields))
+          fieldCount = fieldCount + 1
+          std140Cursor = std140Offset + metrics.std140Size
+          std430Cursor = std430Offset + metrics.std430Size
+          metalCursor = metalOffset + metrics.metalSize
+          std140Align = max(std140Align, metrics.std140Align)
+          std430Align = max(std430Align, metrics.std430Align)
+          previousName = field.name
+          remaining = unbox(tail)
+      end
+    end
+    if fieldCount == 0
+      return badRecordLayout(recordName, "GPU record `" + recordName + "` must have at least one field")
+    end
+    let requested = declaration.explicitAlign as Int
+    let naturalAlign = max(std140Align, std430Align)
+    if requested != 0 and requested < naturalAlign
+      isPortable = false
+      reason = "explicit align(" + integerText(requested) + ") is smaller than required GPU alignment " + integerText(naturalAlign)
+    end
+    std140Align = max(std140Align, requested)
+    std430Align = max(std430Align, requested)
+    let std140Size = gpuAlignUp(std140Cursor, std140Align)
+    let std430Size = gpuAlignUp(std430Cursor, std430Align)
+    let metalSize = gpuAlignUp(metalCursor, std430Align)
+    if isPortable and (std140Size != std430Size or std140Size != metalSize)
+      isPortable = false
+      reason = "record `" + recordName + "` total size diverges across std140/std430/Metal"
+    end
+    return GpuRecordLayout(recordName, orderedMir(reverseFields), fieldCount, std140Size, std430Size, metalSize, max(std140Align, std430Align), true, isPortable, reason)
+  end
+
+  function gpuRecordLayout(layouts: LayoutIndex, recordName: String) returns GpuRecordLayout effects [alloc]
+  do
+    return gpuRecordLayoutDepth(layouts, recordName, 16)
+  end
+
+  function gpuLayoutDescriptor(layout: GpuRecordLayout) returns String effects [alloc]
+  do
+    let fieldParts: List<String> = listNew()
+    var cursor = layout.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          listPush(fieldParts, "{\"name\":\"" + field.name + "\",\"std140Offset\":" + integerText(field.std140Offset) + ",\"std430Offset\":" + integerText(field.std430Offset) + ",\"metalOffset\":" + integerText(field.metalOffset) + ",\"size\":" + integerText(field.size) + ",\"alignment\":" + integerText(field.alignment) + ",\"paddingBefore\":" + integerText(field.paddingBefore) + "}")
+          cursor = unbox(tail)
+      end
+    end
+    var portableText = "false"
+    if layout.isPortable
+      portableText = "true"
+    end
+    return "{\"name\":\"" + layout.name + "\",\"std140Size\":" + integerText(layout.std140Size) + ",\"std430Size\":" + integerText(layout.std430Size) + ",\"metalSize\":" + integerText(layout.metalSize) + ",\"alignment\":" + integerText(layout.alignment) + ",\"isPortable\":" + portableText + ",\"fields\":[" + joinText(fieldParts, ",") + "]}"
+  end
+
+  private function emitZeroPadding(edit state: DeriveState, buffer: MirExpression, count: Int) effects [alloc]
+  do
+    if count <= 0
+      return
+    end
+    let wordType = MirTypeInteger(MirInt64)
+    state.serial = state.serial + 1
+    let loopName = "pad$" + integerText(state.serial)
+    let zeroByte = MirExpression(MirExpressionInteger(0), MirTypeInteger(MirUInt8))
+    let pushCall = MirExpression(MirExpressionRuntime("sal_rt_bytes_push", MirCons(own(buffer), own(MirCons(own(zeroByte), own(MirNil)))), false), MirTypeUnit)
+    emitFold(edit state, MirForRange(loopName, wordType, MirExpression(MirExpressionInteger(0), wordType), MirExpression(MirExpressionInteger(count as Int128), wordType), MirCons(own(MirExpressionStatement(pushCall)), own(MirNil))))
+  end
+
+  private function emitPackWord32(edit state: DeriveState, buffer: MirExpression, word: MirExpression) effects [alloc]
+  do
+    let wordType = word.valueType
+    let mask = MirExpression(MirExpressionInteger(255), wordType)
+    for lane in 0..4
+      var shifted = word
+      if lane > 0
+        shifted = MirExpression(MirExpressionBinary(MirOperatorShiftRight, own(word), own(MirExpression(MirExpressionInteger((lane * 8) as Int128), MirTypeInteger(MirUInt32)))), wordType)
+      end
+      let byteValue = MirExpression(MirExpressionCast(own(MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(shifted), own(mask)), wordType))), MirTypeInteger(MirUInt8))
+      emitFold(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_push", MirCons(own(buffer), own(MirCons(own(byteValue), own(MirNil)))), false), MirTypeUnit)))
+    end
+  end
+
+  private function emitPackValue(edit state: DeriveState, buffer: MirExpression, value: MirExpression) effects [alloc]
+  do
+    match value.valueType
+      case MirTypeFloat32
+        state.serial = state.serial + 1
+        let bitsName = "bits$" + integerText(state.serial)
+        emitFold(edit state, MirLet(bitsName, MirTypeInteger(MirUInt32), MirExpression(MirExpressionRuntime(ir::mir_operations::float32ToBitsSymbol(), MirCons(own(value), own(MirNil)), false), MirTypeInteger(MirUInt32))))
+        emitPackWord32(edit state, buffer, MirExpression(MirExpressionLocal(bitsName), MirTypeInteger(MirUInt32)))
+      case MirTypeInteger(_)
+        emitPackWord32(edit state, buffer, MirExpression(MirExpressionCast(own(value)), MirTypeInteger(MirInt64)))
+      case MirTypeArray(element, length)
+        let elementType = unbox(element)
+        let inner = gpuTypeMetrics(state.layouts, elementType)
+        let wordType = MirTypeInteger(MirInt64)
+        state.serial = state.serial + 1
+        let indexName = "element$" + integerText(state.serial)
+        let outer = state.reverse
+        state.reverse = MirNil
+        emitPackValue(edit state, buffer, MirExpression(MirExpressionArrayGet(own(value), own(MirExpression(MirExpressionLocal(indexName), wordType))), elementType))
+        emitZeroPadding(edit state, buffer, gpuAlignUp(inner.std430Size, inner.std430Align) - inner.std430Size)
+        let body = orderedMir(state.reverse)
+        state.reverse = outer
+        emitFold(edit state, MirForRange(indexName, wordType, MirExpression(MirExpressionInteger(0), wordType), MirExpression(MirExpressionInteger(length as Int128), wordType), body))
+      case MirTypeRecord(name)
+        var packed = MirExpression(MirExpressionRuntime("$gpu.pack_" + asciiLower(name), MirCons(own(value), own(MirNil)), false), MirTypeBytes)
+        if not gpuBuiltinMetrics(name).isValid
+          packed = deriveGpuPackCall(edit state, value)
+        end
+        emitFold(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_append", MirCons(own(buffer), own(MirCons(own(packed), own(MirNil)))), false), MirTypeUnit)))
+      case MirTypeContainer(name, _)
+        let packed = MirExpression(MirExpressionRuntime("$gpu.pack_" + asciiLower(name), MirCons(own(value), own(MirNil)), false), MirTypeBytes)
+        emitFold(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_append", MirCons(own(buffer), own(MirCons(own(packed), own(MirNil)))), false), MirTypeUnit)))
+      case MirTypeChoice(_)
+        emitPackWord32(edit state, buffer, MirExpression(MirExpressionRuntime("$gpu.pack_tag", MirCons(own(value), own(MirNil)), false), MirTypeInteger(MirUInt32)))
+      else
+        listPush(state.errors, state.owner + ": unsupported type in GPU byte packer")
+    end
+  end
+
+  function deriveGpuPackCall(edit state: DeriveState, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let emptyBytes = MirExpression(MirExpressionRuntime("sal_rt_bytes_new", MirNil, false), MirTypeBytes)
+    let recordName = match value.valueType
+      case MirTypeRecord(name)
+        name
+      else
+        listPush(state.errors, state.owner + ": GPU byte packer requires a record type")
+        return emptyBytes
+    end
+    let layout = gpuRecordLayout(state.layouts, recordName)
+    if not layout.isValid or not layout.isPortable
+      listPush(state.errors, state.owner + ": " + layout.reason)
+      return emptyBytes
+    end
+    let helperName = "__sal_gpu_pack_" + encodedName(recordName)
+    if rememberLowerName(edit state.seen, helperName)
+      let outer = state.reverse
+      state.reverse = MirNil
+      let valueLocal = MirExpression(MirExpressionLocal("value"), value.valueType)
+      emitFold(edit state, MirLet("buffer", MirTypeBytes, emptyBytes))
+      let bufferLocal = MirExpression(MirExpressionLocal("buffer"), MirTypeBytes)
+      var offset = 0
+      var cursor = layout.fields
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let field = unbox(head)
+            emitZeroPadding(edit state, bufferLocal, field.std430Offset - offset)
+            emitPackValue(edit state, bufferLocal, MirExpression(MirExpressionField(own(valueLocal), field.name), field.mirType))
+            offset = field.std430Offset + field.size
+            cursor = unbox(tail)
+        end
+      end
+      emitZeroPadding(edit state, bufferLocal, layout.std430Size - offset)
+      emitFold(edit state, MirReturn(Some(bufferLocal)))
+      let helper = MirFunction(helperName, MirCons(own(MirParameter("value", value.valueType, MirModeRead)), own(MirNil)), MirTypeBytes, effectSingle(EffectAllocate), orderedMir(state.reverse), None)
+      state.functions = MirCons(own(helper), own(state.functions))
+      state.reverse = outer
+    end
+    return MirExpression(MirExpressionCall(helperName, MirCons(own(MirArgumentValue(value)), own(MirNil))), MirTypeBytes)
+  end
+
+  function deriveGpuLayoutDescriptorCall(edit state: DeriveState, recordName: String) returns MirExpression
+    effects [alloc]
+  do
+    let layout = gpuRecordLayout(state.layouts, recordName)
+    if not layout.isValid
+      listPush(state.errors, state.owner + ": " + layout.reason)
+      return MirExpression(MirExpressionString(""), MirTypeString)
+    end
+    let helperName = "__sal_gpu_layout_" + encodedName(recordName)
+    if rememberLowerName(edit state.seen, helperName)
+      let body: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(MirExpression(MirExpressionString(gpuLayoutDescriptor(layout)), MirTypeString)))), own(MirNil))
+      state.functions = MirCons(own(MirFunction(helperName, MirNil, MirTypeString, effectSingle(EffectAllocate), body, None)), own(state.functions))
+    end
+    return MirExpression(MirExpressionCall(helperName, MirNil), MirTypeString)
+  end
+end

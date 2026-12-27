@@ -261,6 +261,38 @@ namespace backends.vm.lists
     end
   end
 
+  private function vmSnapshotOwn(edit heap: VmHeap, edit sharedTable: VmSharedTable, value: VmValue) returns VmValue
+    effects [alloc]
+  do
+    if not vmNeedsOwnSnapshot(value)
+      return vmSnapshot(edit heap, edit sharedTable, value)
+    end
+    let items = vmExtractOwnItems(value)
+    let copies: List<VmValue> = listNew()
+    for index in 0..listLength(items)
+      listPush(copies, vmSnapshotOwn(edit heap, edit sharedTable, listGet(items, index)))
+    end
+    return vmRebuildOwnFields(value, copies)
+  end
+
+  private function vmReleaseOwnPayloads(edit heap: VmHeap, edit sharedTable: VmSharedTable, payloads: List<VmValue>)
+    effects [alloc]
+  do
+    for index in 0..listLength(payloads)
+      match listGet(payloads, index)
+        case VmHandle(handle)
+          if indexInBounds(listLength(heap.slots), handle) and listGet(heap.slots, handle).storage >= 0 and listGet(heap.references, listGet(heap.slots, handle).storage) == 1
+            let inner = vmCollectDroppedOwn(vmSlotValue(heap, handle), "sal_rt_list_drop", listNew())
+            vmReleaseOwnPayloads(edit heap, edit sharedTable, inner)
+          end
+          vmReleaseHandleWithTable(edit heap, edit sharedTable, handle)
+        else
+          vmReleaseValue(edit heap, edit sharedTable, listGet(payloads, index))
+          vmReleaseOwnPayloads(edit heap, edit sharedTable, vmCollectDroppedOwn(listGet(payloads, index), "sal_rt_own_drop", listNew()))
+      end
+    end
+  end
+
   private function vmHeapAsSlice(heap: VmHeap, handle: Int) returns VmResult effects [alloc]
   do
     let slot = listGet(heap.slots, handle)
@@ -282,11 +314,7 @@ namespace backends.vm.lists
 
   -- Like Stage 0 and native code, a list write out of bounds answers `false` and keeps the
   -- list, and a push answers the new length. Only out-of-bounds reads trap.
-  function vmHeapOperation(
-    edit heap: VmHeap,
-    edit sharedTable: VmSharedTable,
-    call: VmHeapCall
-  ) returns Option<VmResult>
+  function vmHeapOperation(edit heap: VmHeap, edit sharedTable: VmSharedTable, call: VmHeapCall) returns Option<VmResult>
     effects [alloc]
   do
     let symbol = vmHeapSymbol(call.operation)
@@ -309,6 +337,7 @@ namespace backends.vm.lists
         if slot.storage < 0
           return Some(vmFault(Contract))
         end
+        let slotValue = vmSlotValue(heap, handle)
         match call.operation
           case BytecodeAsSlice
             return Some(vmHeapAsSlice(heap, handle))
@@ -322,11 +351,19 @@ namespace backends.vm.lists
           let count = listGet(heap.references, slot.storage)
           return Some(VmSuccess(vmNumber(count as Int128, BytecodeInt64)))
         end
-        if symbol == "sal_rt_list_drop" or symbol == "sal_rt_map_drop" or symbol == "sal_rt_bytes_drop"
+        if symbol == "sal_rt_list_cow" or symbol == "sal_rt_map_cow" or symbol == "sal_rt_bytes_cow"
+          if listGet(heap.references, slot.storage) <= 1
+            return Some(VmSuccess(VmHandle(handle)))
+          end
+          let detached = vmSnapshotOwn(edit heap, edit sharedTable, slotValue)
+          return Some(vmUpdateHandle(edit heap, handle, VmSuccess(detached)))
+        else if symbol == "sal_rt_list_drop" or symbol == "sal_rt_map_drop" or symbol == "sal_rt_bytes_drop"
+          if listGet(heap.references, slot.storage) == 1
+            vmReleaseOwnPayloads(edit heap, edit sharedTable, vmCollectDroppedOwn(slotValue, symbol, items))
+          end
           vmDropHandle(edit heap, edit sharedTable, handle)
           return Some(VmSuccess(VmBool(true)))
-        end
-        if symbol == "sal_rt_list_len" or symbol == "sal_rt_map_len" or symbol == "sal_rt_bytes_len"
+        else if symbol == "sal_rt_list_len" or symbol == "sal_rt_map_len" or symbol == "sal_rt_bytes_len"
           let size = match slot.kind
             case VmHeapList
               listLength(listGet(heap.listBuffers, handle))
@@ -346,21 +383,37 @@ namespace backends.vm.lists
         if startsWith(symbol, "sal_rt_bytes_")
           return Some(vmBytesOperation(edit heap, symbol, items))
         end
+        if listGet(heap.references, slot.storage) > 1 and vmIsMutatingContainerSymbol(symbol) and vmValueHasOwn(slotValue)
+          let detached = vmSnapshotOwn(edit heap, edit sharedTable, slotValue)
+          let _ = vmUpdateHandle(edit heap, handle, VmSuccess(detached))
+        end
+        let dropped = vmCollectDroppedOwn(vmSlotValue(heap, handle), symbol, items)
+        var outcome: Option<VmResult> = None
         if startsWith(symbol, "sal_rt_map_")
-          if symbol == "sal_rt_map_set" or symbol == "sal_rt_map_remove"
-            return Some(vmMapMutate(edit heap, edit sharedTable, call))
+          outcome = if symbol == "sal_rt_map_set" or symbol == "sal_rt_map_remove"
+            Some(vmMapMutate(edit heap, edit sharedTable, call))
+          else
+            Some(vmMapCall(symbol, take slotValue, items))
           end
-          let collection = vmSlotValue(heap, handle)
-          return Some(vmMapCall(symbol, take collection, items))
+        else if symbol == "sal_rt_list_get" and listLength(items) == 2
+          outcome = Some(vmAt(vmSlotValue(heap, handle), vmIndex(listGet(items, 1))))
+        else if (symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique") and listLength(items) == 2
+          outcome = Some(vmListPushOperation(edit heap, edit sharedTable, items))
+        else if symbol == "sal_rt_list_set" and listLength(items) == 3
+          outcome = Some(vmListSetOperation(edit heap, edit sharedTable, items))
+        else if startsWith(symbol, "$list.pop:") and listLength(items) == 1
+          outcome = Some(vmListPopOperation(edit heap, edit sharedTable, call))
+        else if symbol == "$list.truncate" and listLength(items) == 2
+          outcome = Some(vmListTruncateOperation(edit heap, edit sharedTable, items))
         end
-        if symbol == "sal_rt_list_get" and listLength(items) == 2
-          return Some(vmAt(vmSlotValue(heap, handle), vmIndex(listGet(items, 1))))
-        end
-        if (symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique") and listLength(items) == 2
-          return Some(vmListPushOperation(edit heap, edit sharedTable, items))
-        end
-        if symbol == "sal_rt_list_set" and listLength(items) == 3
-          return Some(vmListSetOperation(edit heap, edit sharedTable, items))
+        vmReleaseOwnPayloads(edit heap, edit sharedTable, dropped)
+        return outcome
+      case VmOwn(_)
+        if symbol == "sal_rt_own_clone" or symbol == "sal_rt_own_retain" or symbol == "sal_rt_own_make_unique"
+          return Some(VmSuccess(vmSnapshotOwn(edit heap, edit sharedTable, listGet(items, 0))))
+        else if symbol == "sal_rt_own_drop"
+          vmReleaseOwnPayloads(edit heap, edit sharedTable, vmCollectDroppedOwn(listGet(items, 0), symbol, items))
+          return Some(VmSuccess(VmUnit))
         end
       else
         return None

@@ -1,0 +1,220 @@
+namespace backends.devices.gpu_stage_tests
+  use types::mir
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::common_tests
+
+  use backends::devices::glsl
+
+  use backends::devices::wgsl
+
+  use util::text
+
+  private function emitShaderStage(target: TargetId, source: String) returns String effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return "unchecked: " + listGet(checked.diagnostics, 0).message
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(target), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return "lower-error: " + listGet(lowered.errors, 0)
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    let outcome = if target == TargetWgsl
+      emitWgslShaders(lowered.module, shaders)
+    else
+      emitGlslShaders(lowered.module, shaders)
+    end
+    return match outcome
+      case Ok(text)
+        text
+      case Err(reason)
+        "rejected: " + reason
+    end
+  end
+
+  private function rewriteRuntimeUnchecked(expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
+          return mirExpressionOf(MirExpressionRuntime(symbol + "$unchecked", arguments, false), expression.valueType)
+        end
+        return mirExpressionOf(MirExpressionRuntime(symbol, arguments, checked), expression.valueType)
+      else
+        return expression
+    end
+  end
+
+  private function rewriteStatementsUnchecked(statements: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, valueType, rewriteRuntimeUnchecked(value))
+            case MirExpressionStatement(value)
+              MirExpressionStatement(rewriteRuntimeUnchecked(value))
+            else
+              unbox(head)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function markModuleUnchecked(module: MirModule) returns MirModule effects [alloc]
+  do
+    var reverse: MirSeq<MirFunction> = MirNil
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var updated = unbox(head)
+          updated.body = rewriteStatementsUnchecked(updated.body)
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    var result = module
+    result.functions = orderedMir(reverse)
+    return result
+  end
+
+  test "WGSL and GLSL emit compute stage with bindings, builtins, and barriers" effects [alloc]
+  do
+    let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(params: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(params)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let groupIndex = vec3uGet(workgroupId(), 0)\n" + "  let totalGroups = vec3uGet(numWorkgroups(), 0)\n" + "  let localX = vec3uGet(localInvocationId(), 0)\n" + "  let sample = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sample * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  if groupIndex < totalGroups and localX < 64\n" + "    storageWriteAt(edit output, globalIndex, cached)\n" + "  end\n" + "end\n"
+    let wgslText = emitShaderStage(TargetWgsl, source)
+    let wgslParts: List<String> = listNew()
+    listPush(wgslParts, "@group(0) @binding(0) var<uniform> sal_ns_4demo5saxpy_params: sal_ns_4demo12FrameUniform;")
+    listPush(wgslParts, "@group(0) @binding(1) var<storage, read> sal_ns_4demo5saxpy_input: array<f32>;")
+    listPush(wgslParts, "@group(0) @binding(2) var<storage, read_write> sal_ns_4demo5saxpy_output: array<f32>;")
+    listPush(wgslParts, "var<workgroup> sal_ns_4demo5saxpy_shared: array<f32, 64>;")
+    listPush(wgslParts, "@compute @workgroup_size(64, 1, 1)")
+    listPush(wgslParts, "@builtin(local_invocation_id) sal_local_invocation_id: vec3<u32>")
+    listPush(wgslParts, "@builtin(global_invocation_id) sal_global_invocation_id: vec3<u32>")
+    listPush(wgslParts, "@builtin(workgroup_id) sal_workgroup_id: vec3<u32>")
+    listPush(wgslParts, "@builtin(num_workgroups) sal_num_workgroups: vec3<u32>")
+    listPush(wgslParts, "@builtin(local_invocation_index) sal_local_invocation_index: u32")
+    listPush(wgslParts, "workgroupBarrier();")
+    listPush(wgslParts, "storageBarrier();")
+    requireFragments(wgslText, wgslParts)
+
+    let glslText = emitShaderStage(TargetGlsl, source)
+    let glslParts: List<String> = listNew()
+    listPush(glslParts, "layout(std140, binding = 0) uniform sal_block_sal_ns_4demo5saxpy_params")
+    listPush(glslParts, "layout(std430, binding = 1) readonly buffer sal_block_sal_ns_4demo5saxpy_input")
+    listPush(glslParts, "layout(std430, binding = 2) buffer sal_block_sal_ns_4demo5saxpy_output")
+    listPush(glslParts, "shared float sal_ns_4demo5saxpy_shared[64];")
+    listPush(glslParts, "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;")
+    listPush(glslParts, "gl_LocalInvocationID")
+    listPush(glslParts, "gl_GlobalInvocationID")
+    listPush(glslParts, "gl_WorkGroupID")
+    listPush(glslParts, "gl_NumWorkGroups")
+    listPush(glslParts, "gl_LocalInvocationIndex")
+    listPush(glslParts, "barrier();\n    memoryBarrierShared();")
+    listPush(glslParts, "barrier();\n    memoryBarrierBuffer();")
+    requireFragments(glslText, glslParts)
+  end
+
+  test "WGSL and GLSL emit vertex and fragment stages with unified Vec/Mat/Float16 math" effects [alloc]
+  do
+    let source = "gpu_layout record CameraUniform\n" + "  viewProj: Mat4f\n" + "  normalMatrix: Mat3f\n" + "  tint: Vec4h\n" + "  pairHalf: Vec2h\n" + "  gain: Float16\n" + "  color: Vec4f\n" + "end\n" + "function keepMatrix(basis: Mat2f) returns Mat2f\n" + "do\n" + "  return basis\n" + "end\n" + "gpu vertex function projectVertex(camera: Uniform<CameraUniform>, position: Vec3f, uv: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let homogeneous = vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)\n" + "  let offset = vec2fGet(uv, 0) + vec2fGet(uv, 1)\n" + "  let scaled = vec4fAdd(vec4fMul(config.color, homogeneous), vec4fSplat(offset))\n" + "  return scaled\n" + "end\n" + "gpu fragment function shadeFragment(camera: Uniform<CameraUniform>, uv: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let weight = vec4fDot(config.color, vec4fSplat(vec2fGet(uv, 0)))\n" + "  return vec4fAdd(config.color, vec4fSplat(weight))\n" + "end\n"
+    let wgslText = emitShaderStage(TargetWgsl, source)
+    let wgslParts: List<String> = listNew()
+    listPush(wgslParts, "enable f16;")
+    listPush(wgslParts, "viewProj: mat4x4<f32>,")
+    listPush(wgslParts, "normalMatrix: mat3x3<f32>,")
+    listPush(wgslParts, "mat2x2<f32>")
+    listPush(wgslParts, "tint: vec4<f16>,")
+    listPush(wgslParts, "pairHalf: vec2<f16>,")
+    listPush(wgslParts, "gain: f16,")
+    listPush(wgslParts, "@vertex\nfn sal_ns_4demo13projectVertex(@location(0)")
+    listPush(wgslParts, "-> @builtin(position) vec4<f32>")
+    listPush(wgslParts, "@fragment\nfn sal_ns_4demo13shadeFragment(@location(0)")
+    listPush(wgslParts, "-> @location(0) vec4<f32>")
+    listPush(wgslParts, "dot(")
+    requireFragments(wgslText, wgslParts)
+
+    let glslText = emitShaderStage(TargetGlsl, source)
+    let glslParts: List<String> = listNew()
+    listPush(glslParts, "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require")
+    listPush(glslParts, "mat4 viewProj;")
+    listPush(glslParts, "mat3 normalMatrix;")
+    listPush(glslParts, "mat2 ")
+    listPush(glslParts, "f16vec4 tint;")
+    listPush(glslParts, "f16vec2 pairHalf;")
+    listPush(glslParts, "float16_t gain;")
+    listPush(glslParts, "layout(location = 0) in vec3 sal_in_0;")
+    listPush(glslParts, "layout(location = 0) out vec4 sal_frag_out;")
+    listPush(glslParts, "dot(")
+    requireFragments(glslText, glslParts)
+  end
+
+  test "WGSL and GLSL emit unchecked GPU accesses without sal_fault overhead" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (16, 1, 1)) function copyFast(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  let sample = storageReadAt(input, lane)\n" + "  storageWriteAt(edit output, lane, sample)\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    let elided = markModuleUnchecked(lowered.module)
+    match emitWgslShaders(elided, shaders)
+      case Ok(wgslText)
+        assert(not containsText(wgslText, "sal_fault"))
+        assert(containsText(wgslText, "sal_ns_4demo8copyFast_output["))
+      case Err(reason)
+        assertEq(reason, "")
+    end
+    match emitGlslShaders(elided, shaders)
+      case Ok(glslText)
+        assert(not containsText(glslText, "sal_fault"))
+        assert(containsText(glslText, "sal_ns_4demo8copyFast_output.data["))
+      case Err(reason)
+        assertEq(reason, "")
+    end
+  end
+
+  test "target(glsl) override selects GLSL body and payload-free choice lowers cleanly on GPU" effects [alloc]
+  do
+    let source = "choice BlendMode\n" + "  Opaque\n" + "  Additive\n" + "end\n" + "function factor(mode: BlendMode) returns Int32\n" + "default\n" + "  return 1\n" + "target(glsl)\n" + "  return match mode\n" + "    case Opaque\n" + "      10\n" + "    case Additive\n" + "      20\n" + "  end\n" + "target(wgsl)\n" + "  return 30\n" + "end\n"
+    let glslText = emitShaderStage(TargetGlsl, source)
+    let glslParts: List<String> = listNew()
+    listPush(glslParts, "const uint sal_ns_4demo9BlendMode_Opaque = 0u;")
+    listPush(glslParts, "const uint sal_ns_4demo9BlendMode_Additive = 1u;")
+    listPush(glslParts, "10")
+    listPush(glslParts, "20")
+    requireFragments(glslText, glslParts)
+    assert(not containsText(glslText, "30"))
+
+    let wgslText = emitShaderStage(TargetWgsl, source)
+    assert(containsText(wgslText, "30i"))
+    assert(not containsText(wgslText, "20i"))
+  end
+end

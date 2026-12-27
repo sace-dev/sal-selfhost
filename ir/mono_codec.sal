@@ -1,0 +1,427 @@
+namespace ir.mono_codec
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  use ir::mono_derive
+
+  use ir::mono_schema
+
+  use util::text
+
+  use kernels::effect
+
+  record JsonFieldDescriptor
+    name: String
+    jsonKey: String
+    mirType: MirType
+    schema: String
+    isOptional: Bool
+  end
+
+  record JsonRecordDescriptor
+    name: String
+    fields: MirSeq<JsonFieldDescriptor>
+    fieldCount: Int
+    schema: String
+    isValid: Bool
+    error: String
+  end
+
+  function jsonFieldAt(fields: MirSeq<JsonFieldDescriptor>, targetIndex: Int) returns Option<JsonFieldDescriptor>
+    effects [alloc]
+  do
+    var cursor = fields
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          if position == targetIndex
+            return Some(unbox(head))
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- Computes schema-validated JSON field descriptors for `recordName`, rejecting `Secret<T>`.
+  function jsonRecordDescriptor(layouts: LayoutIndex, recordName: String) returns JsonRecordDescriptor effects [alloc]
+  do
+    let recordSchema = jsonSchemaForType(layouts, MirTypeRecord(recordName))
+    if not recordSchema.isValid
+      return JsonRecordDescriptor(recordName, MirNil, 0, "", false, recordSchema.error)
+    end
+    let declaration = match indexedName(layouts.records, recordName)
+      case Some(found)
+        found
+      case None
+        return JsonRecordDescriptor(recordName, MirNil, 0, "", false, "missing MIR record `" + recordName + "`")
+    end
+    var reverse: MirSeq<JsonFieldDescriptor> = MirNil
+    var count = 0
+    var cursor = declaration.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let fieldSchema = jsonSchemaForType(layouts, field.valueType)
+          if not fieldSchema.isValid
+            return JsonRecordDescriptor(recordName, MirNil, 0, "", false, fieldSchema.error)
+          end
+          var isOptional = false
+          match field.valueType
+            case MirTypeChoice(choiceName)
+              match indexedName(layouts.choices, choiceName)
+                case Some(choiceDeclaration)
+                  isOptional = isSome(optionInnerType(choiceDeclaration))
+                case None
+              end
+            else
+          end
+          reverse = MirCons(own(JsonFieldDescriptor(field.name, escapeJsonLiteral(field.name), field.valueType, fieldSchema.schema, isOptional)), own(reverse))
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    return JsonRecordDescriptor(recordName, orderedMir(reverse), count, recordSchema.schema, true, "")
+  end
+
+  private function emitPushByte(edit state: DeriveState, buffer: MirExpression, byteValue: MirExpression) effects [alloc]
+  do
+    emitFold(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_push", MirCons(own(buffer), own(MirCons(own(byteValue), own(MirNil)))), false), MirTypeUnit)))
+  end
+
+  private function emitAppendString(edit state: DeriveState, buffer: MirExpression, textValue: MirExpression) effects [alloc]
+  do
+    let chunk = MirExpression(MirExpressionRuntime("sal_rt_bytes_from_str", MirCons(own(textValue), own(MirNil)), false), MirTypeBytes)
+    emitFold(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_append", MirCons(own(buffer), own(MirCons(own(chunk), own(MirNil)))), false), MirTypeUnit)))
+  end
+
+  private function emitAppendLiteral(edit state: DeriveState, buffer: MirExpression, text: String) effects [alloc]
+  do
+    emitAppendString(edit state, buffer, MirExpression(MirExpressionString(text), MirTypeString))
+  end
+
+  private function byteCheck(byteLocal: MirExpression, code: Int) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionBinary(MirOperatorEqual, own(byteLocal), own(MirExpression(MirExpressionInteger(code as Int128), MirTypeInteger(MirInt64)))), MirTypeBool)
+  end
+
+  private function pushEscapePair(buffer: MirExpression, escapedByte: Int) returns MirSeq<MirStatement> effects [alloc]
+  do
+    let slash = MirExpression(MirExpressionInteger(92), MirTypeInteger(MirUInt8))
+    let second = MirExpression(MirExpressionInteger(escapedByte as Int128), MirTypeInteger(MirUInt8))
+    let firstCall = MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_push", MirCons(own(buffer), own(MirCons(own(slash), own(MirNil)))), false), MirTypeUnit))
+    let secondCall = MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_push", MirCons(own(buffer), own(MirCons(own(second), own(MirNil)))), false), MirTypeUnit))
+    return MirCons(own(firstCall), own(MirCons(own(secondCall), own(MirNil))))
+  end
+
+  private function ensureEscapeStringHelper(edit state: DeriveState) returns String effects [alloc]
+  do
+    let helperName = "__sal_json_escape_string"
+    if not rememberLowerName(edit state.seen, helperName)
+      return helperName
+    end
+    let outer = state.reverse
+    state.reverse = MirNil
+    let wordType = MirTypeInteger(MirInt64)
+    let inputLocal = MirExpression(MirExpressionLocal("input"), MirTypeString)
+    emitFold(edit state, MirLet("buffer", MirTypeBytes, MirExpression(MirExpressionRuntime("sal_rt_bytes_new", MirNil, false), MirTypeBytes)))
+    let bufferLocal = MirExpression(MirExpressionLocal("buffer"), MirTypeBytes)
+    emitPushByte(edit state, bufferLocal, MirExpression(MirExpressionInteger(34), MirTypeInteger(MirUInt8)))
+    emitFold(edit state, MirLet("length", wordType, MirExpression(MirExpressionRuntime("sal_rt_str_len", MirCons(own(inputLocal), own(MirNil)), false), wordType)))
+    let lengthLocal = MirExpression(MirExpressionLocal("length"), wordType)
+    let indexLocal = MirExpression(MirExpressionLocal("index"), wordType)
+    let byteLocal = MirExpression(MirExpressionLocal("byte"), wordType)
+    let rawPush = MirExpressionStatement(MirExpression(MirExpressionRuntime("sal_rt_bytes_push", MirCons(own(bufferLocal), own(MirCons(own(MirExpression(MirExpressionCast(own(byteLocal)), MirTypeInteger(MirUInt8))), own(MirNil)))), false), MirTypeUnit))
+    var branch: MirSeq<MirStatement> = MirCons(own(rawPush), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 9), pushEscapePair(bufferLocal, 116), branch)), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 13), pushEscapePair(bufferLocal, 114), branch)), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 10), pushEscapePair(bufferLocal, 110), branch)), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 12), pushEscapePair(bufferLocal, 102), branch)), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 8), pushEscapePair(bufferLocal, 98), branch)), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 92), pushEscapePair(bufferLocal, 92), branch)), own(MirNil))
+    branch = MirCons(own(MirIf(byteCheck(byteLocal, 34), pushEscapePair(bufferLocal, 34), branch)), own(MirNil))
+    let readByte = MirExpression(MirExpressionRuntime("sal_rt_str_byte_at", MirCons(own(inputLocal), own(MirCons(own(indexLocal), own(MirNil)))), true), wordType)
+    emitFold(edit state, MirForRange("index", wordType, MirExpression(MirExpressionInteger(0), wordType), lengthLocal, MirCons(own(MirLet("byte", wordType, readByte)), own(branch))))
+    emitPushByte(edit state, bufferLocal, MirExpression(MirExpressionInteger(34), MirTypeInteger(MirUInt8)))
+    emitFold(edit state, MirReturn(Some(MirExpression(MirExpressionRuntime("sal_rt_bytes_to_str", MirCons(own(bufferLocal), own(MirNil)), false), MirTypeString))))
+    let helper = MirFunction(helperName, MirCons(own(MirParameter("input", MirTypeString, MirModeRead)), own(MirNil)), MirTypeString, effectSingle(EffectAllocate), orderedMir(state.reverse), None)
+    state.functions = MirCons(own(helper), own(state.functions))
+    state.reverse = outer
+    return helperName
+  end
+
+  private function emitEncodeInteger(edit state: DeriveState, buffer: MirExpression, value: MirExpression) effects [alloc]
+  do
+    match value.valueType
+      case MirTypeInteger(width)
+        if width == MirInt8 or width == MirInt16 or width == MirInt32 or width == MirInt64
+          let wide = if width == MirInt64
+            value
+          else
+            MirExpression(MirExpressionCast(own(value)), MirTypeInteger(MirInt64))
+          end
+          emitAppendString(edit state, buffer, MirExpression(MirExpressionRuntime("sal_rt_str_from_i64", MirCons(own(wide), own(MirNil)), false), MirTypeString))
+        else if width == MirUInt8 or width == MirUInt16 or width == MirUInt32 or width == MirUInt64
+          let wide = if width == MirUInt64
+            value
+          else
+            MirExpression(MirExpressionCast(own(value)), MirTypeInteger(MirUInt64))
+          end
+          emitAppendString(edit state, buffer, MirExpression(MirExpressionRuntime("sal_rt_str_from_u64", MirCons(own(wide), own(MirNil)), false), MirTypeString))
+        else
+          let unsigned128 = MirTypeInteger(MirUInt128)
+          let unsigned64 = MirTypeInteger(MirUInt64)
+          let wide = if width == MirUInt128
+            value
+          else
+            MirExpression(MirExpressionCast(own(value)), unsigned128)
+          end
+          let mask = MirExpression(MirExpressionInteger(18446744073709551615), unsigned128)
+          let shift = MirExpression(MirExpressionInteger(64), unsigned128)
+          let low = MirExpression(MirExpressionCast(own(MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(wide), own(mask)), unsigned128))), unsigned64)
+          let high = MirExpression(MirExpressionCast(own(MirExpression(MirExpressionBinary(MirOperatorShiftRight, own(wide), own(shift)), unsigned128))), unsigned64)
+          emitAppendString(edit state, buffer, MirExpression(MirExpressionRuntime("sal_rt_str_from_u128", MirCons(own(low), own(MirCons(own(high), own(MirNil)))), false), MirTypeString))
+        end
+      else
+    end
+  end
+
+  private function emitEncodeSequence(edit state: DeriveState, buffer: MirExpression, value: MirExpression) effects [alloc]
+  do
+    let wordType = MirTypeInteger(MirInt64)
+    emitAppendLiteral(edit state, buffer, "[")
+    state.serial = state.serial + 1
+    let indexName = "index$" + integerText(state.serial)
+    let indexLocal = MirExpression(MirExpressionLocal(indexName), wordType)
+    let zeroWord = MirExpression(MirExpressionInteger(0), wordType)
+    var lengthValue = zeroWord
+    var itemValue = value
+    match value.valueType
+      case MirTypeArray(element, length)
+        lengthValue = MirExpression(MirExpressionInteger(length as Int128), wordType)
+        itemValue = MirExpression(MirExpressionArrayGet(own(value), own(indexLocal)), unbox(element))
+      case MirTypeContainer(_, arguments)
+        match arguments
+          case MirCons(head, _)
+            state.serial = state.serial + 1
+            let lengthName = "length$" + integerText(state.serial)
+            emitFold(edit state, MirLet(lengthName, wordType, MirExpression(MirExpressionRuntime("sal_rt_list_len", MirCons(own(value), own(MirNil)), false), wordType)))
+            lengthValue = MirExpression(MirExpressionLocal(lengthName), wordType)
+            itemValue = MirExpression(MirExpressionRuntime("sal_rt_list_get", MirCons(own(value), own(MirCons(own(indexLocal), own(MirNil)))), true), unbox(head))
+          case MirNil
+            return
+        end
+      else
+        return
+    end
+    let outer = state.reverse
+    state.reverse = MirNil
+    emitAppendLiteral(edit state, buffer, ",")
+    let commaBody = orderedMir(state.reverse)
+    state.reverse = MirNil
+    emitFold(edit state, MirIf(MirExpression(MirExpressionBinary(MirOperatorGreater, own(indexLocal), own(zeroWord)), MirTypeBool), commaBody, MirNil))
+    emitEncodeMember(edit state, buffer, itemValue)
+    let loopBody = orderedMir(state.reverse)
+    state.reverse = outer
+    emitFold(edit state, MirForRange(indexName, wordType, zeroWord, lengthValue, loopBody))
+    emitAppendLiteral(edit state, buffer, "]")
+  end
+
+  private function emitEncodeRecordBody(edit state: DeriveState, buffer: MirExpression, value: MirExpression) effects [alloc]
+  do
+    let recordName = match value.valueType
+      case MirTypeRecord(name)
+        name
+      else
+        return
+    end
+    let declaration = match indexedName(state.layouts.records, recordName)
+      case Some(found)
+        found
+      case None
+        listPush(state.errors, state.owner + ": missing MIR record declaration `" + recordName + "`")
+        return
+    end
+    emitAppendLiteral(edit state, buffer, "{")
+    var cursor = declaration.fields
+    var isFirst = true
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          var prefix = escapeJsonLiteral(field.name) + ":"
+          if not isFirst
+            prefix = "," + prefix
+          end
+          emitAppendLiteral(edit state, buffer, prefix)
+          emitEncodeMember(edit state, buffer, MirExpression(MirExpressionField(own(value), field.name), field.valueType))
+          isFirst = false
+          cursor = unbox(tail)
+      end
+    end
+    emitAppendLiteral(edit state, buffer, "}")
+  end
+
+  private function emitEncodeChoiceBody(edit state: DeriveState, buffer: MirExpression, value: MirExpression) effects [alloc]
+  do
+    let choiceName = match value.valueType
+      case MirTypeChoice(name)
+        name
+      else
+        return
+    end
+    let declaration = match indexedName(state.layouts.choices, choiceName)
+      case Some(found)
+        found
+      case None
+        listPush(state.errors, state.owner + ": missing MIR choice declaration `" + choiceName + "`")
+        return
+    end
+    let isOption = isSome(optionInnerType(declaration))
+    let isUnitEnum = not isOption and isUnitOnlyChoice(declaration)
+    let outer = state.reverse
+    var arms: MirSeq<MirArm> = MirNil
+    var cursor = declaration.variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let shortName = variantShortName(declaration.name, variant.name)
+          var bindings: MirSeq<MirBinding> = MirNil
+          state.reverse = MirNil
+          if isOption
+            if shortName == "None"
+              emitAppendLiteral(edit state, buffer, "null")
+            else
+              match variant.fields
+                case MirCons(first, _)
+                  let field = unbox(first)
+                  state.serial = state.serial + 1
+                  let localName = "option$" + integerText(state.serial)
+                  bindings = MirCons(own(MirBinding(localName, field.name, field.valueType)), own(MirNil))
+                  emitEncodeMember(edit state, buffer, MirExpression(MirExpressionLocal(localName), field.valueType))
+                case MirNil
+              end
+            end
+          else if isUnitEnum
+            emitAppendLiteral(edit state, buffer, escapeJsonLiteral(shortName))
+          else
+            emitAppendLiteral(edit state, buffer, "{\"tag\":" + escapeJsonLiteral(shortName))
+            var reverseBindings: MirSeq<MirBinding> = MirNil
+            var fieldCursor = variant.fields
+            while true
+              match fieldCursor
+                case MirNil
+                  break
+                case MirCons(fieldHead, fieldTail)
+                  let field = unbox(fieldHead)
+                  state.serial = state.serial + 1
+                  let localName = "field$" + integerText(state.serial)
+                  reverseBindings = MirCons(own(MirBinding(localName, field.name, field.valueType)), own(reverseBindings))
+                  emitAppendLiteral(edit state, buffer, "," + escapeJsonLiteral(field.name) + ":")
+                  emitEncodeMember(edit state, buffer, MirExpression(MirExpressionLocal(localName), field.valueType))
+                  fieldCursor = unbox(fieldTail)
+              end
+            end
+            bindings = orderedMir(reverseBindings)
+            emitAppendLiteral(edit state, buffer, "}")
+          end
+          arms = MirCons(own(MirArm(MirPatternVariant(variant.name, variant.tag, bindings), orderedMir(state.reverse))), own(arms))
+          cursor = unbox(tail)
+      end
+    end
+    state.reverse = outer
+    emitFold(edit state, MirMatch(value, orderedMir(arms)))
+  end
+
+  private function emitEncodeMember(edit state: DeriveState, buffer: MirExpression, value: MirExpression) effects [alloc]
+  do
+    match value.valueType
+      case MirTypeString
+        let escapeHelper = ensureEscapeStringHelper(edit state)
+        emitAppendString(edit state, buffer, MirExpression(MirExpressionCall(escapeHelper, MirCons(own(MirArgumentValue(value)), own(MirNil))), MirTypeString))
+      case MirTypeBool
+        let outer = state.reverse
+        state.reverse = MirNil
+        emitAppendLiteral(edit state, buffer, "true")
+        let trueBranch = orderedMir(state.reverse)
+        state.reverse = MirNil
+        emitAppendLiteral(edit state, buffer, "false")
+        let falseBranch = orderedMir(state.reverse)
+        state.reverse = outer
+        emitFold(edit state, MirIf(value, trueBranch, falseBranch))
+      case MirTypeInteger(_)
+        emitEncodeInteger(edit state, buffer, value)
+      case MirTypeFloat32
+        let widened = MirExpression(MirExpressionCast(own(value)), MirTypeFloat64)
+        let bits = MirExpression(MirExpressionRuntime(ir::mir_operations::float64ToBitsSymbol(), MirCons(own(widened), own(MirNil)), false), MirTypeInteger(MirUInt64))
+        emitAppendString(edit state, buffer, MirExpression(MirExpressionRuntime("sal_rt_str_from_f64", MirCons(own(bits), own(MirNil)), false), MirTypeString))
+      case MirTypeFloat64
+        let bits = MirExpression(MirExpressionRuntime(ir::mir_operations::float64ToBitsSymbol(), MirCons(own(value), own(MirNil)), false), MirTypeInteger(MirUInt64))
+        emitAppendString(edit state, buffer, MirExpression(MirExpressionRuntime("sal_rt_str_from_f64", MirCons(own(bits), own(MirNil)), false), MirTypeString))
+      case MirTypeUnit
+        emitAppendLiteral(edit state, buffer, "null")
+      case MirTypeOwn(inner)
+        emitEncodeMember(edit state, buffer, MirExpression(MirExpressionUnbox(own(value), false), unbox(inner)))
+      case MirTypeContainer(_, _)
+        let encoded = deriveJsonEncodeCall(edit state, value)
+        emitAppendString(edit state, buffer, encoded)
+      else
+        if structuralType(value.valueType)
+          let encoded = deriveJsonEncodeCall(edit state, value)
+          emitAppendString(edit state, buffer, encoded)
+        else
+          listPush(state.errors, state.owner + ": unsupported type in JSON codec derivation")
+        end
+    end
+  end
+
+  -- Generates (once) and calls `__sal_json_encode_<Type>(value) -> String`, rejecting `Secret<T>`.
+  function deriveJsonEncodeCall(edit state: DeriveState, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let validated = jsonSchemaForType(state.layouts, value.valueType)
+    if not validated.isValid
+      listPush(state.errors, state.owner + ": " + validated.error)
+      return MirExpression(MirExpressionString(""), MirTypeString)
+    end
+    let helperName = "__sal_json_encode_" + codecTypeKey(value.valueType)
+    if rememberLowerName(edit state.seen, helperName)
+      let outer = state.reverse
+      state.reverse = MirNil
+      let valueLocal = MirExpression(MirExpressionLocal("value"), value.valueType)
+      emitFold(edit state, MirLet("buffer", MirTypeBytes, MirExpression(MirExpressionRuntime("sal_rt_bytes_new", MirNil, false), MirTypeBytes)))
+      let bufferLocal = MirExpression(MirExpressionLocal("buffer"), MirTypeBytes)
+      match value.valueType
+        case MirTypeRecord(_)
+          emitEncodeRecordBody(edit state, bufferLocal, valueLocal)
+        case MirTypeChoice(_)
+          emitEncodeChoiceBody(edit state, bufferLocal, valueLocal)
+        case MirTypeArray(_, _)
+          emitEncodeSequence(edit state, bufferLocal, valueLocal)
+        case MirTypeContainer(_, _)
+          emitEncodeSequence(edit state, bufferLocal, valueLocal)
+        else
+          emitEncodeMember(edit state, bufferLocal, valueLocal)
+      end
+      emitFold(edit state, MirReturn(Some(MirExpression(MirExpressionRuntime("sal_rt_bytes_to_str", MirCons(own(bufferLocal), own(MirNil)), false), MirTypeString))))
+      let helper = MirFunction(helperName, MirCons(own(MirParameter("value", value.valueType, MirModeRead)), own(MirNil)), MirTypeString, effectSingle(EffectAllocate), orderedMir(state.reverse), None)
+      state.functions = MirCons(own(helper), own(state.functions))
+      state.reverse = outer
+    end
+    return MirExpression(MirExpressionCall(helperName, MirCons(own(MirArgumentValue(value)), own(MirNil))), MirTypeString)
+  end
+end

@@ -1,0 +1,369 @@
+namespace frontend.flat_check.gpu_layout
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::gpu_types
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  -- Portable GPU size and alignment summary across std140, std430, and Metal.
+  record GpuSizeAlign
+    std140Size: Int
+    std140Align: Int
+    std430Size: Int
+    std430Align: Int
+    metalSize: Int
+    isValid: Bool
+  end
+
+  -- Computed offsets, sizes, alignments, and leading padding for one `gpu_layout` record field.
+  record GpuFieldLayout
+    fieldIndex: Int
+    name: String
+    std140Offset: Int
+    std140Size: Int
+    std140Align: Int
+    std430Offset: Int
+    std430Size: Int
+    std430Align: Int
+    metalOffset: Int
+    metalSize: Int
+    paddingBefore: Int
+  end
+
+  -- Complete computed layout for a `gpu_layout` record, reusable by codec and GPU backends.
+  record GpuRecordLayout
+    std140Size: Int
+    std140Align: Int
+    std430Size: Int
+    std430Align: Int
+    metalSize: Int
+    explicitAlign: Int
+    fields: List<GpuFieldLayout>
+    isValid: Bool
+  end
+
+  record GpuTypeReason
+    message: String
+    hint: String
+  end
+
+  private record CheckedGpuField
+    field: FieldRow
+    layout: GpuFieldLayout
+  end
+
+  private record FieldDivergenceState
+    previousName: String
+    reportedOffsetShift: Bool
+  end
+
+  function gpuRoundUp(offset: Int, alignment: Int) returns Int
+  do
+    if alignment <= 1
+      return offset
+    end
+    let remainder = offset % alignment
+    if remainder == 0
+      return offset
+    end
+    return offset + (alignment - remainder)
+  end
+
+  function invalidGpuSizeAlign() returns GpuSizeAlign
+  do
+    return GpuSizeAlign(0, 0, 0, 0, 0, false)
+  end
+
+  function isPayloadFreeChoice(index: FlatIndex, declaration: Int) returns Bool
+  do
+    let row = listGet(index.declarations, declaration)
+    if declarationKind(row) != declaredChoice() or childListLength(index.tree, row.typeParameters) > 0
+      return false
+    end
+    for position in row.firstMember..row.firstMember + row.memberCount
+      if listGet(index.variants, position).fieldCount > 0
+        return false
+      end
+    end
+    return row.memberCount > 0
+  end
+
+  -- Computes exact std140, std430, and Metal size/alignment for any GPU-shareable type.
+  function gpuTypeSizeAlign(index: FlatIndex, valueType: Int, depth: Int) returns GpuSizeAlign effects [alloc]
+  do
+    if depth <= 0 or valueType == 0
+      return invalidGpuSizeAlign()
+    end
+    let current = peeledType(index, valueType)
+    if isGpuScalarType(current)
+      return GpuSizeAlign(4, 4, 4, 4, 4, true)
+    end
+    let kind = kindOf(index.types, current)
+    if kind == kindArrayType()
+      let row = typeAt(index.types, current)
+      let count = row.second
+      if count <= 0
+        return invalidGpuSizeAlign()
+      end
+      let inner = gpuTypeSizeAlign(index, row.first, depth - 1)
+      if not inner.isValid
+        return invalidGpuSizeAlign()
+      end
+      let std140Align = max(inner.std140Align, 16)
+      let std140Stride = gpuRoundUp(inner.std140Size, std140Align)
+      let std430Align = inner.std430Align
+      let std430Stride = gpuRoundUp(inner.std430Size, std430Align)
+      let metalStride = gpuRoundUp(inner.metalSize, std430Align)
+      return GpuSizeAlign(std140Stride * count, std140Align, std430Stride * count, std430Align, metalStride * count, true)
+    end
+    if kind == kindNamedType()
+      let metrics = gpuMathMetricsByName(gpuRootTypeName(index.types, current))
+      if metrics.isValid
+        return GpuSizeAlign(metrics.std140Size, metrics.std140Align, metrics.std430Size, metrics.std430Align, metrics.metalSize, true)
+      end
+      let declared = declaredOf(index.types, current)
+      if declared.kind == declaredRecord()
+        let recordRow = listGet(index.declarations, declared.declaration)
+        if not hasFlag(nodeAt(index.tree, recordRow.node), flagGpuLayout()) or childListLength(index.tree, recordRow.typeParameters) > 0
+          return invalidGpuSizeAlign()
+        end
+        let nested = gpuRecordLayoutDepth(index, recordRow, depth - 1)
+        if not nested.isValid
+          return invalidGpuSizeAlign()
+        end
+        let std140Align = max(nested.std140Align, 16)
+        let std140Size = gpuRoundUp(nested.std140Size, std140Align)
+        return GpuSizeAlign(std140Size, std140Align, nested.std430Size, nested.std430Align, nested.metalSize, true)
+      end
+      if declared.kind == declaredChoice() and isPayloadFreeChoice(index, declared.declaration)
+        return GpuSizeAlign(4, 4, 4, 4, 4, true)
+      end
+    end
+    return invalidGpuSizeAlign()
+  end
+
+  private function gpuRecordLayoutDepth(index: FlatIndex, row: DeclarationRow, depth: Int) returns GpuRecordLayout effects [alloc]
+  do
+    let fields: List<GpuFieldLayout> = listNew()
+    if depth <= 0 or row.memberCount <= 0
+      return GpuRecordLayout(0, 0, 0, 0, 0, explicitAlignFromHead(row.head), fields, false)
+    end
+    var cursorStd140 = 0
+    var cursorStd430 = 0
+    var cursorMetal = 0
+    var largestStd140Align = 1
+    var largestStd430Align = 1
+    var allValid = true
+    for offset in 0..row.memberCount
+      let field = listGet(index.fields, row.firstMember + offset)
+      let name = symbolName(index, field.symbol)
+      let metrics = gpuTypeSizeAlign(index, field.valueType, depth - 1)
+      if not metrics.isValid
+        allValid = false
+        continue
+      end
+      let std140Offset = gpuRoundUp(cursorStd140, metrics.std140Align)
+      let std430Offset = gpuRoundUp(cursorStd430, metrics.std430Align)
+      let metalOffset = gpuRoundUp(cursorMetal, metrics.std430Align)
+      let paddingBefore = std430Offset - cursorStd430
+      listPush(fields, GpuFieldLayout(offset, name, std140Offset, metrics.std140Size, metrics.std140Align, std430Offset, metrics.std430Size, metrics.std430Align, metalOffset, metrics.metalSize, paddingBefore))
+      cursorStd140 = std140Offset + metrics.std140Size
+      cursorStd430 = std430Offset + metrics.std430Size
+      cursorMetal = metalOffset + metrics.metalSize
+      if metrics.std140Align > largestStd140Align
+        largestStd140Align = metrics.std140Align
+      end
+      if metrics.std430Align > largestStd430Align
+        largestStd430Align = metrics.std430Align
+      end
+    end
+    let explicitAlign = explicitAlignFromHead(row.head)
+    let finalStd140Align = max(largestStd140Align, explicitAlign)
+    let finalStd430Align = max(largestStd430Align, explicitAlign)
+    let totalStd140 = gpuRoundUp(cursorStd140, finalStd140Align)
+    let totalStd430 = gpuRoundUp(cursorStd430, finalStd430Align)
+    let totalMetal = gpuRoundUp(cursorMetal, finalStd430Align)
+    return GpuRecordLayout(totalStd140, finalStd140Align, totalStd430, finalStd430Align, totalMetal, explicitAlign, fields, allValid)
+  end
+
+  -- Reusable per-field layout computation for Wave 2C-4 (`mono_codec`) and Wave 2D (`backends/devices`).
+  function gpuFieldLayout(index: FlatIndex, row: DeclarationRow) returns GpuRecordLayout effects [alloc]
+  do
+    return gpuRecordLayoutDepth(index, row, 16)
+  end
+
+  -- Reusable record size/alignment summary for Wave 2C-4 (`mono_codec`) and Wave 2D (`backends/devices`).
+  function gpuRecordSizeAlign(index: FlatIndex, row: DeclarationRow) returns GpuSizeAlign effects [alloc]
+  do
+    let layout = gpuFieldLayout(index, row)
+    return GpuSizeAlign(layout.std140Size, layout.std140Align, layout.std430Size, layout.std430Align, layout.metalSize, layout.isValid)
+  end
+
+  -- Returns empty message when `valueType` is valid inside a host-shared GPU buffer / `gpu_layout` record.
+  function gpuBufferTypeReason(index: FlatIndex, valueType: Int, depth: Int) returns GpuTypeReason effects [alloc]
+  do
+    if depth <= 0 or valueType == typeUnknown()
+      return GpuTypeReason("", "")
+    end
+    let current = peeledType(index, valueType)
+    let label = formatType(index.types, valueType)
+    if current == typeBool()
+      return GpuTypeReason("`Bool` is not host-shareable in a `gpu_layout` record or GPU buffer", "use `UInt32` or `Int32` (0 for false, 1 for true) instead of `Bool`")
+    end
+    if isGpuScalarType(current)
+      return GpuTypeReason("", "")
+    end
+    if isPrimitive(current)
+      if current == typeString() or current == typeBytes() or current == typeStringSlice() or current == typeScope() or current == typeDecimal() or current == typeUnit()
+        return GpuTypeReason("non-GPU-safe type `" + label + "` is not allowed in a `gpu_layout` record or GPU buffer", "use fixed-size GPU scalar (`Float32`, `Int32`, `UInt32`, `Float16`), vector, matrix, `Array<T, N>`, or `gpu_layout` record types")
+      end
+      return GpuTypeReason("scalar type `" + label + "` is not portable across std140/std430/Metal GPU buffers", "use `Float32`, `Int32`, `UInt32`, or `Float16` instead")
+    end
+    let kind = kindOf(index.types, current)
+    if kind == kindArrayType()
+      let row = typeAt(index.types, current)
+      if row.second <= 0
+        return GpuTypeReason("fixed array `" + label + "` in a GPU buffer must have positive length", "use a positive array length `N >= 1`")
+      end
+      return gpuBufferTypeReason(index, row.first, depth - 1)
+    end
+    if kind == kindNamedType()
+      let row = typeAt(index.types, current)
+      if row.first <= 0
+        return GpuTypeReason("", "")
+      end
+      if isGpuMathType(index.types, current)
+        return GpuTypeReason("", "")
+      end
+      if isGpuAddressSpaceType(index.types, current)
+        return GpuTypeReason("GPU address-space handle `" + label + "` cannot be stored inside a `gpu_layout` record or nested GPU buffer", "pass address-space buffers directly as parameters to `gpu` functions")
+      end
+      let declared = declaredOf(index.types, current)
+      if declared.kind == declaredRecord()
+        let recordRow = listGet(index.declarations, declared.declaration)
+        if not hasFlag(nodeAt(index.tree, recordRow.node), flagGpuLayout())
+          return GpuTypeReason("record `" + label + "` is not declared `gpu_layout` and cannot be stored in a GPU buffer", "add `gpu_layout` to record `" + label + "` or replace it with GPU math/scalar fields")
+        end
+        if childListLength(index.tree, recordRow.typeParameters) > 0
+          return GpuTypeReason("generic record `" + label + "` cannot be stored in a `gpu_layout` record", "declare a concrete non-generic `gpu_layout` record")
+        end
+        return GpuTypeReason("", "")
+      end
+      if declared.kind == declaredChoice()
+        if isPayloadFreeChoice(index, declared.declaration)
+          return GpuTypeReason("", "")
+        end
+        return GpuTypeReason("choice `" + label + "` with payload fields or type parameters is not allowed in a GPU buffer", "use a payload-free `choice` (represented as `UInt32`) or a `gpu_layout` record")
+      end
+    end
+    return GpuTypeReason("non-GPU-safe type `" + label + "` is not allowed in a `gpu_layout` record or GPU buffer", "replace `" + label + "` with fixed-size GPU scalar, vector, matrix, `Array<T, N>`, or `gpu_layout` record types")
+  end
+
+  private function divergenceHint(index: FlatIndex, valueType: Int, typeLabel: String) returns String effects [alloc]
+  do
+    let current = peeledType(index, valueType)
+    let rootName = gpuRootTypeName(index.types, current)
+    if rootName == "Mat2f"
+      return "replace `Mat2f` with `Vec4f` or two `Vec4f` columns / `Mat4f` so std140 and std430 layouts match"
+    end
+    if kindOf(index.types, current) == kindArrayType()
+      return "pack array elements into 16-byte aligned elements (e.g. `Array<Vec4f, N>` or an `align(16) gpu_layout` record) so std140 stride matches std430"
+    end
+    return "add `align(16)` and pad nested record `" + typeLabel + "` to a multiple of 16 bytes so std140 and std430 layouts match"
+  end
+
+  private function checkFieldDivergence(edit index: FlatIndex, target: CheckedGpuField, edit state: FieldDivergenceState)
+    effects [alloc]
+  do
+    let field = target.field
+    let fieldLayout = target.layout
+    let typeLabel = formatType(index.types, field.valueType)
+    if fieldLayout.metalOffset != fieldLayout.std430Offset
+      let message = "field `" + fieldLayout.name + "` diverges across GPU layouts (std140/std430 offset " + integerText(fieldLayout.std430Offset) + " vs Metal offset " + integerText(fieldLayout.metalOffset) + " after 3-component vector `" + state.previousName + "`)"
+      let hint = "replace `" + state.previousName + "` with a 4-component vector (`Vec4f`/`Vec4i`/`Vec4u`) or add explicit padding so `" + fieldLayout.name + "` starts at offset " + integerText(fieldLayout.metalOffset)
+      reportNode(edit index, stageWellFormed(), Note(field.node, message, hint))
+      state.reportedOffsetShift = true
+    else if fieldLayout.std140Size != fieldLayout.std430Size or fieldLayout.std140Align != fieldLayout.std430Align
+      let message = "field `" + fieldLayout.name + ": " + typeLabel + "` diverges between std140 (size " + integerText(fieldLayout.std140Size) + ", align " + integerText(fieldLayout.std140Align) + ") and std430 (size " + integerText(fieldLayout.std430Size) + ", align " + integerText(fieldLayout.std430Align) + ")"
+      let hint = divergenceHint(index, field.valueType, typeLabel)
+      reportNode(edit index, stageWellFormed(), Note(field.node, message, hint))
+      state.reportedOffsetShift = true
+    else if fieldLayout.std140Offset != fieldLayout.std430Offset and not state.reportedOffsetShift
+      let targetOffset = max(fieldLayout.std140Offset, fieldLayout.std430Offset)
+      let message = "field `" + fieldLayout.name + "` starts at std140 offset " + integerText(fieldLayout.std140Offset) + " vs std430 offset " + integerText(fieldLayout.std430Offset)
+      let hint = "add explicit padding or `align(16)` on preceding fields so both layouts place `" + fieldLayout.name + "` at offset " + integerText(targetOffset)
+      reportNode(edit index, stageWellFormed(), Note(field.node, message, hint))
+      state.reportedOffsetShift = true
+    end
+    state.previousName = fieldLayout.name
+  end
+
+  -- Validates a `gpu_layout` record declaration against portable std140/std430/Metal layout rules.
+  function checkGpuRecordLayout(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
+  do
+    let node = nodeAt(index.tree, row.node)
+    if hasFlag(node, flagCompact()) or hasFlag(node, flagCLayout())
+      reportNode(edit index, stageWellFormed(), Note(row.node, "cannot combine `gpu_layout` with `compact` or `c_layout` on the same record", "remove `compact`/`c_layout` or `gpu_layout`"))
+      return
+    end
+    let owner = siteName(index)
+    if childListLength(index.tree, row.typeParameters) > 0
+      reportNode(edit index, stageWellFormed(), Note(row.node, "`gpu_layout` record `" + owner + "` cannot have generic type parameters", "declare a concrete `gpu_layout` record with fixed field types"))
+      return
+    end
+    if row.memberCount == 0
+      reportNode(edit index, stageWellFormed(), Note(row.node, "`gpu_layout` record `" + owner + "` must have at least one field", "add at least one GPU-shareable field"))
+      return
+    end
+    var hasTypeError = false
+    for offset in 0..row.memberCount
+      let field = listGet(index.fields, row.firstMember + offset)
+      let reason = gpuBufferTypeReason(index, field.valueType, 16)
+      if stringLength(reason.message) > 0
+        let name = symbolName(index, field.symbol)
+        reportNode(edit index, stageWellFormed(), Note(field.node, "invalid field `" + name + "` in `gpu_layout` record `" + owner + "`: " + reason.message, reason.hint))
+        hasTypeError = true
+      end
+    end
+    if hasTypeError
+      return
+    end
+    let layout = gpuFieldLayout(index, row)
+    var naturalAlign = 1
+    for offset in 0..listLength(layout.fields)
+      let fieldLayout = listGet(layout.fields, offset)
+      let required = max(fieldLayout.std140Align, fieldLayout.std430Align)
+      if required > naturalAlign
+        naturalAlign = required
+      end
+    end
+    if layout.explicitAlign != 0 and layout.explicitAlign < naturalAlign
+      let message = "gpu_layout explicit alignment `align(" + integerText(layout.explicitAlign) + ")` cannot be smaller than required GPU alignment (" + integerText(naturalAlign) + ")"
+      reportNode(edit index, stageWellFormed(), Note(row.node, message, "use `align(" + integerText(naturalAlign) + ")` or a larger power of two"))
+    end
+    var state = FieldDivergenceState("", false)
+    for offset in 0..listLength(layout.fields)
+      let field = listGet(index.fields, row.firstMember + offset)
+      let fieldLayout = listGet(layout.fields, offset)
+      checkFieldDivergence(edit index, CheckedGpuField(field, fieldLayout), edit state)
+    end
+  end
+end

@@ -9,11 +9,6 @@ namespace ir.secret_lower
 
   use ir::cow_values
 
-  -- Both passes share lexical unwinding. Only the active pass may introduce
-  -- releases for its class of storage; explicit earlier drops kill the slot.
-  -- One frame serves a whole routine: `enterBlock` and `leaveBlock` set aside what a nested block has
-  -- of its own. `managed` lists the slots in scope that some pass must release, innermost first.
-  -- `splitsReturns` also gives every computed result its name, as `ScrubLocals` would have.
   record ReleaseFrame
     signatures: MirNameIndex<MirExtern>
     pass: ReleasePass
@@ -24,6 +19,7 @@ namespace ir.secret_lower
     reverse: MirSeq<MirStatement>
     fresh: Option<String>
     loopFloor: Int
+    protectedFloor: Int
     serial: Int
     scrubSerial: Int
   end
@@ -51,23 +47,24 @@ namespace ir.secret_lower
       reverse: MirNil,
       fresh: None,
       loopFloor: 0,
+      protectedFloor: 0,
       serial: 0,
       scrubSerial: 0,
     )
   end
 
-  -- What an enclosing block gets back once a nested one is done.
   record OuterBlock
     floor: Int
     dropped: DropState
     managed: MirSeq<ManagedSlot>
     reverse: MirSeq<MirStatement>
     loopFloor: Int
+    protectedFloor: Int
   end
 
   function enterBlock(edit frame: ReleaseFrame) returns OuterBlock effects [alloc]
   do
-    let outer = OuterBlock(frame.slots.count, frame.path.dropped, frame.managed, frame.reverse, frame.loopFloor)
+    let outer = OuterBlock(frame.slots.count, frame.path.dropped, frame.managed, frame.reverse, frame.loopFloor, frame.protectedFloor)
     frame.path.dropped = forkDrops(outer.dropped)
     frame.path.reachable = true
     frame.reverse = MirNil
@@ -82,6 +79,7 @@ namespace ir.secret_lower
     frame.managed = outer.managed
     frame.reverse = outer.reverse
     frame.loopFloor = outer.loopFloor
+    frame.protectedFloor = outer.protectedFloor
   end
 
   -- How a nested block ends.
@@ -206,5 +204,168 @@ namespace ir.secret_lower
           remaining = unbox(tail)
       end
     end
+  end
+
+  use ir::cow_lower
+
+  function armsOverwriteState(name: String, arms: MirSeq<MirArm>) returns OverwriteState effects [alloc]
+  do
+    if not ir::lower_request::hasItems(arms)
+      return OverwriteBlocked
+    end
+    var combined = OverwriteDone
+    var started = false
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          return combined
+        case MirCons(head, tail)
+          let armState = blockOverwriteState(name, unbox(head).body)
+          if not started
+            combined = armState
+            started = true
+          else
+            combined = combineOverwriteStates(combined, armState)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return combined
+  end
+
+  function blockOverwriteState(name: String, body: MirSeq<MirStatement>) returns OverwriteState effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return OverwriteUntouched
+        case MirCons(head, tail)
+          let step = match unbox(head)
+            case MirLet(local, _, value)
+              if local == name or expressionMentionsLocal(name, value)
+                OverwriteBlocked
+              else
+                OverwriteUntouched
+              end
+            case MirAssign(place, value)
+              if expressionMentionsLocal(name, value)
+                OverwriteBlocked
+              else
+                match place
+                  case PlaceLocal(target, _)
+                    if target == name
+                      OverwriteDone
+                    else
+                      OverwriteUntouched
+                    end
+                  case PlaceField(_, _, _)
+                    if storageRoot(place).name == name
+                      OverwriteBlocked
+                    else
+                      OverwriteUntouched
+                    end
+                end
+              end
+            case MirArraySet(place, index, value)
+              if storageRoot(place).name == name or expressionMentionsLocal(name, index) or expressionMentionsLocal(name, value)
+                OverwriteBlocked
+              else
+                OverwriteUntouched
+              end
+            case MirIf(condition, thenBody, elseBody)
+              if expressionMentionsLocal(name, condition)
+                OverwriteBlocked
+              else
+                combineOverwriteStates(blockOverwriteState(name, thenBody), blockOverwriteState(name, elseBody))
+              end
+            case MirMatch(scrutinee, arms)
+              if expressionMentionsLocal(name, scrutinee)
+                OverwriteBlocked
+              else
+                armsOverwriteState(name, arms)
+              end
+            case MirWhile(condition, nested)
+              if expressionMentionsLocal(name, condition) or blockMentionsLocal(name, nested) or blockHasReturn(nested)
+                OverwriteBlocked
+              else
+                OverwriteUntouched
+              end
+            case MirForRange(loopVariable, _, rangeStart, rangeEnd, nested)
+              if loopVariable == name or expressionMentionsLocal(name, rangeStart) or expressionMentionsLocal(name, rangeEnd) or blockMentionsLocal(name, nested) or blockHasReturn(nested)
+                OverwriteBlocked
+              else
+                OverwriteUntouched
+              end
+            case MirExpressionStatement(value)
+              if expressionMentionsLocal(name, value)
+                OverwriteBlocked
+              else
+                OverwriteUntouched
+              end
+            case MirTrapIf(condition, _, _)
+              if expressionMentionsLocal(name, condition)
+                OverwriteBlocked
+              else if ir::verify::alwaysTrue(condition)
+                OverwriteDone
+              else
+                OverwriteUntouched
+              end
+            case MirDrop(place)
+              if storageRoot(place).name == name
+                OverwriteBlocked
+              else
+                OverwriteUntouched
+              end
+            else
+              OverwriteBlocked
+          end
+          if step != OverwriteUntouched
+            return step
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return OverwriteUntouched
+  end
+
+  record LastUseQuery
+    targetName: String
+    valueType: MirType
+    value: MirExpression
+    rest: MirSeq<MirStatement>
+  end
+
+  record LastUseMatch
+    index: Int
+    name: String
+  end
+
+  function lastUseSource(frame: ReleaseFrame, query: LastUseQuery) returns LastUseMatch effects [alloc]
+  do
+    if frame.pass != ReleaseOwners or not managesStorage(frame.pass, query.valueType)
+      return LastUseMatch(-1, "")
+    end
+    if util::text::startsWith(query.targetName, "saved$") or util::text::startsWith(query.targetName, "$")
+      return LastUseMatch(-1, "")
+    end
+    match query.value.kind
+      case MirExpressionLocal(sourceName)
+        if sourceName == query.targetName or query.value.valueType != query.valueType
+          return LastUseMatch(-1, "")
+        end
+        let found = lookupSlot(frame.slots, frame.path, sourceName)
+        if found.index < frame.protectedFloor or found.dropped or slotMode(found.marks) != slotTake()
+          return LastUseMatch(-1, "")
+        end
+        if blockMentionsLocal(sourceName, query.rest)
+          return LastUseMatch(-1, "")
+        end
+        return LastUseMatch(found.index, sourceName)
+      else
+        return LastUseMatch(-1, "")
+    end
+    return LastUseMatch(-1, "")
   end
 end

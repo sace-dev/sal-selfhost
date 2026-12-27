@@ -1,0 +1,381 @@
+namespace prove.fn_contracts
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use prove::callees
+
+  use prove::primitives
+
+  use prove::refined_ids
+
+  use prove::fn_contracts_types
+
+  use prove::fn_contracts_extract
+
+  use prove::fn_contracts_instrument
+
+  use prove::fn_contracts_mir
+
+  private record VerifierSiteState
+    nextSite: UInt32
+    addedSites: FirSeq<ObligationSite>
+  end
+
+  function normalizeClosureMir(lowered: LoweredProgram) returns LoweredProgram effects [alloc]
+  do
+    return normalizeClosureEnvironments(lowered)
+  end
+
+  function isContractSpecificationFunction(name: String) returns Bool
+  do
+    return isFunctionContractStub(name)
+  end
+
+  function isContractedCallTarget(name: String) returns Bool
+  do
+    return isFunctionContractCall(name)
+  end
+
+  function contractCallSpecification(name: String) returns String effects [alloc]
+  do
+    return decodeFunctionContractCall(name).contractName
+  end
+
+  function contractCallUnderlying(name: String) returns String effects [alloc]
+  do
+    return decodeFunctionContractCall(name).actualCallee
+  end
+
+  function contractCallArguments(name: String, row: Operands) returns Operands effects [alloc]
+  do
+    let skipCount = decodeFunctionContractCall(name).skipCount
+    if skipCount <= 0
+      return row
+    end
+    let sliced: List<prove::symbolic::SymbolicValue> = listNew()
+    for index in skipCount..listLength(row.values)
+      listPush(sliced, listGet(row.values, index))
+    end
+    return Operands(sliced, row.facts)
+  end
+
+  private function bindingsToParameters(bindings: FirSeq<FirBinding>) returns FirSeq<FirParameter> effects [alloc]
+  do
+    var cursor = bindings
+    var reversed: FirSeq<FirParameter> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          reversed = FirCons(own(FirParameter(unbox(head), false)), own(reversed))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reversed)
+  end
+
+  private function contractStubFunction(contract: FunctionTypeContract) returns FirFunction effects [alloc]
+  do
+    return FirFunction(
+      name: contract.contractName,
+      parameters: bindingsToParameters(contract.parameterBindings),
+      returnType: contract.returnType,
+      requiresClauses: contract.requiresClauses,
+      ensuresClauses: contract.ensuresClauses,
+      body: FirExpressionReturn(own(FirExpressionDefault(contract.returnType))),
+      sites: FirNil,
+      hasTargetOverrides: false,
+    )
+  end
+
+  private function prependBindings(prefix: FirSeq<FirBinding>, existing: FirSeq<FirBinding>) returns FirSeq<FirBinding>
+    effects [alloc]
+  do
+    var reversed: FirSeq<FirBinding> = FirNil
+    var cursor = prefix
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          reversed = FirCons(head, own(reversed))
+          cursor = unbox(tail)
+      end
+    end
+    var combined = existing
+    while true
+      match reversed
+        case FirNil
+          break
+        case FirCons(head, tail)
+          combined = FirCons(head, own(combined))
+          reversed = unbox(tail)
+      end
+    end
+    return combined
+  end
+
+  private function prependClauseCaptures(clauses: FirSeq<FirClause>, captures: FirSeq<FirBinding>) returns FirSeq<FirClause>
+    effects [alloc]
+  do
+    match captures
+      case FirNil
+        return clauses
+      else
+    end
+    var cursor = clauses
+    var reversed: FirSeq<FirClause> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var clause = unbox(head)
+          clause.parameters = prependBindings(captures, clause.parameters)
+          reversed = FirCons(own(clause), own(reversed))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reversed)
+  end
+
+  private function buildSubtypingVerifier(
+    obligation: FunctionPassingObligation,
+    targetContract: FunctionTypeContract,
+    implementation: FirFunction
+  ) returns FirFunction
+    effects [alloc]
+  do
+    var siteState = VerifierSiteState(0, FirNil)
+    let targetCount = firCount(targetContract.parameterBindings)
+    let implementationCount = firCount(implementation.parameters)
+    let captureCount = if implementationCount > targetCount
+      implementationCount - targetCount
+    else
+      0
+    end
+    var capturesReverse: FirSeq<FirBinding> = FirNil
+    var parametersReverse: FirSeq<FirParameter> = FirNil
+    var argumentsReverse: FirSeq<FirExpression> = FirNil
+    var captureCursor = implementation.parameters
+    for index in 0..captureCount
+      match captureCursor
+        case FirCons(head, tail)
+          let original = unbox(head).binding
+          let captureId = (1000 + index) as UInt32
+          let captureBinding = FirBinding(captureId, original.valueType, original.hint)
+          capturesReverse = FirCons(own(captureBinding), own(capturesReverse))
+          parametersReverse = FirCons(own(FirParameter(captureBinding, false)), own(parametersReverse))
+          argumentsReverse = FirCons(own(FirExpressionVariable(captureId)), own(argumentsReverse))
+          captureCursor = unbox(tail)
+        case FirNil
+          break
+      end
+    end
+    let captureBindings = orderedFir(capturesReverse)
+    var targetCursor = targetContract.parameterBindings
+    while true
+      match targetCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          parametersReverse = FirCons(own(FirParameter(binding, false)), own(parametersReverse))
+          argumentsReverse = FirCons(own(FirExpressionVariable(binding.variableId)), own(argumentsReverse))
+          targetCursor = unbox(tail)
+      end
+    end
+    let callArguments = orderedFir(argumentsReverse)
+    let calleeName = if obligation.implementationIsContract
+      encodeFunctionContractCall(ContractCallTarget(0, obligation.implementationName, obligation.implementationName))
+    else
+      obligation.implementationName
+    end
+    var callExpression: FirExpression = FirExpressionCall(calleeName, callArguments)
+    var reversedRequires = orderedFir(implementation.requiresClauses)
+    while true
+      match reversedRequires
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          let siteId = siteState.nextSite
+          siteState.nextSite = siteId + 1
+          let reference = CalleeReference(obligation.implementationName, clause.index)
+          let site = ObligationSite(siteId, SiteRequires, PartBody, Some(reference), None, "fn_contract:subtyping_requires")
+          siteState.addedSites = appendSites(siteState.addedSites, FirCons(own(site), own(FirNil)))
+          let condition = FirExpressionRequires(obligation.implementationName, clause.index, callArguments)
+          callExpression = FirExpressionCheck(siteId, own(condition), Contract, own(callExpression))
+          reversedRequires = unbox(tail)
+      end
+    end
+    var ensuresReverse: FirSeq<FirClause> = FirNil
+    var ensuresCursor = prependClauseCaptures(targetContract.ensuresClauses, captureBindings)
+    while true
+      match ensuresCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var clause = unbox(head)
+          let siteId = siteState.nextSite
+          siteState.nextSite = siteId + 1
+          let site = ObligationSite(siteId, SiteEnsures, PartEnsures(clause.index), None, None, "fn_contract:subtyping_ensures")
+          siteState.addedSites = appendSites(siteState.addedSites, FirCons(own(site), own(FirNil)))
+          clause.site = Some(siteId)
+          ensuresReverse = FirCons(own(clause), own(ensuresReverse))
+          ensuresCursor = unbox(tail)
+      end
+    end
+    let verifierName = obligation.callerName + "$fn_contract$" + obligation.targetLabel + "$" + integerText(obligation.passingOrdinal)
+    return FirFunction(
+      name: verifierName,
+      parameters: orderedFir(parametersReverse),
+      returnType: targetContract.returnType,
+      requiresClauses: prependClauseCaptures(targetContract.requiresClauses, captureBindings),
+      ensuresClauses: orderedFir(ensuresReverse),
+      body: FirExpressionReturn(own(callExpression)),
+      sites: siteState.addedSites,
+      hasTargetOverrides: false,
+    )
+  end
+
+  private function isCoveredByPassingSites(extracted: ExtractedFunctionContracts, implementationName: String) returns Bool
+  do
+    if listHas(extracted.uncontractedImplementations, implementationName)
+      return false
+    end
+    for index in 0..listLength(extracted.passingSites)
+      if listGet(extracted.passingSites, index).implementationName == implementationName
+        return true
+      end
+    end
+    return false
+  end
+
+  private function allDispatcherSitesCovered(concrete: FirFunction, extracted: ExtractedFunctionContracts) returns Bool
+    effects [alloc]
+  do
+    var cursor = concrete.sites
+    var found = false
+    while true
+      match cursor
+        case FirNil
+          return found
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.kind != SiteRequires
+            return false
+          end
+          match site.callee
+            case Some(reference)
+              if not isCoveredByPassingSites(extracted, reference.functionName)
+                return false
+              end
+              found = true
+            case None
+              return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return found
+  end
+
+  private function unwrapDispatcherChecks(expression: FirExpression) returns FirExpression effects [alloc]
+  do
+    return match expression
+      case FirExpressionCheck(_, _, _, continuation)
+        unwrapDispatcherChecks(unbox(continuation))
+      case FirExpressionMatch(scrutinee, arms)
+        var cursor = arms
+        var reversed: FirSeq<FirArm> = FirNil
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let arm = unbox(head)
+              reversed = FirCons(own(FirArm(arm.pattern, unwrapDispatcherChecks(arm.body))), own(reversed))
+              cursor = unbox(tail)
+          end
+        end
+        FirExpressionMatch(scrutinee, orderedFir(reversed))
+      case FirExpressionLet(bindings, value, body)
+        FirExpressionLet(bindings, own(unwrapDispatcherChecks(unbox(value))), own(unwrapDispatcherChecks(unbox(body))))
+      case FirExpressionReturn(value)
+        FirExpressionReturn(own(unwrapDispatcherChecks(unbox(value))))
+      else
+        expression
+    end
+  end
+
+  private function stripCoveredDispatcher(concrete: FirFunction, extracted: ExtractedFunctionContracts) returns FirFunction
+    effects [alloc]
+  do
+    if startsWith(concrete.name, "__sal_environment") and endsWith(concrete.name, "_apply") and allDispatcherSitesCovered(concrete, extracted)
+      return FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, unwrapDispatcherChecks(concrete.body), FirNil, concrete.hasTargetOverrides)
+    end
+    return concrete
+  end
+
+  function applyFunctionContracts(moduleValue: FirModule, sources: List<String>) returns FirModule effects [alloc]
+  do
+    let extracted = extractFunctionContracts(sources)
+    match extracted.contracts
+      case FirNil
+        return moduleValue
+      else
+    end
+    var functionsReverse: FirSeq<FirFunction> = FirNil
+    var functionIndex: MirNameIndex<FirFunction> = MirNameEmpty
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let stripped = stripCoveredDispatcher(unbox(head), extracted)
+          let updated = instrumentFunctionContracts(stripped, extracted)
+          indexName(edit functionIndex, updated.name, own(updated))
+          functionsReverse = FirCons(own(updated), own(functionsReverse))
+          cursor = unbox(tail)
+      end
+    end
+    var contractCursor = extracted.contracts
+    while true
+      match contractCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let stub = contractStubFunction(unbox(head))
+          indexName(edit functionIndex, stub.name, own(stub))
+          functionsReverse = FirCons(own(stub), own(functionsReverse))
+          contractCursor = unbox(tail)
+      end
+    end
+    for index in 0..listLength(extracted.passingSites)
+      let obligation = listGet(extracted.passingSites, index)
+      match findContractByName(extracted.contracts, obligation.targetContractName)
+        case Some(targetContract)
+          match indexedName(functionIndex, obligation.implementationName)
+            case Some(implementation)
+              let verifier = buildSubtypingVerifier(obligation, targetContract, implementation)
+              functionsReverse = FirCons(own(verifier), own(functionsReverse))
+            case None
+          end
+        case None
+      end
+    end
+    return FirModule(moduleValue.records, moduleValue.choices, orderedFir(functionsReverse), moduleValue.laws)
+  end
+end
