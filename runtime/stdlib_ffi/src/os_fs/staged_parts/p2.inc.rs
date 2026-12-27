@@ -5,10 +5,7 @@ impl Staged {
     // @sace-calls kept_mode
     // @sace-calls create_temp
     // @sace-calls still_placed
-    /// Stages a replacement of `dest` and returns it with the open destination directory. The
-    /// directory is canonicalized and opened first, so an unreadable directory fails before
-    /// anything is written. A replaced regular file's permission bits carry over to the temp
-    /// file, which never has wider permissions than the file it replaces.
+    /// Stages a replacement of `dest` and returns it with the open destination directory.
     ///
     /// # Errors
     ///
@@ -35,7 +32,7 @@ impl Staged {
     /// The write's OS error.
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.synced = None;
-        self.file.write_all_at(data, offset)
+        durable::file_write_all_at(&self.file, data, offset)
     }
 
     // @sace-calls end_of
@@ -44,11 +41,14 @@ impl Staged {
     ///
     /// # Errors
     ///
-    /// `EFBIG` (`ERR_LIMIT`) when the new end would not fit in a SAL `Int` (nothing is written),
-    /// else the `fstat` or write error.
+    /// `EFBIG` (`ERR_LIMIT`) when the new end would not fit in a SAL `Int` (nothing is written).
     pub fn append(&mut self, data: &[u8]) -> io::Result<()> {
         let end = self.file.metadata()?.len();
-        durable::end_of(end, data.len()).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+        #[cfg(unix)]
+        let too_big = || io::Error::from_raw_os_error(libc::EFBIG);
+        #[cfg(windows)]
+        let too_big = || io::Error::from_raw_os_error(223);
+        durable::end_of(end, data.len()).map_err(|_| too_big())?;
         self.write_at(end, data)
     }
 
@@ -69,7 +69,7 @@ impl Staged {
     /// canonical directory (looked up by path again) are still the directory staged into.
     fn commit_check(&self, dir: &File) -> io::Result<(SyncStrength, Achieved)> {
         let sync = self.synced.ok_or_else(refused)?;
-        let here = fs::metadata(self.dest.parent().ok_or_else(refused)?).map(|m| (m.dev(), m.ino()))?;
+        let here = durable::path_identity(self.dest.parent().ok_or_else(refused)?, true)?;
         if durable::file_identity(dir)? != self.parent || here != self.parent {
             return Err(refused());
         }
@@ -79,13 +79,12 @@ impl Staged {
     // @sace-calls commit_check
     // @sace-calls abort
     // @sace-calls sync_dir_file
-    /// Renames the synced temp file over the destination and syncs `dir`; returns the weaker of
-    /// the file's and the directory's achieved durability.
+    /// Renames the synced temp file over the destination and syncs `dir`.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when unsynced or when `dir` is not the destination's directory (the temp
-    /// file is removed), the rename error (temp removed), or the directory sync error.
+    /// `InvalidInput` when unsynced or when `dir` is not the destination's directory, the rename
+    /// error (temp removed), or the directory sync error.
     pub fn commit(self, dir: &File) -> io::Result<Achieved> {
         let (strength, file_achieved) = match self.commit_check(dir) {
             Ok(sync) => sync,

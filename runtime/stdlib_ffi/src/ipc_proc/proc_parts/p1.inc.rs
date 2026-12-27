@@ -5,10 +5,15 @@ pub(crate) struct ProcChild {
     child: Child,
     code: Option<i64>,
 }
-/// The SAL exit code of `status`: the exit status, or `128 + signal` for a signal death (shell
-/// convention), `-1` if neither is known.
+/// The SAL exit code of `status`: the exit status, or `128 + signal` on Unix, `-1` if unknown.
+#[cfg(unix)]
 fn proc_exit_code(status: ExitStatus) -> i64 {
     status.code().map_or_else(|| status.signal().map_or(-1, |sig| 128 + i64::from(sig)), i64::from)
+}
+/// The SAL exit code of `status` on non-Unix platforms (`-1` if unknown).
+#[cfg(not(unix))]
+fn proc_exit_code(status: ExitStatus) -> i64 {
+    status.code().map_or(-1, i64::from)
 }
 impl ProcChild {
     /// Wraps a freshly spawned child.
@@ -76,8 +81,7 @@ pub extern "C" fn sal_std_proc_args_free(args: i64) -> i32 {
     ARGS.free(args)
 }
 // @sace-calls read_name
-/// A `Command` for the SAL `String` `program` (looked up on `PATH` unless it has a `/`) with the
-/// arguments of argv buffer `args` (`0`: none).
+/// A `Command` for the SAL `String` `program` with the arguments of argv buffer `args` (`0`: none).
 pub(crate) fn proc_command(program: i64, args: i64) -> Result<Command, i32> {
     let program = read_name(program).ok_or(ERR_INVALID_ARG)?;
     let words = ARGS.snapshot(args)?;
@@ -88,8 +92,7 @@ pub(crate) fn proc_command(program: i64, args: i64) -> Result<Command, i32> {
 // @sace-calls proc_command
 // @sace-calls new
 // @sace-calls io_status
-/// Starts `program` with argv buffer `args` (the buffer stays owned by the caller) and all
-/// three standard streams on `/dev/null`.
+/// Starts `program` with argv buffer `args` and all three standard streams on null.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_std_proc_spawn(program: i64, args: i64, out: Option<&mut i64>) -> i32 {
     let Some(slot) = out else { return ERR_INVALID_ARG };

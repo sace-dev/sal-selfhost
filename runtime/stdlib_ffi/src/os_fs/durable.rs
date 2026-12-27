@@ -8,13 +8,6 @@
 //! [`Achieved::PowerLoss`] there), and as `fdatasync` / `fsync` on Linux and Android. On any
 //! other target `PowerLoss` reports [`Achieved::Degraded`]: the call still ran, but this crate
 //! cannot vouch that it reached stable storage. Every sync error is returned, never ignored.
-//!
-//! Positioned reads and writes use `FileExt::{read_exact_at, write_all_at}`, which retry
-//! `EINTR` and short transfers internally. A read that would cross end-of-file fails with
-//! `ERR_EOF` and returns nothing. Mutating calls are serialized per file (by device and inode,
-//! across every handle of this process, see [`super::fs_handles`]), so `append_all` is atomic
-//! with respect to `write_all_at` / `truncate` through any handle (other processes need a
-//! `FileLock`). Files and directories are opened `O_NONBLOCK`, so a FIFO is refused at once.
 
 use super::fs_handles::{self, FsHandle, FsKind};
 
@@ -28,7 +21,11 @@ use std::fs::{File, OpenOptions};
 
 use std::io;
 
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+
+#[cfg(windows)]
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 
 use std::path::Path;
 
@@ -38,3 +35,4 @@ include!("durable_parts/p1.inc.rs");
 include!("durable_parts/p2.inc.rs");
 include!("durable_parts/p3.inc.rs");
 include!("durable_parts/p4.inc.rs");
+include!("durable_parts/p5.inc.rs");

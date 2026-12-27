@@ -1,19 +1,29 @@
-# Installs the SAL compiler on Windows (x86_64): irm https://sal-lang.org/install.ps1 | iex
+# Standalone Windows installer for https://sal-lang.org/install.ps1
+#   irm https://sal-lang.org/install.ps1 | iex
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$Archive = "",
     [string]$InstallDir = $(if ($env:SAL_HOME) { $env:SAL_HOME } else { Join-Path $env:LOCALAPPDATA "sal" }),
-    [switch]$Force
+    [switch]$Force,
+    [switch]$SkipClang
 )
-
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+function Add-UserPathEntry([string]$Dir) {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = if ($userPath) { @($userPath -split ";" | Where-Object { $_ -ne "" }) } else { @() }
+    if (-not ($entries | Where-Object { $_.TrimEnd("\") -ieq $Dir.TrimEnd("\") })) {
+        [Environment]::SetEnvironmentVariable("Path", (($entries + $Dir) -join ";"), "User")
+        $env:Path = "$env:Path;$Dir"
+        Write-Host "sal: added $Dir to User PATH (restart your terminal to pick it up)"
+    }
+}
 
 if ($Version -and $Archive) { throw "sal: specify either -Version or -Archive, not both." }
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($arch -ne "X64") { throw "sal: Windows releases target x86_64 (detected: $arch)." }
-
 $baseUrl = if ($env:SAL_RELEASE_BASE_URL) { $env:SAL_RELEASE_BASE_URL.TrimEnd("/") } else { "https://github.com/sace-dev/sal-selfhost/releases" }
 $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sal-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $workDir -Force | Out-Null
@@ -53,7 +63,6 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $releaseRoot "bin\sal.exe"))) {
         throw "sal: archive does not contain bin\sal.exe"
     }
-
     if ((Test-Path -LiteralPath $InstallDir) -and (-not $Force)) {
         $existing = @(Get-ChildItem -LiteralPath $InstallDir -Force)
         if ($existing.Count -gt 0 -and -not (Test-Path -LiteralPath (Join-Path $InstallDir "bin\sal.exe"))) {
@@ -67,18 +76,32 @@ try {
         if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
         Move-Item -LiteralPath $_.FullName -Destination $dest
     }
-
     $binDir = Join-Path $InstallDir "bin"
     $sal3Exe = Join-Path $binDir "sal3.exe"
     if (-not (Test-Path -LiteralPath $sal3Exe)) {
         Copy-Item -LiteralPath (Join-Path $binDir "sal.exe") -Destination $sal3Exe -Force
     }
+    Add-UserPathEntry $binDir
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $entries = if ($userPath) { @($userPath -split ";" | Where-Object { $_ -ne "" }) } else { @() }
-    if (-not ($entries | Where-Object { $_.TrimEnd("\") -ieq $binDir.TrimEnd("\") })) {
-        [Environment]::SetEnvironmentVariable("Path", (($entries + $binDir) -join ";"), "User")
-        Write-Host "sal: added $binDir to User PATH (restart your terminal to pick it up)"
+    if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+        $llvmBin = "C:\Program Files\LLVM\bin"
+        if (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe")) {
+            Add-UserPathEntry $llvmBin
+        } elseif ($SkipClang) {
+            Write-Host "sal: note: clang not found (skipped via -SkipClang); install via: winget install -e --id LLVM.LLVM"
+        } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "sal: clang not found; installing LLVM/Clang via winget..."
+            & winget install -e --id LLVM.LLVM --accept-package-agreements --accept-source-agreements
+            if ($LASTEXITCODE -eq 0 -or (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+                if (Test-Path -LiteralPath $llvmBin) { Add-UserPathEntry $llvmBin }
+                Write-Host "sal: LLVM/Clang installed"
+            } else {
+                Write-Host "sal: warning: winget install exited with $LASTEXITCODE; install LLVM/Clang from https://releases.llvm.org/"
+            }
+        } else {
+            Write-Host "sal: note: clang not found and winget is unavailable (required for native builds)."
+            Write-Host "sal: install LLVM/Clang from https://releases.llvm.org/ (or 'choco install llvm' / 'scoop install llvm') and add C:\Program Files\LLVM\bin to PATH."
+        }
     }
 
     $installedVersion = if (Test-Path -LiteralPath (Join-Path $InstallDir "VERSION")) {

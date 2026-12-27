@@ -22,7 +22,7 @@ pub fn read_exact_at(h: i64, offset: i64, len: i64) -> Result<Vec<u8>, i32> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).map_err(|_| ERR_LIMIT)?;
     buf.resize(len, 0_u8);
-    match of.file.read_exact_at(&mut buf, offset) {
+    match file_read_exact_at(&of.file, &mut buf, offset) {
         Ok(()) => Ok(buf),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(ERR_EOF),
         Err(e) => Err(io_status(&e)),
@@ -41,7 +41,7 @@ pub fn write_all_at(h: i64, offset: i64, data: &[u8]) -> Result<(), i32> {
     end_of(offset, data.len())?;
     let of = file_of(h)?;
     let _gate = of.gate.lock().unwrap_or_else(PoisonError::into_inner);
-    of.file.write_all_at(data, offset).map_err(|e| io_status(&e))
+    file_write_all_at(&of.file, data, offset).map_err(|e| io_status(&e))
 }
 // @sace-calls file_of
 // @sace-calls end_of
@@ -56,7 +56,7 @@ pub fn append_all(h: i64, data: &[u8]) -> Result<i64, i32> {
     let _gate = of.gate.lock().unwrap_or_else(PoisonError::into_inner);
     let start = of.file.metadata().map_err(|e| io_status(&e))?.len();
     end_of(start, data.len())?;
-    of.file.write_all_at(data, start).map_err(|e| io_status(&e))?;
+    file_write_all_at(&of.file, data, start).map_err(|e| io_status(&e))?;
     sal_len(start)
 }
 // @sace-calls file_of
