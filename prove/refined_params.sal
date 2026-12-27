@@ -3,6 +3,8 @@ namespace prove.refined_params
 
   use types::refined
 
+  use util::text
+
   use ir::fir_types
 
   use prove::refined_extract
@@ -17,6 +19,21 @@ namespace prove.refined_params
     choiceDeclaration: FirChoiceDeclaration
     choiceFields: List<ChoiceFieldRefinement>
     parameterId: UInt32
+  end
+
+  private record RecordAttachContext
+    moduleValue: FirModule
+    recordName: String
+    baseExpression: FirExpression
+    recordFields: List<RecordFieldRefinement>
+    sources: List<String>
+    depth: Int
+  end
+
+  private record ModuleAttachInput
+    moduleValue: FirModule
+    table: SourceRefinementTable
+    sources: List<String>
   end
 
   private record ClauseAttachState
@@ -39,6 +56,70 @@ namespace prove.refined_params
       case FirCons(head, tail)
         FirCons(head, own(appendClause(unbox(tail), clause)))
     end
+  end
+
+  private function isFieldIdentifierByte(byte: Int) returns Bool
+  do
+    let isLower = byte >= 97 and byte <= 122
+    let isUpper = byte >= 65 and byte <= 90
+    let isDigit = byte >= 48 and byte <= 57
+    return isLower or isUpper or isDigit or byte == 95
+  end
+
+  -- Detects `edit <place>.<fieldName>` borrows in source text. When a refined record
+  -- field is passed by bare `edit` reference to an unrefined parameter, we refuse to
+  -- inject an entry assumption for that field to preserve soundness.
+  private function lineHasEditFieldBorrow(line: String, fieldName: String) returns Bool effects [alloc]
+  do
+    let length = stringLength(line)
+    let fieldLength = stringLength(fieldName)
+    if fieldLength == 0 or length < 7 + fieldLength
+      return false
+    end
+    var index = 0
+    while index + 5 < length
+      if index + 1 < length and stringSlice(line, index, index + 2) == "--"
+        return false
+      end
+      let atWordStart = index == 0 or not isFieldIdentifierByte(stringByteAt(line, index - 1))
+      if atWordStart and stringSlice(line, index, index + 5) == "edit "
+        var scan = index + 5
+        while scan < length and (stringByteAt(line, scan) == 32 or stringByteAt(line, scan) == 9)
+          scan = scan + 1
+        end
+        while scan < length
+          let byte = stringByteAt(line, scan)
+          if isFieldIdentifierByte(byte) or byte == 46
+            if byte == 46 and scan + 1 + fieldLength <= length
+              if stringSlice(line, scan + 1, scan + 1 + fieldLength) == fieldName
+                let after = scan + 1 + fieldLength
+                if after == length or not isFieldIdentifierByte(stringByteAt(line, after))
+                  return true
+                end
+              end
+            end
+            scan = scan + 1
+          else
+            break
+          end
+        end
+      end
+      index = index + 1
+    end
+    return false
+  end
+
+  private function fieldEscapesViaEdit(sources: List<String>, fieldName: String) returns Bool effects [alloc]
+  do
+    for sourceIndex in 0..listLength(sources)
+      let lines = splitText(listGet(sources, sourceIndex), "\n")
+      for lineIndex in 0..listLength(lines)
+        if lineHasEditFieldBorrow(listGet(lines, lineIndex), fieldName)
+          return true
+        end
+      end
+    end
+    return false
   end
 
   private function variantMatchArm(
@@ -133,11 +214,53 @@ namespace prove.refined_params
     state.nextIndex = state.nextIndex + 1 as UInt32
   end
 
-  -- Only immutable choice variant refined fields are assumed on incoming parameters.
-  -- Record invariants and mutable record fields are intentionally NOT assumed here
-  -- because record fields can be mutated via assignment or `edit` without re-checking.
-  private function attachParametersClauses(edit state: ClauseAttachState, moduleValue: FirModule, table: SourceRefinementTable)
-    effects [alloc]
+  -- Automatically injects entry assumptions `param.field` for refined record fields
+  -- (and nested record fields up to depth 3) whenever the field is not escaped via
+  -- an unchecked `edit place.field` borrow.
+  private function attachRecordParameter(edit state: ClauseAttachState, context: RecordAttachContext) effects [alloc]
+  do
+    if context.depth > 3
+      return
+    end
+    let emptyFields: List<String> = listNew()
+    for index in 0..listLength(context.recordFields)
+      let rule = listGet(context.recordFields, index)
+      if rule.recordName == context.recordName and not fieldEscapesViaEdit(context.sources, rule.fieldName)
+        let fieldExpression = FirExpressionField(own(context.baseExpression), rule.fieldName)
+        let bindings = PredicateBindings(fieldExpression, rule.fieldWidth, emptyFields)
+        match parsePredicateExpression(rule.predicateText, bindings)
+          case Some(predicate)
+            let clause = FirClause(state.nextIndex, None, state.parameters, predicate)
+            state.clauses = appendClause(state.clauses, clause)
+            state.nextIndex = state.nextIndex + 1 as UInt32
+          case None
+        end
+      end
+    end
+    match findRecordDeclaration(context.moduleValue.records, context.recordName)
+      case None
+      case Some(declaration)
+        var fieldCursor = declaration.fields
+        while true
+          match fieldCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let fieldType = unbox(head)
+              match fieldType.valueType
+                case FirTypeRecord(nestedRecordName)
+                  let nestedBase = FirExpressionField(own(context.baseExpression), fieldType.name)
+                  let nestedContext = RecordAttachContext(context.moduleValue, nestedRecordName, nestedBase, context.recordFields, context.sources, context.depth + 1)
+                  attachRecordParameter(edit state, nestedContext)
+                else
+              end
+              fieldCursor = unbox(tail)
+          end
+        end
+    end
+  end
+
+  private function attachParametersClauses(edit state: ClauseAttachState, input: ModuleAttachInput) effects [alloc]
   do
     var cursor = state.parameters
     while true
@@ -148,11 +271,14 @@ namespace prove.refined_params
           let binding = unbox(head)
           match binding.valueType
             case FirTypeChoice(choiceName)
-              match findChoiceDeclaration(moduleValue.choices, choiceName)
+              match findChoiceDeclaration(input.moduleValue.choices, choiceName)
                 case Some(declaration)
-                  attachChoiceParameter(edit state, ChoiceAttachContext(declaration, table.choiceFields, binding.variableId))
+                  attachChoiceParameter(edit state, ChoiceAttachContext(declaration, input.table.choiceFields, binding.variableId))
                 case None
               end
+            case FirTypeRecord(recordName)
+              let recordContext = RecordAttachContext(input.moduleValue, recordName, FirExpressionVariable(binding.variableId), input.table.recordFields, input.sources, 0)
+              attachRecordParameter(edit state, recordContext)
             else
           end
           cursor = unbox(tail)
@@ -160,11 +286,7 @@ namespace prove.refined_params
     end
   end
 
-  private function rewriteFunctions(
-    functions: FirSeq<FirFunction>,
-    moduleValue: FirModule,
-    table: SourceRefinementTable
-  ) returns FirSeq<FirFunction>
+  private function rewriteFunctions(functions: FirSeq<FirFunction>, input: ModuleAttachInput) returns FirSeq<FirFunction>
     effects [alloc]
   do
     return match functions
@@ -174,14 +296,13 @@ namespace prove.refined_params
         let concrete = unbox(head)
         let parameters = prove::source::parameterBindings(concrete.parameters)
         var state = ClauseAttachState(concrete.requiresClauses, parameters, syntheticClauseBase(), nextFunctionVariableId(concrete))
-        attachParametersClauses(edit state, moduleValue, table)
+        attachParametersClauses(edit state, input)
         let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, state.clauses, concrete.ensuresClauses, concrete.body, concrete.sites, concrete.hasTargetOverrides)
-        FirCons(own(updated), own(rewriteFunctions(unbox(tail), moduleValue, table)))
+        FirCons(own(updated), own(rewriteFunctions(unbox(tail), input)))
     end
   end
 
-  private function rewriteLaws(laws: FirSeq<FirLaw>, moduleValue: FirModule, table: SourceRefinementTable) returns FirSeq<FirLaw>
-    effects [alloc]
+  private function rewriteLaws(laws: FirSeq<FirLaw>, input: ModuleAttachInput) returns FirSeq<FirLaw> effects [alloc]
   do
     return match laws
       case FirNil
@@ -189,9 +310,9 @@ namespace prove.refined_params
       case FirCons(head, tail)
         let statement = unbox(head)
         var state = ClauseAttachState(statement.requiresClauses, statement.parameters, syntheticClauseBase(), 10000 as UInt32)
-        attachParametersClauses(edit state, moduleValue, table)
+        attachParametersClauses(edit state, input)
         let updated = FirLaw(statement.name, statement.parameters, state.clauses, statement.letBindings, statement.ensuresClauses, statement.sites, statement.proofMode)
-        FirCons(own(updated), own(rewriteLaws(unbox(tail), moduleValue, table)))
+        FirCons(own(updated), own(rewriteLaws(unbox(tail), input)))
     end
   end
 
@@ -231,27 +352,27 @@ namespace prove.refined_params
     return refinements
   end
 
-  private function assumeWithTable(moduleValue: FirModule, table: SourceRefinementTable) returns FirModule effects [alloc]
+  private function assumeWithTable(input: ModuleAttachInput) returns FirModule effects [alloc]
   do
-    if listLength(table.choiceFields) == 0
-      return moduleValue
+    if listLength(input.table.choiceFields) == 0 and listLength(input.table.recordFields) == 0
+      return input.moduleValue
     end
-    let functions = rewriteFunctions(moduleValue.functions, moduleValue, table)
-    let laws = rewriteLaws(moduleValue.laws, moduleValue, table)
-    return FirModule(moduleValue.records, moduleValue.choices, functions, laws)
+    let functions = rewriteFunctions(input.moduleValue.functions, input)
+    let laws = rewriteLaws(input.moduleValue.laws, input)
+    return FirModule(input.moduleValue.records, input.moduleValue.choices, functions, laws)
   end
 
   function assumeRefinedParameters(moduleValue: FirModule, sources: List<String>) returns FirModule effects [alloc]
   do
     let table = extractSourceRefinements(sources, moduleValue)
-    return assumeWithTable(moduleValue, table)
+    return assumeWithTable(ModuleAttachInput(moduleValue, table, sources))
   end
 
   function applySourceRefinementsChecked(moduleValue: FirModule, sources: List<String>) returns SourceRefinementResult
     effects [alloc]
   do
     let table = extractSourceRefinements(sources, moduleValue)
-    let withParameters = assumeWithTable(moduleValue, table)
+    let withParameters = assumeWithTable(ModuleAttachInput(moduleValue, table, sources))
     var skipped: List<String> = listNew()
     if listLength(table.recordFields) == 0
       return SourceRefinementResult(withParameters, skipped)

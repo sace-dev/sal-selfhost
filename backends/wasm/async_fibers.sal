@@ -1,0 +1,381 @@
+namespace backends.wasm.async_fibers
+  use types::mir
+
+  use util::text
+
+  use util::text_index
+
+  use ir::mir_util
+
+  use ir::mir_operations
+
+  use backends::wasm::encode
+
+  use backends::wasm::assembler
+
+  use backends::wasm::state
+
+  -- Lowering metadata and host bridge shapes for Web/WASM `effects [concurrent]` fibers,
+  -- structured `scope`/`spawn`/`select`, and async WebGPU host imports (`sal_gpu_*`).
+  record AsyncBridgeShape
+    importName: String
+    parameters: String
+    output: String
+    suspends: Bool
+  end
+
+  record AsyncSuspendPoint
+    functionName: String
+    stateIndex: Int
+    targetName: String
+    isHostAsync: Bool
+  end
+
+  record AsyncFunctionPlan
+    name: String
+    isConcurrent: Bool
+    suspendCount: Int
+    stateCount: Int
+    usesJspi: Bool
+  end
+
+  record AsyncModulePlan
+    hasAsyncCode: Bool
+    hasFibers: Bool
+    functions: List<AsyncFunctionPlan>
+    suspendPoints: List<AsyncSuspendPoint>
+    suspendingImports: List<String>
+  end
+
+  private record SuspendScanner
+    owner: String
+    points: List<AsyncSuspendPoint>
+    imports: List<String>
+  end
+
+  -- Maps SAL concurrent runtime operations (`sal_rt_*` and `$select.clock`) to typed WASM `env` imports.
+  -- Parameter/result codes: `w` = `i64`, `i` = `i32`, `-` = empty/void.
+  function asyncBridgeFor(symbol: String) returns Option<AsyncBridgeShape>
+  do
+    if symbol == "sal_rt_sched_init"
+      return Some(AsyncBridgeShape("sched_init", "w", "-", false))
+    else if symbol == "sal_rt_sched_shutdown"
+      return Some(AsyncBridgeShape("sched_shutdown", "", "-", false))
+    else if symbol == "sal_rt_scope_enter"
+      return Some(AsyncBridgeShape("scope_enter", "", "w", false))
+    else if symbol == "sal_rt_scope_exit"
+      return Some(AsyncBridgeShape("scope_exit", "w", "w", true))
+    else if symbol == "sal_rt_scope_cancel"
+      return Some(AsyncBridgeShape("scope_cancel", "w", "-", false))
+    else if symbol == "sal_rt_fiber_yield"
+      return Some(AsyncBridgeShape("fiber_yield", "", "-", true))
+    else if symbol == "sal_rt_fiber_sleep_ms"
+      return Some(AsyncBridgeShape("fiber_sleep_ms", "w", "w", true))
+    else if symbol == "sal_rt_fiber_is_cancelled"
+      return Some(AsyncBridgeShape("fiber_is_cancelled", "", "w", false))
+    else if symbol == "sal_rt_fiber_current"
+      return Some(AsyncBridgeShape("fiber_current", "", "w", false))
+    else if symbol == "sal_rt_fiber_park"
+      return Some(AsyncBridgeShape("fiber_park", "", "-", true))
+    else if symbol == "sal_rt_fiber_wake"
+      return Some(AsyncBridgeShape("fiber_wake", "w", "-", false))
+    else if symbol == "sal_rt_chan_new"
+      return Some(AsyncBridgeShape("chan_new", "w", "w", false))
+    else if symbol == "sal_rt_chan_new_plain"
+      return Some(AsyncBridgeShape("chan_new_plain", "w", "w", false))
+    else if symbol == "sal_rt_chan_send"
+      return Some(AsyncBridgeShape("chan_send", "ww", "w", true))
+    else if symbol == "sal_rt_chan_recv"
+      return Some(AsyncBridgeShape("chan_recv", "ww", "w", true))
+    else if symbol == "sal_rt_chan_close_sender"
+      return Some(AsyncBridgeShape("chan_close_sender", "w", "-", false))
+    else if symbol == "sal_rt_chan_close_receiver"
+      return Some(AsyncBridgeShape("chan_close_receiver", "w", "-", false))
+    else if symbol == "sal_rt_chan_clone_sender"
+      return Some(AsyncBridgeShape("chan_clone_sender", "w", "w", false))
+    else if symbol == "sal_rt_chan_drop"
+      return Some(AsyncBridgeShape("chan_drop", "w", "-", false))
+    else if symbol == clockSymbol()
+      return Some(AsyncBridgeShape("fiber_clock_us", "", "w", false))
+    end
+    return None
+  end
+
+  function isAsyncHostImport(name: String) returns Bool
+  do
+    if name == "sal_gpu_request_device" or name == "sal_gpu_read_buffer" or name == "sal_gpu_present_frame"
+      return true
+    end
+    if name == "sal_web_fetch" or name == "sal_web_sleep_ms"
+      return true
+    end
+    if name == "scope_exit" or name == "fiber_yield" or name == "fiber_sleep_ms" or name == "fiber_park"
+      return true
+    end
+    return name == "chan_send" or name == "chan_recv" or name == "select_wait"
+  end
+
+  private function signatureFromCodes(parameters: String, output: String) returns WasmSignature effects [alloc]
+  do
+    let shape = WasmSignature(listNew(), listNew())
+    for index in 0..stringLength(parameters)
+      let code = byteAt(parameters, index)
+      if code == 119
+        listPush(shape.parameters, WasmInt64)
+      else
+        listPush(shape.parameters, WasmInt32)
+      end
+    end
+    if output == "w"
+      listPush(shape.results, WasmInt64)
+    else if output == "i"
+      listPush(shape.results, WasmInt32)
+    end
+    return shape
+  end
+
+  -- Signatures of built-in WASM `env` host bridge imports for fibers, scopes, channels, and select.
+  function asyncImportSignature(name: String) returns Option<WasmSignature> effects [alloc]
+  do
+    if name == "fiber_spawn"
+      return Some(signatureFromCodes("wii", "w"))
+    else if name == "select_wait"
+      return Some(signatureFromCodes("iw", "w"))
+    else if name == "chan_last_value"
+      return Some(signatureFromCodes("", "w"))
+    else if name == "fiber_clock_us"
+      return Some(signatureFromCodes("", "w"))
+    end
+    let prefix = "sal_rt_"
+    match asyncBridgeFor(prefix + name)
+      case Some(bridge)
+        return Some(signatureFromCodes(bridge.parameters, bridge.output))
+      case None
+        return None
+    end
+  end
+
+  -- Indexes every `__sal_fiber_*` function in deterministic declaration order.
+  function collectFiberEntries(functions: MirSeq<MirFunction>) returns List<String> effects [alloc]
+  do
+    let entries: List<String> = listNew()
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if startsWith(routine.name, fiberPrefix())
+            listPush(entries, routine.name)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return entries
+  end
+
+  function indexFiberEntries(entries: List<String>) returns TextIndex effects [alloc]
+  do
+    var table = newTextIndex()
+    for index in 0..listLength(entries)
+      let _ = indexFirstText(edit table, listGet(entries, index), index)
+    end
+    return table
+  end
+
+  -- Signature of the exported `sal_fiber_run(fiberId: i32, scope: i64, environment: i32)` dispatcher.
+  function fiberDispatcherSignature() returns WasmSignature effects [alloc]
+  do
+    return signatureFromCodes("iwi", "-")
+  end
+
+  -- Emits standard WebAssembly 1.0 dispatch code calling `__sal_fiber_k(scope, environment)`.
+  function emitFiberDispatcher(edit emitter: Emitter, entries: List<String>) returns CodeFragment effects [alloc]
+  do
+    beginRoutine(edit emitter)
+    listPush(emitter.locals, WasmInt32)
+    listPush(emitter.locals, WasmInt64)
+    listPush(emitter.locals, WasmInt32)
+    for index in 0..listLength(entries)
+      readLocal(edit emitter, 0)
+      pushFlag(edit emitter, index)
+      instruction(edit emitter, "i32.eq")
+      openIf(edit emitter)
+      readLocal(edit emitter, 1)
+      readLocal(edit emitter, 2)
+      callTarget(edit emitter.code, "@" + listGet(entries, index))
+      instruction(edit emitter, "return")
+      closeBlock(edit emitter)
+    end
+    return emitter.code
+  end
+
+  private function recordSuspend(edit scanner: SuspendScanner, target: String) effects [alloc]
+  do
+    let stateIndex = listLength(scanner.points) + 1
+    listPush(scanner.points, AsyncSuspendPoint(scanner.owner, stateIndex, target, isAsyncHostImport(target)))
+    if not listHas(scanner.imports, target)
+      listPush(scanner.imports, target)
+    end
+  end
+
+  private function scanExpressionSuspends(edit scanner: SuspendScanner, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(callee, arguments)
+        if startsWith(callee, selectPrefix())
+          recordSuspend(edit scanner, "select_wait")
+        else if isAsyncHostImport(callee)
+          recordSuspend(edit scanner, callee)
+        else
+          match asyncBridgeFor(callee)
+            case Some(bridge)
+              if bridge.suspends
+                recordSuspend(edit scanner, bridge.importName)
+              end
+            case None
+          end
+        end
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(value)
+                  scanExpressionSuspends(edit scanner, value)
+                case MirArgumentPlace(_)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        match asyncBridgeFor(symbol)
+          case Some(bridge)
+            if bridge.suspends
+              recordSuspend(edit scanner, bridge.importName)
+            end
+          case None
+        end
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              scanExpressionSuspends(edit scanner, unbox(head))
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionUnary(_, operand)
+        scanExpressionSuspends(edit scanner, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        scanExpressionSuspends(edit scanner, unbox(left))
+        scanExpressionSuspends(edit scanner, unbox(right))
+      else
+    end
+  end
+
+  private function scanStatementsSuspends(edit scanner: SuspendScanner, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              scanExpressionSuspends(edit scanner, value)
+            case MirAssign(_, value)
+              scanExpressionSuspends(edit scanner, value)
+            case MirExpressionStatement(expression)
+              scanExpressionSuspends(edit scanner, expression)
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  scanExpressionSuspends(edit scanner, returned)
+                case None
+              end
+            case MirIf(condition, thenBody, elseBody)
+              scanExpressionSuspends(edit scanner, condition)
+              scanStatementsSuspends(edit scanner, thenBody)
+              scanStatementsSuspends(edit scanner, elseBody)
+            case MirWhile(condition, body)
+              scanExpressionSuspends(edit scanner, condition)
+              scanStatementsSuspends(edit scanner, body)
+            case MirForRange(_, _, start, finish, body)
+              scanExpressionSuspends(edit scanner, start)
+              scanExpressionSuspends(edit scanner, finish)
+              scanStatementsSuspends(edit scanner, body)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Builds a deterministic JSPI + cooperative state-machine lowering plan for a MIR module.
+  function analyzeAsyncModule(module: MirModule) returns AsyncModulePlan effects [alloc]
+  do
+    let plans: List<AsyncFunctionPlan> = listNew()
+    var scanner = SuspendScanner("", listNew(), listNew())
+    var hasAsync = false
+    var hasFibers = false
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if startsWith(routine.name, fiberPrefix())
+            hasFibers = true
+          end
+          scanner.owner = routine.name
+          let before = listLength(scanner.points)
+          scanStatementsSuspends(edit scanner, routine.body)
+          let suspends = listLength(scanner.points) - before
+          let isConcurrent = routine.effectMask.concurrent or suspends > 0
+          if isConcurrent
+            hasAsync = true
+          end
+          listPush(plans, AsyncFunctionPlan(routine.name, isConcurrent, suspends, suspends + 1, isConcurrent))
+          cursor = unbox(tail)
+      end
+    end
+    return AsyncModulePlan(hasAsync, hasFibers, plans, scanner.points, scanner.imports)
+  end
+
+  private function fiberRuntimeHeaderScript() returns String effects [alloc]
+  do
+    let lineA = "  const hasJspi = typeof WebAssembly.Suspending === \"function\" && typeof WebAssembly.promising === \"function\";\n"
+    let lineB = "  const wrapSuspending = (target) => (hasJspi ? new WebAssembly.Suspending(target) : target);\n"
+    let lineC = "  const wrapPromising = (target) => (hasJspi ? WebAssembly.promising(target) : (...argumentsList) => Promise.resolve(target(...argumentsList)));\n"
+    let lineD = "  let nextScope = 1n, nextFiber = 1n, nextChannel = 1n, activeFiber = 0n, lastChannelValue = 0n;\n"
+    let lineE = "  const scopes = new Map(), channels = new Map(), parked = new Map(), cancelledScopes = new Set();\n"
+    let lineF = "  const runFiber = (fiberId, scopeId, envPtr) => Promise.resolve().then(() => wrapPromising(raw.sal_fiber_run)(fiberId, scopeId, envPtr));\n"
+    return lineA + lineB + lineC + lineD + lineE + lineF
+  end
+
+  private function fiberBridgeImportsScript() returns String effects [alloc]
+  do
+    let scopesBlock = "    sched_init: () => {},\n    sched_shutdown: () => {},\n    scope_enter: () => { const id = nextScope++; scopes.set(id, []); return id; },\n    scope_cancel: (id) => { cancelledScopes.add(id); },\n    scope_exit: wrapSuspending(async (id) => { const tasks = scopes.get(id) ?? []; scopes.delete(id); await Promise.all(tasks); cancelledScopes.delete(id); return 0n; }),\n"
+    let fibersBlock = "    fiber_spawn: (scopeId, fiberId, envPtr) => { const taskId = nextFiber++; const tasks = scopes.get(scopeId); const promise = runFiber(fiberId, scopeId, envPtr); if (tasks) tasks.push(promise); return taskId; },\n    fiber_yield: wrapSuspending(() => new Promise((resolve) => queueMicrotask(resolve))),\n    fiber_sleep_ms: wrapSuspending((millis) => new Promise((resolve) => setTimeout(() => resolve(0n), Math.max(0, Number(millis))))),\n    fiber_is_cancelled: () => (cancelledScopes.size > 0 ? 1n : 0n),\n    fiber_current: () => activeFiber,\n    fiber_park: wrapSuspending(() => new Promise((resolve) => parked.set(activeFiber, resolve))),\n    fiber_wake: (id) => { const wake = parked.get(id); if (wake) { parked.delete(id); wake(); } },\n    fiber_clock_us: () => BigInt(Math.round(performance.now() * 1000)),\n"
+    let channelsBlock = "    chan_new: (capacity) => { const id = nextChannel++; channels.set(id, { capacity: Math.max(1, Number(capacity)), queue: [], waiters: [], closed: false }); return id; },\n    chan_new_plain: (capacity) => fiberEnv.chan_new(capacity),\n    chan_send: wrapSuspending(async (id, value) => { const channel = channels.get(id); if (!channel || channel.closed) return 0n; channel.queue.push(value); const waiter = channel.waiters.shift(); if (waiter) waiter(); return 1n; }),\n    chan_recv: wrapSuspending(async (id) => { const channel = channels.get(id); if (!channel) return 0n; while (channel.queue.length === 0 && !channel.closed) { await new Promise((resolve) => channel.waiters.push(resolve)); } if (channel.queue.length === 0) return 0n; lastChannelValue = channel.queue.shift(); return 1n; }),\n    chan_last_value: () => lastChannelValue,\n    chan_close_sender: (id) => { const channel = channels.get(id); if (channel) { channel.closed = true; while (channel.waiters.length) channel.waiters.shift()(); } },\n    chan_close_receiver: (id) => fiberEnv.chan_close_sender(id),\n    chan_clone_sender: (id) => id,\n    chan_drop: (id) => { channels.delete(id); },\n"
+    let selectBlock = "    select_wait: wrapSuspending(async (armsPointer, count) => { const total = Number(count); const words = new BigInt64Array(raw.memory.buffer, armsPointer, total * 8); for (let index = 0; index < total; index++) { const kind = Number(words[index * 8]); if (kind === 3 && cancelledScopes.size > 0) return BigInt(index); if (kind === 2) { const delayMs = Math.max(0, Number(words[index * 8 + 2])); await new Promise((resolve) => setTimeout(resolve, delayMs)); return BigInt(index); } } return 0n; }),\n"
+    return "  const fiberEnv = {\n" + scopesBlock + fibersBlock + channelsBlock + selectBlock + "  };\n"
+  end
+
+  -- Generates the JavaScript JSPI (`WebAssembly.Suspending`/`promising`) + cooperative fiber bridge
+  -- block embedded into `backends/wasm/loader.sal` when a module uses `effects [concurrent]` or async GPU imports.
+  function asyncRuntimeHelperScript() returns String effects [alloc]
+  do
+    let intro = "// Generated by the SAL WebAssembly backend (JSPI + cooperative fiber runtime).\nexport async function instantiateSal(wasmBytes, host = {}) {\n  let raw;\n"
+    let hostWrap = "  const asyncHostNames = new Set([\"sal_gpu_request_device\", \"sal_gpu_read_buffer\", \"sal_gpu_present_frame\", \"sal_web_fetch\", \"sal_web_sleep_ms\"]);\n  const wrappedHost = {};\n  for (const [key, value] of Object.entries(host)) {\n    wrappedHost[key] = typeof value === \"function\" && asyncHostNames.has(key) ? wrapSuspending(value) : value;\n  }\n"
+    let envSetup = "  const env = {\n    print_text: (start, size) => console.log(new TextDecoder().decode(new Uint8Array(raw.memory.buffer, start, size))),\n    print_int: (value) => console.log(String(value)),\n    ...fiberEnv,\n    ...wrappedHost,\n  };\n  const { instance } = await WebAssembly.instantiate(wasmBytes, { env });\n  raw = instance.exports;\n  const sal = {\n"
+    return intro + fiberRuntimeHeaderScript() + fiberBridgeImportsScript() + hostWrap + envSetup
+  end
+end

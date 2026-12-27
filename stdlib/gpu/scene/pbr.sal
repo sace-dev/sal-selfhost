@@ -1,0 +1,336 @@
+namespace stdlib.gpu.scene
+  use stdlib::gpu
+
+  -- 3D PBR Scene Graph, frustum culling, uniform/instance packing, and Cook-Torrance GGX WGSL shader.
+  record Camera3d
+    eye: Vector3
+    target: Vector3
+    worldUp: Vector3
+    perspective: PerspectiveConfig
+  end
+
+  record DirectionalLight
+    direction: Vector3
+    color: Vector3
+    intensity: Float64
+  end
+
+  record PointLight
+    position: Vector3
+    color: Vector3
+    intensity: Float64
+    range: Float64
+  end
+
+  record PbrMaterial
+    name: String
+    baseColor: Vector4
+    metallicFactor: Float64
+    roughnessFactor: Float64
+    emissiveColor: Vector3
+  end
+
+  record Mesh3d
+    name: String
+    vertexCount: Int
+    indexCount: Int
+    boundingCenter: Vector3
+    boundingRadius: Float64
+    materialIndex: Int
+  end
+
+  record SceneNode
+    name: String
+    transform: Transform3d
+    meshIndex: Int
+    parentIndex: Int
+  end
+
+  record Scene3d
+    camera: Camera3d
+    sunLight: DirectionalLight
+    pointLights: List<PointLight>
+    materials: List<PbrMaterial>
+    meshes: List<Mesh3d>
+    nodes: List<SceneNode>
+  end
+
+  record SceneRenderPacket
+    visibleNodeIndices: List<Int>
+    culledNodeCount: Int
+    cameraUniformOctets: List<UInt8>
+    instanceOctets: List<UInt8>
+    materialOctets: List<UInt8>
+    shaderSource: String
+    cameraLayout: GpuLayoutSummary
+    materialLayout: GpuLayoutSummary
+  end
+
+  function pbrDefaultMaterial(name: String) returns PbrMaterial
+  do
+    return PbrMaterial(
+      name: name,
+      baseColor: Vector4(axisX: 0.8, axisY: 0.8, axisZ: 0.8, axisW: 1.0),
+      metallicFactor: 0.0,
+      roughnessFactor: 0.5,
+      emissiveColor: vector3Zero(),
+    )
+  end
+
+  function sceneCreateDefault(aspectRatio: Float64) returns Scene3d effects [alloc]
+  do
+    let camera = Camera3d(
+      eye: Vector3(axisX: 0.0, axisY: 1.5, axisZ: 5.0),
+      target: vector3Zero(),
+      worldUp: Vector3(axisX: 0.0, axisY: 1.0, axisZ: 0.0),
+      perspective: PerspectiveConfig(fieldOfViewRadians: 1.0471975511965976, aspectRatio: aspectRatio, nearPlane: 0.1, farPlane: 100.0),
+    )
+    let sun = DirectionalLight(
+      direction: vector3Normalize(Vector3(axisX: -0.4, axisY: -1.0, axisZ: -0.5)),
+      color: Vector3(axisX: 1.0, axisY: 0.98, axisZ: 0.95),
+      intensity: 3.0,
+    )
+    return Scene3d(
+      camera: camera,
+      sunLight: sun,
+      pointLights: listNew(),
+      materials: listNew(),
+      meshes: listNew(),
+      nodes: listNew(),
+    )
+  end
+
+  function sceneAddMaterial(edit scene: Scene3d, material: PbrMaterial) returns Int effects [alloc]
+  do
+    let index = listLength(scene.materials)
+    listPush(scene.materials, material)
+    return index
+  end
+
+  function sceneAddMesh(edit scene: Scene3d, mesh: Mesh3d) returns Int effects [alloc]
+  do
+    let index = listLength(scene.meshes)
+    listPush(scene.meshes, mesh)
+    return index
+  end
+
+  function sceneAddNode(edit scene: Scene3d, node: SceneNode) returns Int effects [alloc]
+  do
+    let index = listLength(scene.nodes)
+    listPush(scene.nodes, node)
+    return index
+  end
+
+  function sceneAddPointLight(edit scene: Scene3d, light: PointLight) effects [alloc]
+  do
+    listPush(scene.pointLights, light)
+  end
+
+  function sceneCameraViewProjection(camera: Camera3d) returns Mat4 effects [alloc]
+  do
+    let view = mat4LookAt(camera.eye, camera.target, camera.worldUp)
+    let projection = mat4Perspective(camera.perspective)
+    return mat4Multiply(projection, view)
+  end
+
+  function sceneNodeWorldMatrix(scene: Scene3d, nodeIndex: Int) returns Mat4 effects [alloc]
+  do
+    let nodeCount = listLength(scene.nodes)
+    if nodeIndex < 0 or nodeIndex >= nodeCount
+      return mat4Identity()
+    end
+    var currentIndex = nodeIndex
+    var world = mat4FromTransform(listGet(scene.nodes, currentIndex).transform)
+    var hops = 0
+    while hops < nodeCount
+      let parentIndex = listGet(scene.nodes, currentIndex).parentIndex
+      if parentIndex < 0 or parentIndex >= nodeCount or parentIndex == currentIndex
+        break
+      end
+      let parentMatrix = mat4FromTransform(listGet(scene.nodes, parentIndex).transform)
+      world = mat4Multiply(parentMatrix, world)
+      currentIndex = parentIndex
+      hops = hops + 1
+    end
+    return world
+  end
+
+  private function largestScaleAxis(scale: Vector3) returns Float64
+  do
+    let largestXY = f64Max(f64Abs(scale.axisX), f64Abs(scale.axisY))
+    return f64Max(largestXY, f64Abs(scale.axisZ))
+  end
+
+  function sceneCullVisibleNodes(scene: Scene3d) returns List<Int> effects [alloc]
+  do
+    let viewProjection = sceneCameraViewProjection(scene.camera)
+    let frustum = mat4ExtractFrustumPlanes(viewProjection)
+    let visible: List<Int> = listNew()
+    let meshCount = listLength(scene.meshes)
+    for nodeIndex in 0..listLength(scene.nodes)
+      let node = listGet(scene.nodes, nodeIndex)
+      if node.meshIndex >= 0 and node.meshIndex < meshCount
+        let mesh = listGet(scene.meshes, node.meshIndex)
+        let worldMatrix = sceneNodeWorldMatrix(scene, nodeIndex)
+        let worldCenter = mat4TransformPoint(worldMatrix, mesh.boundingCenter)
+        let worldRadius = mesh.boundingRadius * largestScaleAxis(node.transform.scale)
+        if frustumContainsSphere(frustum, worldCenter, worldRadius)
+          listPush(visible, nodeIndex)
+        end
+      end
+    end
+    return visible
+  end
+
+  private function packMat4Float32(edit output: Bytes, matrix: Mat4) effects [alloc]
+  do
+    for index in 0..16
+      gpuPackFloat32LittleEndian(edit output, listGet(matrix.entries, index) as Float32)
+    end
+  end
+
+  private function packVector4Float32(edit output: Bytes, value: Vector4) effects [alloc]
+  do
+    gpuPackFloat32LittleEndian(edit output, value.axisX as Float32)
+    gpuPackFloat32LittleEndian(edit output, value.axisY as Float32)
+    gpuPackFloat32LittleEndian(edit output, value.axisZ as Float32)
+    gpuPackFloat32LittleEndian(edit output, value.axisW as Float32)
+  end
+
+  function sceneCameraLayoutFields() returns List<GpuFieldDescriptor> effects [alloc]
+  do
+    let fields: List<GpuFieldDescriptor> = listNew()
+    listPush(fields, GpuFieldDescriptor(name: "viewProjection", byteSize: 64, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "cameraPosition", byteSize: 16, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "sunDirection", byteSize: 16, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "sunRadiance", byteSize: 16, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "pointLightPosition", byteSize: 16, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "pointLightRadiance", byteSize: 16, alignmentBytes: 16))
+    return fields
+  end
+
+  function sceneMaterialLayoutFields() returns List<GpuFieldDescriptor> effects [alloc]
+  do
+    let fields: List<GpuFieldDescriptor> = listNew()
+    listPush(fields, GpuFieldDescriptor(name: "baseColor", byteSize: 16, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "emissiveMetallic", byteSize: 16, alignmentBytes: 16))
+    listPush(fields, GpuFieldDescriptor(name: "roughnessPadding", byteSize: 16, alignmentBytes: 16))
+    return fields
+  end
+
+  function scenePackCameraUniform(scene: Scene3d) returns List<UInt8> effects [alloc]
+  do
+    var packed = bytesNew()
+    packMat4Float32(edit packed, sceneCameraViewProjection(scene.camera))
+    packVector4Float32(edit packed, Vector4(axisX: scene.camera.eye.axisX, axisY: scene.camera.eye.axisY, axisZ: scene.camera.eye.axisZ, axisW: 1.0))
+    let sunUnit = vector3Normalize(scene.sunLight.direction)
+    packVector4Float32(edit packed, Vector4(
+      axisX: sunUnit.axisX,
+      axisY: sunUnit.axisY,
+      axisZ: sunUnit.axisZ,
+      axisW: listLength(scene.pointLights) as Float64,
+    ))
+    packVector4Float32(edit packed, Vector4(
+      axisX: scene.sunLight.color.axisX * scene.sunLight.intensity,
+      axisY: scene.sunLight.color.axisY * scene.sunLight.intensity,
+      axisZ: scene.sunLight.color.axisZ * scene.sunLight.intensity,
+      axisW: scene.sunLight.intensity,
+    ))
+    if listLength(scene.pointLights) > 0
+      let primary = listGet(scene.pointLights, 0)
+      packVector4Float32(edit packed, Vector4(
+        axisX: primary.position.axisX,
+        axisY: primary.position.axisY,
+        axisZ: primary.position.axisZ,
+        axisW: primary.range,
+      ))
+      packVector4Float32(edit packed, Vector4(
+        axisX: primary.color.axisX * primary.intensity,
+        axisY: primary.color.axisY * primary.intensity,
+        axisZ: primary.color.axisZ * primary.intensity,
+        axisW: primary.intensity,
+      ))
+    else
+      packVector4Float32(edit packed, Vector4(axisX: 0.0, axisY: 0.0, axisZ: 0.0, axisW: 1.0))
+      packVector4Float32(edit packed, Vector4(axisX: 0.0, axisY: 0.0, axisZ: 0.0, axisW: 0.0))
+    end
+    let octets = gpuBytesToOctets(packed)
+    let _ = bytesDrop(packed)
+    return octets
+  end
+
+  function scenePackMaterialBuffer(materials: List<PbrMaterial>) returns List<UInt8> effects [alloc]
+  do
+    var packed = bytesNew()
+    for index in 0..listLength(materials)
+      let material = listGet(materials, index)
+      packVector4Float32(edit packed, material.baseColor)
+      packVector4Float32(edit packed, Vector4(
+        axisX: material.emissiveColor.axisX,
+        axisY: material.emissiveColor.axisY,
+        axisZ: material.emissiveColor.axisZ,
+        axisW: material.metallicFactor,
+      ))
+      packVector4Float32(edit packed, Vector4(axisX: material.roughnessFactor, axisY: 0.0, axisZ: 0.0, axisW: 0.0))
+    end
+    let octets = gpuBytesToOctets(packed)
+    let _ = bytesDrop(packed)
+    return octets
+  end
+
+  function scenePackNodeInstances(scene: Scene3d, visibleIndices: List<Int>) returns List<UInt8> effects [alloc]
+  do
+    var packed = bytesNew()
+    let meshCount = listLength(scene.meshes)
+    for step in 0..listLength(visibleIndices)
+      let nodeIndex = listGet(visibleIndices, step)
+      let node = listGet(scene.nodes, nodeIndex)
+      packMat4Float32(edit packed, sceneNodeWorldMatrix(scene, nodeIndex))
+      var materialSlot: UInt32 = 0
+      if node.meshIndex >= 0 and node.meshIndex < meshCount
+        let meshMaterial = listGet(scene.meshes, node.meshIndex).materialIndex
+        if meshMaterial >= 0
+          materialSlot = meshMaterial as UInt32
+        end
+      end
+      gpuPackUInt32LittleEndian(edit packed, materialSlot)
+      gpuPackUInt32LittleEndian(edit packed, node.meshIndex as UInt32)
+      gpuPackUInt32LittleEndian(edit packed, nodeIndex as UInt32)
+      gpuPackUInt32LittleEndian(edit packed, 0)
+    end
+    let octets = gpuBytesToOctets(packed)
+    let _ = bytesDrop(packed)
+    return octets
+  end
+
+  function scenePbrWgslShader() returns String effects [alloc]
+  do
+    return "struct SceneCameraUniform {\n" + "  viewProjection: mat4x4<f32>,\n" + "  cameraPosition: vec4<f32>,\n" + "  sunDirection: vec4<f32>,\n" + "  sunRadiance: vec4<f32>,\n" + "  pointLightPosition: vec4<f32>,\n" + "  pointLightRadiance: vec4<f32>,\n" + "};\n" + "struct PbrMaterialGpu {\n" + "  baseColor: vec4<f32>,\n" + "  emissiveMetallic: vec4<f32>,\n" + "  roughnessPadding: vec4<f32>,\n" + "};\n" + "struct NodeInstanceGpu {\n" + "  worldMatrix: mat4x4<f32>,\n" + "  metaIds: vec4<u32>,\n" + "};\n" + "@group(0) @binding(0) var<uniform> sceneCamera: SceneCameraUniform;\n" + "@group(0) @binding(1) var<storage, read> instances: array<NodeInstanceGpu>;\n" + "@group(0) @binding(2) var<storage, read> materials: array<PbrMaterialGpu>;\n" + "struct VertexInput {\n" + "  @location(0) position: vec3<f32>,\n" + "  @location(1) normal: vec3<f32>,\n" + "  @builtin(instance_index) instanceIndex: u32,\n" + "};\n" + "struct VertexOutput {\n" + "  @builtin(position) clipPosition: vec4<f32>,\n" + "  @location(0) worldPosition: vec3<f32>,\n" + "  @location(1) worldNormal: vec3<f32>,\n" + "  @location(2) @interpolate(flat) materialIndex: u32,\n" + "};\n" + "@vertex\n" + "fn vertexMain(input: VertexInput) -> VertexOutput {\n" + "  let inst = instances[input.instanceIndex];\n" + "  let worldPos = inst.worldMatrix * vec4<f32>(input.position, 1.0);\n" + "  var out: VertexOutput;\n" + "  out.clipPosition = sceneCamera.viewProjection * worldPos;\n" + "  out.worldPosition = worldPos.xyz;\n" + "  out.worldNormal = normalize((inst.worldMatrix * vec4<f32>(input.normal, 0.0)).xyz);\n" + "  out.materialIndex = inst.metaIds.x;\n" + "  return out;\n" + "}\n" + "fn distributionGGX(normal: vec3<f32>, halfVec: vec3<f32>, roughness: f32) -> f32 {\n" + "  let alpha = roughness * roughness;\n" + "  let alphaSq = alpha * alpha;\n" + "  let ndh = max(dot(normal, halfVec), 0.0);\n" + "  let denom = (ndh * ndh) * (alphaSq - 1.0) + 1.0;\n" + "  return alphaSq / max(3.14159265 * denom * denom, 0.0001);\n" + "}\n" + "fn geometrySchlickGGX(ndv: f32, roughness: f32) -> f32 {\n" + "  let k = ((roughness + 1.0) * (roughness + 1.0)) / 8.0;\n" + "  return ndv / max(ndv * (1.0 - k) + k, 0.0001);\n" + "}\n" + "fn geometrySmith(normal: vec3<f32>, viewDir: vec3<f32>, lightDir: vec3<f32>, roughness: f32) -> f32 {\n" + "  return geometrySchlickGGX(max(dot(normal, viewDir), 0.0), roughness) * geometrySchlickGGX(max(dot(normal, lightDir), 0.0), roughness);\n" + "}\n" + "fn fresnelSchlick(cosTheta: f32, baseReflectance: vec3<f32>) -> vec3<f32> {\n" + "  return baseReflectance + (vec3<f32>(1.0) - baseReflectance) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);\n" + "}\n" + "@fragment\n" + "fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {\n" + "  let mat = materials[input.materialIndex];\n" + "  let albedo = mat.baseColor.rgb;\n" + "  let metallic = clamp(mat.emissiveMetallic.w, 0.0, 1.0);\n" + "  let roughness = clamp(mat.roughnessPadding.x, 0.04, 1.0);\n" + "  let normal = normalize(input.worldNormal);\n" + "  let viewDir = normalize(sceneCamera.cameraPosition.xyz - input.worldPosition);\n" + "  let lightDir = normalize(-sceneCamera.sunDirection.xyz);\n" + "  let halfVec = normalize(viewDir + lightDir);\n" + "  let f0 = mix(vec3<f32>(0.04), albedo, metallic);\n" + "  let ndf = distributionGGX(normal, halfVec, roughness);\n" + "  let geo = geometrySmith(normal, viewDir, lightDir, roughness);\n" + "  let fresnel = fresnelSchlick(max(dot(halfVec, viewDir), 0.0), f0);\n" + "  let specular = (ndf * geo * fresnel) / max(4.0 * max(dot(normal, viewDir), 0.0) * max(dot(normal, lightDir), 0.0), 0.0001);\n" + "  let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);\n" + "  let ndl = max(dot(normal, lightDir), 0.0);\n" + "  let radiance = (kd * albedo / 3.14159265 + specular) * sceneCamera.sunRadiance.rgb * ndl + albedo * 0.04 + mat.emissiveMetallic.rgb;\n" + "  let mapped = radiance / (radiance + vec3<f32>(1.0));\n" + "  return vec4<f32>(pow(mapped, vec3<f32>(1.0 / 2.2)), mat.baseColor.a);\n" + "}\n"
+  end
+
+  function sceneBuildRenderPacket(scene: Scene3d) returns Result<SceneRenderPacket, GpuError> effects [alloc]
+  do
+    match gpuValidateRecordLayout("SceneCameraUniform", sceneCameraLayoutFields())
+      case Err(error)
+        return Err(error)
+      case Ok(cameraLayout)
+        match gpuValidateRecordLayout("PbrMaterialGpu", sceneMaterialLayoutFields())
+          case Err(error)
+            return Err(error)
+          case Ok(materialLayout)
+            let visible = sceneCullVisibleNodes(scene)
+            let culledCount = listLength(scene.nodes) - listLength(visible)
+            return Ok(SceneRenderPacket(
+              visibleNodeIndices: visible,
+              culledNodeCount: culledCount,
+              cameraUniformOctets: scenePackCameraUniform(scene),
+              instanceOctets: scenePackNodeInstances(scene, visible),
+              materialOctets: scenePackMaterialBuffer(scene.materials),
+              shaderSource: scenePbrWgslShader(),
+              cameraLayout: cameraLayout,
+              materialLayout: materialLayout,
+            ))
+        end
+    end
+  end
+end

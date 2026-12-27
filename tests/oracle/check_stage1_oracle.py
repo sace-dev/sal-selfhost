@@ -101,8 +101,8 @@ def main() -> None:
 
     tests = [fixture_test(path) for path in fixtures]
     print(f"Installed compiler: verified all {len(tests)} fixtures via sal check", flush=True)
-    sources = sorted(str(path) for folder in ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
-                     for path in Path(folder).rglob("*.sal") if not str(path).startswith("runtime/sal/"))
+    sources = sorted(str(path) for folder in ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends", "stdlib/args", "stdlib/toml", "stdlib/compress", "stdlib/archive", "stdlib/path")
+                     for path in Path(folder).rglob("*.sal") if not str(path).startswith("runtime/sal/") and not (folder.startswith("stdlib/") and path.name.endswith("_tests.sal")))
     with tempfile.TemporaryDirectory(prefix="sal_stage1_", dir="/tmp") as directory:
         harness = Path(directory) / "oracle.sal"
         harness.write_text("\n".join([HEADER, *tests, "end\n"]), encoding="utf-8")

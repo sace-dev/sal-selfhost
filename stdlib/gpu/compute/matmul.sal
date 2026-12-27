@@ -1,0 +1,143 @@
+namespace stdlib.gpu.compute
+  use stdlib::gpu
+
+  -- Tiled shared-memory GPU GEMM (`M x K @ K x N`) ready to accelerate `stdlib/tensor`.
+  record GpuMatrixDimensions
+    rowsLeft: Int
+    sharedInner: Int
+    columnsRight: Int
+  end
+
+  record GpuMatrixBuffer
+    rows: Int
+    columns: Int
+    values: List<Float64>
+  end
+
+  record GpuMatmulOutput
+    matrix: GpuMatrixBuffer
+    tileSize: Int
+    report: GpuComputeKernelReport
+  end
+
+  function gpuMatrixFromRowMajor(rows: Int, columns: Int, values: List<Float64>) returns Result<GpuMatrixBuffer, GpuError>
+    effects [alloc]
+  do
+    if rows <= 0 or columns <= 0
+      return Err(GpuInvalidLayout(reason: "matrix dimensions must be positive"))
+    end
+    if listLength(values) != rows * columns
+      return Err(GpuInvalidLayout(reason: "matrix value count does not match rows * columns"))
+    end
+    return Ok(GpuMatrixBuffer(rows: rows, columns: columns, values: listClone(values)))
+  end
+
+  function gpuMatrixEntry(matrix: GpuMatrixBuffer, row: Int, column: Int) returns Result<Float64, GpuError>
+    effects [alloc]
+  do
+    if row < 0 or row >= matrix.rows or column < 0 or column >= matrix.columns
+      return Err(GpuOutOfBounds(reason: "matrix row or column out of bounds"))
+    end
+    return Ok(listGet(matrix.values, row * matrix.columns + column))
+  end
+
+  function gpuMatmulWgslShader(tileSize: Int) returns String effects [alloc]
+  do
+    let tileText = gpuDecimalText(tileSize)
+    return "@group(0) @binding(0) var<uniform> dims: vec4<u32>;\n" + "@group(0) @binding(1) var<storage, read> matrixLeft: array<f32>;\n" + "@group(0) @binding(2) var<storage, read> matrixRight: array<f32>;\n" + "@group(0) @binding(3) var<storage, read_write> matrixOutput: array<f32>;\n" + "var<workgroup> tileLeft: array<array<f32, " + tileText + ">, " + tileText + ">;\n" + "var<workgroup> tileRight: array<array<f32, " + tileText + ">, " + tileText + ">;\n" + "@compute @workgroup_size(" + tileText + ", " + tileText + ", 1)\n" + "fn main(@builtin(global_invocation_id) globalId: vec3<u32>, @builtin(local_invocation_id) localId: vec3<u32>) {\n" + "  let row = globalId.y;\n" + "  let col = globalId.x;\n" + "  let tileWidth: u32 = " + tileText + "u;\n" + "  let tileCount = (dims.y + tileWidth - 1u) / tileWidth;\n" + "  var sum: f32 = 0.0;\n" + "  for (var tile: u32 = 0u; tile < tileCount; tile = tile + 1u) {\n" + "    let leftCol = tile * tileWidth + localId.x;\n" + "    let rightRow = tile * tileWidth + localId.y;\n" + "    tileLeft[localId.y][localId.x] = select(0.0, matrixLeft[row * dims.y + leftCol], row < dims.x && leftCol < dims.y);\n" + "    tileRight[localId.y][localId.x] = select(0.0, matrixRight[rightRow * dims.z + col], rightRow < dims.y && col < dims.z);\n" + "    workgroupBarrier();\n" + "    for (var inner: u32 = 0u; inner < tileWidth; inner = inner + 1u) {\n" + "      sum = sum + tileLeft[localId.y][inner] * tileRight[inner][localId.x];\n" + "    }\n" + "    workgroupBarrier();\n" + "  }\n" + "  if (row < dims.x && col < dims.z) {\n" + "    matrixOutput[row * dims.z + col] = sum;\n" + "  }\n" + "}\n"
+  end
+
+  private function smallerWhole(left: Int, right: Int) returns Int
+  do
+    if left < right
+      return left
+    end
+    return right
+  end
+
+  private function computeTiledProduct(left: GpuMatrixBuffer, right: GpuMatrixBuffer, tileSize: Int) returns List<Float64>
+    effects [alloc]
+  do
+    let outputCount = left.rows * right.columns
+    let output: List<Float64> = listNew()
+    for _ in 0..outputCount
+      listPush(output, 0.0)
+    end
+    var rowTile = 0
+    while rowTile < left.rows
+      let rowEnd = smallerWhole(rowTile + tileSize, left.rows)
+      var columnTile = 0
+      while columnTile < right.columns
+        let columnEnd = smallerWhole(columnTile + tileSize, right.columns)
+        var innerTile = 0
+        while innerTile < left.columns
+          let innerEnd = smallerWhole(innerTile + tileSize, left.columns)
+          for row in rowTile..rowEnd
+            let leftRowBase = row * left.columns
+            let outRowBase = row * right.columns
+            for inner in innerTile..innerEnd
+              let leftScalar = listGet(left.values, leftRowBase + inner)
+              let rightRowBase = inner * right.columns
+              for column in columnTile..columnEnd
+                let outSlot = outRowBase + column
+                let nextSum = listGet(output, outSlot) + leftScalar * listGet(right.values, rightRowBase + column)
+                listSet(output, outSlot, nextSum)
+              end
+            end
+          end
+          innerTile = innerTile + tileSize
+        end
+        columnTile = columnTile + tileSize
+      end
+      rowTile = rowTile + tileSize
+    end
+    return output
+  end
+
+  function gpuMatmulTiled(
+    left: GpuMatrixBuffer,
+    right: GpuMatrixBuffer,
+    tileSize: Int
+  ) returns Result<GpuMatmulOutput, GpuError>
+    effects [alloc]
+  do
+    if left.rows <= 0 or left.columns <= 0 or right.rows <= 0 or right.columns <= 0
+      return Err(GpuInvalidLayout(reason: "gpuMatmul dimensions must be positive"))
+    end
+    if listLength(left.values) != left.rows * left.columns or listLength(right.values) != right.rows * right.columns
+      return Err(GpuInvalidLayout(reason: "gpuMatmul matrix buffer length mismatch"))
+    end
+    if left.columns != right.rows
+      return Err(GpuInvalidLayout(reason: "gpuMatmul inner dimensions must match"))
+    end
+    if tileSize <= 0 or tileSize > 32
+      return Err(GpuInvalidLayout(reason: "gpuMatmul tile size must be in 1..32"))
+    end
+    let productValues = computeTiledProduct(left, right, tileSize)
+    let shader = gpuMatmulWgslShader(tileSize)
+    let uniformOctets = gpuPackFourUniformWords(GpuWorkgroups(width: left.rows, height: left.columns, depth: right.columns), tileSize as UInt32)
+    let bindings: List<GpuComputeBinding> = listNew()
+    listPush(bindings, GpuComputeBinding(slot: 0, kind: "uniform", octets: uniformOctets, alignmentBytes: 16))
+    listPush(bindings, GpuComputeBinding(slot: 1, kind: "storage", octets: gpuPackFloat64AsFloat32Octets(left.values), alignmentBytes: 4))
+    listPush(bindings, GpuComputeBinding(slot: 2, kind: "storage", octets: gpuPackFloat64AsFloat32Octets(right.values), alignmentBytes: 4))
+    listPush(bindings, GpuComputeBinding(slot: 3, kind: "storage", octets: gpuPackFloat64AsFloat32Octets(productValues), alignmentBytes: 4))
+    let groupsWide = (right.columns + tileSize - 1) / tileSize
+    let groupsTall = (left.rows + tileSize - 1) / tileSize
+    match gpuDispatchValidatedCompute(shader, gpuWorkgroups2D(groupsWide, groupsTall), bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(report)
+        return Ok(GpuMatmulOutput(
+          matrix: GpuMatrixBuffer(rows: left.rows, columns: right.columns, values: productValues),
+          tileSize: tileSize,
+          report: report,
+        ))
+    end
+  end
+
+  function gpuMatmul(left: GpuMatrixBuffer, right: GpuMatrixBuffer) returns Result<GpuMatmulOutput, GpuError>
+    effects [alloc]
+  do
+    return gpuMatmulTiled(left, right, 16)
+  end
+end

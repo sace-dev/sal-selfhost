@@ -1,0 +1,377 @@
+namespace lsp.completion_rename
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use lsp::resolve
+
+  use lsp::hover_format
+
+  use lsp::protocol
+
+  use lsp::workspace
+
+  record RenameRequest
+    uri: String
+    position: LspPosition
+    newName: String
+  end
+
+  private function matchesPrefix(label: String, prefix: String) returns Bool
+  do
+    if prefix == ""
+      return true
+    end
+    return startsWith(label, prefix)
+  end
+
+  private function hasCompletionLabel(items: List<LspCompletionItem>, label: String) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index).label == label
+        return true
+      end
+    end
+    return false
+  end
+
+  private function addCompletionItem(edit items: List<LspCompletionItem>, item: LspCompletionItem, prefix: String) effects [alloc]
+  do
+    if item.label != "" and matchesPrefix(item.label, prefix) and not hasCompletionLabel(items, item.label)
+      listPush(items, item)
+    end
+  end
+
+  private function findReceiverTypeId(analysis: WorkspaceAnalysis, fileIndex: Int, receiverName: String) returns Int
+    effects [alloc]
+  do
+    let index = analysis.checked.index
+    if fileIndex < 0 or fileIndex >= listLength(index.files) or receiverName == ""
+      return 0
+    end
+    let fileRow = listGet(index.files, fileIndex)
+    for rowNumber in fileRow.firstDeclaration..fileRow.endDeclaration
+      let row = listGet(index.declarations, rowNumber)
+      if declarationKind(row) == declaredFunction()
+        for offset in 0..row.memberCount
+          let parameter = listGet(index.parameters, row.firstMember + offset)
+          if symbolText(index.types.names, parameter.symbol) == receiverName
+            return parameter.valueType
+          end
+        end
+      end
+    end
+    for nodeId in fileRow.firstNode..fileRow.endNode
+      let node = nodeAt(index.tree, nodeId)
+      let tag = nodeTag(node)
+      if (tag == tagLet() or tag == tagVariable() or tag == tagFor()) and symbolText(index.types.names, leftOf(node)) == receiverName
+        let slot = nodeId - analysis.checked.bodies.firstNode
+        if slot > 0 and slot < listLength(analysis.checked.bodies.nodeTypes)
+          let typeId = listGet(analysis.checked.bodies.nodeTypes, slot) as Int
+          if typeId > 0
+            return typeId
+          end
+        end
+      end
+    end
+    return 0
+  end
+
+  private function addDotCompletions(analysis: WorkspaceAnalysis, identifier: IdentifierSpan, edit items: List<LspCompletionItem>)
+    effects [alloc]
+  do
+    let index = analysis.checked.index
+    let typeId = findReceiverTypeId(analysis, analysis.targetFile, identifier.qualifier)
+    if typeId > 0
+      let typeRow = typeAt(index.types, typeId)
+      if rowKind(typeRow) == kindNamedType() and typeRow.first > 0
+        let declared = listGet(index.types.declared, typeRow.first)
+        let row = listGet(index.declarations, declared.declaration)
+        if declarationKind(row) == declaredRecord()
+          for offset in 0..row.memberCount
+            let field = listGet(index.fields, row.firstMember + offset)
+            let fieldName = symbolText(index.types.names, field.symbol)
+            let detail = formatType(index.types, field.valueType)
+            addCompletionItem(edit items, LspCompletionItem(fieldName, 5, detail), identifier.name)
+          end
+          return
+        end
+      end
+    end
+    let methods = words(methodNames())
+    for methodIndex in 0..listLength(methods)
+      let methodName = listGet(methods, methodIndex)
+      addCompletionItem(edit items, LspCompletionItem(methodName, 2, "method"), identifier.name)
+    end
+  end
+
+  private function addNamespaceCompletions(
+    analysis: WorkspaceAnalysis,
+    identifier: IdentifierSpan,
+    edit items: List<LspCompletionItem>
+  )
+    effects [alloc]
+  do
+    let index = analysis.checked.index
+    let limit = if index.builtins.firstDeclaration > 0
+      index.builtins.firstDeclaration
+    else
+      listLength(index.declarations)
+    end
+    let targetPrefix = identifier.qualifier + "::"
+    for rowNumber in 1..limit
+      let row = listGet(index.declarations, rowNumber)
+      let full = declarationName(index, row)
+      if startsWith(full, targetPrefix)
+        let rest = stringSlice(full, stringLength(targetPrefix), stringLength(full))
+        if not containsText(rest, "::")
+          let kind = if declarationKind(row) == declaredFunction()
+            3
+          else
+            22
+          end
+          addCompletionItem(edit items, LspCompletionItem(rest, kind, formatDeclarationSignature(analysis, rowNumber)), identifier.name)
+        end
+      end
+    end
+    for variantIndex in 1..listLength(index.variants)
+      let variant = listGet(index.variants, variantIndex)
+      let owner = listGet(index.declarations, variant.owner)
+      let ownerFull = declarationName(index, owner)
+      let ownerShort = declarationShortName(index, owner)
+      if ownerFull == identifier.qualifier or ownerShort == identifier.qualifier
+        let label = symbolText(index.types.names, variant.symbol)
+        addCompletionItem(edit items, LspCompletionItem(label, 20, ownerFull), identifier.name)
+      end
+    end
+  end
+
+  private function addLocalCompletions(analysis: WorkspaceAnalysis, offset: Int, prefix: String) returns List<LspCompletionItem>
+    effects [alloc]
+  do
+    var items: List<LspCompletionItem> = listNew()
+    let index = analysis.checked.index
+    let enclosing = enclosingDeclarationRow(index, analysis.targetFile, offset)
+    if enclosing <= 0
+      return items
+    end
+    let row = listGet(index.declarations, enclosing)
+    if declarationKind(row) == declaredFunction()
+      for memberOffset in 0..row.memberCount
+        let parameter = listGet(index.parameters, row.firstMember + memberOffset)
+        let name = symbolText(index.types.names, parameter.symbol)
+        addCompletionItem(edit items, LspCompletionItem(name, 6, formatType(index.types, parameter.valueType)), prefix)
+      end
+    end
+    let fileRow = listGet(index.files, analysis.targetFile)
+    var endNode = fileRow.endNode
+    if enclosing + 1 < fileRow.endDeclaration
+      endNode = listGet(index.declarations, enclosing + 1).node
+    end
+    for nodeId in row.node..endNode
+      let node = nodeAt(index.tree, nodeId)
+      let tag = nodeTag(node)
+      if nodeOffset(node) > offset
+        continue
+      end
+      if tag == tagLet() or tag == tagVariable() or tag == tagFor()
+        let name = symbolText(index.types.names, leftOf(node))
+        addCompletionItem(edit items, LspCompletionItem(name, 6, "local"), prefix)
+      end
+    end
+    return items
+  end
+
+  function computeCompletions(workspace: WorkspaceState, query: CursorQuery) returns List<LspCompletionItem>
+    effects [alloc]
+  do
+    var items: List<LspCompletionItem> = listNew()
+    let analysis = analyzeWorkspace(workspace, query.uri)
+    if analysis.targetFile < 0
+      return items
+    end
+    let source = listGet(analysis.files, analysis.targetFile).text
+    let offset = lspPositionToUtf8Offset(source, query.position)
+    let identifier = match identifierAtOffset(source, offset)
+      case Some(found)
+        found
+      case None
+        IdentifierSpan("", offset, offset, "", false, false)
+    end
+    if identifier.afterDot
+      addDotCompletions(analysis, identifier, edit items)
+      return items
+    end
+    if identifier.afterDoubleColon
+      addNamespaceCompletions(analysis, identifier, edit items)
+      return items
+    end
+    let locals = addLocalCompletions(analysis, offset, identifier.name)
+    for localIndex in 0..listLength(locals)
+      addCompletionItem(edit items, listGet(locals, localIndex), identifier.name)
+    end
+    let index = analysis.checked.index
+    let limit = if index.builtins.firstDeclaration > 0
+      index.builtins.firstDeclaration
+    else
+      listLength(index.declarations)
+    end
+    for rowNumber in 1..limit
+      let row = listGet(index.declarations, rowNumber)
+      let label = declarationShortName(index, row)
+      let kind = if declarationKind(row) == declaredFunction()
+        3
+      else if declarationKind(row) == declaredRecord()
+        22
+      else if declarationKind(row) == declaredChoice()
+        13
+      else
+        21
+      end
+      addCompletionItem(edit items, LspCompletionItem(label, kind, formatDeclarationSignature(analysis, rowNumber)), identifier.name)
+    end
+    let builtins = words(builtinNames())
+    for builtinIndex in 0..listLength(builtins)
+      addCompletionItem(edit items, LspCompletionItem(listGet(builtins, builtinIndex), 3, "builtin"), identifier.name)
+    end
+    let keywords = words("function record choice unit type const let var if else match case while for in return do end requires ensures effects namespace use")
+    for keywordIndex in 0..listLength(keywords)
+      addCompletionItem(edit items, LspCompletionItem(listGet(keywords, keywordIndex), 14, "keyword"), identifier.name)
+    end
+    return items
+  end
+
+  private function scanIdentifierOccurrences(source: String, targetName: String, bounds: ByteBounds) returns List<ByteBounds>
+    effects [alloc]
+  do
+    let matches: List<ByteBounds> = listNew()
+    let width = stringLength(targetName)
+    let limit = min(bounds.endOffset, stringLength(source))
+    var cursor = max(bounds.startOffset, 0)
+    var inString = false
+    while cursor < limit
+      let byte = stringByteAt(source, cursor)
+      if inString
+        if byte == 92 and cursor + 1 < limit
+          cursor = cursor + 2
+          continue
+        end
+        if byte == 34
+          inString = false
+        end
+        cursor = cursor + 1
+        continue
+      end
+      if byte == 34
+        inString = true
+        cursor = cursor + 1
+        continue
+      end
+      if byte == 45 and cursor + 1 < limit and stringByteAt(source, cursor + 1) == 45
+        while cursor < limit and stringByteAt(source, cursor) != 10
+          cursor = cursor + 1
+        end
+        continue
+      end
+      if cursor + width <= limit and stringSlice(source, cursor, cursor + width) == targetName
+        let leftClear = cursor == 0 or not isIdentifierByte(stringByteAt(source, cursor - 1))
+        let rightClear = cursor + width == stringLength(source) or not isIdentifierByte(stringByteAt(source, cursor + width))
+        let afterDot = cursor > 0 and stringByteAt(source, cursor - 1) == 46
+        if leftClear and rightClear and not afterDot
+          listPush(matches, ByteBounds(cursor, cursor + width))
+          cursor = cursor + width
+          continue
+        end
+      end
+      cursor = cursor + 1
+    end
+    return matches
+  end
+
+  private function declarationByteSpan(analysis: WorkspaceAnalysis, fileIndex: Int, declarationRow: Int) returns ByteBounds
+  do
+    let index = analysis.checked.index
+    let source = listGet(analysis.files, fileIndex).text
+    let fileRow = listGet(index.files, fileIndex)
+    let startOffset = nodeOffset(nodeAt(index.tree, listGet(index.declarations, declarationRow).node))
+    var endOffset = stringLength(source)
+    if declarationRow + 1 < fileRow.endDeclaration
+      endOffset = nodeOffset(nodeAt(index.tree, listGet(index.declarations, declarationRow + 1).node))
+    end
+    return ByteBounds(startOffset, endOffset)
+  end
+
+  function computeRename(workspace: WorkspaceState, request: RenameRequest) returns Option<List<LspFileEdits>>
+    effects [alloc]
+  do
+    if not isValidIdentifier(request.newName)
+      return None
+    end
+    let analysis = analyzeWorkspace(workspace, request.uri)
+    if analysis.targetFile < 0
+      return None
+    end
+    let source = listGet(analysis.files, analysis.targetFile).text
+    let offset = lspPositionToUtf8Offset(source, request.position)
+    let identifier = match identifierAtOffset(source, offset)
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    if identifier.name == ""
+      return None
+    end
+    let index = analysis.checked.index
+    let directDeclaration = declarationAtCursor(analysis, analysis.targetFile, identifier)
+    let resolved = resolveNodeAtIdentifier(analysis, analysis.targetFile, identifier)
+    let fileEdits: List<LspFileEdits> = listNew()
+    let isLocal = directDeclaration == 0 and resolved.declarationRow == 0 and resolved.fieldRow == 0 and resolved.variantRow == 0 and not identifier.afterDot and isSome(localBindingAt(analysis, analysis.targetFile, identifier))
+    if isLocal
+      let enclosing = enclosingDeclarationRow(index, analysis.targetFile, offset)
+      if enclosing > 0
+        let scopeBounds = declarationByteSpan(analysis, analysis.targetFile, enclosing)
+        let spans = scanIdentifierOccurrences(source, identifier.name, scopeBounds)
+        let edits: List<LspTextEdit> = listNew()
+        for spanIndex in 0..listLength(spans)
+          listPush(edits, LspTextEdit(byteBoundsToLspRange(source, listGet(spans, spanIndex)), request.newName))
+        end
+        if listLength(edits) > 0
+          listPush(fileEdits, LspFileEdits(request.uri, edits))
+          return Some(fileEdits)
+        end
+      end
+    end
+    for fileIndex in 0..listLength(analysis.files)
+      let fileSource = listGet(analysis.files, fileIndex).text
+      let spans = scanIdentifierOccurrences(fileSource, identifier.name, ByteBounds(0, stringLength(fileSource)))
+      let edits: List<LspTextEdit> = listNew()
+      for spanIndex in 0..listLength(spans)
+        listPush(edits, LspTextEdit(byteBoundsToLspRange(fileSource, listGet(spans, spanIndex)), request.newName))
+      end
+      if listLength(edits) > 0
+        listPush(fileEdits, LspFileEdits(listGet(analysis.uris, fileIndex), edits))
+      end
+    end
+    if listLength(fileEdits) == 0
+      return None
+    end
+    return Some(fileEdits)
+  end
+end
