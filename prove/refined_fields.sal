@@ -1,21 +1,14 @@
 namespace prove.refined_fields
   use types::fir
-
   use types::span
-
   use types::refined
-
   use util::text
-
   use ir::mir_util
-
   use backends::vm::value
-
   use prove::machine
-
   use prove::execute_calls
-
   use prove::refined_ids
+  use prove::refined_types
 
   -- Result of instrumenting one FIR function with refined-field construction checks.
   record RefinedFunctionResult
@@ -47,6 +40,7 @@ namespace prove.refined_fields
     ownerName: String
     records: FirSeq<FirRecordDeclaration>
     refinements: FirSeq<FieldRefinement>
+    environment: TypeEnvironment
     nextSiteId: UInt32
     nextVariableId: UInt32
     addedSites: FirSeq<ObligationSite>
@@ -119,31 +113,6 @@ namespace prove.refined_fields
     end
   end
 
-  private function hasAnyRefinedField(
-    refinements: FirSeq<FieldRefinement>,
-    recordName: String,
-    fields: FirSeq<FirFieldInitializer>
-  ) returns Bool
-    effects [alloc]
-  do
-    var cursor = fields
-    while true
-      match cursor
-        case FirNil
-          return false
-        case FirCons(head, tail)
-          let target = RefinedFieldTarget(recordName, unbox(head).name)
-          match matchingRefinements(refinements, target)
-            case FirCons(_, _)
-              return true
-            case FirNil
-          end
-          cursor = unbox(tail)
-      end
-    end
-    return false
-  end
-
   -- Let-binds every field in left-to-right source order so unrefined fields before a refined field
   -- still evaluate in exact initializer order prior to running subsequent refinement checks.
   private function rewriteRecordFields(
@@ -167,6 +136,26 @@ namespace prove.refined_fields
         let updated = FirFieldInitializer(initializer.name, FirExpressionVariable(tempId))
         let rest = rewriteRecordFields(edit state, recordName, unbox(tail))
         RewrittenFields(FirCons(own(updated), own(rest.fields)), FirCons(own(PendingFieldCheck(binding, value, matched)), own(rest.pending)))
+    end
+  end
+
+  private function wrapFieldUpdate(edit state: InstrumentState, target: RefinedFieldTarget, updateExpression: FirExpression) returns FirExpression effects [alloc]
+  do
+    let matched = matchingRefinements(state.refinements, target)
+    return match matched
+      case FirNil
+        updateExpression
+      case FirCons(_, _)
+        match updateExpression
+          case FirExpressionWith(baseBox, fieldName, valueBox)
+            let tempId = state.nextVariableId
+            state.nextVariableId = tempId + 1
+            let binding = FirBinding(tempId, fieldTypeIn(state.records, target), "field$" + fieldName)
+            let updated = FirExpressionWith(baseBox, fieldName, own(FirExpressionVariable(tempId)))
+            wrapPendingChecks(edit state, FirCons(own(PendingFieldCheck(binding, unbox(valueBox), matched)), own(FirNil)), updated)
+          else
+            updateExpression
+        end
     end
   end
 
@@ -210,20 +199,6 @@ namespace prove.refined_fields
     end
   end
 
-  private function instrumentOptional(
-    edit state: InstrumentState,
-    optional: Option<Own<FirExpression>>
-  ) returns Option<Own<FirExpression>>
-    effects [alloc]
-  do
-    return match optional
-      case None
-        None
-      case Some(inner)
-        Some(own(instrumentExpression(edit state, unbox(inner))))
-    end
-  end
-
   private function instrumentControl(edit state: InstrumentState, expression: FirExpression) returns FirExpression effects [alloc]
   do
     return match expression
@@ -237,7 +212,12 @@ namespace prove.refined_fields
       case FirExpressionWhile(condition, invariants, clauseSites, decreases, body, stateBindings, initialState)
         let nextCondition = instrumentExpression(edit state, unbox(condition))
         let nextInvariants = instrumentSequence(edit state, invariants)
-        let nextDecreases = instrumentOptional(edit state, decreases)
+        let nextDecreases: Option<Own<FirExpression>> = match decreases
+          case None
+            None
+          case Some(inner)
+            Some(own(instrumentExpression(edit state, unbox(inner))))
+        end
         let nextBody = instrumentExpression(edit state, unbox(body))
         let nextInitial = instrumentSequence(edit state, initialState)
         FirExpressionWhile(own(nextCondition), nextInvariants, clauseSites, nextDecreases, own(nextBody), stateBindings, nextInitial)
@@ -295,7 +275,14 @@ namespace prove.refined_fields
         FirExpressionField(own(instrumentExpression(edit state, unbox(base))), field)
       case FirExpressionWith(base, field, value)
         let nextBase = instrumentExpression(edit state, unbox(base))
-        FirExpressionWith(own(nextBase), field, own(instrumentExpression(edit state, unbox(value))))
+        let nextValue = instrumentExpression(edit state, unbox(value))
+        let rebuilt = FirExpressionWith(own(nextBase), field, own(nextValue))
+        match inferRecordName(state.environment, state.records, unbox(base))
+          case Some(recordName)
+            wrapFieldUpdate(edit state, RefinedFieldTarget(recordName, field), rebuilt)
+          case None
+            rebuilt
+        end
       case FirExpressionTuple(elements)
         FirExpressionTuple(instrumentSequence(edit state, elements))
       case FirExpressionArray(elements)
@@ -310,6 +297,23 @@ namespace prove.refined_fields
     end
   end
 
+  private function instrumentWithReturns(
+    concrete: FirFunction,
+    context: ModuleContext,
+    returnTypes: List<FunctionReturnEntry>
+  ) returns RefinedFunctionResult
+    effects [alloc]
+  do
+    let startSite = nextSiteId(concrete.sites)
+    let startVariable = nextRefinementsVariableId(context.refinements, nextFunctionVariableId(concrete))
+    let environment = TypeEnvironment(listNew(), listNew())
+    var state = InstrumentState(concrete.name, context.records, context.refinements, environment, startSite, startVariable, FirNil, listNew())
+    populateTypeEnvironment(edit state.environment, concrete, returnTypes)
+    let body = instrumentExpression(edit state, concrete.body)
+    let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, body, appendSites(concrete.sites, state.addedSites), concrete.hasTargetOverrides)
+    return RefinedFunctionResult(updated, state.obligations)
+  end
+
   function instrumentFunctionRefinedFields(
     concrete: FirFunction,
     records: FirSeq<FirRecordDeclaration>,
@@ -317,31 +321,28 @@ namespace prove.refined_fields
   ) returns RefinedFunctionResult
     effects [alloc]
   do
-    let startSite = nextSiteId(concrete.sites)
-    let startVariable = nextRefinementsVariableId(refinements, nextFunctionVariableId(concrete))
-    var state = InstrumentState(concrete.name, records, refinements, startSite, startVariable, FirNil, listNew())
-    let body = instrumentExpression(edit state, concrete.body)
-    let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, body, appendSites(concrete.sites, state.addedSites), concrete.hasTargetOverrides)
-    return RefinedFunctionResult(updated, state.obligations)
+    return instrumentWithReturns(concrete, ModuleContext(records, refinements), listNew())
   end
 
   private function instrumentFunctions(
     functions: FirSeq<FirFunction>,
     context: ModuleContext,
-    edit allObligations: List<RefinedFieldObligation>
-  ) returns FirSeq<FirFunction>
+    returnTypes: List<FunctionReturnEntry>
+  ) returns RefinedModuleResult
     effects [alloc]
   do
-    return match functions
+    match functions
       case FirNil
-        FirNil
+        return RefinedModuleResult(FirModule(FirNil, FirNil, FirNil, FirNil), listNew())
       case FirCons(head, tail)
-        let instrumented = instrumentFunctionRefinedFields(unbox(head), context.records, context.refinements)
-        for index in 0..listLength(instrumented.obligations)
-          listPush(allObligations, listGet(instrumented.obligations, index))
+        let first = instrumentWithReturns(unbox(head), context, returnTypes)
+        let rest = instrumentFunctions(unbox(tail), context, returnTypes)
+        let allObligations: List<RefinedFieldObligation> = listClone(first.obligations)
+        for index in 0..listLength(rest.obligations)
+          listPush(allObligations, listGet(rest.obligations, index))
         end
-        let rest = instrumentFunctions(unbox(tail), context, edit allObligations)
-        FirCons(own(instrumented.functionValue), own(rest))
+        let updated = FirCons(own(first.functionValue), own(rest.moduleValue.functions))
+        return RefinedModuleResult(FirModule(FirNil, FirNil, updated, FirNil), allObligations)
     end
   end
 
@@ -356,9 +357,9 @@ namespace prove.refined_fields
         return RefinedModuleResult(moduleValue, listNew())
       else
     end
-    var obligations: List<RefinedFieldObligation> = listNew()
-    let functions = instrumentFunctions(moduleValue.functions, ModuleContext(moduleValue.records, refinements), edit obligations)
-    return RefinedModuleResult(FirModule(moduleValue.records, moduleValue.choices, functions, moduleValue.laws), obligations)
+    let returnTypes = collectFunctionReturns(moduleValue.functions)
+    let result = instrumentFunctions(moduleValue.functions, ModuleContext(moduleValue.records, refinements), returnTypes)
+    return RefinedModuleResult(FirModule(moduleValue.records, moduleValue.choices, result.moduleValue.functions, moduleValue.laws), result.obligations)
   end
 
   private function attachMachine(edit machine: Machine, moduleValue: FirModule) effects [alloc]
