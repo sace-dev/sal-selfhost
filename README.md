@@ -6,7 +6,19 @@ This repository is the SAL compiler written in SAL. The compiler is called `sal3
 
 It is a work in progress. [What is proved and what is tested](#what-is-proved-vs-what-is-tested) says exactly what you can rely on.
 
-See [`docs/TENETS.md`](./docs/TENETS.md) for SAL's core design tenets, hard nos, and feature proposal gate, [`docs/RUST_BRAIN.md`](./docs/RUST_BRAIN.md) for shaking off Rust muscle memory, and [`docs/THINKING_IN_SAL.md`](./docs/THINKING_IN_SAL.md) for writing idiomatic SAL. For what comes next, see [`docs/FEATURE_COMPLETE_PLAN.md`](./docs/FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./docs/GPU_ARCHITECTURE_PLAN.md).
+See [`docs/TENETS.md`](./docs/TENETS.md) for SAL's core design tenets, hard nos, and feature proposal gate, and [`docs/THINKING_IN_SAL.md`](./docs/THINKING_IN_SAL.md) for writing idiomatic SAL. For what comes next, see [`docs/FEATURE_COMPLETE_PLAN.md`](./docs/FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./docs/GPU_ARCHITECTURE_PLAN.md).
+
+### Coming from Another Language?
+
+Shaking off muscle memory from your previous language:
+
+| Background | Field Guide | What You Can Put Down |
+|---|---|---|
+| **Rust** | [`docs/RUST_BRAIN.md`](./docs/RUST_BRAIN.md) | `'a` lifetimes, `Arc<Mutex<T>>`, `trait`/`Box<dyn>`, `async` coloring, `#[derive]` macros |
+| **C / C++** | [`docs/C_BRAIN.md`](./docs/C_BRAIN.md) | `(ptr, len)` pairs, `goto cleanup:`, `-1`/`NULL` sentinels, `#ifdef`/`.h`/CMake, UB |
+| **Go** | [`docs/GO_BRAIN.md`](./docs/GO_BRAIN.md) | `if err != nil` chains, `nil` panics, leaking `go func()`, slice-aliasing traps, GC pauses |
+| **Python** | [`docs/PYTHON_BRAIN.md`](./docs/PYTHON_BRAIN.md) | Untyped `dict`s, runtime `NoneType` crashes, GIL/`asyncio`, slow-loop C rewrites, `venv` |
+| **TypeScript / JS** | [`docs/TS_BRAIN.md`](./docs/TS_BRAIN.md) | `null`/`undefined`/`NaN`, `async`/`await` coloring, `as unknown as T`, `node_modules` |
 
 ## A Taste of SAL
 
