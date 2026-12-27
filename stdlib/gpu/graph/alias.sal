@@ -1,0 +1,254 @@
+namespace stdlib.gpu.graph
+  -- Transient resource lifetime analysis (`[firstPass, lastPass]`) and greedy physical heap
+  -- memory aliasing for non-overlapping GPU render graph resources.
+
+  record ResourceLifetimeInterval
+    resourceId: Int
+    resourceName: String
+    sizeBytes: Int
+    alignmentBytes: Int
+    firstPass: Int
+    lastPass: Int
+  end
+
+  record ResourceHeapAllocation
+    resourceId: Int
+    resourceName: String
+    offsetBytes: Int
+    sizeBytes: Int
+    firstPass: Int
+    lastPass: Int
+  end
+
+  record GraphAliasPlan
+    allocations: List<ResourceHeapAllocation>
+    unaliasedBytes: Int
+    aliasedHeapBytes: Int
+    savedBytes: Int
+    savingsPercent: Float64
+  end
+
+  private function alignOffsetUp(offsetBytes: Int, alignmentBytes: Int) returns Int
+  do
+    if alignmentBytes <= 1
+      return offsetBytes
+    end
+    let remainder = offsetBytes % alignmentBytes
+    if remainder == 0
+      return offsetBytes
+    end
+    return offsetBytes + (alignmentBytes - remainder)
+  end
+
+  private function isTransientResource(resource: GraphResource) returns Bool
+  do
+    if resource.isPresented
+      return false
+    end
+    return match resource.lifetime
+      case GraphTransient
+        true
+      case GraphExternal
+        false
+    end
+  end
+
+  private function lifetimesOverlap(firstStart: Int, firstEnd: Int, second: ResourceHeapAllocation) returns Bool
+  do
+    return firstStart <= second.lastPass and second.firstPass <= firstEnd
+  end
+
+  private function memoryRangesOverlap(candidateStart: Int, candidateSize: Int, existing: ResourceHeapAllocation) returns Bool
+  do
+    let candidateEnd = candidateStart + candidateSize
+    let existingEnd = existing.offsetBytes + existing.sizeBytes
+    return candidateStart < existingEnd and existing.offsetBytes < candidateEnd
+  end
+
+  private function intervalShouldPrecede(left: ResourceLifetimeInterval, right: ResourceLifetimeInterval) returns Bool
+  do
+    if left.sizeBytes != right.sizeBytes
+      return left.sizeBytes > right.sizeBytes
+    end
+    if left.firstPass != right.firstPass
+      return left.firstPass < right.firstPass
+    end
+    return left.resourceId < right.resourceId
+  end
+
+  private function sortIntervalsDescending(intervals: List<ResourceLifetimeInterval>) returns List<ResourceLifetimeInterval>
+    effects [alloc]
+  do
+    let ordered: List<ResourceLifetimeInterval> = listNew()
+    let count = listLength(intervals)
+    for index in 0..count
+      listPush(ordered, listGet(intervals, index))
+    end
+    var outerIndex = 1
+    while outerIndex < count
+      let keyItem = listGet(ordered, outerIndex)
+      var insertIndex = outerIndex
+      while insertIndex > 0 and intervalShouldPrecede(keyItem, listGet(ordered, insertIndex - 1))
+        listSet(ordered, insertIndex, listGet(ordered, insertIndex - 1))
+        insertIndex = insertIndex - 1
+      end
+      listSet(ordered, insertIndex, keyItem)
+      outerIndex = outerIndex + 1
+    end
+    return ordered
+  end
+
+  private function sortAllocationsByResource(allocations: List<ResourceHeapAllocation>) returns List<ResourceHeapAllocation>
+    effects [alloc]
+  do
+    let ordered: List<ResourceHeapAllocation> = listNew()
+    let count = listLength(allocations)
+    for index in 0..count
+      listPush(ordered, listGet(allocations, index))
+    end
+    var outerIndex = 1
+    while outerIndex < count
+      let keyItem = listGet(ordered, outerIndex)
+      var insertIndex = outerIndex
+      while insertIndex > 0 and keyItem.resourceId < listGet(ordered, insertIndex - 1).resourceId
+        listSet(ordered, insertIndex, listGet(ordered, insertIndex - 1))
+        insertIndex = insertIndex - 1
+      end
+      listSet(ordered, insertIndex, keyItem)
+      outerIndex = outerIndex + 1
+    end
+    return ordered
+  end
+
+  private function findMinimalAlignedOffset(placed: List<ResourceHeapAllocation>, interval: ResourceLifetimeInterval) returns Int
+  do
+    var candidateOffset = 0
+    var hasConflict = true
+    let placedCount = listLength(placed)
+    while hasConflict
+      candidateOffset = alignOffsetUp(candidateOffset, interval.alignmentBytes)
+      hasConflict = false
+      var placedIndex = 0
+      while placedIndex < placedCount
+        let existing = listGet(placed, placedIndex)
+        if lifetimesOverlap(interval.firstPass, interval.lastPass, existing)
+          if memoryRangesOverlap(candidateOffset, interval.sizeBytes, existing)
+            let nextOffset = existing.offsetBytes + existing.sizeBytes
+            if nextOffset > candidateOffset
+              candidateOffset = nextOffset
+            end
+            hasConflict = true
+          end
+        end
+        placedIndex = placedIndex + 1
+      end
+    end
+    return candidateOffset
+  end
+
+  -- Computes exact `[firstPass, lastPass]` lifetimes (in compiled execution-order indices)
+  -- for every transient resource referenced by at least one live pass.
+  function graphComputeTransientLifetimes(
+    builder: RenderGraphBuilder,
+    orderedPassIds: List<Int>
+  ) returns List<ResourceLifetimeInterval>
+    effects [alloc]
+  do
+    let resourceCount = listLength(builder.resources)
+    let firstUses: List<Int> = listNew()
+    let lastUses: List<Int> = listNew()
+    for resourceIndex in 0..resourceCount
+      listPush(firstUses, -1)
+      listPush(lastUses, -1)
+    end
+    let liveCount = listLength(orderedPassIds)
+    for stepIndex in 0..liveCount
+      let passId = listGet(orderedPassIds, stepIndex)
+      let pass = listGet(builder.passes, passId)
+      let accessCount = listLength(pass.accesses)
+      for accessIndex in 0..accessCount
+        let access = listGet(pass.accesses, accessIndex)
+        let resource = listGet(builder.resources, access.resourceId)
+        if isTransientResource(resource)
+          if listGet(firstUses, access.resourceId) < 0
+            listSet(firstUses, access.resourceId, stepIndex)
+          end
+          listSet(lastUses, access.resourceId, stepIndex)
+        end
+      end
+    end
+    let intervals: List<ResourceLifetimeInterval> = listNew()
+    for resourceIndex in 0..resourceCount
+      let firstPass = listGet(firstUses, resourceIndex)
+      if firstPass >= 0
+        let resource = listGet(builder.resources, resourceIndex)
+        listPush(intervals, ResourceLifetimeInterval(
+          resourceId: resource.resourceId,
+          resourceName: resource.name,
+          sizeBytes: resource.sizeBytes,
+          alignmentBytes: resource.alignmentBytes,
+          firstPass: firstPass,
+          lastPass: listGet(lastUses, resourceIndex),
+        ))
+      end
+    end
+    return intervals
+  end
+
+  -- Greedily packs non-overlapping transient resource lifetimes into minimal physical heap offsets
+  -- and reports unaliased bytes, aliased heap footprint, saved bytes, and savings percentage.
+  function graphPlanTransientAliasing(builder: RenderGraphBuilder, orderedPassIds: List<Int>) returns GraphAliasPlan
+    effects [alloc]
+  do
+    let intervals = graphComputeTransientLifetimes(builder, orderedPassIds)
+    let sortedIntervals = sortIntervalsDescending(intervals)
+    let placed: List<ResourceHeapAllocation> = listNew()
+    var unaliasedBytes = 0
+    var aliasedHeapBytes = 0
+    let intervalCount = listLength(sortedIntervals)
+    for index in 0..intervalCount
+      let interval = listGet(sortedIntervals, index)
+      let offsetBytes = findMinimalAlignedOffset(placed, interval)
+      let endBytes = offsetBytes + interval.sizeBytes
+      unaliasedBytes = unaliasedBytes + interval.sizeBytes
+      if endBytes > aliasedHeapBytes
+        aliasedHeapBytes = endBytes
+      end
+      listPush(placed, ResourceHeapAllocation(
+        resourceId: interval.resourceId,
+        resourceName: interval.resourceName,
+        offsetBytes: offsetBytes,
+        sizeBytes: interval.sizeBytes,
+        firstPass: interval.firstPass,
+        lastPass: interval.lastPass,
+      ))
+    end
+    var savedBytes = 0
+    if unaliasedBytes > aliasedHeapBytes
+      savedBytes = unaliasedBytes - aliasedHeapBytes
+    end
+    var savingsPercent = 0.0
+    if unaliasedBytes > 0
+      savingsPercent = savedBytes as Float64 * 100.0 / unaliasedBytes as Float64
+    end
+    return GraphAliasPlan(
+      allocations: sortAllocationsByResource(placed),
+      unaliasedBytes: unaliasedBytes,
+      aliasedHeapBytes: aliasedHeapBytes,
+      savedBytes: savedBytes,
+      savingsPercent: savingsPercent,
+    )
+  end
+
+  function graphFindAllocation(plan: GraphAliasPlan, resourceId: Int) returns Option<ResourceHeapAllocation>
+  do
+    let count = listLength(plan.allocations)
+    for index in 0..count
+      let allocation = listGet(plan.allocations, index)
+      if allocation.resourceId == resourceId
+        return Some(allocation)
+      end
+    end
+    return None
+  end
+end

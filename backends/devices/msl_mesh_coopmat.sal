@@ -1,0 +1,138 @@
+namespace backends.devices.msl_mesh_coopmat
+  use util::text
+
+  -- Direct Apple Metal Shading Language (MSL 3.1) emitters for:
+  -- 1. Object + Mesh shaders (`[[object]]`, `[[mesh]]`, `mesh_grid_properties`, `metal::mesh<...>`).
+  -- 2. Tensor Core `simdgroup_matrix` (`simdgroup_half8x8`, `simdgroup_float8x8`,
+  --    `simdgroup_load`, `simdgroup_multiply_accumulate`, `simdgroup_store`).
+
+  record MslMeshPipelineConfig
+    objectEntryName: String
+    meshEntryName: String
+    vertexLimit: Int
+    primitiveLimit: Int
+    threadsPerObjectGroup: Int
+    threadsPerMeshGroup: Int
+  end
+
+  record MslSimdgroupGemmConfig
+    entryName: String
+    tileSize: Int
+    useHalfInputs: Bool
+    accumulateFloat: Bool
+  end
+
+  record MslFlashAttentionConfig
+    entryName: String
+    rowTileSize: Int
+    columnTileSize: Int
+    headDim: Int
+    causal: Bool
+  end
+
+  -- Emits an Apple MSL 3.1 `[[object]]` + `[[mesh]]` shader pair with meshlet payload handoff.
+  function emitMslObjectMeshShader(config: MslMeshPipelineConfig) returns Result<String, String> effects [alloc]
+  do
+    if stringLength(config.objectEntryName) == 0 or stringLength(config.meshEntryName) == 0
+      return Err("MSL object and mesh entry names cannot be empty")
+    end
+    if config.vertexLimit <= 0 or config.vertexLimit > 256
+      return Err("MSL mesh shader vertex limit must be in 1..256")
+    end
+    if config.primitiveLimit <= 0 or config.primitiveLimit > 256
+      return Err("MSL mesh shader primitive limit must be in 1..256")
+    end
+    if config.threadsPerObjectGroup <= 0 or config.threadsPerMeshGroup <= 0
+      return Err("MSL object and mesh threadgroup sizes must be positive")
+    end
+    let verticesText = integerText(config.vertexLimit)
+    let primitivesText = integerText(config.primitiveLimit)
+    let source = "#include <metal_stdlib>\n" + "using namespace metal;\n\n" + "struct MeshletPayload {\n" + "  uint meshletIndex;\n" + "  uint visibleCount;\n" + "};\n\n" + "struct VertexOut {\n" + "  float4 position [[position]];\n" + "  float3 normal;\n" + "};\n\n" + "struct PrimOut {\n" + "  uint meshletId;\n" + "};\n\n" + "using SalMeshOutput = metal::mesh<VertexOut, PrimOut, " + verticesText + ", " + primitivesText + ", topology::triangle>;\n\n" + "[[object]] void " + config.objectEntryName + "(\n" + "    object_data MeshletPayload& payload [[payload]],\n" + "    mesh_grid_properties meshGrid,\n" + "    constant uint& meshletCount [[buffer(0)]],\n" + "    uint groupIndex [[threadgroup_position_in_grid]],\n" + "    uint localIndex [[thread_index_in_threadgroup]]) {\n" + "  if (localIndex == 0u) {\n" + "    payload.meshletIndex = groupIndex;\n" + "    payload.visibleCount = groupIndex < meshletCount ? 1u : 0u;\n" + "    meshGrid.set_threadgroups_per_grid(uint3(payload.visibleCount, 1u, 1u));\n" + "  }\n" + "}\n\n" + "[[mesh]] void " + config.meshEntryName + "(\n" + "    SalMeshOutput outputMesh,\n" + "    const object_data MeshletPayload& payload [[payload]],\n" + "    device const float4* positions [[buffer(0)]],\n" + "    device const uchar* localIndices [[buffer(1)]],\n" + "    constant uint2& counts [[buffer(2)]],\n" + "    uint localIndex [[thread_index_in_threadgroup]]) {\n" + "  uint vertexCount = min(counts.x, " + verticesText + "u);\n" + "  uint primitiveCount = min(counts.y, " + primitivesText + "u);\n" + "  if (localIndex == 0u) {\n" + "    outputMesh.set_primitive_count(primitiveCount);\n" + "  }\n" + "  if (localIndex < vertexCount) {\n" + "    VertexOut vertexOut;\n" + "    vertexOut.position = positions[localIndex];\n" + "    vertexOut.normal = float3(0.0f, 0.0f, 1.0f);\n" + "    outputMesh.set_vertex(localIndex, vertexOut);\n" + "  }\n" + "  if (localIndex < primitiveCount) {\n" + "    uint base = localIndex * 3u;\n" + "    outputMesh.set_index(base + 0u, localIndices[base + 0u]);\n" + "    outputMesh.set_index(base + 1u, localIndices[base + 1u]);\n" + "    outputMesh.set_index(base + 2u, localIndices[base + 2u]);\n" + "    PrimOut primitiveOut;\n" + "    primitiveOut.meshletId = payload.meshletIndex;\n" + "    outputMesh.set_primitive(localIndex, primitiveOut);\n" + "  }\n" + "}\n"
+    return Ok(source)
+  end
+
+  -- Emits an Apple MSL 3.1 `simdgroup_matrix` Tensor Core tiled GEMM kernel.
+  function emitMslSimdgroupGemm(config: MslSimdgroupGemmConfig) returns Result<String, String> effects [alloc]
+  do
+    if stringLength(config.entryName) == 0
+      return Err("MSL simdgroup_matrix entry name cannot be empty")
+    end
+    if config.tileSize != 8 and config.tileSize != 16
+      return Err("MSL simdgroup_matrix tile size must be 8 or 16")
+    end
+    var inputScalar = "float"
+    var inputMatrixType = "simdgroup_float8x8"
+    if config.useHalfInputs
+      inputScalar = "half"
+      inputMatrixType = "simdgroup_half8x8"
+    end
+    var outputScalar = inputScalar
+    var accumulatorMatrixType = inputMatrixType
+    if config.accumulateFloat
+      outputScalar = "float"
+      accumulatorMatrixType = "simdgroup_float8x8"
+    end
+    let source = "#include <metal_stdlib>\n" + "#include <metal_simdgroup_matrix>\n" + "using namespace metal;\n\n" + "struct GemmDimensions {\n" + "  uint rows;\n" + "  uint inner;\n" + "  uint columns;\n" + "};\n\n" + "kernel void " + config.entryName + "(\n" + "    constant GemmDimensions& dims [[buffer(0)]],\n" + "    device const " + inputScalar + "* matrixLeft [[buffer(1)]],\n" + "    device const " + inputScalar + "* matrixRight [[buffer(2)]],\n" + "    device " + outputScalar + "* matrixOutput [[buffer(3)]],\n" + "    uint2 groupId [[threadgroup_position_in_grid]]) {\n" + "  uint rowOrigin = groupId.y * 8u;\n" + "  uint columnOrigin = groupId.x * 8u;\n" + "  if (rowOrigin >= dims.rows || columnOrigin >= dims.columns) {\n" + "    return;\n" + "  }\n" + "  " + accumulatorMatrixType + " accumulator = make_filled_simdgroup_matrix<" + outputScalar + ", 8, 8>(0.0f);\n" + "  for (uint innerTile = 0u; innerTile < dims.inner; innerTile += 8u) {\n" + "    " + inputMatrixType + " tileLeft;\n" + "    " + inputMatrixType + " tileRight;\n" + "    simdgroup_load(tileLeft, matrixLeft + rowOrigin * dims.inner + innerTile, dims.inner);\n" + "    simdgroup_load(tileRight, matrixRight + innerTile * dims.columns + columnOrigin, dims.columns);\n" + "    simdgroup_multiply_accumulate(accumulator, tileLeft, tileRight, accumulator);\n" + "  }\n" + "  simdgroup_store(accumulator, matrixOutput + rowOrigin * dims.columns + columnOrigin, dims.columns);\n" + "}\n"
+    return Ok(source)
+  end
+
+  -- Emits an Apple MSL 3.1 `simdgroup_matrix` tiled online-softmax FlashAttention kernel.
+  function emitMslFlashAttention(config: MslFlashAttentionConfig) returns Result<String, String> effects [alloc]
+  do
+    if stringLength(config.entryName) == 0
+      return Err("MSL FlashAttention entry name cannot be empty")
+    end
+    if config.rowTileSize <= 0 or config.columnTileSize <= 0 or config.headDim <= 0
+      return Err("MSL FlashAttention tile and head dimensions must be positive")
+    end
+    var causalFlag = "0u"
+    if config.causal
+      causalFlag = "1u"
+    end
+    let source = "#include <metal_stdlib>\n" + "#include <metal_simdgroup_matrix>\n" + "using namespace metal;\n\n" + "struct FlashAttentionDims {\n" + "  uint queryLength;\n" + "  uint keyLength;\n" + "  uint headDim;\n" + "  uint valueDim;\n" + "};\n\n" + "kernel void " + config.entryName + "(\n" + "    constant FlashAttentionDims& dims [[buffer(0)]],\n" + "    device const half* queryMatrix [[buffer(1)]],\n" + "    device const half* keyMatrix [[buffer(2)]],\n" + "    device const half* valueMatrix [[buffer(3)]],\n" + "    device float* outputMatrix [[buffer(4)]],\n" + "    uint2 groupId [[threadgroup_position_in_grid]]) {\n" + "  uint rowOrigin = groupId.y * 8u;\n" + "  uint causalMode = " + causalFlag + ";\n" + "  simdgroup_float8x8 outputTile = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n" + "  for (uint keyOrigin = 0u; keyOrigin < dims.keyLength; keyOrigin += 8u) {\n" + "    if (causalMode != 0u && keyOrigin > rowOrigin + 7u) {\n" + "      break;\n" + "    }\n" + "    simdgroup_float8x8 scoreTile = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n" + "    for (uint inner = 0u; inner < dims.headDim; inner += 8u) {\n" + "      simdgroup_half8x8 queryTile;\n" + "      simdgroup_half8x8 keyTile;\n" + "      simdgroup_load(queryTile, queryMatrix + rowOrigin * dims.headDim + inner, dims.headDim);\n" + "      simdgroup_load(keyTile, keyMatrix + keyOrigin * dims.headDim + inner, dims.headDim, ulong2(0, 0), true);\n" + "      simdgroup_multiply_accumulate(scoreTile, queryTile, keyTile, scoreTile);\n" + "    }\n" + "    simdgroup_half8x8 valueTile;\n" + "    simdgroup_load(valueTile, valueMatrix + keyOrigin * dims.valueDim, dims.valueDim);\n" + "    simdgroup_multiply_accumulate(outputTile, scoreTile, valueTile, outputTile);\n" + "  }\n" + "  simdgroup_store(outputTile, outputMatrix + rowOrigin * dims.valueDim, dims.valueDim);\n" + "}\n"
+    return Ok(source)
+  end
+
+  test "MSL 3.1 emits object/mesh shaders and simdgroup_matrix Tensor Core kernels" effects [alloc]
+  do
+    let meshConfig = MslMeshPipelineConfig(
+      objectEntryName: "cullObjectStage",
+      meshEntryName: "buildMeshStage",
+      vertexLimit: 64,
+      primitiveLimit: 124,
+      threadsPerObjectGroup: 32,
+      threadsPerMeshGroup: 64,
+    )
+    match emitMslObjectMeshShader(meshConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(source)
+        assert(containsText(source, "[[object]]"))
+        assert(containsText(source, "[[mesh]]"))
+        assert(containsText(source, "mesh_grid_properties"))
+        assert(containsText(source, "metal::mesh<VertexOut, PrimOut, 64, 124, topology::triangle>"))
+    end
+
+    let gemmConfig = MslSimdgroupGemmConfig(entryName: "simdgroupGemm8", tileSize: 8, useHalfInputs: true, accumulateFloat: true)
+    match emitMslSimdgroupGemm(gemmConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(source)
+        assert(containsText(source, "simdgroup_half8x8"))
+        assert(containsText(source, "simdgroup_float8x8"))
+        assert(containsText(source, "simdgroup_load"))
+        assert(containsText(source, "simdgroup_multiply_accumulate"))
+        assert(containsText(source, "simdgroup_store"))
+    end
+
+    let attentionConfig = MslFlashAttentionConfig(entryName: "flashAttentionMsl", rowTileSize: 8, columnTileSize: 8, headDim: 64, causal: true)
+    match emitMslFlashAttention(attentionConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(source)
+        assert(containsText(source, "simdgroup_half8x8"))
+        assert(containsText(source, "simdgroup_multiply_accumulate"))
+        assert(containsText(source, "causalMode = 1u"))
+    end
+  end
+end

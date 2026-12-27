@@ -1,0 +1,279 @@
+namespace stdlib.http2
+  -- Prefix bit width and high-bit tag mask for RFC 7541 Section 5.1 integer encoding.
+  record PrefixFormat
+    prefixBits: Int
+    tagMask: UInt8
+  end
+
+  -- Decoded prefix integer and updated byte offset.
+  record DecodedInteger
+    number: Int
+    nextOffset: Int
+  end
+
+  -- Decoded HPACK string literal and updated byte offset.
+  record DecodedString
+    text: String
+    nextOffset: Int
+  end
+
+  -- Result of searching static and dynamic tables for an exact or name-only match.
+  record TableMatch
+    exactIndex: Int
+    nameIndex: Int
+  end
+
+  private function prefixMask(prefixBits: Int) returns Int
+  do
+    var mask = 1
+    for _ in 0..prefixBits
+      mask = mask * 2
+    end
+    return mask - 1
+  end
+
+  -- Encodes an RFC 7541 Section 5.1 integer with `prefix.prefixBits` (1..8) and `prefix.tagMask`.
+  function encodePrefixInteger(edit writer: stdlib::bytes::ByteWriter, prefix: PrefixFormat, number: Int) effects [alloc]
+  do
+    let limit = prefixMask(prefix.prefixBits)
+    if number < limit
+      stdlib::bytes::writeU8(edit writer, prefix.tagMask | number as UInt8)
+      return
+    end
+    stdlib::bytes::writeU8(edit writer, prefix.tagMask | limit as UInt8)
+    var remaining = number - limit
+    while remaining >= 128
+      stdlib::bytes::writeU8(edit writer, (remaining % 128 + 128) as UInt8)
+      remaining = remaining / 128
+    end
+    stdlib::bytes::writeU8(edit writer, remaining as UInt8)
+  end
+
+  -- Decodes an RFC 7541 Section 5.1 prefix integer starting at `offset`.
+  function decodePrefixInteger(data: Bytes, offset: Int, prefixBits: Int) returns Result<DecodedInteger, Http2Error>
+  do
+    let totalBytes = bytesLength(data)
+    if offset < 0 or offset >= totalBytes or prefixBits < 1 or prefixBits > 8
+      return Err(Http2Error::InvalidHpackInteger)
+    end
+    let limit = prefixMask(prefixBits)
+    let firstValue = bytesGet(data, offset) as Int & limit
+    if firstValue < limit
+      return Ok(DecodedInteger(number: firstValue, nextOffset: offset + 1))
+    end
+    var accumulator = firstValue
+    var multiplier = 1
+    var cursor = offset + 1
+    var continuationCount = 0
+    while cursor < totalBytes
+      if continuationCount >= 8
+        return Err(Http2Error::InvalidHpackInteger)
+      end
+      let octet = bytesGet(data, cursor) as Int
+      let chunk = octet & 127
+      if chunk > (2147483647 - accumulator) / multiplier
+        return Err(Http2Error::InvalidHpackInteger)
+      end
+      accumulator = accumulator + chunk * multiplier
+      cursor = cursor + 1
+      continuationCount = continuationCount + 1
+      if octet & 128 == 0
+        return Ok(DecodedInteger(number: accumulator, nextOffset: cursor))
+      end
+      if multiplier > 16777216
+        return Err(Http2Error::InvalidHpackInteger)
+      end
+      multiplier = multiplier * 128
+    end
+    return Err(Http2Error::InvalidHpackInteger)
+  end
+
+  -- Encodes an un-Huffman-compressed HPACK string literal (RFC 7541 Section 5.2).
+  function encodeHpackString(edit writer: stdlib::bytes::ByteWriter, text: String) effects [alloc]
+  do
+    let raw = bytesFromString(text)
+    encodePrefixInteger(edit writer, PrefixFormat(prefixBits: 7, tagMask: 0 as UInt8), bytesLength(raw))
+    stdlib::bytes::writeBytes(edit writer, raw)
+  end
+
+  -- Decodes an HPACK string literal at `offset` (rejects truncated or unsupported Huffman).
+  function decodeHpackString(data: Bytes, offset: Int) returns Result<DecodedString, Http2Error> effects [alloc]
+  do
+    let totalBytes = bytesLength(data)
+    if offset < 0 or offset >= totalBytes
+      return Err(Http2Error::InvalidHpackString)
+    end
+    let firstByte = bytesGet(data, offset)
+    if firstByte & 128 as UInt8 != 0 as UInt8
+      return Err(Http2Error::UnsupportedHuffman)
+    end
+    let lengthResult = try decodePrefixInteger(data, offset, 7)
+    let textStart = lengthResult.nextOffset
+    let byteCount = lengthResult.number
+    if byteCount < 0 or totalBytes - textStart < byteCount
+      return Err(Http2Error::InvalidHpackString)
+    end
+    let slice = bytesSlice(data, textStart, textStart + byteCount)
+    return Ok(DecodedString(text: bytesToString(slice), nextOffset: textStart + byteCount))
+  end
+
+  private function findInTables(table: HpackTable, field: HeaderField) returns TableMatch
+  do
+    var firstNameIndex = 0
+    for tableIndex in 1..62
+      match staticTableLookup(tableIndex)
+        case Some(entry)
+          if entry.name == field.name
+            if entry.fieldValue == field.fieldValue
+              return TableMatch(exactIndex: tableIndex, nameIndex: tableIndex)
+            end
+            if firstNameIndex == 0
+              firstNameIndex = tableIndex
+            end
+          end
+        case None
+      end
+    end
+    let dynamicCount = listLength(table.entries)
+    for dynamicOffset in 0..dynamicCount
+      let entry = listGet(table.entries, dynamicCount - 1 - dynamicOffset)
+      let tableIndex = 62 + dynamicOffset
+      if entry.name == field.name
+        if entry.fieldValue == field.fieldValue
+          return TableMatch(exactIndex: tableIndex, nameIndex: tableIndex)
+        end
+        if firstNameIndex == 0
+          firstNameIndex = tableIndex
+        end
+      end
+    end
+    return TableMatch(exactIndex: 0, nameIndex: firstNameIndex)
+  end
+
+  -- Encodes a list of HTTP/2 headers using indexed and incremental-indexing HPACK fields.
+  function encodeHeaderBlock(edit table: HpackTable, headers: List<HeaderField>) returns Bytes effects [alloc]
+  do
+    var writer = stdlib::bytes::writerNew()
+    let headerCount = listLength(headers)
+    for cursor in 0..headerCount
+      let field = listGet(headers, cursor)
+      let found = findInTables(table, field)
+      if found.exactIndex > 0
+        encodePrefixInteger(edit writer, PrefixFormat(prefixBits: 7, tagMask: 128 as UInt8), found.exactIndex)
+      else if found.nameIndex > 0
+        encodePrefixInteger(edit writer, PrefixFormat(prefixBits: 6, tagMask: 64 as UInt8), found.nameIndex)
+        encodeHpackString(edit writer, field.fieldValue)
+        hpackTableInsert(edit table, field)
+      else
+        stdlib::bytes::writeU8(edit writer, 64 as UInt8)
+        encodeHpackString(edit writer, field.name)
+        encodeHpackString(edit writer, field.fieldValue)
+        hpackTableInsert(edit table, field)
+      end
+    end
+    return stdlib::bytes::writerFinish(take writer)
+  end
+
+  -- Encodes a single literal header field without adding it to the dynamic table.
+  function encodeLiteralWithoutIndexing(edit writer: stdlib::bytes::ByteWriter, table: HpackTable, field: HeaderField)
+    effects [alloc]
+  do
+    let found = findInTables(table, field)
+    if found.nameIndex > 0
+      encodePrefixInteger(edit writer, PrefixFormat(prefixBits: 4, tagMask: 0 as UInt8), found.nameIndex)
+      encodeHpackString(edit writer, field.fieldValue)
+    else
+      stdlib::bytes::writeU8(edit writer, 0 as UInt8)
+      encodeHpackString(edit writer, field.name)
+      encodeHpackString(edit writer, field.fieldValue)
+    end
+  end
+
+  -- Encodes a single literal header field marked Never Indexed (for secrets/cookies).
+  function encodeLiteralNeverIndexed(edit writer: stdlib::bytes::ByteWriter, table: HpackTable, field: HeaderField)
+    effects [alloc]
+  do
+    let found = findInTables(table, field)
+    if found.nameIndex > 0
+      encodePrefixInteger(edit writer, PrefixFormat(prefixBits: 4, tagMask: 16 as UInt8), found.nameIndex)
+      encodeHpackString(edit writer, field.fieldValue)
+    else
+      stdlib::bytes::writeU8(edit writer, 16 as UInt8)
+      encodeHpackString(edit writer, field.name)
+      encodeHpackString(edit writer, field.fieldValue)
+    end
+  end
+
+  private record DecodedFieldStep
+    field: HeaderField
+    nextOffset: Int
+  end
+
+  private record LiteralSlice
+    block: Bytes
+    offset: Int
+    prefixBits: Int
+  end
+
+  private function decodeLiteralField(table: HpackTable, slice: LiteralSlice) returns Result<DecodedFieldStep, Http2Error>
+    effects [alloc]
+  do
+    let nameIndexStep = try decodePrefixInteger(slice.block, slice.offset, slice.prefixBits)
+    var nextOffset = nameIndexStep.nextOffset
+    var headerName = ""
+    if nameIndexStep.number == 0
+      let decodedName = try decodeHpackString(slice.block, nextOffset)
+      headerName = decodedName.text
+      nextOffset = decodedName.nextOffset
+    else
+      match hpackTableGet(table, nameIndexStep.number)
+        case Some(entry)
+          headerName = entry.name
+        case None
+          return Err(Http2Error::InvalidHpackIndex)
+      end
+    end
+    let decodedValue = try decodeHpackString(slice.block, nextOffset)
+    let field = HeaderField(name: headerName, fieldValue: decodedValue.text)
+    return Ok(DecodedFieldStep(field: field, nextOffset: decodedValue.nextOffset))
+  end
+
+  -- Decodes an RFC 7541 HPACK header block fragment, updating `table` in place.
+  function decodeHeaderBlock(edit table: HpackTable, block: Bytes) returns Result<List<HeaderField>, Http2Error>
+    effects [alloc]
+  do
+    let output: List<HeaderField> = listNew()
+    let totalBytes = bytesLength(block)
+    var cursor = 0
+    while cursor < totalBytes
+      let firstByte = bytesGet(block, cursor)
+      if firstByte & 128 as UInt8 != 0 as UInt8
+        let indexStep = try decodePrefixInteger(block, cursor, 7)
+        if indexStep.number == 0
+          return Err(Http2Error::InvalidHpackIndex)
+        end
+        match hpackTableGet(table, indexStep.number)
+          case Some(entry)
+            listPush(output, entry)
+          case None
+            return Err(Http2Error::InvalidHpackIndex)
+        end
+        cursor = indexStep.nextOffset
+      else if firstByte & 192 as UInt8 == 64 as UInt8
+        let step = try decodeLiteralField(table, LiteralSlice(block: block, offset: cursor, prefixBits: 6))
+        hpackTableInsert(edit table, step.field)
+        listPush(output, step.field)
+        cursor = step.nextOffset
+      else if firstByte & 224 as UInt8 == 32 as UInt8
+        let resizeStep = try decodePrefixInteger(block, cursor, 5)
+        try hpackTableResize(edit table, resizeStep.number)
+        cursor = resizeStep.nextOffset
+      else
+        let step = try decodeLiteralField(table, LiteralSlice(block: block, offset: cursor, prefixBits: 4))
+        listPush(output, step.field)
+        cursor = step.nextOffset
+      end
+    end
+    return Ok(output)
+  end
+end

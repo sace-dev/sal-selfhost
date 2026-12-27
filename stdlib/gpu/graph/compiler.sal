@@ -1,0 +1,370 @@
+namespace stdlib.gpu.graph
+  -- Automatic Render Graph compiler: dependency synthesis, cycle detection, backward-reachability
+  -- dead-pass culling, deterministic topological ordering, and minimal synchronization barrier planning.
+
+  private record GraphEdge
+    sourcePassId: Int
+    targetPassId: Int
+  end
+
+  private record ResourceTracker
+    hasPrevious: Bool
+    lastPassId: Int
+    lastUsage: ResourceUsage
+    lastLayout: ResourceLayout
+    lastWasWrite: Bool
+  end
+
+  private function edgeAlreadyExists(edges: List<GraphEdge>, sourcePassId: Int, targetPassId: Int) returns Bool
+  do
+    let count = listLength(edges)
+    for index in 0..count
+      let edge = listGet(edges, index)
+      if edge.sourcePassId == sourcePassId and edge.targetPassId == targetPassId
+        return true
+      end
+    end
+    return false
+  end
+
+  private function pushUniqueEdge(edit edges: List<GraphEdge>, sourcePassId: Int, targetPassId: Int) effects [alloc]
+  do
+    if sourcePassId == targetPassId
+      return
+    end
+    if not edgeAlreadyExists(edges, sourcePassId, targetPassId)
+      listPush(edges, GraphEdge(sourcePassId: sourcePassId, targetPassId: targetPassId))
+    end
+  end
+
+  private function listContainsPassId(items: List<Int>, target: Int) returns Bool
+  do
+    let count = listLength(items)
+    for index in 0..count
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function buildResourceEdges(builder: RenderGraphBuilder, resourceId: Int, edit edges: List<GraphEdge>) effects [alloc]
+  do
+    let writers: List<Int> = listNew()
+    let readers: List<Int> = listNew()
+    let passCount = listLength(builder.passes)
+    for passId in 0..passCount
+      let pass = listGet(builder.passes, passId)
+      let accessCount = listLength(pass.accesses)
+      for accessIndex in 0..accessCount
+        let access = listGet(pass.accesses, accessIndex)
+        if access.resourceId == resourceId
+          if graphUsageIsWrite(access.usage)
+            if not listContainsPassId(writers, passId)
+              listPush(writers, passId)
+            end
+          else if not listContainsPassId(readers, passId)
+            listPush(readers, passId)
+          end
+        end
+      end
+    end
+
+    let writerCount = listLength(writers)
+    let readerCount = listLength(readers)
+    if writerCount == 0
+      return
+    end
+    if writerCount == 1
+      let singleWriter = listGet(writers, 0)
+      for readerIndex in 0..readerCount
+        pushUniqueEdge(edit edges, singleWriter, listGet(readers, readerIndex))
+      end
+      return
+    end
+    for writerIndex in 1..writerCount
+      pushUniqueEdge(edit edges, listGet(writers, writerIndex - 1), listGet(writers, writerIndex))
+    end
+    for readerIndex in 0..readerCount
+      let readerPass = listGet(readers, readerIndex)
+      var precedingWriter = -1
+      var followingWriter = -1
+      for writerIndex in 0..writerCount
+        let writerPass = listGet(writers, writerIndex)
+        if writerPass < readerPass
+          precedingWriter = writerPass
+        else if writerPass > readerPass and followingWriter < 0
+          followingWriter = writerPass
+        end
+      end
+      if precedingWriter >= 0
+        pushUniqueEdge(edit edges, precedingWriter, readerPass)
+      else
+        pushUniqueEdge(edit edges, listGet(writers, writerCount - 1), readerPass)
+      end
+      if followingWriter >= 0
+        pushUniqueEdge(edit edges, readerPass, followingWriter)
+      end
+    end
+  end
+
+  private function buildDependencyEdges(builder: RenderGraphBuilder) returns List<GraphEdge> effects [alloc]
+  do
+    var edges: List<GraphEdge> = listNew()
+    let resourceCount = listLength(builder.resources)
+    for resourceId in 0..resourceCount
+      buildResourceEdges(builder, resourceId, edit edges)
+    end
+    return edges
+  end
+
+  private function isRootPass(builder: RenderGraphBuilder, pass: GraphPass) returns Bool
+  do
+    if pass.hasSideEffect
+      return true
+    end
+    let accessCount = listLength(pass.accesses)
+    for accessIndex in 0..accessCount
+      let access = listGet(pass.accesses, accessIndex)
+      let isPresent = match access.usage
+        case Present
+          true
+        else
+          false
+      end
+      if isPresent
+        return true
+      end
+      if graphUsageIsWrite(access.usage)
+        let resource = listGet(builder.resources, access.resourceId)
+        let isExternal = match resource.lifetime
+          case GraphExternal
+            true
+          case GraphTransient
+            false
+        end
+        if isExternal or resource.isPresented
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function computeLivePassFlags(builder: RenderGraphBuilder, edges: List<GraphEdge>) returns List<Bool> effects [alloc]
+  do
+    let passCount = listLength(builder.passes)
+    let isLive: List<Bool> = listNew()
+    let worklist: List<Int> = listNew()
+    for passId in 0..passCount
+      let root = isRootPass(builder, listGet(builder.passes, passId))
+      listPush(isLive, root)
+      if root
+        listPush(worklist, passId)
+      end
+    end
+    let edgeCount = listLength(edges)
+    var cursor = 0
+    while cursor < listLength(worklist)
+      let activePass = listGet(worklist, cursor)
+      cursor = cursor + 1
+      for edgeIndex in 0..edgeCount
+        let edge = listGet(edges, edgeIndex)
+        if edge.targetPassId == activePass and not listGet(isLive, edge.sourcePassId)
+          listSet(isLive, edge.sourcePassId, true)
+          listPush(worklist, edge.sourcePassId)
+        end
+      end
+    end
+    return isLive
+  end
+
+  private function topologicalOrderSelected(
+    builder: RenderGraphBuilder,
+    edges: List<GraphEdge>,
+    selected: List<Bool>
+  ) returns Result<List<Int>, GraphError>
+    effects [alloc]
+  do
+    let passCount = listLength(builder.passes)
+    let inDegree: List<Int> = listNew()
+    let visited: List<Bool> = listNew()
+    var targetCount = 0
+    for passId in 0..passCount
+      listPush(inDegree, 0)
+      listPush(visited, false)
+      if listGet(selected, passId)
+        targetCount = targetCount + 1
+      end
+    end
+    let edgeCount = listLength(edges)
+    for edgeIndex in 0..edgeCount
+      let edge = listGet(edges, edgeIndex)
+      if listGet(selected, edge.sourcePassId) and listGet(selected, edge.targetPassId)
+        let currentDegree = listGet(inDegree, edge.targetPassId)
+        listSet(inDegree, edge.targetPassId, currentDegree + 1)
+      end
+    end
+    let ordered: List<Int> = listNew()
+    var hasProgress = true
+    while listLength(ordered) < targetCount and hasProgress
+      var chosenPass = -1
+      var candidate = 0
+      while candidate < passCount and chosenPass < 0
+        if listGet(selected, candidate) and not listGet(visited, candidate) and listGet(inDegree, candidate) == 0
+          chosenPass = candidate
+        end
+        candidate = candidate + 1
+      end
+      if chosenPass < 0
+        hasProgress = false
+      else
+        listSet(visited, chosenPass, true)
+        listPush(ordered, chosenPass)
+        for edgeIndex in 0..edgeCount
+          let edge = listGet(edges, edgeIndex)
+          if edge.sourcePassId == chosenPass and listGet(selected, edge.targetPassId)
+            listSet(inDegree, edge.targetPassId, listGet(inDegree, edge.targetPassId) - 1)
+          end
+        end
+      end
+    end
+    if listLength(ordered) < targetCount
+      var cyclePassName = "unknown"
+      var scan = 0
+      while scan < passCount
+        if listGet(selected, scan) and not listGet(visited, scan)
+          cyclePassName = listGet(builder.passes, scan).name
+          scan = passCount
+        else
+          scan = scan + 1
+        end
+      end
+      return Err(GraphCycleDetected("cyclic dependency involving pass '" + cyclePassName + "'"))
+    end
+    return Ok(ordered)
+  end
+
+  private function classifyBarrier(
+    tracker: ResourceTracker,
+    currentIsWrite: Bool,
+    newLayout: ResourceLayout
+  ) returns Option<BarrierKind>
+  do
+    if tracker.lastWasWrite and not currentIsWrite
+      return Some(BarrierReadAfterWrite)
+    end
+    if tracker.lastWasWrite and currentIsWrite
+      return Some(BarrierWriteAfterWrite)
+    end
+    if not tracker.lastWasWrite and currentIsWrite
+      return Some(BarrierWriteAfterRead)
+    end
+    if not graphLayoutEquals(tracker.lastLayout, newLayout)
+      return Some(BarrierLayoutTransition)
+    end
+    return None
+  end
+
+  private function planBarriers(builder: RenderGraphBuilder, orderedPassIds: List<Int>) returns List<GraphBarrier> effects [alloc]
+  do
+    let resourceCount = listLength(builder.resources)
+    let trackers: List<ResourceTracker> = listNew()
+    for resourceId in 0..resourceCount
+      listPush(trackers, ResourceTracker(
+        hasPrevious: false,
+        lastPassId: -1,
+        lastUsage: ReadSampled,
+        lastLayout: LayoutUndefined,
+        lastWasWrite: false,
+      ))
+    end
+    let barriers: List<GraphBarrier> = listNew()
+    let liveCount = listLength(orderedPassIds)
+    for stepIndex in 0..liveCount
+      let passId = listGet(orderedPassIds, stepIndex)
+      let pass = listGet(builder.passes, passId)
+      let accessCount = listLength(pass.accesses)
+      for accessIndex in 0..accessCount
+        let access = listGet(pass.accesses, accessIndex)
+        let tracker = listGet(trackers, access.resourceId)
+        let newLayout = graphUsageLayout(access.usage)
+        let currentIsWrite = graphUsageIsWrite(access.usage)
+        if tracker.hasPrevious and tracker.lastPassId != passId
+          match classifyBarrier(tracker, currentIsWrite, newLayout)
+            case Some(kind)
+              let resource = listGet(builder.resources, access.resourceId)
+              listPush(barriers, GraphBarrier(
+                beforePassIndex: stepIndex,
+                beforePassId: passId,
+                resourceId: access.resourceId,
+                resourceName: resource.name,
+                sourcePassId: tracker.lastPassId,
+                sourceUsage: tracker.lastUsage,
+                targetUsage: access.usage,
+                oldLayout: tracker.lastLayout,
+                newLayout: newLayout,
+                kind: kind,
+              ))
+            case None
+          end
+        end
+        listSet(trackers, access.resourceId, ResourceTracker(
+          hasPrevious: true,
+          lastPassId: passId,
+          lastUsage: access.usage,
+          lastLayout: newLayout,
+          lastWasWrite: currentIsWrite,
+        ))
+      end
+    end
+    return barriers
+  end
+
+  -- Compiles a declarative render graph: validates acyclicity, culls dead passes via backward
+  -- reachability from external/presented outputs, topologically sorts live passes, synthesizes
+  -- minimal synchronization barriers, and plans transient heap memory aliasing.
+  function graphCompile(builder: RenderGraphBuilder) returns Result<CompiledRenderGraph, GraphError> effects [alloc]
+  do
+    let edges = buildDependencyEdges(builder)
+    let passCount = listLength(builder.passes)
+    let allSelected: List<Bool> = listNew()
+    for passId in 0..passCount
+      listPush(allSelected, true)
+    end
+    match topologicalOrderSelected(builder, edges, allSelected)
+      case Err(error)
+        return Err(error)
+      case Ok(_)
+    end
+    let liveFlags = computeLivePassFlags(builder, edges)
+    let orderedPassIds = match topologicalOrderSelected(builder, edges, liveFlags)
+      case Err(error)
+        return Err(error)
+      case Ok(ids)
+        ids
+    end
+    let orderedPassNames: List<String> = listNew()
+    for index in 0..listLength(orderedPassIds)
+      listPush(orderedPassNames, listGet(builder.passes, listGet(orderedPassIds, index)).name)
+    end
+    let culledPassIds: List<Int> = listNew()
+    let culledPassNames: List<String> = listNew()
+    for passId in 0..passCount
+      if not listGet(liveFlags, passId)
+        listPush(culledPassIds, passId)
+        listPush(culledPassNames, listGet(builder.passes, passId).name)
+      end
+    end
+    let barriers = planBarriers(builder, orderedPassIds)
+    let aliasPlan = graphPlanTransientAliasing(builder, orderedPassIds)
+    return Ok(CompiledRenderGraph(
+      orderedPassIds: orderedPassIds,
+      orderedPassNames: orderedPassNames,
+      culledPassIds: culledPassIds,
+      culledPassNames: culledPassNames,
+      barriers: barriers,
+      aliasPlan: aliasPlan,
+    ))
+  end
+end

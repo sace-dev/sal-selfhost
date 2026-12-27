@@ -1,0 +1,327 @@
+namespace backends.devices.msl_emit
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::devices::gpu_stages
+
+  use backends::devices::msl_types
+
+  use backends::devices::msl_expr
+
+  use util::text
+
+  -- Apple Metal Shading Language (MSL 3.1) statement, control-flow, and
+  -- `kernel` / `vertex` / `fragment` shader entry-point source emitter.
+
+  private function mslPlaceText(place: MirPlace) returns String effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        mslLocalName(name)
+      case PlaceField(baseBox, fieldName, _)
+        mslPlaceText(unbox(baseBox)) + "." + mslIdentifier(fieldName)
+    end
+  end
+
+  private function emitStatements(edit writer: MslWriter, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          emitStatement(edit writer, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function emitStatement(edit writer: MslWriter, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        match value.kind
+          case MirExpressionLocal(sourceName)
+            match mslFindBinding(writer, sourceName)
+              case Some(entry)
+                listPush(writer.bindings, MslBindingEntry(name, entry.metalName, entry.bindingKind, entry.bufferIndex))
+                return
+              case None
+            end
+          else
+        end
+        let expressionText = mslEmitExpression(edit writer, value)
+        if valueType == MirTypeUnit
+          mslLine(edit writer, expressionText + ";")
+        else
+          let typeText = mslMirType(edit writer, valueType)
+          mslLine(edit writer, typeText + " " + mslLocalName(name) + " = " + expressionText + ";")
+        end
+      case MirAssign(place, value)
+        match value.kind
+          case MirExpressionLocal(sourceName)
+            match mslFindBinding(writer, sourceName)
+              case Some(_)
+                return
+              case None
+            end
+          else
+        end
+        let valueText = mslEmitExpression(edit writer, value)
+        mslLine(edit writer, mslPlaceText(place) + " = " + valueText + ";")
+      case MirIf(condition, thenBody, elseBody)
+        let conditionText = mslEmitExpression(edit writer, condition)
+        mslLine(edit writer, "if (" + conditionText + ") {")
+        writer.depth = writer.depth + 1
+        emitStatements(edit writer, thenBody)
+        writer.depth = writer.depth - 1
+        match elseBody
+          case MirNil
+            mslLine(edit writer, "}")
+          case MirCons(_, _)
+            mslLine(edit writer, "} else {")
+            writer.depth = writer.depth + 1
+            emitStatements(edit writer, elseBody)
+            writer.depth = writer.depth - 1
+            mslLine(edit writer, "}")
+        end
+      case MirWhile(condition, body)
+        let conditionText = mslEmitExpression(edit writer, condition)
+        mslLine(edit writer, "while (" + conditionText + ") {")
+        writer.depth = writer.depth + 1
+        emitStatements(edit writer, body)
+        writer.depth = writer.depth - 1
+        mslLine(edit writer, "}")
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        let loopType = mslMirType(edit writer, valueType)
+        let loopName = mslLocalName(loopVariable)
+        let startText = mslEmitExpression(edit writer, rangeStart)
+        let endText = mslEmitExpression(edit writer, rangeEnd)
+        mslLine(edit writer, "for (" + loopType + " " + loopName + " = " + startText + "; " + loopName + " < " + endText + "; " + loopName + " += 1) {")
+        writer.depth = writer.depth + 1
+        emitStatements(edit writer, body)
+        writer.depth = writer.depth - 1
+        mslLine(edit writer, "}")
+      case MirBreak
+        mslLine(edit writer, "break;")
+      case MirContinue
+        mslLine(edit writer, "continue;")
+      case MirReturn(maybeValue)
+        match maybeValue
+          case Some(value)
+            let valueText = mslEmitExpression(edit writer, value)
+            if writer.isVertexReturn
+              let returnStruct = writer.vertexReturnStruct
+              mslLine(edit writer, returnStruct + " sal_vertex_out;")
+              mslLine(edit writer, "sal_vertex_out.position = " + valueText + ";")
+              mslLine(edit writer, "return sal_vertex_out;")
+            else
+              mslLine(edit writer, "return " + valueText + ";")
+            end
+          case None
+            mslLine(edit writer, "return;")
+        end
+      case MirExpressionStatement(expression)
+        let expressionText = mslEmitExpression(edit writer, expression)
+        mslLine(edit writer, expressionText + ";")
+      case MirTrapIf(condition, _, _)
+        writer.usesFault = true
+        let conditionText = mslEmitExpression(edit writer, condition)
+        mslLine(edit writer, "if (" + conditionText + ") { sal_fault = 1u; return; }")
+      else
+    end
+  end
+
+  private function stageInputStructText(edit writer: MslWriter, structName: String, shader: GpuShaderDescriptor) returns String
+    effects [alloc]
+  do
+    let fields: List<String> = listNew()
+    var cursor = shader.inputs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let fieldType = mslMirType(edit writer, item.valueType)
+          let attributeText = if shader.stage == GpuVertex
+            "[[attribute(" + integerText(item.locationIndex) + ")]]"
+          else
+            "[[user(loc" + integerText(item.locationIndex) + ")]]"
+          end
+          listPush(fields, "  " + fieldType + " " + mslIdentifier(item.parameterName) + " " + attributeText + ";\n")
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(fields) == 0
+      return ""
+    end
+    return "struct " + structName + " {\n" + joinText(fields, "") + "};\n\n"
+  end
+
+  private function emitShaderEntry(edit writer: MslWriter, definition: MirFunction, shader: GpuShaderDescriptor) returns String
+    effects [alloc]
+  do
+    writer.bodyLines = listNew()
+    writer.bindings = listNew()
+    writer.builtins = listNew()
+    writer.depth = 1
+    writer.usesFault = false
+    writer.usesStorageBounds = false
+    writer.usesWorkgroupBounds = false
+    let functionName = mslIdentifier(definition.name)
+    let inputStructName = functionName + "_in"
+    let outputStructName = functionName + "_out"
+    let isVertexOutput = shader.stage == GpuVertex and definition.returnType != MirTypeUnit
+    writer.isVertexReturn = isVertexOutput
+    writer.vertexReturnStruct = outputStructName
+    let parameters: List<String> = listNew()
+    var bindingCursor = shader.bindings
+    while true
+      match bindingCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let binding = unbox(head)
+          let metalName = mslIdentifier(binding.parameterName)
+          listPush(writer.bindings, MslBindingEntry(binding.parameterName, metalName, binding.bindingKind, binding.bindingIndex))
+          listPush(parameters, mslBindingParameter(edit writer, binding, metalName))
+          bindingCursor = unbox(tail)
+      end
+    end
+    var preamble = stageInputStructText(edit writer, inputStructName, shader)
+    if preamble != ""
+      listPush(parameters, inputStructName + " sal_stage_in [[stage_in]]")
+      var parameterCursor = definition.parameters
+      while true
+        match parameterCursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let parameter = unbox(head)
+            let shortName = mslShortName(parameter.name)
+            match mslFindBinding(writer, shortName)
+              case Some(_)
+              case None
+                let typeText = mslMirType(edit writer, parameter.valueType)
+                mslLine(edit writer, typeText + " " + mslLocalName(parameter.name) + " = sal_stage_in." + mslIdentifier(shortName) + ";")
+            end
+            parameterCursor = unbox(tail)
+        end
+      end
+    end
+    if isVertexOutput
+      let returnTypeText = mslMirType(edit writer, definition.returnType)
+      preamble = preamble + "struct " + outputStructName + " {\n  " + returnTypeText + " position [[position]];\n};\n\n"
+    end
+    emitStatements(edit writer, definition.body)
+    if writer.usesStorageBounds
+      listPush(parameters, "constant uint& sal_storage_limit [[buffer(30)]]")
+    end
+    let builtinParameters = mslBuiltinParameterList(writer.builtins)
+    for index in 0..listLength(builtinParameters)
+      listPush(parameters, listGet(builtinParameters, index))
+    end
+    var bodyHeader = ""
+    if writer.usesFault
+      bodyHeader = "  uint sal_fault = 0u;\n  (void)sal_fault;\n"
+    end
+    let stageQualifier = match shader.stage
+      case GpuCompute(_, _, _)
+        "kernel void"
+      case GpuVertex
+        if isVertexOutput
+          "vertex " + outputStructName
+        else
+          "vertex void"
+        end
+      case GpuFragment
+        "fragment " + mslMirType(edit writer, definition.returnType)
+    end
+    return preamble + stageQualifier + " " + functionName + "(" + joinText(parameters, ", ") + ") {\n" + bodyHeader + joinText(writer.bodyLines, "") + "}\n\n"
+  end
+
+  private function emitHelperFunction(edit writer: MslWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    writer.bodyLines = listNew()
+    writer.depth = 1
+    writer.isVertexReturn = false
+    writer.vertexReturnStruct = ""
+    let parameters: List<String> = listNew()
+    var cursor = definition.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let typeText = mslMirType(edit writer, parameter.valueType)
+          let qualifier = if parameter.mode == MirModeEdit
+            "thread " + typeText + "& "
+          else
+            typeText + " "
+          end
+          listPush(parameters, qualifier + mslLocalName(parameter.name))
+          cursor = unbox(tail)
+      end
+    end
+    emitStatements(edit writer, definition.body)
+    let returnType = mslMirType(edit writer, definition.returnType)
+    return returnType + " " + mslIdentifier(definition.name) + "(" + joinText(parameters, ", ") + ") {\n" + joinText(writer.bodyLines, "") + "}\n\n"
+  end
+
+  function emitMslShaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    var writer = mslCreateWriter()
+    writer.records = program.records
+    writer.choices = program.choices
+    let sections: List<String> = listNew()
+    listPush(sections, "#include <metal_stdlib>\nusing namespace metal;\n\n")
+    listPush(sections, "// Generated by SAL Milestone G3: Apple Metal Shading Language (MSL 3.1)\n\n")
+    let choiceText = mslChoiceDeclarations(program.choices)
+    if choiceText != ""
+      listPush(sections, choiceText)
+    end
+    var recordCursor = program.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if not mslIsBuiltinRecord(declaration.name)
+            listPush(sections, mslStructDeclaration(edit writer, declaration))
+          end
+          recordCursor = unbox(tail)
+      end
+    end
+    var functionCursor = program.functions
+    while true
+      match functionCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          match findExactGpuShader(shaders, definition.name)
+            case Some(shader)
+              listPush(sections, emitShaderEntry(edit writer, definition, shader))
+            case None
+              listPush(sections, emitHelperFunction(edit writer, definition))
+          end
+          functionCursor = unbox(tail)
+      end
+    end
+    if writer.failure != ""
+      return Err(writer.failure)
+    end
+    return Ok(joinText(sections, ""))
+  end
+
+  function emitMslSource(program: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return emitMslShaders(program, MirNil)
+  end
+end

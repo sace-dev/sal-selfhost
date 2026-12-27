@@ -1,0 +1,220 @@
+namespace backends.devices.spirv_tests
+  use types::mir
+
+  use kernels::effect
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::gpu_stages
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_emit
+
+  private function lowerShaderSource(source: String) returns Result<Bytes, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("unchecked: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower-error: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitSpirvShaders(lowered.module, shaders)
+  end
+
+  private function rewriteAccessUnchecked(expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
+          mirExpressionOf(MirExpressionRuntime(symbol + "$unchecked", arguments, false), expression.valueType)
+        else
+          mirExpressionOf(MirExpressionRuntime(symbol, arguments, checked), expression.valueType)
+        end
+      else
+        expression
+    end
+  end
+
+  private function markStatementsUnchecked(statements: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, valueType, rewriteAccessUnchecked(value))
+            case MirExpressionStatement(value)
+              MirExpressionStatement(rewriteAccessUnchecked(value))
+            else
+              unbox(head)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function markProgramUnchecked(module: MirModule) returns MirModule effects [alloc]
+  do
+    var reverse: MirSeq<MirFunction> = MirNil
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var updated = unbox(head)
+          updated.body = markStatementsUnchecked(updated.body)
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    var result = module
+    result.functions = orderedMir(reverse)
+    return result
+  end
+
+  test "SPIR-V 1.6 emits valid binary header, capabilities, bindings, barriers, and compute entry" effects [alloc]
+  do
+    let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(params: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(params)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let sample = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sample * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  storageWriteAt(edit output, globalIndex, cached)\n" + "end\n"
+    match lowerShaderSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(summary)
+            assertEq(summary.magic as Int, 119734787)
+            assertEq(summary.version as Int, 67072)
+            assertEq(summary.schema as Int, 0)
+            assert(summary.idBound > 10)
+            assert(summary.instructionCount > 25)
+        end
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 1))
+        assert(spirvContainsOpcode(binary, 11))
+        assert(spirvContainsOpcode(binary, 14))
+        assert(spirvContainsOpcodeWithFirst(binary, 15, 5))
+        assert(spirvContainsOpcode(binary, 16))
+        assert(spirvContainsDecoration(binary, 2))
+        assert(spirvContainsDecoration(binary, 6))
+        assert(spirvContainsDecoration(binary, 24))
+        assert(spirvContainsDecoration(binary, 33))
+        assert(spirvContainsDecoration(binary, 34))
+        assert(spirvContainsDecoration(binary, 11))
+        assert(spirvContainsOpcode(binary, 224))
+        assert(spirvContainsOpcode(binary, 225))
+        assert(spirvContainsOpcode(binary, 68))
+    end
+  end
+
+  test "SPIR-V 1.6 emits vertex and fragment stages, Float16, Vec4f, Mat4f, and choice constants" effects [alloc]
+  do
+    let source = "choice BlendMode\n" + "  Opaque\n" + "  Additive\n" + "end\n" + "gpu_layout record CameraUniform\n" + "  viewProj: Mat4f\n" + "  normalMatrix: Mat3f\n" + "  tint: Vec4h\n" + "  gain: Float16\n" + "  color: Vec4f\n" + "end\n" + "gpu vertex function projectVertex(camera: Uniform<CameraUniform>, position: Vec3f, uv: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let homogeneous = vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)\n" + "  let offset = vec2fGet(uv, 0) + vec2fGet(uv, 1)\n" + "  return vec4fAdd(vec4fMul(config.color, homogeneous), vec4fSplat(offset))\n" + "end\n" + "gpu fragment function shadeFragment(camera: Uniform<CameraUniform>, uv: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let weight = vec4fDot(config.color, vec4fSplat(vec2fGet(uv, 0)))\n" + "  let mode = Additive\n" + "  if mode == Additive\n" + "    return vec4fAdd(config.color, vec4fSplat(weight))\n" + "  end\n" + "  return config.color\n" + "end\n"
+    match lowerShaderSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(summary)
+            assertEq(summary.version as Int, 67072)
+        end
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 9))
+        assert(spirvContainsOpcodeWithFirst(binary, 15, 0))
+        assert(spirvContainsOpcodeWithFirst(binary, 15, 4))
+        assert(spirvContainsOpcode(binary, 24))
+        assert(spirvContainsOpcode(binary, 148))
+        assert(spirvContainsOpcode(binary, 247))
+    end
+  end
+
+  test "SPIR-V 1.6 elides bounds checks for unchecked accesses and supports push constants, bindless, and subgroups" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (32, 1, 1)) function copy(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let item = storageReadAt(input, lane)\n" + "  storageWriteAt(edit output, lane, item)\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    let uncheckedModule = markProgramUnchecked(lowered.module)
+    let advancedConfig = SpirvConfig(
+      enablePushConstants: true,
+      pushConstantByteSize: 64,
+      enableBindlessDescriptors: true,
+      enableInt64Atomics: true,
+      workgroupSlotCount: 128,
+    )
+    match emitSpirvConfigured(uncheckedModule, shaders, advancedConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(not spirvContainsOpcode(binary, 68))
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 11))
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 12))
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 5302))
+        assert(spirvContainsOpcode(binary, 10))
+    end
+
+    let subgroupValue = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_add", MirCons(own(mirExpressionOf(MirExpressionFloat(2.5), MirTypeFloat32)), own(MirNil)), false), MirTypeFloat32)
+    let ballotValue = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_ballot", MirCons(own(mirExpressionOf(MirExpressionBool(true), MirTypeBool)), own(MirNil)), false), MirTypeContainer("Vec4u", MirNil))
+    let loopLimit = mirExpressionOf(MirExpressionInteger(4), MirTypeInteger(MirInt32))
+    let loopZero = mirExpressionOf(MirExpressionInteger(0), MirTypeInteger(MirInt32))
+    let loopBody: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(ballotValue)), own(MirNil))
+    let statements: MirSeq<MirStatement> = MirCons(own(MirForRange("step", MirTypeInteger(MirInt32), loopZero, loopLimit, loopBody)), own(MirCons(own(MirReturn(Some(subgroupValue))), own(MirNil))))
+    let subgroupFunction = MirFunction(
+      name: "waveReduce",
+      parameters: MirNil,
+      returnType: MirTypeFloat32,
+      effectMask: effectNone(),
+      body: statements,
+      span: None,
+    )
+    let syntheticModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(subgroupFunction), own(MirNil)), listNew())
+    match emitSpirvBinary(syntheticModule)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 61))
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 64))
+        assert(spirvContainsOpcodeWithFirst(binary, 17, 65))
+        assert(spirvContainsOpcode(binary, 339))
+        assert(spirvContainsOpcode(binary, 350))
+        assert(spirvContainsOpcode(binary, 246))
+    end
+  end
+end

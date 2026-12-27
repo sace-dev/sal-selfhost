@@ -1,0 +1,409 @@
+namespace stdlib.gpu.raytrace
+  use stdlib::gpu
+
+  use stdlib::gpu::scene
+
+  use stdlib::gpu::vulkan
+
+  use stdlib::gpu::metal
+
+  -- Pure-SAL BLAS/TLAS acceleration structures, Vulkan/Metal build-size planners,
+  -- deterministic CPU ray-query engine, and validated SPIR-V 1.6 / MSL 3.1 shader builders.
+
+  record BlasGeometry
+    geometryId: Int
+    name: String
+    triangles: List<Triangle3>
+    opaque: Bool
+  end
+
+  record TlasInstance
+    instanceId: Int
+    blasIndex: Int
+    mask: UInt32
+    transform: Transform3d
+  end
+
+  record AccelBuildSizes
+    accelerationBytes: Int
+    buildScratchBytes: Int
+    updateScratchBytes: Int
+    alignmentBytes: Int
+    backendName: String
+  end
+
+  record BlasHandle
+    geometryId: Int
+    name: String
+    opaque: Bool
+    bounds: Aabb3
+    bvh: BvhTree
+    vulkanSizes: AccelBuildSizes
+    metalSizes: AccelBuildSizes
+  end
+
+  record TlasHandle
+    blasList: List<BlasHandle>
+    instances: List<TlasInstance>
+    instanceWorldBounds: List<Aabb3>
+    worldBounds: Aabb3
+    vulkanSizes: AccelBuildSizes
+    metalSizes: AccelBuildSizes
+  end
+
+  choice AccelerationStructure
+    Blas(blas: BlasHandle)
+    Tlas(tlas: TlasHandle)
+  end
+
+  record RayQueryOptions
+    cullMask: UInt32
+    terminateOnFirstHit: Bool
+  end
+
+  private function alignBytesUp(byteCount: Int, alignment: Int) returns Int
+  do
+    if byteCount <= 0
+      return alignment
+    end
+    let remainder = byteCount % alignment
+    if remainder == 0
+      return byteCount
+    end
+    return byteCount + (alignment - remainder)
+  end
+
+  function raytracePlanBlasSizes(triangleCount: Int, forMetal: Bool) returns AccelBuildSizes
+  do
+    var count = triangleCount
+    if count <= 0
+      count = 1
+    end
+    if forMetal
+      return AccelBuildSizes(alignBytesUp(count * 112 + 256, 256), alignBytesUp(count * 80 + 256, 256), alignBytesUp(count * 40 + 256, 256), 256, "metal3-accel")
+    end
+    return AccelBuildSizes(alignBytesUp(count * 128 + 256, 256), alignBytesUp(count * 96 + 256, 128), alignBytesUp(count * 48 + 128, 128), 256, "vulkan-khr-accel")
+  end
+
+  function raytracePlanTlasSizes(instanceCount: Int, forMetal: Bool) returns AccelBuildSizes
+  do
+    var count = instanceCount
+    if count <= 0
+      count = 1
+    end
+    if forMetal
+      return AccelBuildSizes(alignBytesUp(count * 64 + 512, 256), alignBytesUp(count * 64 + 256, 256), alignBytesUp(count * 32 + 256, 256), 256, "metal3-accel")
+    end
+    return AccelBuildSizes(alignBytesUp(count * 64 + 512, 256), alignBytesUp(count * 64 + 256, 128), alignBytesUp(count * 32 + 128, 128), 256, "vulkan-khr-accel")
+  end
+
+  function buildBlas(geometry: BlasGeometry) returns BlasHandle effects [alloc]
+  do
+    let bvh = bvhBuild(geometry.triangles)
+    var bounds = aabbEmpty()
+    if listLength(bvh.nodes) > 0
+      bounds = listGet(bvh.nodes, 0).bounds
+    end
+    let count = listLength(geometry.triangles)
+    return BlasHandle(geometry.geometryId, geometry.name, geometry.opaque, bounds, bvh, raytracePlanBlasSizes(count, false), raytracePlanBlasSizes(count, true))
+  end
+
+  private function transformAabb(bounds: Aabb3, transform: Transform3d) returns Aabb3 effects [alloc]
+  do
+    let matrix = mat4FromTransform(transform)
+    let low = bounds.minimumCorner
+    let high = bounds.maximumCorner
+    var result = aabbEmpty()
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(low.axisX, low.axisY, low.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(high.axisX, low.axisY, low.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(low.axisX, high.axisY, low.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(high.axisX, high.axisY, low.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(low.axisX, low.axisY, high.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(high.axisX, low.axisY, high.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(low.axisX, high.axisY, high.axisZ)))
+    result = aabbExpandPoint(result, mat4TransformPoint(matrix, Vector3(high.axisX, high.axisY, high.axisZ)))
+    return result
+  end
+
+  function buildTlas(blasList: List<BlasHandle>, instances: List<TlasInstance>) returns TlasHandle effects [alloc]
+  do
+    let instanceWorldBounds: List<Aabb3> = listNew()
+    var worldBounds = aabbEmpty()
+    let instanceCount = listLength(instances)
+    let blasCount = listLength(blasList)
+    for index in 0..instanceCount
+      let instance = listGet(instances, index)
+      if instance.blasIndex >= 0 and instance.blasIndex < blasCount
+        let transformed = transformAabb(listGet(blasList, instance.blasIndex).bounds, instance.transform)
+        listPush(instanceWorldBounds, transformed)
+        worldBounds = aabbUnion(worldBounds, transformed)
+      else
+        listPush(instanceWorldBounds, aabbEmpty())
+      end
+    end
+    return TlasHandle(blasList, instances, instanceWorldBounds, worldBounds, raytracePlanTlasSizes(instanceCount, false), raytracePlanTlasSizes(instanceCount, true))
+  end
+
+  function accelerationStructureBounds(structure: AccelerationStructure) returns Aabb3
+  do
+    return match structure
+      case Blas(blas)
+        blas.bounds
+      case Tlas(tlas)
+        tlas.worldBounds
+    end
+  end
+
+  function accelerationStructureVulkanBytes(structure: AccelerationStructure) returns Int
+  do
+    return match structure
+      case Blas(blas)
+        blas.vulkanSizes.accelerationBytes
+      case Tlas(tlas)
+        tlas.vulkanSizes.accelerationBytes
+    end
+  end
+
+  function accelerationStructureMetalBytes(structure: AccelerationStructure) returns Int
+  do
+    return match structure
+      case Blas(blas)
+        blas.metalSizes.accelerationBytes
+      case Tlas(tlas)
+        tlas.metalSizes.accelerationBytes
+    end
+  end
+
+  private function reciprocalScale(scale: Float64) returns Float64
+  do
+    if f64Abs(scale) < 0.000000001
+      return 1.0
+    end
+    return 1.0 / scale
+  end
+
+  private function transformRayToLocal(ray: Ray3, transform: Transform3d, maximumDistance: Float64) returns Ray3
+  do
+    let normalized = quatNormalize(transform.rotation)
+    let inverseRotation = Quat(0.0 - normalized.axisX, 0.0 - normalized.axisY, 0.0 - normalized.axisZ, normalized.scalarW)
+    let rotatedOrigin = quatRotateVector(inverseRotation, vector3Subtract(ray.origin, transform.translation))
+    let rotatedDirection = quatRotateVector(inverseRotation, ray.direction)
+    let scaleX = reciprocalScale(transform.scale.axisX)
+    let scaleY = reciprocalScale(transform.scale.axisY)
+    let scaleZ = reciprocalScale(transform.scale.axisZ)
+    let localOrigin = Vector3(rotatedOrigin.axisX * scaleX, rotatedOrigin.axisY * scaleY, rotatedOrigin.axisZ * scaleZ)
+    let localDirection = Vector3(rotatedDirection.axisX * scaleX, rotatedDirection.axisY * scaleY, rotatedDirection.axisZ * scaleZ)
+    return Ray3(localOrigin, localDirection, ray.minimumDistance, maximumDistance)
+  end
+
+  function traceRayQueryWithOptions(tlas: TlasHandle, ray: Ray3, options: RayQueryOptions) returns RayHit effects [alloc]
+  do
+    var bestHit = rayMiss()
+    var closestDistance = ray.maximumDistance
+    if listLength(tlas.instances) == 0 or not intersectRayAabb(ray, tlas.worldBounds, closestDistance)
+      return bestHit
+    end
+    let blasCount = listLength(tlas.blasList)
+    for index in 0..listLength(tlas.instances)
+      let instance = listGet(tlas.instances, index)
+      if instance.mask & options.cullMask != 0 and instance.blasIndex >= 0 and instance.blasIndex < blasCount
+        if intersectRayAabb(ray, listGet(tlas.instanceWorldBounds, index), closestDistance)
+          let blas = listGet(tlas.blasList, instance.blasIndex)
+          let localRay = transformRayToLocal(ray, instance.transform, closestDistance)
+          let candidate = if options.terminateOnFirstHit
+            bvhTraverseAnyHit(blas.bvh, localRay, instance.instanceId)
+          else
+            bvhTraverseClosest(blas.bvh, localRay, instance.instanceId)
+          end
+          if candidate.hit and candidate.distance <= closestDistance
+            closestDistance = candidate.distance
+            bestHit = candidate
+            if options.terminateOnFirstHit
+              return bestHit
+            end
+          end
+        end
+      end
+    end
+    return bestHit
+  end
+
+  function traceRayQuery(tlas: TlasHandle, ray: Ray3) returns RayHit effects [alloc]
+  do
+    return traceRayQueryWithOptions(tlas, ray, RayQueryOptions(255, false))
+  end
+
+  function traceShadowRay(tlas: TlasHandle, ray: Ray3) returns Bool effects [alloc]
+  do
+    return traceRayQueryWithOptions(tlas, ray, RayQueryOptions(255, true)).hit
+  end
+
+  private function packHeaderWord(edit output: Bytes, opcode: UInt32, wordCount: UInt32) effects [alloc]
+  do
+    gpuPackUInt32LittleEndian(edit output, wordCount << 16 | opcode & 65535)
+  end
+
+  private function packSingleOperand(edit output: Bytes, opcode: UInt32, operand: UInt32) effects [alloc]
+  do
+    packHeaderWord(edit output, opcode, 2)
+    gpuPackUInt32LittleEndian(edit output, operand)
+  end
+
+  private function packWordPair(edit output: Bytes, first: UInt32, second: UInt32) effects [alloc]
+  do
+    gpuPackUInt32LittleEndian(edit output, first)
+    gpuPackUInt32LittleEndian(edit output, second)
+  end
+
+  private function packUtf8Literal(edit output: Bytes, text: String) effects [alloc]
+  do
+    var word: UInt32 = 0
+    var shift: UInt32 = 0
+    for index in 0..stringLength(text)
+      word = word | (stringByteAt(text, index) & 255) as UInt32 << shift
+      shift = shift + 8
+      if shift == 32
+        gpuPackUInt32LittleEndian(edit output, word)
+        word = 0
+        shift = 0
+      end
+    end
+    gpuPackUInt32LittleEndian(edit output, word)
+  end
+
+  private function packQueryGetter(edit output: Bytes, opcode: UInt32, resultTypeId: UInt32) effects [alloc]
+  do
+    packHeaderWord(edit output, opcode, 5)
+    packWordPair(edit output, resultTypeId, resultTypeId + 20)
+    packWordPair(edit output, 14, 11)
+  end
+
+  function raytraceBuildVulkanQuerySpirv(entryName: String, terminateOnFirstHit: Bool) returns Result<Bytes, GpuError>
+    effects [alloc]
+  do
+    if stringLength(entryName) == 0
+      return Err(GpuShaderCompileFailed(reason: "SPIR-V ray query entry point name cannot be empty"))
+    end
+    var binary = bytesNew()
+    packWordPair(edit binary, 119734787, 67072)
+    packWordPair(edit binary, 5456204, 32)
+    gpuPackUInt32LittleEndian(edit binary, 0)
+    packSingleOperand(edit binary, 17, 1)
+    packSingleOperand(edit binary, 17, 4472)
+    packHeaderWord(edit binary, 10, 1 + (stringLength("SPV_KHR_ray_query") / 4 + 1) as UInt32)
+    packUtf8Literal(edit binary, "SPV_KHR_ray_query")
+    packHeaderWord(edit binary, 14, 3)
+    packWordPair(edit binary, 0, 1)
+    packHeaderWord(edit binary, 15, 3 + (stringLength(entryName) / 4 + 1) as UInt32)
+    packWordPair(edit binary, 5, 12)
+    packUtf8Literal(edit binary, entryName)
+    packHeaderWord(edit binary, 16, 6)
+    packWordPair(edit binary, 12, 17)
+    packWordPair(edit binary, 64, 1)
+    gpuPackUInt32LittleEndian(edit binary, 1)
+    packSingleOperand(edit binary, 19, 1)
+    packSingleOperand(edit binary, 20, 2)
+    packSingleOperand(edit binary, 5341, 7)
+    packSingleOperand(edit binary, 4472, 8)
+    packHeaderWord(edit binary, 54, 5)
+    packWordPair(edit binary, 1, 12)
+    packWordPair(edit binary, 0, 10)
+    packSingleOperand(edit binary, 248, 13)
+    packHeaderWord(edit binary, 4473, 9)
+    for operandIndex in 0..8
+      gpuPackUInt32LittleEndian(edit binary, (14 + operandIndex) as UInt32)
+    end
+    packHeaderWord(edit binary, 4477, 4)
+    packWordPair(edit binary, 2, 20)
+    gpuPackUInt32LittleEndian(edit binary, 14)
+    if terminateOnFirstHit
+      packSingleOperand(edit binary, 4474, 14)
+    end
+    packQueryGetter(edit binary, 4479, 3)
+    packQueryGetter(edit binary, 6018, 4)
+    packQueryGetter(edit binary, 6024, 5)
+    packQueryGetter(edit binary, 6020, 3)
+    packQueryGetter(edit binary, 6023, 3)
+    packHeaderWord(edit binary, 253, 1)
+    packHeaderWord(edit binary, 56, 1)
+    match vulkanValidateSpirvModule(binary)
+      case Err(error)
+        return Err(error)
+      case Ok(_)
+        return Ok(binary)
+    end
+  end
+
+  private function scanSpirvForOpcode(binary: Bytes, targetOpcode: UInt32, requiredOperand: Int) returns Bool effects [alloc]
+  do
+    let totalWords = bytesLength(binary) / 4
+    var cursor = 5
+    while cursor < totalWords
+      match gpuUnpackUInt32LittleEndian(binary, cursor * 4)
+        case Err(_)
+          return false
+        case Ok(headerWord)
+          let width = (headerWord >> 16) as Int
+          if width <= 0
+            return false
+          end
+          if headerWord & 65535 == targetOpcode
+            if requiredOperand < 0
+              return true
+            end
+            if width >= 2
+              match gpuUnpackUInt32LittleEndian(binary, (cursor + 1) * 4)
+                case Ok(firstWord)
+                  if firstWord == requiredOperand as UInt32
+                    return true
+                  end
+                case Err(_)
+              end
+            end
+          end
+          cursor = cursor + width
+      end
+    end
+    return false
+  end
+
+  function raytraceSpirvHasOpcode(binary: Bytes, targetOpcode: UInt32) returns Bool effects [alloc]
+  do
+    return scanSpirvForOpcode(binary, targetOpcode, -1)
+  end
+
+  function raytraceSpirvHasCapability(binary: Bytes, capabilityCode: UInt32) returns Bool effects [alloc]
+  do
+    return scanSpirvForOpcode(binary, 17, capabilityCode as Int)
+  end
+
+  function raytraceBuildMetalQueryMsl(
+    entryName: String,
+    useInstancing: Bool,
+    acceptAnyHit: Bool
+  ) returns Result<String, GpuError>
+    effects [alloc]
+  do
+    var accelType = "primitive_acceleration_structure"
+    var intersectorType = "intersector<triangle_data>"
+    var resultType = "intersection_result<triangle_data>"
+    var instanceField = "0u"
+    if useInstancing
+      accelType = "instance_acceleration_structure"
+      intersectorType = "intersector<triangle_data, instancing>"
+      resultType = "intersection_result<triangle_data, instancing>"
+      instanceField = "hit.instance_id"
+    end
+    var anyHitFlag = "false"
+    if acceptAnyHit
+      anyHitFlag = "true"
+    end
+    let source = "#include <metal_stdlib>\nusing namespace metal;\nusing namespace metal::raytracing;\n\nstruct SalRayHit { float distance; float2 barycentrics; uint instance_id; uint primitive_id; uint hit_kind; };\nkernel void " + entryName + "(device SalRayHit* hits [[buffer(0)]], " + accelType + " accel [[buffer(1)]], uint lane [[thread_position_in_grid]]) {\n  ray query_ray;\n  query_ray.origin = float3(0.0f, 0.0f, 0.0f);\n  query_ray.direction = float3(0.0f, 0.0f, -1.0f);\n  query_ray.min_distance = 0.001f;\n  query_ray.max_distance = 1000.0f;\n  " + intersectorType + " tracer;\n  tracer.accept_any_intersection(" + anyHitFlag + ");\n  " + resultType + " hit = tracer.intersect(query_ray, accel);\n  SalRayHit output_hit;\n  output_hit.distance = hit.distance;\n  output_hit.barycentrics = hit.triangle_barycentric_coord;\n  output_hit.instance_id = " + instanceField + ";\n  output_hit.primitive_id = hit.primitive_id;\n  output_hit.hit_kind = hit.type == intersection_type::triangle ? 1u : 0u;\n  hits[lane] = output_hit;\n}\n"
+    match metalValidateMslLibrary(source, entryName, true)
+      case Err(error)
+        return Err(error)
+      case Ok(_)
+        return Ok(source)
+    end
+  end
+end

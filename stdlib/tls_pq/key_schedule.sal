@@ -1,0 +1,193 @@
+namespace stdlib.tls_pq
+  -- Specification for RFC 8446 Section 7.1 HKDF-Expand-Label derivation.
+  record HkdfLabelRequest
+    label: String
+    context: Bytes
+    outputLength: Int
+  end
+
+  -- AEAD traffic write key and nonce wrapped in `Secret<Bytes>` for zeroize-on-drop safety.
+  record TlsTrafficKeys
+    writeKey: Secret<Bytes>
+    writeNonce: Secret<Bytes>
+  end
+
+  -- Inputs required to run the RFC 8446 Section 7.1 TLS 1.3 key schedule.
+  record KeyScheduleInput
+    preSharedKey: Bytes
+    sharedSecret: Bytes
+    clientToServerHelloHash: Bytes
+    clientToServerFinishedHash: Bytes
+    keyLength: Int
+    nonceLength: Int
+  end
+
+  -- Complete TLS 1.3 derived secrets and traffic keys with all key material in `Secret<Bytes>`.
+  record TlsKeySchedule
+    earlySecret: Secret<Bytes>
+    handshakeSecret: Secret<Bytes>
+    clientHandshakeTrafficSecret: Secret<Bytes>
+    serverHandshakeTrafficSecret: Secret<Bytes>
+    clientHandshakeKeys: TlsTrafficKeys
+    serverHandshakeKeys: TlsTrafficKeys
+    masterSecret: Secret<Bytes>
+    clientApplicationTrafficSecret: Secret<Bytes>
+    serverApplicationTrafficSecret: Secret<Bytes>
+    clientApplicationKeys: TlsTrafficKeys
+    serverApplicationKeys: TlsTrafficKeys
+    clientFinishedVerifyData: Bytes
+    serverFinishedVerifyData: Bytes
+  end
+
+  private function zeroBytes(count: Int) returns Bytes effects [alloc]
+  do
+    let output = bytesNew()
+    for _ in 0..count
+      bytesPush(output, 0 as UInt8)
+    end
+    return output
+  end
+
+  -- RFC 5869 Section 2.2 HKDF-Extract using SHA-256.
+  function hkdfExtract(salt: Bytes, inputKeyMaterial: Bytes) returns Bytes effects [alloc]
+  do
+    let actualSalt = if bytesLength(salt) == 0
+      zeroBytes(32)
+    else
+      salt
+    end
+    return hmacSha256(actualSalt, inputKeyMaterial)
+  end
+
+  -- RFC 5869 Section 2.3 HKDF-Expand using SHA-256 (max 255 * 32 = 8160 octets).
+  function hkdfExpand(pseudoRandomKey: Bytes, contextBytes: Bytes, outputLength: Int) returns Result<Bytes, TlsError>
+    effects [alloc]
+  do
+    if outputLength < 0 or outputLength > 8160
+      return Err(TlsError::InvalidHkdfLength)
+    end
+    if outputLength == 0
+      return Ok(bytesNew())
+    end
+    let output = bytesNew()
+    var previousBlock = bytesNew()
+    var counter = 1
+    while bytesLength(output) < outputLength
+      var blockInput = bytesSlice(previousBlock, 0, bytesLength(previousBlock))
+      bytesAppend(blockInput, contextBytes)
+      bytesPush(blockInput, counter as UInt8)
+      previousBlock = hmacSha256(pseudoRandomKey, blockInput)
+      bytesAppend(output, previousBlock)
+      counter = counter + 1
+    end
+    return Ok(bytesSlice(output, 0, outputLength))
+  end
+
+  -- Encodes an RFC 8446 Section 7.1 HkdfLabel wire block ("tls13 " || label).
+  function buildHkdfLabel(request: HkdfLabelRequest) returns Result<Bytes, TlsError> effects [alloc]
+  do
+    if request.outputLength < 0 or request.outputLength > 65535
+      return Err(TlsError::InvalidHkdfLength)
+    end
+    let fullLabel = stringConcat("tls13 ", request.label)
+    let labelBytes = bytesFromString(fullLabel)
+    let contextLength = bytesLength(request.context)
+    if bytesLength(labelBytes) > 255 or contextLength > 255
+      return Err(TlsError::InvalidHkdfLength)
+    end
+    var writer = stdlib::bytes::writerNew()
+    stdlib::bytes::writeU16Be(edit writer, request.outputLength as UInt16)
+    stdlib::bytes::writeU8(edit writer, bytesLength(labelBytes) as UInt8)
+    stdlib::bytes::writeBytes(edit writer, labelBytes)
+    stdlib::bytes::writeU8(edit writer, contextLength as UInt8)
+    stdlib::bytes::writeBytes(edit writer, request.context)
+    return Ok(stdlib::bytes::writerFinish(take writer))
+  end
+
+  -- RFC 8446 Section 7.1 HKDF-Expand-Label(Secret, Label, Context, Length).
+  function hkdfExpandLabel(secretBytes: Bytes, request: HkdfLabelRequest) returns Result<Bytes, TlsError> effects [alloc]
+  do
+    let labelBlock = try buildHkdfLabel(request)
+    return hkdfExpand(secretBytes, labelBlock, request.outputLength)
+  end
+
+  -- RFC 8446 Section 7.1 Derive-Secret(Secret, Label, Transcript-Hash).
+  function deriveSecret(secretBytes: Bytes, label: String, transcriptHash: Bytes) returns Result<Bytes, TlsError>
+    effects [alloc]
+  do
+    return hkdfExpandLabel(secretBytes, HkdfLabelRequest(label: label, context: transcriptHash, outputLength: 32))
+  end
+
+  -- Derives AEAD write key and write nonce from a traffic secret, wrapped in `Secret<Bytes>`.
+  function deriveTrafficKeys(
+    trafficSecret: Bytes,
+    keyLength: Int,
+    nonceLength: Int
+  ) returns Result<TlsTrafficKeys, TlsError>
+    effects [alloc]
+  do
+    if keyLength <= 0 or keyLength > 64 or nonceLength <= 0 or nonceLength > 32
+      return Err(TlsError::InvalidKeyLength)
+    end
+    let emptyContext = bytesNew()
+    let rawKey = try hkdfExpandLabel(trafficSecret, HkdfLabelRequest(label: "key", context: emptyContext, outputLength: keyLength))
+    let rawNonce = try hkdfExpandLabel(trafficSecret, HkdfLabelRequest(label: "iv", context: emptyContext, outputLength: nonceLength))
+    return Ok(TlsTrafficKeys(writeKey: secret(rawKey), writeNonce: secret(rawNonce)))
+  end
+
+  -- Runs the full RFC 8446 Section 7.1 key schedule (early -> handshake -> master) over Secret<Bytes>.
+  function deriveKeySchedule(input: KeyScheduleInput) returns Result<TlsKeySchedule, TlsError> effects [alloc]
+  do
+    if bytesLength(input.clientToServerHelloHash) != 32 or bytesLength(input.clientToServerFinishedHash) != 32
+      return Err(TlsError::InvalidKeyLength)
+    end
+    let emptyHash = sha256Digest(bytesNew())
+    let preSharedKey = if bytesLength(input.preSharedKey) == 0
+      zeroBytes(32)
+    else
+      input.preSharedKey
+    end
+    let sharedSecret = if bytesLength(input.sharedSecret) == 0
+      zeroBytes(32)
+    else
+      input.sharedSecret
+    end
+
+    let earlyRaw = hkdfExtract(zeroBytes(32), preSharedKey)
+    let derivedEarly = try deriveSecret(earlyRaw, "derived", emptyHash)
+    let handshakeRaw = hkdfExtract(derivedEarly, sharedSecret)
+    let clientHsRaw = try deriveSecret(handshakeRaw, "c hs traffic", input.clientToServerHelloHash)
+    let serverHsRaw = try deriveSecret(handshakeRaw, "s hs traffic", input.clientToServerHelloHash)
+    let clientHsKeys = try deriveTrafficKeys(clientHsRaw, input.keyLength, input.nonceLength)
+    let serverHsKeys = try deriveTrafficKeys(serverHsRaw, input.keyLength, input.nonceLength)
+
+    let derivedHandshake = try deriveSecret(handshakeRaw, "derived", emptyHash)
+    let masterRaw = hkdfExtract(derivedHandshake, zeroBytes(32))
+    let clientAppRaw = try deriveSecret(masterRaw, "c ap traffic", input.clientToServerFinishedHash)
+    let serverAppRaw = try deriveSecret(masterRaw, "s ap traffic", input.clientToServerFinishedHash)
+    let clientAppKeys = try deriveTrafficKeys(clientAppRaw, input.keyLength, input.nonceLength)
+    let serverAppKeys = try deriveTrafficKeys(serverAppRaw, input.keyLength, input.nonceLength)
+
+    let emptyContext = bytesNew()
+    let clientFinishedKey = try hkdfExpandLabel(clientHsRaw, HkdfLabelRequest(label: "finished", context: emptyContext, outputLength: 32))
+    let serverFinishedKey = try hkdfExpandLabel(serverHsRaw, HkdfLabelRequest(label: "finished", context: emptyContext, outputLength: 32))
+    let clientFinishedVerifyData = hmacSha256(clientFinishedKey, input.clientToServerFinishedHash)
+    let serverFinishedVerifyData = hmacSha256(serverFinishedKey, input.clientToServerHelloHash)
+
+    return Ok(TlsKeySchedule(
+      earlySecret: secret(earlyRaw),
+      handshakeSecret: secret(handshakeRaw),
+      clientHandshakeTrafficSecret: secret(clientHsRaw),
+      serverHandshakeTrafficSecret: secret(serverHsRaw),
+      clientHandshakeKeys: clientHsKeys,
+      serverHandshakeKeys: serverHsKeys,
+      masterSecret: secret(masterRaw),
+      clientApplicationTrafficSecret: secret(clientAppRaw),
+      serverApplicationTrafficSecret: secret(serverAppRaw),
+      clientApplicationKeys: clientAppKeys,
+      serverApplicationKeys: serverAppKeys,
+      clientFinishedVerifyData: clientFinishedVerifyData,
+      serverFinishedVerifyData: serverFinishedVerifyData,
+    ))
+  end
+end

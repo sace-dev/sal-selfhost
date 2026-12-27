@@ -1,0 +1,347 @@
+namespace backends.devices.spirv_intrinsics
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_bindings
+
+  use util::text
+
+  -- SPIR-V 1.6 GPU memory access (with `$unchecked` bounds elision), barriers,
+  -- invocation builtins, subgroup intrinsics, and SIMD vector/matrix lowering.
+
+  record SpirvAccessRequest
+    binding: SpirvBindingEntry
+    indexId: UInt32
+    unchecked: Bool
+  end
+
+  function spirvIsFloatType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeFloat32
+        true
+      case MirTypeFloat64
+        true
+      case MirTypeRecord(name)
+        name == "Float16" or endsWith(name, "f") or endsWith(name, "h")
+      case MirTypeContainer(name, _)
+        name == "Float16" or endsWith(name, "f") or endsWith(name, "h")
+      else
+        false
+    end
+  end
+
+  function spirvIsUnsignedType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        not mirIntegerSigned(width)
+      case MirTypeChoice(_)
+        true
+      case MirTypeRecord(name)
+        endsWith(name, "u")
+      case MirTypeContainer(name, _)
+        endsWith(name, "u")
+      else
+        false
+    end
+  end
+
+  function spirvFindBinding(emitter: SpirvEmitter, name: String) returns Option<SpirvBindingEntry> effects [alloc]
+  do
+    let parts = splitText(name, "$")
+    let shortName = listGet(parts, 0)
+    for index in 0..listLength(emitter.bindings)
+      let entry = listGet(emitter.bindings, index)
+      if entry.parameterName == name or entry.parameterName == shortName
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  function spirvFindLocal(emitter: SpirvEmitter, name: String) returns Option<SpirvLocalEntry> effects [alloc]
+  do
+    var index = listLength(emitter.locals) - 1
+    while index >= 0
+      let entry = listGet(emitter.locals, index)
+      if entry.name == name
+        return Some(entry)
+      end
+      index = index - 1
+    end
+    let parts = splitText(name, "$")
+    let shortName = listGet(parts, 0)
+    index = listLength(emitter.locals) - 1
+    while index >= 0
+      let entry = listGet(emitter.locals, index)
+      if entry.name == shortName
+        return Some(entry)
+      end
+      index = index - 1
+    end
+    return None
+  end
+
+  private function emitBoundsGuard(edit emitter: SpirvEmitter, indexId: UInt32, limitId: UInt32) effects [alloc]
+  do
+    let faultGlobal = spirvEnsureFaultGlobal(edit emitter)
+    let boolType = spirvTypeBool(edit emitter)
+    let inBoundsId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 176, SpirvBinaryTriple(boolType, inBoundsId, indexId, limitId))
+    let faultLabel = spirvNextId(edit emitter)
+    let mergeLabel = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.functions, 247, SpirvTernaryOperands(mergeLabel, 0, 0))
+    spirvAppendThree(edit emitter.sections.functions, 250, SpirvTernaryOperands(inBoundsId, mergeLabel, faultLabel))
+    spirvAppendOne(edit emitter.sections.functions, 248, faultLabel)
+    let faultCode = spirvConstantUInt32(edit emitter, 3)
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(faultGlobal, faultCode, 0))
+    spirvAppendOne(edit emitter.sections.functions, 249, mergeLabel)
+    spirvAppendOne(edit emitter.sections.functions, 248, mergeLabel)
+  end
+
+  function spirvEmitIndexedPointer(edit emitter: SpirvEmitter, request: SpirvAccessRequest) returns UInt32 effects [alloc]
+  do
+    if not request.unchecked
+      if request.binding.bindingKind == GpuWorkgroup
+        let limit = if emitter.config.workgroupSlotCount > 0
+          emitter.config.workgroupSlotCount as UInt32
+        else
+          256
+        end
+        let limitId = spirvConstantUInt32(edit emitter, limit)
+        emitBoundsGuard(edit emitter, request.indexId, limitId)
+      else
+        let uintType = spirvTypeInteger(edit emitter, 32, 0)
+        let lengthId = spirvNextId(edit emitter)
+        spirvAppendBinary(edit emitter.sections.functions, 68, SpirvBinaryTriple(uintType, lengthId, request.binding.variableId, 0))
+        emitBoundsGuard(edit emitter, request.indexId, lengthId)
+      end
+    end
+    let elementPointerType = spirvTypePointer(edit emitter, request.binding.storageClass, request.binding.elementTypeId)
+    let pointerId = spirvNextId(edit emitter)
+    let operands: List<UInt32> = listNew()
+    listPush(operands, elementPointerType)
+    listPush(operands, pointerId)
+    listPush(operands, request.binding.variableId)
+    if request.binding.isStructWrapped
+      listPush(operands, spirvConstantUInt32(edit emitter, 0))
+    end
+    listPush(operands, request.indexId)
+    spirvAppendInstruction(edit emitter.sections.functions, 65, operands)
+    return pointerId
+  end
+
+  function spirvEmitBarrier(edit emitter: SpirvEmitter, symbol: String) returns UInt32 effects [alloc]
+  do
+    if symbol == "$gpu.workgroup_barrier"
+      let workgroupScope = spirvConstantUInt32(edit emitter, 2)
+      let semantics = spirvConstantUInt32(edit emitter, 264)
+      spirvAppendThree(edit emitter.sections.functions, 224, SpirvTernaryOperands(workgroupScope, workgroupScope, semantics))
+      return 0
+    end
+    if symbol == "$gpu.storage_barrier"
+      let deviceScope = spirvConstantUInt32(edit emitter, 1)
+      let semantics = spirvConstantUInt32(edit emitter, 72)
+      spirvAppendTwo(edit emitter.sections.functions, 225, SpirvTernaryOperands(deviceScope, semantics, 0))
+      return 0
+    end
+    spirvRequireCapability(edit emitter, 61)
+    let subgroupScope = spirvConstantUInt32(edit emitter, 3)
+    let semantics = spirvConstantUInt32(edit emitter, 8)
+    spirvAppendThree(edit emitter.sections.functions, 224, SpirvTernaryOperands(subgroupScope, subgroupScope, semantics))
+    return 0
+  end
+
+  function spirvEmitSubgroup(edit emitter: SpirvEmitter, value: MirExpression, operandIds: List<UInt32>) returns UInt32
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, _, _)
+        spirvRequireCapability(edit emitter, 61)
+        let subgroupScope = spirvConstantUInt32(edit emitter, 3)
+        let resultType = spirvMirType(edit emitter, value.valueType)
+        let resultId = spirvNextId(edit emitter)
+        let firstOperand = if listLength(operandIds) > 0
+          listGet(operandIds, 0)
+        else
+          spirvConstantBool(edit emitter, true)
+        end
+        if symbol == "$gpu.subgroup_ballot"
+          spirvRequireCapability(edit emitter, 64)
+          spirvAppendBinary(edit emitter.sections.functions, 339, SpirvBinaryTriple(resultType, resultId, subgroupScope, firstOperand))
+          return resultId
+        end
+        spirvRequireCapability(edit emitter, 65)
+        let opcode: UInt32 = if spirvIsFloatType(value.valueType)
+          350
+        else
+          349
+        end
+        let operands: List<UInt32> = listNew()
+        listPush(operands, resultType)
+        listPush(operands, resultId)
+        listPush(operands, subgroupScope)
+        listPush(operands, 0)
+        listPush(operands, firstOperand)
+        spirvAppendInstruction(edit emitter.sections.functions, opcode, operands)
+        return resultId
+      else
+        return spirvFail(edit emitter, "malformed SPIR-V subgroup intrinsic")
+    end
+  end
+
+  function spirvEmitBuiltinLoad(edit emitter: SpirvEmitter, symbol: String) returns UInt32 effects [alloc]
+  do
+    let symbols = ["$gpu.local_invocation_id", "$gpu.global_invocation_id", "$gpu.workgroup_id", "$gpu.num_workgroups", "$gpu.local_invocation_index"]
+    let names = ["sal_local_invocation_id", "sal_global_invocation_id", "sal_workgroup_id", "sal_num_workgroups", "sal_local_invocation_index"]
+    let codes: Array<UInt32, 5> = [27, 28, 26, 24, 29]
+    for index in 0..5
+      if symbol == arrayGet(symbols, index)
+        let code = arrayGet(codes, index)
+        let variableId = spirvEnsureBuiltinInput(edit emitter, arrayGet(names, index), code)
+        let uintType = spirvTypeInteger(edit emitter, 32, 0)
+        let valueType = if code == 29
+          uintType
+        else
+          spirvTypeVector(edit emitter, uintType, 3)
+        end
+        let loadedId = spirvNextId(edit emitter)
+        spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(valueType, loadedId, variableId))
+        return loadedId
+      end
+    end
+    return 0
+  end
+
+  private function simdGlslInstruction(symbol: String) returns UInt32
+  do
+    if endsWith(symbol, "_cross")
+      return 68
+    else if endsWith(symbol, "_length")
+      return 66
+    else if endsWith(symbol, "_normalize")
+      return 69
+    else if endsWith(symbol, "_fma")
+      return 50
+    else if endsWith(symbol, "_min")
+      return 37
+    else if endsWith(symbol, "_max")
+      return 40
+    end
+    return 0
+  end
+
+  private function simdArithmeticOpcode(symbol: String, floating: Bool) returns UInt32
+  do
+    if endsWith(symbol, "_add")
+      return if floating
+        129
+      else
+        128
+      end
+    else if endsWith(symbol, "_sub")
+      return if floating
+        131
+      else
+        130
+      end
+    else if endsWith(symbol, "_mul")
+      return if floating
+        133
+      else
+        132
+      end
+    else if endsWith(symbol, "_div")
+      return if floating
+        136
+      else
+        135
+      end
+    end
+    return 0
+  end
+
+  function spirvEmitSimdCall(edit emitter: SpirvEmitter, value: MirExpression, operandIds: List<UInt32>) returns UInt32
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, _, _)
+        let resultType = spirvMirType(edit emitter, value.valueType)
+        let resultId = spirvNextId(edit emitter)
+        if symbol == "$simd.float16_from_f32" or symbol == "$simd.float16_to_f32"
+          spirvAppendThree(edit emitter.sections.functions, 115, SpirvTernaryOperands(resultType, resultId, listGet(operandIds, 0)))
+          return resultId
+        end
+        if endsWith(symbol, "_new")
+          let operands: List<UInt32> = listNew()
+          listPush(operands, resultType)
+          listPush(operands, resultId)
+          for index in 0..listLength(operandIds)
+            listPush(operands, listGet(operandIds, index))
+          end
+          spirvAppendInstruction(edit emitter.sections.functions, 80, operands)
+          return resultId
+        end
+        if endsWith(symbol, "_splat")
+          let lanes = if containsText(symbol, "vec2")
+            2
+          else if containsText(symbol, "vec3")
+            3
+          else
+            4
+          end
+          let operands: List<UInt32> = listNew()
+          listPush(operands, resultType)
+          listPush(operands, resultId)
+          for _ in 0..lanes
+            listPush(operands, listGet(operandIds, 0))
+          end
+          spirvAppendInstruction(edit emitter.sections.functions, 80, operands)
+          return resultId
+        end
+        if endsWith(symbol, "_get") or endsWith(symbol, "_col")
+          spirvAppendBinary(edit emitter.sections.functions, 77, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+          return resultId
+        end
+        if containsText(symbol, "_mul_vec")
+          spirvAppendBinary(edit emitter.sections.functions, 145, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+          return resultId
+        end
+        if startsWith(symbol, "$simd.mat") and endsWith(symbol, "_mul")
+          spirvAppendBinary(edit emitter.sections.functions, 146, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+          return resultId
+        end
+        if endsWith(symbol, "_dot")
+          spirvAppendBinary(edit emitter.sections.functions, 148, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+          return resultId
+        end
+        let arithmeticOpcode = simdArithmeticOpcode(symbol, spirvIsFloatType(value.valueType))
+        if arithmeticOpcode != 0
+          spirvAppendBinary(edit emitter.sections.functions, arithmeticOpcode, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+          return resultId
+        end
+        let glslInstruction = simdGlslInstruction(symbol)
+        if glslInstruction != 0
+          let operands: List<UInt32> = listNew()
+          listPush(operands, resultType)
+          listPush(operands, resultId)
+          listPush(operands, emitter.glslExtendedId)
+          listPush(operands, glslInstruction)
+          for index in 0..listLength(operandIds)
+            listPush(operands, listGet(operandIds, index))
+          end
+          spirvAppendInstruction(edit emitter.sections.functions, 12, operands)
+          return resultId
+        end
+        return spirvFail(edit emitter, "unsupported SPIR-V SIMD intrinsic " + symbol)
+      else
+        return spirvFail(edit emitter, "invalid SIMD expression")
+    end
+  end
+end

@@ -1,0 +1,174 @@
+namespace backends.llvm.inline_headers
+  use util::text
+
+  use backends::llvm::builder
+
+  -- Exact runtime header offsets and inline-string bitmasks verified against:
+  --   runtime/sal/rt_core_storage.sal, runtime/sal/rt_collections_list.sal,
+  --   runtime/sal/rt_core_strings.sal, and runtime/sal/containers_abi.sal.
+  -- Block layout (64-bit): retain=0, drop=8, data=16, length=24, width=32,
+  --   references=40, kind=44 (String=0, List=1, Map=2, Own=4), flags=46.
+  -- Inline String handle: (handle & 0xF800000000000000) == 0xC000000000000000,
+  --   length = (handle >> 56) & 7, byte[index] = (handle >> (index * 8)) & 255.
+  record HeaderLayout
+    dataOffset: Int
+    lengthOffset: Int
+    widthOffset: Int
+    referencesOffset: Int
+    kindOffset: Int
+    flagsOffset: Int
+    stringKind: Int
+    listKind: Int
+    cellTag: Int
+    inlineMaskText: String
+    inlineTagText: String
+    inlineLengthShift: Int
+    inlineLengthMask: Int
+  end
+
+  function headerLayout() returns HeaderLayout
+  do
+    return HeaderLayout(
+      dataOffset: 16,
+      lengthOffset: 24,
+      widthOffset: 32,
+      referencesOffset: 40,
+      kindOffset: 44,
+      flagsOffset: 46,
+      stringKind: 0,
+      listKind: 1,
+      cellTag: 1,
+      inlineMaskText: "-576460752303423488",
+      inlineTagText: "-4611686018427387904",
+      inlineLengthShift: 56,
+      inlineLengthMask: 7,
+    )
+  end
+
+  -- Inline header fast-paths apply on 64-bit targets when not deferring reads to ThinLTO runtime calls.
+  function supportsInlineHeaders(builder: LlvmBuilder) returns Bool
+  do
+    return not builder.callsRuntime and builder.module.triple != "" and builder.module.pointerBits == 64
+  end
+
+  function isInlineHeaderHelper(name: String) returns Bool
+  do
+    return name == "str_length" or name == "str_byte_at" or name == "str_is_empty" or name == "list_is_empty"
+  end
+
+  function inlineHelperReturnType(name: String) returns String
+  do
+    if name == "str_is_empty" or name == "list_is_empty"
+      return "i1"
+    end
+    return "i64"
+  end
+
+  function inlineHelperDeclaration(name: String) returns String
+  do
+    if name == "str_length" or name == "str_is_empty"
+      return "i64 @sal_rt_str_len(i64)"
+    end
+    if name == "str_byte_at"
+      return "i64 @sal_rt_str_byte_at(i64, i64)"
+    end
+    if name == "list_is_empty"
+      return "i64 @sal_rt_list_len(i64)"
+    end
+    return ""
+  end
+
+  private function heapStringCheckText(layout: HeaderLayout) returns String effects [alloc]
+  do
+    var text = "check.heap:\n  %mask = load i64, ptr @sal_rt_cell_mask, align 8\n"
+    text = text + "  %direct.mode = icmp ne i64 %mask, 0\n  %non.null = icmp ne i64 %handle, 0\n"
+    text = text + "  %tag.bits = and i64 %handle, %mask\n  %plain.pointer = icmp eq i64 %tag.bits, 0\n"
+    text = text + "  %mode.ready = and i1 %direct.mode, %non.null\n  %can.deref = and i1 %mode.ready, %plain.pointer\n"
+    text = text + "  br i1 %can.deref, label %heap, label %fault\nheap:\n  %block = inttoptr i64 %handle to ptr\n"
+    text = text + "  %kind.place = getelementptr inbounds i8, ptr %block, i64 " + integerText(layout.kindOffset) + "\n"
+    text = text + "  %kind = load i8, ptr %kind.place, align 1\n"
+    return text + "  %is.string = icmp eq i8 %kind, " + integerText(layout.stringKind) + "\n"
+  end
+
+  -- Fast-path `String` byte length: 3-instruction bitfield extract for inline strings (0..7 bytes),
+  -- direct header load at offset 24 for heap strings, and out-of-line fallback for checked slots.
+  function inlineStringLengthText() returns String effects [alloc]
+  do
+    let layout = headerLayout()
+    var text = "i64 @__sal_str_length(i64 %handle) alwaysinline #0 {\nentry:\n"
+    text = text + "  %inline.bits = and i64 %handle, " + layout.inlineMaskText + "\n"
+    text = text + "  %is.inline = icmp eq i64 %inline.bits, " + layout.inlineTagText + "\n"
+    text = text + "  br i1 %is.inline, label %inline, label %check.heap\ninline:\n"
+    text = text + "  %shifted = lshr i64 %handle, " + integerText(layout.inlineLengthShift) + "\n"
+    text = text + "  %inline.length = and i64 %shifted, " + integerText(layout.inlineLengthMask) + "\n"
+    text = text + "  ret i64 %inline.length\n"
+    text = text + heapStringCheckText(layout)
+    text = text + "  br i1 %is.string, label %found, label %fault\nfound:\n"
+    text = text + "  %length.place = getelementptr inbounds i8, ptr %block, i64 " + integerText(layout.lengthOffset) + "\n"
+    text = text + "  %length = load i64, ptr %length.place, align 8\n  ret i64 %length\n"
+    return text + "fault:\n  %answer = call i64 @sal_rt_str_len(i64 %handle) noinline\n  ret i64 %answer\n"
+  end
+
+  -- Fast-path `String` byte read: single shift for inline strings, direct offset-24 bounds check
+  -- plus offset-16 data load for heap strings, and out-of-line fallback preserving trap 5 on OOB.
+  function inlineStringByteAtText() returns String effects [alloc]
+  do
+    let layout = headerLayout()
+    var text = "i64 @__sal_str_byte_at(i64 %handle, i64 %index) alwaysinline #0 {\nentry:\n"
+    text = text + "  %inline.bits = and i64 %handle, " + layout.inlineMaskText + "\n"
+    text = text + "  %is.inline = icmp eq i64 %inline.bits, " + layout.inlineTagText + "\n"
+    text = text + "  br i1 %is.inline, label %inline, label %check.heap\ninline:\n"
+    text = text + "  %shifted.length = lshr i64 %handle, " + integerText(layout.inlineLengthShift) + "\n"
+    text = text + "  %inline.length = and i64 %shifted.length, " + integerText(layout.inlineLengthMask) + "\n"
+    text = text + "  %inline.inside = icmp ult i64 %index, %inline.length\n"
+    text = text + "  br i1 %inline.inside, label %inline.found, label %fault\ninline.found:\n"
+    text = text + "  %shift = shl i64 %index, 3\n  %shifted = lshr i64 %handle, %shift\n"
+    text = text + "  %inline.byte = and i64 %shifted, 255\n  ret i64 %inline.byte\n"
+    text = text + heapStringCheckText(layout)
+    text = text + "  br i1 %is.string, label %heap.bounds, label %fault\nheap.bounds:\n"
+    text = text + "  %length.place = getelementptr inbounds i8, ptr %block, i64 " + integerText(layout.lengthOffset) + "\n"
+    text = text + "  %length = load i64, ptr %length.place, align 8\n"
+    text = text + "  %heap.inside = icmp ult i64 %index, %length\n"
+    text = text + "  br i1 %heap.inside, label %heap.found, label %fault\nheap.found:\n"
+    text = text + "  %data.place = getelementptr inbounds i8, ptr %block, i64 " + integerText(layout.dataOffset) + "\n"
+    text = text + "  %data = load ptr, ptr %data.place, align 8\n"
+    text = text + "  %byte.place = getelementptr inbounds i8, ptr %data, i64 %index\n"
+    text = text + "  %raw.byte = load i8, ptr %byte.place, align 1\n"
+    text = text + "  %heap.byte = zext i8 %raw.byte to i64\n  ret i64 %heap.byte\n"
+    return text + "fault:\n  %answer = call i64 @sal_rt_str_byte_at(i64 %handle, i64 %index) noinline\n  ret i64 %answer\n"
+  end
+
+  function inlineStringIsEmptyText() returns String effects [alloc]
+  do
+    var text = "i1 @__sal_str_is_empty(i64 %handle) alwaysinline #0 {\nentry:\n"
+    text = text + "  %length = call i64 @__sal_str_length(i64 %handle)\n"
+    return text + "  %empty = icmp eq i64 %length, 0\n  ret i1 %empty\n"
+  end
+
+  function inlineListIsEmptyText() returns String effects [alloc]
+  do
+    var text = "i1 @__sal_list_is_empty(i64 %handle) alwaysinline #0 {\nentry:\n"
+    text = text + "  %length = call i64 @__sal_list_length(i64 %handle)\n"
+    return text + "  %empty = icmp eq i64 %length, 0\n  ret i1 %empty\n"
+  end
+
+  function inlineHelperText(name: String) returns String effects [alloc]
+  do
+    if name == "str_length"
+      return inlineStringLengthText()
+    end
+    if name == "str_byte_at"
+      return inlineStringByteAtText()
+    end
+    if name == "str_is_empty"
+      return inlineStringIsEmptyText()
+    end
+    return inlineListIsEmptyText()
+  end
+
+  -- Contract text folded into `element_reads::readContract()` so object cache keys track layout changes.
+  function inlineHeaderContract() returns String effects [alloc]
+  do
+    return inlineStringLengthText() + inlineStringByteAtText() + inlineStringIsEmptyText() + inlineListIsEmptyText()
+  end
+end

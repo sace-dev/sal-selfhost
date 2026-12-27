@@ -1,0 +1,181 @@
+namespace stdlib.gpu.coopmat.tests
+  use stdlib::gpu
+
+  use stdlib::gpu::coopmat
+
+  private function assertNear(actual: Float64, expected: Float64)
+  do
+    assert(f64Abs(actual - expected) <= 0.00001)
+  end
+
+  record TestMatrixShape
+    rows: Int
+    columns: Int
+    seedOffset: Int
+  end
+
+  private function buildMatrix(shape: TestMatrixShape) returns CoopMatMatrix effects [alloc]
+  do
+    let values: List<Float64> = listNew()
+    for row in 0..shape.rows
+      for column in 0..shape.columns
+        let raw = ((row * 7 + column * 11 + shape.seedOffset) % 19 - 9) as Float64
+        listPush(values, raw * 0.125)
+      end
+    end
+    return CoopMatMatrix(rows: shape.rows, columns: shape.columns, values: values)
+  end
+
+  private function naiveMatmul(left: CoopMatMatrix, right: CoopMatMatrix) returns List<Float64> effects [alloc]
+  do
+    let output: List<Float64> = listNew()
+    for row in 0..left.rows
+      for column in 0..right.columns
+        var total: Float64 = 0.0
+        for inner in 0..left.columns
+          total = total + listGet(left.values, row * left.columns + inner) * listGet(right.values, inner * right.columns + column)
+        end
+        listPush(output, total)
+      end
+    end
+    return output
+  end
+
+  private function naiveAttention(inputs: CoopMatAttentionInput) returns List<Float64> effects [alloc]
+  do
+    let queryLength = inputs.query.rows
+    let headDim = inputs.query.columns
+    let keyLength = inputs.key.rows
+    let valueDim = inputs.value.columns
+    let scaleFactor = 1.0 / f64Sqrt(headDim as Float64)
+    let output: List<Float64> = listNew()
+    for row in 0..queryLength
+      let scores: List<Float64> = listNew()
+      var peak: Float64 = -1.0e30
+      for keyRow in 0..keyLength
+        var score: Float64 = -1.0e9
+        if not inputs.causal or keyRow <= row
+          var dotSum: Float64 = 0.0
+          for inner in 0..headDim
+            dotSum = dotSum + listGet(inputs.query.values, row * headDim + inner) * listGet(inputs.key.values, keyRow * headDim + inner)
+          end
+          score = dotSum * scaleFactor
+        end
+        listPush(scores, score)
+        if score > peak
+          peak = score
+        end
+      end
+      let weights: List<Float64> = listNew()
+      var weightSum: Float64 = 0.0
+      for keyRow in 0..keyLength
+        let weight = f64Exp(listGet(scores, keyRow) - peak)
+        listPush(weights, weight)
+        weightSum = weightSum + weight
+      end
+      for feature in 0..valueDim
+        var total: Float64 = 0.0
+        for keyRow in 0..keyLength
+          let normalized = listGet(weights, keyRow) / weightSum
+          total = total + normalized * listGet(inputs.value.values, keyRow * valueDim + feature)
+        end
+        listPush(output, total)
+      end
+    end
+    return output
+  end
+
+  test "stdlib.gpu.coopmat executes tiled Tensor Core GEMM and emits valid SPIR-V and MSL kernels" effects [alloc]
+  do
+    let left = buildMatrix(TestMatrixShape(rows: 19, columns: 23, seedOffset: 3))
+    let right = buildMatrix(TestMatrixShape(rows: 23, columns: 17, seedOffset: 5))
+    let expected = naiveMatmul(left, right)
+
+    match coopMatGemm(left, right, CoopMatSpirvVulkan)
+      case Err(error)
+        assertEq(gpuErrorMessage(error), "")
+      case Ok(result)
+        assertEq(result.matrix.rows, 19)
+        assertEq(result.matrix.columns, 17)
+        assertEq(result.kernel.tileSize, 16)
+        assert(coopMatSpirvContainsOpcode(result.kernel.spirvBinary, 4456))
+        assert(coopMatSpirvContainsOpcode(result.kernel.spirvBinary, 4457))
+        assert(coopMatSpirvContainsOpcode(result.kernel.spirvBinary, 4459))
+        assert(coopMatSpirvContainsOpcode(result.kernel.spirvBinary, 4458))
+        for index in 0..listLength(expected)
+          assertNear(listGet(result.matrix.values, index), listGet(expected, index))
+        end
+    end
+
+    match coopMatGemm(left, right, CoopMatMslApple)
+      case Err(error)
+        assertEq(gpuErrorMessage(error), "")
+      case Ok(result)
+        assertEq(result.kernel.tileSize, 8)
+        assert(gpuTextContains(result.kernel.mslSource, "simdgroup_half8x8"))
+        assert(gpuTextContains(result.kernel.mslSource, "simdgroup_float8x8"))
+        assert(gpuTextContains(result.kernel.mslSource, "simdgroup_load"))
+        assert(gpuTextContains(result.kernel.mslSource, "simdgroup_multiply_accumulate"))
+        assert(gpuTextContains(result.kernel.mslSource, "simdgroup_store"))
+        for index in 0..listLength(expected)
+          assertNear(listGet(result.matrix.values, index), listGet(expected, index))
+        end
+    end
+  end
+
+  test "stdlib.gpu.coopmat executes tiled online-softmax FlashAttention for causal and non-causal masks" effects [alloc]
+  do
+    let query = buildMatrix(TestMatrixShape(rows: 20, columns: 12, seedOffset: 1))
+    let key = buildMatrix(TestMatrixShape(rows: 22, columns: 12, seedOffset: 4))
+    let value = buildMatrix(TestMatrixShape(rows: 22, columns: 10, seedOffset: 7))
+
+    let unmaskedInput = CoopMatAttentionInput(query: query, key: key, value: value, causal: false)
+    let expectedUnmasked = naiveAttention(unmaskedInput)
+    match coopMatFlashAttention(unmaskedInput, CoopMatSpirvVulkan)
+      case Err(error)
+        assertEq(gpuErrorMessage(error), "")
+      case Ok(result)
+        assertEq(result.matrix.rows, 20)
+        assertEq(result.matrix.columns, 10)
+        assert(coopMatSpirvContainsOpcode(result.kernel.spirvBinary, 4459))
+        for index in 0..listLength(expectedUnmasked)
+          assertNear(listGet(result.matrix.values, index), listGet(expectedUnmasked, index))
+        end
+    end
+
+    let causalInput = CoopMatAttentionInput(query: query, key: key, value: value, causal: true)
+    let expectedCausal = naiveAttention(causalInput)
+    match coopMatFlashAttention(causalInput, CoopMatMslApple)
+      case Err(error)
+        assertEq(gpuErrorMessage(error), "")
+      case Ok(result)
+        assert(gpuTextContains(result.kernel.mslSource, "simdgroup_multiply_accumulate"))
+        for index in 0..listLength(expectedCausal)
+          assertNear(listGet(result.matrix.values, index), listGet(expectedCausal, index))
+        end
+    end
+  end
+
+  test "stdlib.gpu.coopmat rejects mismatched matrix and attention shapes" effects [alloc]
+  do
+    let left = buildMatrix(TestMatrixShape(rows: 4, columns: 5, seedOffset: 1))
+    let wrongRight = buildMatrix(TestMatrixShape(rows: 6, columns: 4, seedOffset: 2))
+    match coopMatGemm(left, wrongRight, CoopMatSpirvVulkan)
+      case Ok(_)
+        assert(false)
+      case Err(_)
+    end
+
+    let badAttention = CoopMatAttentionInput(
+      query: buildMatrix(TestMatrixShape(rows: 4, columns: 6, seedOffset: 1)),
+      key: buildMatrix(TestMatrixShape(rows: 4, columns: 5, seedOffset: 2)),
+      value: buildMatrix(TestMatrixShape(rows: 4, columns: 6, seedOffset: 3)),
+      causal: false,
+    )
+    match coopMatFlashAttention(badAttention, CoopMatMslApple)
+      case Ok(_)
+        assert(false)
+      case Err(_)
+    end
+  end
+end

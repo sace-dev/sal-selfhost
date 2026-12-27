@@ -1,0 +1,403 @@
+namespace stdlib.gpu.raytrace
+  use stdlib::gpu::scene
+
+  -- Pure-SAL bounding volume hierarchy (SAH + midpoint fallback) and Moller-Trumbore ray-triangle kernel.
+
+  record Ray3
+    origin: Vector3
+    direction: Vector3
+    minimumDistance: Float64
+    maximumDistance: Float64
+  end
+
+  record Aabb3
+    minimumCorner: Vector3
+    maximumCorner: Vector3
+  end
+
+  record Triangle3
+    vertexFirst: Vector3
+    vertexSecond: Vector3
+    vertexThird: Vector3
+  end
+
+  record RayHit
+    hit: Bool
+    distance: Float64
+    barycentricBeta: Float64
+    barycentricGamma: Float64
+    instanceId: Int
+    primitiveIndex: Int
+    frontFacing: Bool
+  end
+
+  record BvhNode
+    bounds: Aabb3
+    leftChild: Int
+    rightChild: Int
+    firstPrimitive: Int
+    primitiveCount: Int
+  end
+
+  record BvhTree
+    nodes: List<BvhNode>
+    primitiveOrder: List<Int>
+    triangles: List<Triangle3>
+    leafCount: Int
+    maximumDepth: Int
+  end
+
+  private record BvhRange
+    startIndex: Int
+    endIndex: Int
+    depth: Int
+  end
+
+  private record SahSplitChoice
+    axis: Int
+    splitCoordinate: Float64
+    bestCost: Float64
+    found: Bool
+  end
+
+  private record BvhBuildContext
+    triangleBoundsList: List<Aabb3>
+    triangleCentroids: List<Vector3>
+    primitiveOrder: List<Int>
+    nodes: List<BvhNode>
+    leafCount: Int
+    maximumDepth: Int
+  end
+
+  private function smallerFloat(left: Float64, right: Float64) returns Float64
+  do
+    if left < right
+      return left
+    end
+    return right
+  end
+
+  private function largerFloat(left: Float64, right: Float64) returns Float64
+  do
+    if left > right
+      return left
+    end
+    return right
+  end
+
+  private function vectorAxis(point: Vector3, axis: Int) returns Float64
+  do
+    if axis == 0
+      return point.axisX
+    else if axis == 1
+      return point.axisY
+    end
+    return point.axisZ
+  end
+
+  function rayMiss() returns RayHit
+  do
+    return RayHit(false, 1000000000000.0, 0.0, 0.0, -1, -1, false)
+  end
+
+  function aabbEmpty() returns Aabb3
+  do
+    let positiveLimit = 1000000000000.0
+    let negativeLimit = 0.0 - positiveLimit
+    return Aabb3(Vector3(positiveLimit, positiveLimit, positiveLimit), Vector3(negativeLimit, negativeLimit, negativeLimit))
+  end
+
+  function aabbExpandPoint(bounds: Aabb3, point: Vector3) returns Aabb3
+  do
+    let minimumCorner = Vector3(smallerFloat(bounds.minimumCorner.axisX, point.axisX), smallerFloat(bounds.minimumCorner.axisY, point.axisY), smallerFloat(bounds.minimumCorner.axisZ, point.axisZ))
+    let maximumCorner = Vector3(largerFloat(bounds.maximumCorner.axisX, point.axisX), largerFloat(bounds.maximumCorner.axisY, point.axisY), largerFloat(bounds.maximumCorner.axisZ, point.axisZ))
+    return Aabb3(minimumCorner, maximumCorner)
+  end
+
+  function aabbUnion(left: Aabb3, right: Aabb3) returns Aabb3
+  do
+    let expanded = aabbExpandPoint(left, right.minimumCorner)
+    return aabbExpandPoint(expanded, right.maximumCorner)
+  end
+
+  function aabbSurfaceArea(bounds: Aabb3) returns Float64
+  do
+    let spanX = bounds.maximumCorner.axisX - bounds.minimumCorner.axisX
+    let spanY = bounds.maximumCorner.axisY - bounds.minimumCorner.axisY
+    let spanZ = bounds.maximumCorner.axisZ - bounds.minimumCorner.axisZ
+    if spanX < 0.0 or spanY < 0.0 or spanZ < 0.0
+      return 0.0
+    end
+    return 2.0 * (spanX * spanY + spanY * spanZ + spanZ * spanX)
+  end
+
+  function aabbCentroid(bounds: Aabb3) returns Vector3
+  do
+    return Vector3((bounds.minimumCorner.axisX + bounds.maximumCorner.axisX) * 0.5, (bounds.minimumCorner.axisY + bounds.maximumCorner.axisY) * 0.5, (bounds.minimumCorner.axisZ + bounds.maximumCorner.axisZ) * 0.5)
+  end
+
+  function triangleBounds(triangle: Triangle3) returns Aabb3
+  do
+    let firstBox = aabbExpandPoint(aabbEmpty(), triangle.vertexFirst)
+    let secondBox = aabbExpandPoint(firstBox, triangle.vertexSecond)
+    return aabbExpandPoint(secondBox, triangle.vertexThird)
+  end
+
+  function triangleCentroid(triangle: Triangle3) returns Vector3
+  do
+    let summed = vector3Add(vector3Add(triangle.vertexFirst, triangle.vertexSecond), triangle.vertexThird)
+    return vector3Scale(summed, 1.0 / 3.0)
+  end
+
+  private function intersectSlabAxis(ray: Ray3, bounds: Aabb3, axis: Int) returns Vector3
+  do
+    let rayOrigin = vectorAxis(ray.origin, axis)
+    let rayDirection = vectorAxis(ray.direction, axis)
+    let slabMinimum = vectorAxis(bounds.minimumCorner, axis)
+    let slabMaximum = vectorAxis(bounds.maximumCorner, axis)
+    if f64Abs(rayDirection) < 0.000000000001
+      if rayOrigin < slabMinimum or rayOrigin > slabMaximum
+        return Vector3(1.0, -1.0, 0.0)
+      end
+      return Vector3(-1000000000000.0, 1000000000000.0, 1.0)
+    end
+    let inverseDirection = 1.0 / rayDirection
+    let firstHit = (slabMinimum - rayOrigin) * inverseDirection
+    let secondHit = (slabMaximum - rayOrigin) * inverseDirection
+    if firstHit <= secondHit
+      return Vector3(firstHit, secondHit, 1.0)
+    end
+    return Vector3(secondHit, firstHit, 1.0)
+  end
+
+  function intersectRayAabb(ray: Ray3, bounds: Aabb3, closestDistance: Float64) returns Bool
+  do
+    var enterDistance = ray.minimumDistance
+    var exitDistance = smallerFloat(ray.maximumDistance, closestDistance)
+    for axis in 0..3
+      let slab = intersectSlabAxis(ray, bounds, axis)
+      if slab.axisZ < 0.5
+        return false
+      end
+      enterDistance = largerFloat(enterDistance, slab.axisX)
+      exitDistance = smallerFloat(exitDistance, slab.axisY)
+      if enterDistance > exitDistance
+        return false
+      end
+    end
+    return enterDistance <= exitDistance
+  end
+
+  function intersectRayTriangle(ray: Ray3, triangle: Triangle3, closestDistance: Float64) returns RayHit
+  do
+    let edgeFirst = vector3Subtract(triangle.vertexSecond, triangle.vertexFirst)
+    let edgeSecond = vector3Subtract(triangle.vertexThird, triangle.vertexFirst)
+    let perpendicular = vector3Cross(ray.direction, edgeSecond)
+    let determinant = vector3Dot(edgeFirst, perpendicular)
+    if f64Abs(determinant) < 0.000000001
+      return rayMiss()
+    end
+    let inverseDeterminant = 1.0 / determinant
+    let originOffset = vector3Subtract(ray.origin, triangle.vertexFirst)
+    let barycentricBeta = vector3Dot(originOffset, perpendicular) * inverseDeterminant
+    if barycentricBeta < -0.0000001 or barycentricBeta > 1.0000001
+      return rayMiss()
+    end
+    let crossOffset = vector3Cross(originOffset, edgeFirst)
+    let barycentricGamma = vector3Dot(ray.direction, crossOffset) * inverseDeterminant
+    if barycentricGamma < -0.0000001 or barycentricBeta + barycentricGamma > 1.0000001
+      return rayMiss()
+    end
+    let hitDistance = vector3Dot(edgeSecond, crossOffset) * inverseDeterminant
+    let upperLimit = smallerFloat(ray.maximumDistance, closestDistance)
+    if hitDistance < ray.minimumDistance or hitDistance > upperLimit
+      return rayMiss()
+    end
+    return RayHit(true, hitDistance, barycentricBeta, barycentricGamma, -1, -1, determinant > 0.0)
+  end
+
+  private function evaluateSahSplit(context: BvhBuildContext, range: BvhRange, centroidBounds: Aabb3) returns SahSplitChoice
+  do
+    var bestChoice = SahSplitChoice(0, 0.0, 1000000000000000000.0, false)
+    for axis in 0..3
+      let axisMinimum = vectorAxis(centroidBounds.minimumCorner, axis)
+      let axisMaximum = vectorAxis(centroidBounds.maximumCorner, axis)
+      let extent = axisMaximum - axisMinimum
+      if extent > 0.0000001
+        for planeIndex in 1..4
+          let splitCoordinate = axisMinimum + extent * planeIndex as Float64 / 4.0
+          var leftBounds = aabbEmpty()
+          var rightBounds = aabbEmpty()
+          var leftCount = 0
+          var rightCount = 0
+          for orderIndex in range.startIndex..range.endIndex
+            let primitiveId = listGet(context.primitiveOrder, orderIndex)
+            let center = vectorAxis(listGet(context.triangleCentroids, primitiveId), axis)
+            let box = listGet(context.triangleBoundsList, primitiveId)
+            if center < splitCoordinate
+              leftBounds = aabbUnion(leftBounds, box)
+              leftCount = leftCount + 1
+            else
+              rightBounds = aabbUnion(rightBounds, box)
+              rightCount = rightCount + 1
+            end
+          end
+          if leftCount > 0 and rightCount > 0
+            let cost = leftCount as Float64 * aabbSurfaceArea(leftBounds) + rightCount as Float64 * aabbSurfaceArea(rightBounds)
+            if cost < bestChoice.bestCost
+              bestChoice = SahSplitChoice(axis, splitCoordinate, cost, true)
+            end
+          end
+        end
+      end
+    end
+    return bestChoice
+  end
+
+  private function partitionPrimitives(edit context: BvhBuildContext, range: BvhRange, split: SahSplitChoice) returns Int
+    effects [alloc]
+  do
+    var writeIndex = range.startIndex
+    for scanIndex in range.startIndex..range.endIndex
+      let primitiveId = listGet(context.primitiveOrder, scanIndex)
+      let center = vectorAxis(listGet(context.triangleCentroids, primitiveId), split.axis)
+      if center < split.splitCoordinate
+        let displaced = listGet(context.primitiveOrder, writeIndex)
+        listSet(context.primitiveOrder, writeIndex, primitiveId)
+        listSet(context.primitiveOrder, scanIndex, displaced)
+        writeIndex = writeIndex + 1
+      end
+    end
+    if writeIndex == range.startIndex or writeIndex == range.endIndex
+      return range.startIndex + (range.endIndex - range.startIndex) / 2
+    end
+    return writeIndex
+  end
+
+  private function buildBvhNodeRecursive(edit context: BvhBuildContext, range: BvhRange) returns Int effects [alloc]
+  do
+    var nodeBounds = aabbEmpty()
+    var centroidBounds = aabbEmpty()
+    for orderIndex in range.startIndex..range.endIndex
+      let primitiveId = listGet(context.primitiveOrder, orderIndex)
+      nodeBounds = aabbUnion(nodeBounds, listGet(context.triangleBoundsList, primitiveId))
+      centroidBounds = aabbExpandPoint(centroidBounds, listGet(context.triangleCentroids, primitiveId))
+    end
+    if range.depth > context.maximumDepth
+      context.maximumDepth = range.depth
+    end
+    let count = range.endIndex - range.startIndex
+    let nodeIndex = listLength(context.nodes)
+    if count <= 2 or range.depth >= 24
+      listPush(context.nodes, BvhNode(nodeBounds, -1, -1, range.startIndex, count))
+      context.leafCount = context.leafCount + 1
+      return nodeIndex
+    end
+    var split = evaluateSahSplit(context, range, centroidBounds)
+    if not split.found
+      let spanX = centroidBounds.maximumCorner.axisX - centroidBounds.minimumCorner.axisX
+      let spanY = centroidBounds.maximumCorner.axisY - centroidBounds.minimumCorner.axisY
+      let spanZ = centroidBounds.maximumCorner.axisZ - centroidBounds.minimumCorner.axisZ
+      var fallbackAxis = 0
+      if spanY >= spanX and spanY >= spanZ
+        fallbackAxis = 1
+      else if spanZ >= spanX and spanZ >= spanY
+        fallbackAxis = 2
+      end
+      let midpoint = (vectorAxis(centroidBounds.minimumCorner, fallbackAxis) + vectorAxis(centroidBounds.maximumCorner, fallbackAxis)) * 0.5
+      split = SahSplitChoice(fallbackAxis, midpoint, 0.0, true)
+    end
+    let splitIndex = partitionPrimitives(edit context, range, split)
+    listPush(context.nodes, BvhNode(nodeBounds, -1, -1, 0, 0))
+    let leftChild = buildBvhNodeRecursive(edit context, BvhRange(range.startIndex, splitIndex, range.depth + 1))
+    let rightChild = buildBvhNodeRecursive(edit context, BvhRange(splitIndex, range.endIndex, range.depth + 1))
+    listSet(context.nodes, nodeIndex, BvhNode(nodeBounds, leftChild, rightChild, 0, 0))
+    return nodeIndex
+  end
+
+  function bvhBuild(triangles: List<Triangle3>) returns BvhTree effects [alloc]
+  do
+    let count = listLength(triangles)
+    let boundsList: List<Aabb3> = listNew()
+    let centroidList: List<Vector3> = listNew()
+    let orderList: List<Int> = listNew()
+    for index in 0..count
+      let triangle = listGet(triangles, index)
+      listPush(boundsList, triangleBounds(triangle))
+      listPush(centroidList, triangleCentroid(triangle))
+      listPush(orderList, index)
+    end
+    var context = BvhBuildContext(boundsList, centroidList, orderList, listNew(), 0, 0)
+    if count > 0
+      let _ = buildBvhNodeRecursive(edit context, BvhRange(0, count, 1))
+    end
+    return BvhTree(context.nodes, context.primitiveOrder, triangles, context.leafCount, context.maximumDepth)
+  end
+
+  private function pushStackNode(edit stack: List<Int>, stackSize: Int, value: Int) returns Int effects [alloc]
+  do
+    if stackSize < listLength(stack)
+      listSet(stack, stackSize, value)
+    else
+      listPush(stack, value)
+    end
+    return stackSize + 1
+  end
+
+  private function traverseBvhInternal(tree: BvhTree, ray: Ray3, anyHit: Bool) returns RayHit effects [alloc]
+  do
+    if listLength(tree.nodes) == 0
+      return rayMiss()
+    end
+    var bestHit = rayMiss()
+    var closestDistance = ray.maximumDistance
+    var stack: List<Int> = listNew()
+    var stackSize = pushStackNode(edit stack, 0, 0)
+    while stackSize > 0
+      stackSize = stackSize - 1
+      let nodeIndex = listGet(stack, stackSize)
+      let node = listGet(tree.nodes, nodeIndex)
+      if intersectRayAabb(ray, node.bounds, closestDistance)
+        if node.primitiveCount > 0
+          for offset in 0..node.primitiveCount
+            let primitiveId = listGet(tree.primitiveOrder, node.firstPrimitive + offset)
+            let candidate = intersectRayTriangle(ray, listGet(tree.triangles, primitiveId), closestDistance)
+            if candidate.hit
+              closestDistance = candidate.distance
+              bestHit = RayHit(true, candidate.distance, candidate.barycentricBeta, candidate.barycentricGamma, -1, primitiveId, candidate.frontFacing)
+              if anyHit
+                return bestHit
+              end
+            end
+          end
+        else
+          if node.rightChild >= 0
+            stackSize = pushStackNode(edit stack, stackSize, node.rightChild)
+          end
+          if node.leftChild >= 0
+            stackSize = pushStackNode(edit stack, stackSize, node.leftChild)
+          end
+        end
+      end
+    end
+    return bestHit
+  end
+
+  function bvhTraverseClosest(tree: BvhTree, ray: Ray3, instanceId: Int) returns RayHit effects [alloc]
+  do
+    let found = traverseBvhInternal(tree, ray, false)
+    if not found.hit
+      return found
+    end
+    return RayHit(true, found.distance, found.barycentricBeta, found.barycentricGamma, instanceId, found.primitiveIndex, found.frontFacing)
+  end
+
+  function bvhTraverseAnyHit(tree: BvhTree, ray: Ray3, instanceId: Int) returns RayHit effects [alloc]
+  do
+    let found = traverseBvhInternal(tree, ray, true)
+    if not found.hit
+      return found
+    end
+    return RayHit(true, found.distance, found.barycentricBeta, found.barycentricGamma, instanceId, found.primitiveIndex, found.frontFacing)
+  end
+end

@@ -94,10 +94,13 @@ fi
 list_rt_os_sources() {
     local f
     for f in runtime/sal/rt_os_*.sal; do
-        if [[ $host_triple == *apple* || $host_triple == *darwin* ]]; then
-            [[ $f == *poller_epoll.sal ]] && continue
+        [[ $f == *_tests.sal ]] && continue
+        if [[ $host_triple == *windows* || $host_triple == *mingw* || $host_triple == *msvc* ]]; then
+            [[ $f == *poller_epoll.sal || $f == *poller_kqueue.sal ]] && continue
+        elif [[ $host_triple == *apple* || $host_triple == *darwin* ]]; then
+            [[ $f == *poller_epoll.sal || $f == *rt_os_windows*.sal ]] && continue
         else
-            [[ $f == *poller_kqueue.sal ]] && continue
+            [[ $f == *poller_kqueue.sal || $f == *rt_os_windows*.sal ]] && continue
         fi
         printf '%s\n' "$f"
     done | sort
