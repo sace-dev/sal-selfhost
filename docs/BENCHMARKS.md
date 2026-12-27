@@ -35,6 +35,8 @@ These were measured before copy-on-write, at `af3e690f32bd`, and not since:
 
 ## Fiber Runtime (`624b866b87d6`)
 
+> Historical note: the C runtime measured in this `624b866b87d6` run has since been completely replaced by the 100% pure-SAL runtime in `runtime/sal/`.
+
 The C runtime alone, measured when it landed and not since the audit fixes that followed. SAL code adds a box per fiber and per message, and the next section measures that. The Linux host had other load.
 
 | | macOS arm64, 1 worker | Linux, 1 worker | Linux, 32 workers |
@@ -142,11 +144,3 @@ Small messages are fastest on Linux with 8 workers, and 32 make them almost 3 ti
 |---|---:|---:|---:|---:|---:|
 | Generated (7 files, 165 symbols, 156 objects) | 1,725 ms | 719 ms | **9 ms** | **79 ms** | **21.8x** |
 | SAL frontend (178 files, 2,957 symbols, 1,635 objects) | 14.6 s | 6.1 s | **49 ms** | **260 ms** (195 ms quiet) | **56.2x** |
-
-## Vertical-Slice Proof (`benchmarks/vslice`, 1 core, `-O2` + ThinLTO)
-
-Best of 200 rounds, not a median. The [vslice README](../benchmarks/vslice/README.md) has the time of each phase, and median totals of 22.3 ms and 19.6 ms.
-
-- Corpus: 367 files, 84,301 lines, 645,397 tokens
-- Linux i9-13900KF (1 core): **22.14 ms** (**3.81M lines/s**, 34.3 ns/token, 19.0 MiB RSS)
-- macOS Apple M5 Pro (1 core): **18.48 ms** (**4.56M lines/s**, 28.6 ns/token, 19.6 MiB RSS)

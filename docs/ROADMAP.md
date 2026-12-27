@@ -1,61 +1,43 @@
-# `sal-selfhost` Wave-by-Wave Execution Roadmap
+# `sal-selfhost` Wave-by-Wave Execution Roadmap (Completed Historical Record)
 
-This roadmap defines every phase and wave required to take `sal-selfhost` from Phase 0 locked contracts to a deterministic, fixed-point self-hosted compiler (`sha256(sal2) == sha256(sal3)`) and full 10-backend + `stdlib/` parity.
+> **Completed Historical Record (Waves 0–6).** Stage 0 is retired; `sal3` self-hosts from the `seed-v3` CI seed on a 100% pure-SAL, zero-C runtime (`sha256(sal3) == sha256(sal4)`).
+> For the **active forward roadmap**, see [`docs/FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md).
 
-Every feature and wave is governed by [`docs/TENETS.md`](./TENETS.md) (core tenets, hard nos, and the 4-question proposal gate) and [`docs/RUST_BRAIN.md`](./RUST_BRAIN.md) (idiomatic SAL habits). For the post-bootstrap feature-complete and unified GPU roadmaps, see [`docs/FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md).
+This document preserves the Waves 0–6 bootstrap and parity execution record that took `sal-selfhost` from Phase 0 locked contracts to a deterministic, fixed-point self-hosted compiler with full multi-backend, prover, and `stdlib/` parity.
+
+Every feature and wave is governed by [`docs/TENETS.md`](./TENETS.md) (core tenets, hard nos, and the 4-question proposal gate) and [`docs/RUST_BRAIN.md`](./RUST_BRAIN.md) (idiomatic SAL habits).
 
 **Tag legend:**
 - **`[Bootstrap]`** — On the critical path to `sal1 -> sal2 -> sal3` self-hosting.
 - **`[Parity]`** — Full feature/backend/stdlib parity beyond the minimal bootstrap fixed point.
 
-Every wave ends with **(a)** a machine-verifiable exit gate and **(b)** a mandatory **Blind Red-Team Audit** (independent reviewer inspecting diffs, spec conformance, `-- EXPECT:` edits, and determinism invariants before the next wave opens).
+Every wave ended with **(a)** a machine-verifiable exit gate and **(b)** a mandatory **Blind Red-Team Audit** (independent reviewer inspecting diffs, spec conformance, `-- EXPECT:` edits, and determinism invariants before the next wave opened).
 
-The gate commands run from the repository root with the compiler of this tree, `./build/sal3`. [`README.md`](../README.md#build-from-source) says how to build it. The proofs need Lean 4 and the models need Quint.
+The live verification commands below run from the repository root with `./build/sal3` (see [`README.md`](../README.md#build-from-source)). Formal proofs require Lean 4 and state-machine models require Quint.
 
 ---
 
-## Phase 0 — Foundation, Contracts & Oracles `[Bootstrap]`
+## Phase 0 — Foundation, Contracts & Oracles `[Bootstrap]` *(Completed)*
 
-**Goal:** Freeze language/IR/ABI specs, gold proof patterns, anti-poisoned-oracle harness, and compiling core type/capability contracts so parallel Wave 1+ agents never drift.
+**Goal:** Freeze language/IR/ABI specs, anti-poisoned-oracle harness, and compiling core type/capability contracts so parallel Wave 1+ agents never drift.
 
-### Parallelizable Agent Slices
-1. **Docs & Oracle Slice (this slice):** `docs/ROADMAP.md`, `docs/spec/{GRAMMAR,SEMANTICS,MIR_ABI,PROVER_GUIDE}.md`, `docs/patterns/01..05*.sal` + `05_quint_cow_slot.qnt`, `tests/oracle/{README.md,run_oracle.sh}` + starter golden corpus.
-2. **Core Types Slice:** phase-scoped `types/{span,diag,token,mir,fir,bc}.sal` (no monolithic `types.sal`).
-3. **Seam Contracts Slice:** `backends/caps.sal` (`TargetCaps`, `TrapStyle`, 10-backend presets) and `runtime/abi.sal` (`TrapCode`, `sal_rt_*` manifest signatures).
+### Completed Slices
+1. **Docs & Oracle Slice:** `docs/ROADMAP.md`, `docs/spec/{GRAMMAR,SEMANTICS,MIR_ABI,PROVER_GUIDE}.md`, and `tests/oracle/{README.md,run_oracle.sh}` + golden corpus.
+2. **Core Types Slice:** phase-scoped `types/{span,diag,mir,fir,bc,refined}.sal` (no monolithic `types.sal`).
+3. **Seam Contracts Slice:** `backends/caps.sal` (`TargetCapabilities`, `TrapStyle`, per-target presets) and `runtime/abi.sal` (`RuntimeGroup`, `sal_rt_*` manifest signatures).
 
-### Exit Gate Commands (Docs, Patterns & Oracle — Live Now)
-```bash
-./build/sal3 check docs/patterns
-./build/sal3 test docs/patterns
-./build/sal3 prove --solver rust --no-cache docs/patterns/01_tier0_bounds.sal
-# 04 is tested only: its recursive `foldBit` stays UNKNOWN.
-SAL3_BIN=./build/sal3 python3 tests/oracle/check_kernel_prove.py docs/patterns/02_lean_loop_and_law.sal docs/patterns/05_quint_state_machine_and_replay.sal
-# Expected: every obligation PROVED. It still exits with 1, because it skips effects and list calls.
-./build/sal3 prove --solver auto --no-cache docs/patterns/03_core_vs_shell.sal
-# The driver imports the model under the names it has in SAL, so take off the prefixes of `emit quint`:
-pattern=docs/patterns/05_quint_state_machine_and_replay.sal
-work=$(mktemp -d)
-cp docs/patterns/05_quint_cow_slot.qnt "$work/"
-./build/sal3 emit quint "$pattern" | awk '{ print } /^}/ { exit }' |
-  sed -E -e 's/^module sal \{/module CowPoolModel {/' -e 's/\b(T|fn|f)_([A-Za-z0-9]+)/\2/g' > "$work/cow_pool_model.qnt"
-quint typecheck "$work/05_quint_cow_slot.qnt"
-quint run "$work/05_quint_cow_slot.qnt" --mbt --invariant=InvAll --max-samples=200 --max-steps=12 --seed=0x5a1 --n-threads=1 --n-traces=20 --out-itf="$work/trace_{seq}.itf.json"
-for trace in "$work"/trace_*.itf.json; do ./build/sal3 test --replay "$trace" "$pattern" || break; done
-bash tests/oracle/run_oracle.sh --compiler ./build/sal3
-```
-
-**Full Phase 0 Gate (Once Core Types & Seam Contracts Slices Land):**
+### Live Verification Gate
 ```bash
 ./build/sal3 check types kernels backends/caps.sal runtime/abi.sal
+bash tests/oracle/run_oracle.sh --compiler ./build/sal3
 ```
-*(Any post-bootstrap language/prover temptations discovered along the way are parked in `docs/DEFERRED_TO_SAL2.md`.)*
-**Blind Red-Team Audit Gate:** Verify zero guessed syntax/ABI claims vs Stage 0 (`sgp --repo sal`), zero unverified `-- EXPECT:` edits, and all containers `<= 450` lines.
+*(Post-bootstrap language and prover upgrades discovered along the way are tracked in [`docs/DEFERRED_TO_SAL2.md`](./DEFERRED_TO_SAL2.md).)*
 
 ---
 
-## Wave 1 — 14 Verified Microkernels (`kernels/`)
+## Wave 1 — 17 Verified Microkernels (`kernels/`) *(Completed)*
 
-**Goal:** Implement all compiler soundness, safety, ownership, and layout decisions as small (`~100–300` line), pure (`effects none`) mathematical kernels—100% Lean 4 kernel-proved.
+**Goal:** Implement all compiler soundness, safety, ownership, concurrency, and layout decisions as small (`~100–300` line), pure (`effects none`) mathematical kernels—100% Lean 4 kernel-proved (1,815 obligations, 0 `sorry`) with 6 Quint `--mbt` + replay models in `tests/kernels/`.
 
 | # | Kernel | Responsibility | Exact Prover | Tag |
 |---|---|---|---|---|
@@ -64,7 +46,7 @@ bash tests/oracle/run_oracle.sh --compiler ./build/sal3
 | 3 | `kernels/utf8.sal` | UTF-8 validation, byte/codepoint indexing, slice bounds | `Lean 4`, `SMT` | `[Bootstrap]` |
 | 4 | `kernels/layout.sal` | Deterministic size, alignment, field offsets, word counts | `Lean 4` | `[Bootstrap]` |
 | 5 | `kernels/cow.sal` | CoW refcount state machine (`MutateInPlace`/`DetachAndClone`/free/scrub) | `Lean 4`, `Quint + --replay` | `[Bootstrap]` |
-| 6 | `kernels/pool.sal` | Generational `Handle { slot, gen }` + `Free`/`Live`/`Tombstone` | `Lean 4`, `Quint + --replay` | `[Parity]` |
+| 6 | `kernels/pool.sal` | Generational `GenerationHandle { slot, generation }` + `TagFree`/`TagLive`/`TagTombstone` | `Lean 4`, `Quint + --replay` | `[Parity]` |
 | 7 | `kernels/mvs.sal` | Field-path prefix aliasing, `read`/`edit`/`take`, linear `must` | `Lean 4`, `Quint + --replay` | `[Bootstrap]` |
 | 8 | `kernels/effects.sal` | Effect lattice (`alloc,io,log,net,hw,ffi,concurrent`), sinks, capability tiers | `Lean 4`, `Tier 0` | `[Bootstrap]` |
 | 9 | `kernels/seq.sal` | Sequence/slice bounds & sub-slice composition | `Lean 4`, `SMT` | `[Bootstrap]` |
@@ -73,12 +55,9 @@ bash tests/oracle/run_oracle.sh --compiler ./build/sal3
 | 12 | `kernels/types.sal` | Type equality, unit unwrapping, generic substitution, WF | `Lean 4` | `[Bootstrap]` |
 | 13 | `kernels/elide.sal` | Fail-closed elision gate (`ElideQuery -> ElideDecision`) | `Lean 4` | `[Bootstrap]` |
 | 14 | `kernels/mir_verify.sal` | Structural SAL-MIR typing, trap validity, secret-exit scrub check | `Lean 4`, `Tier 0` | `[Bootstrap]` |
-
-### Parallelizable Agent Slices
-- **Slice 1A (Numeric & Text):** `arith`, `decimal`, `utf8`, `scan`.
-- **Slice 1B (Memory & Ownership):** `layout`, `cow`, `pool`, `seq`.
-- **Slice 1C (Static Safety & Typing):** `mvs`, `effects`, `intern`, `types`.
-- **Slice 1D (IR & Proof Gate):** `elide`, `mir_verify`.
+| 15 | `kernels/conc.sal` | Structured concurrency `Scope` nursery, bounded `Channel`, `select` claim | `Lean 4`, `Quint + --replay` | `[Parity]` |
+| 16 | `kernels/fiber_mem.sal` | Multi-worker shared fiber memory write/drop/recycle decisions | `Lean 4`, `Quint + --replay` | `[Parity]` |
+| 17 | `kernels/sched.sal` | Chase-Lev work-stealing deque & worker parking protocol | `Lean 4`, `Quint + --replay` | `[Parity]` |
 
 ### Exit Gate Commands
 ```bash
@@ -86,22 +65,21 @@ SAL3_BIN=./build/sal3 python3 tests/oracle/check_kernel_prove.py kernels/*.sal
 # Model-checks every driver in tests/kernels, replays its traces and requires each planted bug to be found:
 SAL3_BIN=./build/sal3 bash tests/oracle/check_quint_kernel.sh
 ```
-**Blind Red-Team Audit Gate:** Confirm zero `sorry`/axioms in generated Lean, planted Quint negative invariants fail as expected, and `kernels/elide.sal` fails closed on every negative case.
+*(In addition to `kernels/`, standalone Lean 4 `proofs/MemoryModel` verifies 44 memory-model theorems with 0 `sorry` and 0 axioms.)*
 
 ---
 
-## Wave 2 — Frontend + Diagnostics + Package Loader (`frontend/`, `diag/`, `pkg/`)
+## Wave 2 — Flat Frontend, Diagnostics & Package Loader (`frontend/`, `diag/`, `pkg/`) *(Completed)*
 
-**Goal:** Complete lexer, parser, semantic checker, first-class hint diagnostics, and workspace/stdlib loader in SAL (`effects [alloc]` core; thin `shell/` I/O).
+**Goal:** Complete lexer, parser, semantic/safety checker, canonical formatter, structured diagnostics, and workspace/stdlib loader in SAL (`effects [alloc]` core; thin `shell/` I/O).
 
-### Parallelizable Agent Slices
-Slices 2A–2D landed as boxed trees and were replaced by `frontend/flat` and `frontend/flat_check`.
-
-- **Slice 2A (`frontend/lexer/` + `diag/`) `[Bootstrap]`:** `driver.sal`, `keywords.sal`, `literals.sal` (delegating to `kernels/scan.sal`, `kernels/utf8.sal`), plus `diag/` structured text/JSON renderer & beginner hints.
-- **Slice 2B (`frontend/parser/`) `[Bootstrap]`:** `expr.sal`, `stmt.sal`, `decl.sal`, `ty.sal`, `contracts.sal` matching `docs/spec/GRAMMAR.md` exactly.
-- **Slice 2C (`frontend/check/` core) `[Bootstrap]`:** `resolve.sal`, `expr.sal`, `stmt.sal`, `contracts.sal` delegating to `kernels/{types,intern,arith}.sal`.
-- **Slice 2D (`frontend/check/` safety) `[Bootstrap]`:** `mvs_pass.sal`, `effects_pass.sal` (MVS aliasing, linear `must`/`Result`, `Secret<T>` taint, refined types) delegating to `kernels/{mvs,effects}.sal`.
-- **Slice 2E (`pkg/`) `[Bootstrap]`/`[Parity]`:** `manifest.sal` & `resolve.sal` `[Bootstrap]` (multi-file graph + stdlib discovery), `fmt.sal` `[Parity]` (canonical formatter).
+### Completed Layout
+The initial boxed frontend trees were replaced by flat integer-table representations across three cohesive subdirectories:
+- **`frontend/flat/` (40 files) `[Bootstrap]`:** Token tape, parser, and syntax tree as integer tables (delegating to `kernels/scan.sal`, `kernels/utf8.sal`).
+- **`frontend/flat_check/` (136 files) `[Bootstrap]`:** Symbol/type/body checking, MVS aliasing, linear `must`/`Result`, `Secret<T>` taint, refinements, and `--strict-imports` (delegating to `kernels/{types,intern,arith,mvs,effects}.sal`).
+- **`frontend/fmt/` (19 files) `[Parity]`:** Canonical formatter operating directly on the flat syntax tree.
+- **`diag/` (4 files) `[Bootstrap]`:** Beginner hints and structured text/NDJSON diagnostic rendering.
+- **`pkg/` (28 files) `[Bootstrap]`/`[Parity]`:** `manifest.sal`, `resolve.sal` (multi-file graph/SCC + stdlib discovery), `proofs.sal` (`sal.proofs`), and `unsafe_policy.sal` / `unsafe_audit.sal`.
 
 ### Exit Gate Commands
 ```bash
@@ -109,19 +87,18 @@ bash tests/oracle/run_oracle.sh --mode check --compiler ./build/sal3
 ./build/sal3 check types kernels util diag frontend pkg
 ./build/sal3 check stdlib
 ```
-**Blind Red-Team Audit Gate:** Differential fuzzing of parser/checker on malformed/edge inputs; verify zero `sal1` hacks to mimic Stage 0 bugs (no fixture is exempt from its `-- EXPECT:` header).
 
 ---
 
-## Wave 3 — Shared 7-Stage `ir/` Pipeline + Tier 0 Bytecode VM (`backends/vm/`) `[Bootstrap]`
+## Wave 3 — Shared `ir/` Pipeline + Tier 0 Bytecode VM (`backends/vm/`) `[Bootstrap]` *(Completed)*
 
-**Goal:** Build the ONE canonical `SAL-MIR` lowering pipeline and the pure-SAL Tier 0 Bytecode VM (`~1.5k` lines, `<1ms` test startup, zero external tools) as an instant second execution oracle.
+**Goal:** Build the ONE canonical `SAL-MIR` lowering pipeline and the pure-SAL Tier 0 Bytecode VM (`<1ms` test startup, zero external tools) as an instant second execution oracle.
 
-### Parallelizable Agent Slices
-- **Slice 3A (`ir/` frontend lowering) `[Bootstrap]`:** `lower_ast.sal`, `mono.sal` (generics + `target(...)` resolution), `fir_lower.sal` (pure FIR + canonical alpha-normal printer/hash).
-- **Slice 3B (`ir/` safety & ownership) `[Bootstrap]`:** `elide_apply.sal` (using `kernels/elide.sal` + `f$proved` clones), `secret_lower.sal` (scrub-on-exit & scrub-on-trap), `cow_lower.sal` (explicit retain/detach/drop via `kernels/cow.sal`).
-- **Slice 3C (`ir/` opt & checks) `[Bootstrap]`:** `opt.sal` (const-fold + interval narrowing via `kernels/arith.sal`), `check_lower.sal` (`TargetCaps`-driven checked-op expansion).
-- **Slice 3D (`backends/vm/` + `shell/`) `[Bootstrap]`:** `compile_bc.sal`, `interp.sal`, `value.sal`, plus `shell/{main,fs_io,proc,itf_replay}.sal`.
+### Completed Slices
+- **Slice 3A (`ir/` flat lowering & FIR) `[Bootstrap]`:** `ir/flat_lower.sal`, `ir/flat_mono.sal`, `ir/flat_pipeline.sal` (generics + `target(...)` resolution), and `ir/fir_lower.sal` (pure FIR + canonical alpha-normal printer/hash).
+- **Slice 3B (`ir/` safety & ownership) `[Bootstrap]`:** `ir/elide_apply.sal` (using `kernels/elide.sal` + `f$proved` clones), `ir/secret_lower.sal` (scrub-on-exit & scrub-on-trap), `ir/cow_lower.sal` (explicit retain/detach/drop via `kernels/cow.sal`).
+- **Slice 3C (`ir/` opt, checks & verification) `[Bootstrap]`:** `ir/opt.sal` (const-fold + interval narrowing via `kernels/arith.sal`), `ir/check_lower.sal` (`TargetCapabilities`-driven checked-op expansion), and `ir/verify.sal` (driving `kernels/mir_verify.sal`).
+- **Slice 3D (`backends/vm/` + `shell/`) `[Bootstrap]`:** `backends/vm/{compile_bc,interp,value}.sal` (61 files total, including fibers, SIMD, memory ops, and simulation) plus `shell/{main,fs_io,proc,itf_replay}.sal`.
 
 ### Exit Gate Commands
 ```bash
@@ -130,7 +107,6 @@ for tests in ir:: backends::vm::; do
 done
 bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3
 ```
-**Blind Red-Team Audit Gate:** Verify every MIR module passes `kernels/mir_verify.sal` after every stage; verify VM traps match exact `TrapCode` 1..6 and zero memory/handle leaks on CoW/Own/Secret tests.
 
 ---
 
@@ -140,37 +116,36 @@ This wave added a Cranelift backend and its Rust shim. Both have since been dele
 
 ---
 
-## Wave 5 — Tier 2 LLVM IR `.ll` + Pure-SAL Runtime + Fixed-Point Bootstrap `[Bootstrap]`
+## Wave 5 — Tier 2 LLVM IR `.ll` + 100% Pure-SAL Runtime + Fixed-Point Bootstrap `[Bootstrap]` *(Completed)*
 
-**Goal:** Emit deterministic LLVM IR `.ll` in pure SAL (`backends/llvm/`, `~3.5k` lines), link against the pure-SAL runtime (`runtime/sal/`), and prove fixed-point self-hosting.
+**Goal:** Emit deterministic LLVM IR `.ll` in pure SAL (`backends/llvm/`), replace the retired C runtime with a 100% pure-SAL, zero-C runtime (`runtime/sal/`), and prove fixed-point self-hosting from the `seed-v3` CI seed.
 
-### Parallelizable Agent Slices
-- **Slice 5A (`backends/llvm/`) `[Bootstrap]`:** `ir_emit.sal`, `abi.sal`, `runtime_decls.sal` consuming pre-lowered `SAL-MIR` + `TargetCaps`.
-- **Slice 5B (`runtime/sal/`) `[Bootstrap]`:** Pure-SAL implementation of `runtime/abi.sal` (`Core`, `Collections`, `Own`, `Bytes`, `DirectOwn`, `Secret`, `Ffi`, sticky trap flag), superseding the retired C11 shim.
-- **Slice 5C (`tests/bootstrap/`) `[Bootstrap]`:** Reproducible 3-stage bootstrap driver (`sal0 -> sal1 -> sal2 -> sal3`) + determinism audit harness.
+### Completed Slices
+- **Slice 5A (`backends/llvm/`, 89 files) `[Bootstrap]`:** `ir_emit.sal`, `abi.sal`, `runtime_decls.sal`, sharded emission, SIMD/memory/fiber lowering consuming pre-lowered `SAL-MIR` + `TargetCapabilities`.
+- **Slice 5B (`runtime/sal/`, 90 `.sal` files / 26,371 lines) `[Bootstrap]`:** 100% pure-SAL implementation of `runtime/abi.sal` (zero C/asm files: 10 zero-trap pure-SAL ABIs + 4 runtime groups + host/test runner + freestanding `bump_allocator`/`stack_buffer`/`byte_slice`).
+- **Slice 5C (`tests/bootstrap/`) `[Bootstrap]`:** Reproducible fixed-point bootstrap driver from `seed-v3` (`sal3 -> sal4`, verifying `sha256(sal3) == sha256(sal4)`) + determinism audit harness.
 
-### Fixed-Point Bootstrap & Exit Gate Commands
+### Fixed-Point Bootstrap & Exit Gate Command
 ```bash
-# Builds build/sal3 with the seed and build/sal4 with build/sal3, fails unless the two are identical,
+# Builds build/sal3 with the seed-v3 compiler and build/sal4 with build/sal3, fails unless identical,
 # then runs the oracle with build/sal3 in --mode run: check, error, value and trap expectations.
-bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3
+bash tests/bootstrap/bootstrap.sh --from-sal2 <seed-sal3>
 ```
-**Blind Red-Team Audit Gate:** Audit emitted `.ll` and binaries for determinism (canonical sorted map iteration, repo-relative paths, zero timestamps/PIDs/scratch paths) and verify `runtime/sal/` passes ASan/UBSan with zero leaks.
 
 ---
 
-## Wave 6 — Parallel 8-Backend Fan-Out + Prover + Full `stdlib/` `[Parity]`
+## Wave 6 — Multi-Backend Fan-Out + Prover + Full `stdlib/` `[Parity]` *(Completed)*
 
-**Goal:** Achieve 100% Stage 0 feature parity—all 10 backends, full verification engine (`prove/`), formal emitters (`formal/`), and the complete 95-file `stdlib/`.
+**Goal:** Deliver full multi-backend parity, the verification engine (`prove/`), formal extractors (`backends/formal/`), `bindgen/`, and the complete 108-file `stdlib/`.
 
-### Parallelizable Agent Slices (All Run Concurrently Over Locked `ir/` + `TargetCaps`)
-- **Slice 6A (`prove/`) `[Parity]`:** `tier0.sal`, `smt.sal`, `lean.sal`, `prop.sal`, `cache.sal` (HMAC-signed `ProvedFacts`, span-invariant SHA-256 `ProofKey`).
-- **Slice 6B (`backends/wasm/`) `[Parity]`:** Direct WebAssembly 1.0 binary encoder + linear-memory heap matching Native row for row.
-- **Slice 6C (`backends/text/` systems) `[Parity]`:** Shared indent/mangle/precedence + `c11.sal`, `rust.sal`.
-- **Slice 6D (`backends/text/` hosts) `[Parity]`:** `swift.sal`, `kotlin.sal`, `js.sal`.
-- **Slice 6E (`backends/text/` devices) `[Parity]`:** `st.sal` (IEC 61131-3), `wgsl.sal`, `glsl.sal`.
-- **Slice 6F (`backends/formal/`) `[Parity]`:** `lean_emit.sal`, `quint_emit.sal`, `smt_emit.sal`.
-- **Slice 6G (`stdlib/`) `[Parity]`:** Port/verify all 95 `stdlib/` modules (`bytes`, `crypto`, `encoding`, `fs`, `audio`, etc.) with `sal2 test` and `sal2 prove`.
+### Completed Slices (Over Locked `ir/` + `TargetCapabilities`)
+- **Slice 6A (`prove/`, 101 files) `[Parity]`:** `tier0.sal`, `smt.sal` (Z3 `rlimit=`), `lean.sal`, `prop.sal`, 7-rule trusted certificate kernel (`cert_rules.sal`), `refined_fields.sal`, `diff_prove.sal`, `board_assumptions.sal`, `cache.sal` (HMAC-signed `ProvedFacts`, `sal.proofs`, `.sal/proof-log.jsonl`).
+- **Slice 6B (`backends/wasm/`, 30 files) `[Parity]`:** Direct WebAssembly 1.0 binary encoder + linear-memory heap.
+- **Slice 6C (`backends/text/`, 39 files) `[Parity]`:** Shared indent/mangle/precedence + `c11.sal`, `rust.sal`.
+- **Slice 6D (`backends/hosts/`, 38 files) `[Parity]`:** `swift.sal`, `kotlin.sal`, `javascript.sal`.
+- **Slice 6E (`backends/devices/`, 26 files) `[Parity]`:** `structured_text.sal` (IEC 61131-3), `wgsl.sal`, `glsl.sal`.
+- **Slice 6F (`backends/formal/`, 58 files) `[Parity]`:** `lean_emit.sal`, `quint_emit.sal`, `smt_emit.sal`.
+- **Slice 6G (`stdlib/`, 108 files across 21 subsystems + `ffi_codes.sal`, plus `bindgen/` 9 files) `[Parity]`:** Full standard library (`audio`, `bytes`, `concurrent`, `crypto`, `encoding`, `fs`, `gfx`, `hash`, `http`, `ipc`, `json`, `log`, `math`, `net`, `os`, `plc`, `proc`, `sqlite`, `text`, `time`, `utf8`) paired with `runtime/stdlib_ffi/` (197-file Rust hosted FFI crate).
 
 ### Exit Gate Commands
 ```bash
@@ -179,4 +154,4 @@ bash tests/oracle/run_oracle.sh --compiler ./build/sal3
 bash runtime/stdlib_ffi/build_archive.sh
 ./build/sal3 test --stdlib=stdlib
 ```
-**Blind Red-Team Audit Gate:** Cross-backend differential fuzzing (VM vs LLVM vs WASM vs C11/Rust/JS), verify `sal2 prove --lean` self-certifies all 14 kernels with zero `sorry`, and verify zero regressions in `sha256(sal2) == sha256(sal3)`.
+*(All 17 kernels self-certify under Lean 4 with zero `sorry`, and `sha256(sal3) == sha256(sal4)` holds.)*

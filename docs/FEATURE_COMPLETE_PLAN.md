@@ -11,18 +11,19 @@
 Before listing what remains, here is the foundation already live in `sal-selfhost`:
 - **Language core:** Parametric generics, closures (`Fn`/`FnOnce`), exhaustive pattern matching, Mutable Value Semantics (`read`/`edit`/`take`), effect tracking (`alloc`, `io`, `net`, `log`, `hw`, `ffi`, `concurrent`), structured stackful fibers (`scope`/`spawn`/`select`), linear `must record` & `Memory<item>`, `Shared<T>`, `compact record`, `c_layout`/`align(N)`, portable SIMD (`Vec4f`/`Vec4i`/`Vec8i`/`Vec16u8`), freestanding `--no-runtime`, `sal bindgen`, and `target(...)` overrides.
 - **Verification & speed:** Tier 0 + Z3 (`rlimit=`) + Lean 4 (44-theorem 0-`sorry` heap model), 7-rule trusted proof kernel + `sal.proofs`, proof-driven `--elide-proved` (0 traps in live pure-SAL runtime ABIs), VM permission sanitizer, `--simulate --seed N` deterministic simulation, `--fuzz`, `--coverage`, `.sal/proof-log.jsonl`, and `sal.toml` `[unsafe]` lockfile auditing.
-- **Self-hosting & targets:** Byte-identical fixed-point self-hosting (`sal3 == sal4`) on macOS arm64 & Linux x86_64, 14 emitters (`llvm`, `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean`, `quint`, `vm`), and 21 `stdlib/` modules (PQ TLS 1.3 `http`, `sqlite`, `crypto`, `json`, `fs`, `proc`, `net`, `concurrent`, `text`, `utf8`, `encoding`, `hash`, `math`, `gfx`, `audio`, `plc`, etc.).
+- **Self-hosting & targets:** Byte-identical fixed-point self-hosting (`sal3 == sal4`) on macOS arm64 & Linux x86_64, 14 emitters (`llvm`, `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean`, `quint`, `vm`), and 21 `stdlib/` subsystems (108 files: PQ TLS 1.3 `http`, `sqlite`, `crypto`, `json`, `fs`, `proc`, `net`, `concurrent`, `text`, `utf8`, `encoding`, `hash`, `math`, `gfx`, `audio`, `plc`, etc.).
 
 ---
 
 ## 2. Milestones to 100% Feature-Complete SAL
 
-### Milestone F0 — Consolidation, C-Runtime Deletion & Clean Slate *(Pre-Condition)*
-Lock in the pure-SAL runtime and compiler consolidation wins before stacking new language features:
-1. **Finish pure-SAL runtime verification & SIMD soundness fixes** across all live runtime ABIs and full-stack stress tests under ASan/UBSan/LSan/TSan.
-2. **Cut a fresh bootstrap `seed` release** so CI builds with the pure-SAL runtime by default instead of legacy C fallbacks.
-3. **Flip pure-SAL ABIs to default & delete the replaced C `#else` code** in `runtime/c_shim/` so the C shim shrinks to only minimal OS/boot glue.
-4. **Finish removing the retired `interface` keyword** across `sal-selfhost` and `sal-sace`, keeping the compiler and SACE parser in lockstep.
+### Milestone F0 — Consolidation, C-Runtime Deletion & Clean Slate *(Complete)*
+Locked in the pure-SAL runtime and compiler consolidation wins before stacking new language features:
+1. **Pure-SAL runtime verification & SIMD soundness complete** across all live runtime ABIs and full-stack stress tests under ASan/UBSan/LSan/TSan.
+2. **Fresh bootstrap `seed-v3` live in CI** so CI builds with the 100% pure-SAL zero-C runtime by default.
+3. **`runtime/c_shim/` 100% deleted (0 C/assembly runtime files remaining)** — the runtime is 100% pure SAL in `runtime/sal/` (stackful fibers via compiler `switchStack`) plus the hosted Rust stdlib FFI crate in `runtime/stdlib_ffi/`.
+4. **Retired `interface` keyword removed** across `sal-selfhost` and `sal-sace`, keeping the compiler and SACE parser in lockstep.
+5. **Core tenets and Brain guides shipped:** [`docs/TENETS.md`](./TENETS.md) and the 5 field guides ([`RUST_BRAIN.md`](./RUST_BRAIN.md), [`C_BRAIN.md`](./C_BRAIN.md), [`GO_BRAIN.md`](./GO_BRAIN.md), [`PYTHON_BRAIN.md`](./PYTHON_BRAIN.md), [`TS_BRAIN.md`](./TS_BRAIN.md)).
 
 ---
 
@@ -120,7 +121,7 @@ Lock in long-term scalability and verification power:
 
 | Track | Scope | Key Deliverable |
 |---|---|---|
-| **F0 (Consolidation)** | Runtime & bootstrap cleanup | Pure-SAL runtime default, fresh CI `seed`, legacy C `#else` code deleted, retired `interface` keyword removed |
+| **F0 (Consolidation)** | **Complete** | `seed-v3` live in CI, `runtime/c_shim/` 100% deleted (0 C/asm runtime files), retired `interface` removed, `TENETS.md` & 5 Brain guides shipped |
 | **F1 — Language & Contracts** | Ergonomics, `Fn` contracts, MVS polish | `Fn`-type contracts, destructive `match` CoW, structural codecs/layouts, `Map<String, T>`, pattern upgrades, non-native CoW parity |
 | **F2 — Developer Experience** | Debug, editor, packages & docs | DWARF `-g` + symbolicated traps, `sal lsp` + VS Code/Zed extensions, `sal pkg` (global worktree caches + Cloudflare R2/D1 registry), `sal doc`, `sal repl` |
 | **F3 — Standard Library** | Complete everyday + AI stdlib | `regex`, `toml`, `csv`, `url`, `compress`, `archive`, `time`, `uuid`, `rand`, HTTP/2 + WebSockets + TLS, `sync`, `path`/`args`/`io`, and `stdlib/ai/*` |

@@ -23,7 +23,7 @@ SAL line comments begin with `--` (never `//`). Every fixture **must** declare a
 | `-- EXPECT: run(<fn>) == <val>` | `sal run <file> <fn>` must exit 0 and return `<val>`. |
 | `-- EXPECT: run(<fn>, <a1>, <a2>, ...) == <val>` | `sal run <file> <fn> <a1> <a2> ...` must exit 0 and return `<val>`. |
 | `-- EXPECT: trap(<fn>, <a1>, ...) -> <kind>` | `sal run <file> <fn> ...` must exit non-zero with a trap matching `<kind>` (e.g. `overflow`, `division by zero`, `cast out of range`, `contract violated`, `index out of bounds`, `assertion failed`). |
-| `-- CROSS_CHECK: jit,wasm` | Also compiles with `sal build --target wasm` (and executes the WASM module via `node` required; fails closed if missing to cross-vote against native JIT). |
+| `-- CROSS_CHECK: wasm` | Also compiles with `sal build --target wasm` and executes the WASM module via `node` (required; fails closed if missing) to cross-vote against native/VM execution. |
 | `-- PROVE: tier0` | Runs `sal prove --solver rust --no-cache` and requires `0 refuted, 0 unknown`. |
 | `-- PROVE: lean` | Runs `sal prove --lean --no-cache` and requires `0 refuted, 0 unknown` and `kernel` trust. |
 
@@ -39,15 +39,15 @@ bash tests/oracle/run_oracle.sh
 # Check expectations only, new compiler against the installed one
 bash tests/oracle/run_oracle.sh --mode check --compiler ./build/sal3 --diff
 
-# Full differential mode against another build
-bash tests/oracle/run_oracle.sh --compiler ./build/sal3 --baseline ./build/sal2 --diff
+# Full differential mode against another sal3 build
+bash tests/oracle/run_oracle.sh --compiler ./build/sal3 --baseline sal3 --diff
 
 # Filter to a subset of fixtures
 bash tests/oracle/run_oracle.sh --filter secret
 ```
 
 `--compiler` and `--baseline` take `sal3` or the path of a binary, never another name. Only `SAL3_BIN`
-overrides `sal3`. `SAL_BIN` is ignored here, because the bootstrap exports it to name Stage 0.
+overrides `sal3` (`SAL_BIN` is ignored; Stage 0 is retired).
 
 ---
 

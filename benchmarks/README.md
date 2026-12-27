@@ -1,6 +1,6 @@
 # `sal-selfhost` Benchmarks
 
-Reproducible performance benchmarks for the self-hosted SAL compiler (`sal-selfhost`) and its 14 Lean 4 kernel-proved microkernels (`kernels/*.sal`).
+Reproducible performance benchmarks for the self-hosted SAL compiler (`sal-selfhost`) and its Lean 4 kernel-proved microkernels (`kernels/*.sal` now has 17 proved microkernels, while `bench_kernels.sal` benchmarks the original 14 Wave 1 kernels).
 
 ## Files
 
@@ -12,7 +12,7 @@ Compiler throughput (1M lines):
 
 Proved microkernels:
 
-- [`bench_kernels.sal`](./bench_kernels.sal) — 14 pure data-dependent SAL hot loops (one per Wave 1 microkernel), compiled together with `kernels/*.sal` via `sal build --release --proofs <facts>` so LLVM `-O3` inlines each proved kernel with check elision enabled.
+- [`bench_kernels.sal`](./bench_kernels.sal) — 14 pure data-dependent SAL hot loops (one per Wave 1 microkernel). `run_kernels.py` runs `sal emit llvm` on `kernels/*.sal` + `bench_kernels.sal` and `sal emit llvm --elide-proved` on the pure-SAL runtime groups, then compiles and links with `clang -O3 -flto` so LLVM inlines the proved kernels and runtime calls.
 - [`harness.c`](./harness.c) — Minimal `CLOCK_MONOTONIC` best-of-7 timing driver verifying deterministic checksums across architectures.
 - [`run_kernels.py`](./run_kernels.py) — Cross-platform runner (macOS ARM64 & Linux x86_64) that collects strictly sanitized environment metadata, appends one structured record to [`results.jsonl`](./results.jsonl), and regenerates [`RESULTS.md`](./RESULTS.md).
 - [`results.jsonl`](./results.jsonl) — Append-only machine-readable benchmark log (one JSON object per run).
