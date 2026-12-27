@@ -71,7 +71,7 @@ def emitted_units(cache, key, command):
         yield f"shard_{index:04d}", body, ["-x", "ir", "-"], b""
 
 
-ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
+ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "channel", "scope", "reactor", "values", "slots")
 
 
 def pure_sal_runtime_groups(root=Path("."), triple=None):

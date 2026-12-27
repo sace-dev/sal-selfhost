@@ -4,7 +4,7 @@
 //! wrappers, hex decoding, and optional `sal` CLI execution with `--stdlib`.
 
 mod cli;
-mod test_rt;
+pub mod test_rt;
 
 #[allow(unused_imports)]
 pub use cli::{run_sal, sal_bin, stdlib_root};

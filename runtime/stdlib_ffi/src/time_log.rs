@@ -13,8 +13,6 @@
 //! without `libsal_rt` (its own integration tests, `sal-cli` tests) still links. `unsafe` is
 //! only `clock_gettime`, that one view read, and the `#[unsafe(no_mangle)]` attributes.
 
-use crate::JitSymbol;
-
 use crate::handles::{ERR_INVALID_ARG, ERR_IO, ERR_OK};
 
 use std::cell::RefCell;

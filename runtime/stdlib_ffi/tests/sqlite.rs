@@ -45,4 +45,3 @@ mod values;
 
 include!("sqlite_parts/p1.inc.rs");
 include!("sqlite_parts/p2.inc.rs");
-include!("sqlite_parts/p3.inc.rs");

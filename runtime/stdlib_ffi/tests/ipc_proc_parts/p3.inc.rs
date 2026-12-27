@@ -89,13 +89,3 @@ fn child_lifecycle_never_leaks_zombies() {
     assert_eq!(sal_std_proc_open_count(), base);
     assert_no_children();
 }
-#[test]
-fn jit_registry_lists_every_ipc_and_proc_export_once() {
-    let names: Vec<&str> = sal_stdlib_ffi::stdlib_jit_symbols().iter().map(|(n, _)| *n).collect();
-    let ours: Vec<&str> = names.iter().copied().filter(|n| n.starts_with("sal_std_ipc_") || n.starts_with("sal_std_proc_")).collect();
-    assert_eq!(ours.len(), 24, "{ours:?}");
-    for n in &ours {
-        assert_eq!(names.iter().filter(|m| *m == n).count(), 1, "{n} is registered once");
-    }
-    assert!(sal_stdlib_ffi::stdlib_jit_symbols().iter().all(|(_, p)| !p.is_null()));
-}

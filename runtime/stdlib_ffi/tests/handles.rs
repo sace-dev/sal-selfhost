@@ -8,7 +8,7 @@ use sal_stdlib_ffi::handles::{
 
 mod common;
 
-use sal_stdlib_ffi::{sal_std_version, stdlib_jit_symbols};
+use sal_stdlib_ffi::sal_std_version;
 
 use std::collections::BTreeSet;
 

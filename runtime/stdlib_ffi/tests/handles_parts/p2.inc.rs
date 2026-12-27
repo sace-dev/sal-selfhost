@@ -56,30 +56,22 @@ fn error_codes_are_stable_and_named() {
     assert_eq!(error_name(ERR_HTTP_TLS), "http_tls");
     assert_eq!(error_name(99), "unknown");
 }
-// @sace-calls stdlib_jit_symbols
 // @sace-calls sal_std_version
 // @sace-calls link_runtime
 #[test]
-fn jit_symbols_export_the_version() {
+fn std_version_is_current() {
     common::link_runtime();
     assert_eq!(sal_std_version(), 10105);
-    let symbols = stdlib_jit_symbols();
-    let names: BTreeSet<&str> = symbols.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), symbols.len(), "names are unique");
-    assert!(symbols.iter().all(|(name, addr)| name.starts_with("sal_std_") && !addr.is_null()));
-    assert!(symbols.iter().any(|(name, addr)| *name == "sal_std_version" && *addr == sal_std_version as *const u8));
 }
 fn collect_sal_std_externs(dir: &std::path::Path, out: &mut BTreeSet<String>) {
-    let entries = std::fs::read_dir(dir).expect("read stdlib dir");
-    for entry in entries.filter_map(Result::ok) {
+    for entry in std::fs::read_dir(dir).expect("read stdlib dir").filter_map(Result::ok) {
         let path = entry.path();
         if path.is_dir() {
             collect_sal_std_externs(&path, out);
         } else if path.extension().is_some_and(|e| e == "sal") {
             let src = std::fs::read_to_string(&path).expect("read stdlib .sal");
-            for line in src.lines() {
-                let decl = line.trim_start();
-                if let Some(rest) = decl.strip_prefix("private ").unwrap_or(decl).strip_prefix("extern function ")
+            for line in src.lines().map(str::trim_start) {
+                if let Some(rest) = line.strip_prefix("private ").unwrap_or(line).strip_prefix("extern function ")
                     && let Some(name) = rest.split('(').next()
                     && name.starts_with("sal_std_")
                 {
@@ -89,23 +81,38 @@ fn collect_sal_std_externs(dir: &std::path::Path, out: &mut BTreeSet<String>) {
         }
     }
 }
+fn collect_rust_sal_std_exports(dir: &std::path::Path, out: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).expect("read src dir").filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_sal_std_exports(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let src = std::fs::read_to_string(&path).expect("read src .rs");
+            for line in src.lines().map(str::trim_start) {
+                let rest = line.strip_prefix("pub unsafe extern \"C\" fn ").or_else(|| line.strip_prefix("pub extern \"C\" fn "));
+                if let Some(name) = rest.and_then(|r| r.split('(').next())
+                    && name.starts_with("sal_std_")
+                {
+                    assert!(out.insert(name.to_owned()), "duplicate Rust export: {name}");
+                }
+            }
+        }
+    }
+}
 // @sace-calls collect_sal_std_externs
-// @sace-calls stdlib_jit_symbols
+// @sace-calls collect_rust_sal_std_exports
 // @sace-calls stdlib_root
 #[test]
-fn stdlib_jit_symbols_match_every_sal_std_extern_bijectively() {
+fn rust_exports_match_every_sal_std_extern_bijectively() {
     let mut declared = BTreeSet::new();
     collect_sal_std_externs(&common::stdlib_root(), &mut declared);
     assert!(declared.len() >= 160, "expected full stdlib extern surface, got {}", declared.len());
     assert!(declared.contains("sal_std_http_request"), "HTTP exports must be covered");
-
-    let registered: BTreeSet<String> = stdlib_jit_symbols()
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .filter(|name| name != "sal_std_version")
-        .collect();
-    let missing_from_jit: Vec<&String> = declared.difference(&registered).collect();
-    let extra_in_jit: Vec<&String> = registered.difference(&declared).collect();
-    assert!(missing_from_jit.is_empty(), "declared in stdlib/*.sal but missing from JIT registry: {missing_from_jit:?}");
-    assert!(extra_in_jit.is_empty(), "registered in JIT registry but not declared in stdlib/*.sal: {extra_in_jit:?}");
+    let mut exported = BTreeSet::new();
+    collect_rust_sal_std_exports(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut exported);
+    exported.remove("sal_std_version");
+    let missing: Vec<&String> = declared.difference(&exported).collect();
+    let extra: Vec<&String> = exported.difference(&declared).collect();
+    assert!(missing.is_empty(), "declared in stdlib/*.sal but missing from Rust exports: {missing:?}");
+    assert!(extra.is_empty(), "exported in Rust but not declared in stdlib/*.sal: {extra:?}");
 }
