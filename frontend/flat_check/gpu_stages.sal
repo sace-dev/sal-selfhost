@@ -1,0 +1,247 @@
+namespace frontend.flat_check.gpu_stages
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::effect_sets
+
+  use frontend::flat_check::gpu_layout
+
+  use frontend::flat_check::gpu_types
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  -- Parsed compute workgroup dimensions (`workgroup = (X, Y, Z)`), reusable by IR and backends.
+  record GpuWorkgroupSize
+    width: Int
+    height: Int
+    depth: Int
+    totalInvocations: Int
+    isValid: Bool
+  end
+
+  private record ParameterStageCheck
+    stageKind: Int
+    ownerName: String
+  end
+
+  -- Portable WebGPU / Vulkan / Metal limit on invocations per compute workgroup.
+  function gpuWorkgroupInvocationLimit() returns Int
+  do
+    return 1024
+  end
+
+  -- Host effects forbidden on GPU shaders: `alloc | io | net | ffi | concurrent`.
+  function gpuForbiddenEffectBits() returns Int
+  do
+    return 1 | 2 | 8 | 32 | 64
+  end
+
+  private function integerLiteralValue(index: FlatIndex, nodeId: Int) returns Int
+  do
+    if nodeId == 0
+      return 0
+    end
+    let node = nodeAt(index.tree, nodeId)
+    if hasFlag(node, flagNegative())
+      return -1
+    end
+    if not hasFlag(node, flagWide())
+      return node.links
+    end
+    let wide = listGet(index.wides, node.links)
+    if wide > 9223372036854775807
+      return 9223372036854775807
+    end
+    return wide as Int
+  end
+
+  -- Extracts `(width, height, depth)` and total invocation count from a `tagGpuStage` compute node.
+  function gpuWorkgroupSize(index: FlatIndex, stageNodeId: Int) returns GpuWorkgroupSize
+  do
+    if stageNodeId == 0
+      return GpuWorkgroupSize(0, 0, 0, 0, false)
+    end
+    let stageNode = nodeAt(index.tree, stageNodeId)
+    if nodeExtra(stageNode) != gpuStageCompute()
+      return GpuWorkgroupSize(0, 0, 0, 0, false)
+    end
+    let dimensions = leftOf(stageNode)
+    if childListLength(index.tree, dimensions) != 3
+      return GpuWorkgroupSize(0, 0, 0, 0, false)
+    end
+    let width = integerLiteralValue(index, childAt(index.tree, dimensions, 0))
+    let height = integerLiteralValue(index, childAt(index.tree, dimensions, 1))
+    let depth = integerLiteralValue(index, childAt(index.tree, dimensions, 2))
+    let limit = gpuWorkgroupInvocationLimit()
+    if width < 1 or height < 1 or depth < 1
+      return GpuWorkgroupSize(width, height, depth, 0, false)
+    end
+    if width > limit or height > limit or depth > limit
+      return GpuWorkgroupSize(width, height, depth, limit + 1, false)
+    end
+    let plane = width * height
+    if plane > limit or plane * depth > limit
+      return GpuWorkgroupSize(width, height, depth, limit + 1, false)
+    end
+    return GpuWorkgroupSize(width, height, depth, plane * depth, true)
+  end
+
+  -- Returns empty message when `valueType` is a valid non-handle GPU shader value (allows `Bool`).
+  function gpuValueTypeReason(index: FlatIndex, valueType: Int, depth: Int) returns GpuTypeReason effects [alloc]
+  do
+    if depth <= 0 or valueType == typeUnknown()
+      return GpuTypeReason("", "")
+    end
+    let current = peeledType(index, valueType)
+    if current == typeBool()
+      return GpuTypeReason("", "")
+    end
+    if kindOf(index.types, current) == kindArrayType()
+      let row = typeAt(index.types, current)
+      if row.second <= 0
+        return GpuTypeReason("fixed array in GPU shader must have positive length", "use a positive array length `N >= 1`")
+      end
+      return gpuValueTypeReason(index, row.first, depth - 1)
+    end
+    return gpuBufferTypeReason(index, valueType, depth)
+  end
+
+  private function checkAddressSpaceWrapper(edit index: FlatIndex, node: Int, valueType: Int) effects [alloc]
+  do
+    let current = peeledType(index, valueType)
+    let spaceKind = gpuAddressSpaceKind(index.types, current)
+    if spaceKind == gpuAddressNone()
+      return
+    end
+    let inner = gpuAddressSpaceInnerType(index.types, current)
+    let reason = gpuBufferTypeReason(index, inner, 16)
+    if stringLength(reason.message) > 0
+      let label = formatType(index.types, valueType)
+      reportNode(edit index, stageWellFormed(), Note(node, "invalid GPU buffer type `" + label + "`: " + reason.message, reason.hint))
+      return
+    end
+    if spaceKind == gpuAddressUniform()
+      let peeledInner = peeledType(index, inner)
+      let isTopRecord = kindOf(index.types, peeledInner) == kindNamedType() and declaredOf(index.types, peeledInner).kind == declaredRecord() and not isGpuMathType(index.types, peeledInner)
+      if not isTopRecord
+        let metrics = gpuTypeSizeAlign(index, inner, 16)
+        if metrics.isValid and (metrics.std140Size != metrics.std430Size or metrics.std140Align != metrics.std430Align)
+          let label = formatType(index.types, valueType)
+          let message = "uniform buffer type `" + label + "` diverges between std140 (size " + integerText(metrics.std140Size) + ", align " + integerText(metrics.std140Align) + ") and std430 (size " + integerText(metrics.std430Size) + ", align " + integerText(metrics.std430Align) + ")"
+          reportNode(edit index, stageWellFormed(), Note(node, message, "use a `gpu_layout` record or 16-byte aligned type (`Vec4f`/`Mat4f`) inside `Uniform<T>`"))
+        end
+      end
+    end
+  end
+
+  -- Validates GPU address-space generic types (`Uniform<T>`, `StorageRead<T>`, etc.) on non-GPU functions.
+  function checkGpuAddressSpacesInSignature(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
+  do
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(index.parameters, position)
+      checkAddressSpaceWrapper(edit index, parameter.node, parameter.valueType)
+    end
+    checkAddressSpaceWrapper(edit index, row.node, row.valueType)
+  end
+
+  private function checkGpuParameter(edit index: FlatIndex, parameter: ParameterRow, context: ParameterStageCheck) effects [alloc]
+  do
+    let current = peeledType(index, parameter.valueType)
+    let name = symbolName(index, parameter.symbol)
+    let spaceKind = gpuAddressSpaceKind(index.types, current)
+    if spaceKind != gpuAddressNone()
+      if spaceKind == gpuAddressWorkgroup() and context.stageKind != gpuStageCompute()
+        let message = "parameter `" + name + "` with `Workgroup<...>` is only allowed in `gpu compute` shaders"
+        reportNode(edit index, stageWellFormed(), Note(parameter.node, message, "use `Uniform<T>` or `StorageRead<T>` in `gpu vertex` and `gpu fragment` shaders"))
+        return
+      end
+      if (spaceKind == gpuAddressUniform() or spaceKind == gpuAddressStorageRead()) and parameter.mode == 1
+        let message = "read-only GPU buffer parameter `" + name + "` cannot use `edit` mode"
+        reportNode(edit index, stageWellFormed(), Note(parameter.node, message, "pass `Uniform<T>` and `StorageRead<T>` as `read` parameters, or use `StorageReadWrite<T>` for writes"))
+      end
+      checkAddressSpaceWrapper(edit index, parameter.node, parameter.valueType)
+      return
+    end
+    let reason = gpuValueTypeReason(index, parameter.valueType, 16)
+    if stringLength(reason.message) > 0
+      let message = "invalid parameter `" + name + "` on GPU shader `" + context.ownerName + "`: " + reason.message
+      reportNode(edit index, stageWellFormed(), Note(parameter.node, message, reason.hint))
+    end
+  end
+
+  -- Validates `gpu compute(workgroup = (X, Y, Z))`, `gpu vertex`, and `gpu fragment` declarations.
+  function checkGpuFunctionDeclaration(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
+  do
+    let owner = siteName(index)
+    let node = nodeAt(index.tree, row.node)
+    if declarationHas(row, declarationExtern()) or declarationHas(row, declarationExport())
+      reportNode(edit index, stageWellFormed(), Note(row.node, "GPU shader `" + owner + "` cannot be `extern` or `export`", "remove `extern`/`export` from the GPU shader declaration"))
+    end
+    if childListLength(index.tree, row.typeParameters) > 0
+      reportNode(edit index, stageWellFormed(), Note(row.node, "GPU shader `" + owner + "` cannot have generic type parameters", "declare a concrete non-generic GPU shader entry point"))
+    end
+    let effectBits = nodeExtra(node)
+    let forbidden = effectBits & gpuForbiddenEffectBits()
+    if forbidden != 0
+      let message = "GPU shader `" + owner + "` cannot declare forbidden effect(s) `[" + effectNames(forbidden) + "]`"
+      reportNode(edit index, stageWellFormed(), Note(row.node, message, "remove host effects (`alloc`, `io`, `net`, `ffi`, `concurrent`) from GPU shaders"))
+    end
+    let stageNodeId = functionGpuStage(index.tree, node)
+    let stageKind = if stageNodeId != 0
+      nodeExtra(nodeAt(index.tree, stageNodeId))
+    else
+      0
+    end
+    if stageKind == gpuStageCompute()
+      let workgroup = gpuWorkgroupSize(index, stageNodeId)
+      if not workgroup.isValid
+        let message = if workgroup.width < 1 or workgroup.height < 1 or workgroup.depth < 1
+          "GPU compute workgroup dimensions must be positive (`X >= 1, Y >= 1, Z >= 1`)"
+        else
+          "GPU compute workgroup size (" + integerText(workgroup.width) + ", " + integerText(workgroup.height) + ", " + integerText(workgroup.depth) + ") exceeds portable limit of 1024 total invocations"
+        end
+        reportNode(edit index, stageWellFormed(), Note(stageNodeId, message, "choose positive workgroup dimensions with `X * Y * Z <= 1024`"))
+      end
+    end
+    let context = ParameterStageCheck(stageKind, owner)
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(index.parameters, position)
+      checkGpuParameter(edit index, parameter, context)
+    end
+    if stageKind == gpuStageCompute()
+      if row.valueType != typeUnit() and row.valueType != typeUnknown()
+        let returnedLabel = formatType(index.types, row.valueType)
+        let message = "GPU compute shader `" + owner + "` must return `Unit`, got `" + returnedLabel + "`"
+        reportNode(edit index, stageWellFormed(), Note(row.node, message, "remove the return type and write outputs to a `StorageReadWrite<T>` parameter"))
+      end
+    else if row.valueType != typeUnit() and row.valueType != typeUnknown()
+      let returned = peeledType(index, row.valueType)
+      if isGpuAddressSpaceType(index.types, returned)
+        let returnedLabel = formatType(index.types, row.valueType)
+        reportNode(edit index, stageWellFormed(), Note(row.node, "GPU shader `" + owner + "` cannot return address-space handle `" + returnedLabel + "`", "return a GPU scalar, vector, matrix, or `gpu_layout` record value"))
+      else
+        let reason = gpuValueTypeReason(index, row.valueType, 16)
+        if stringLength(reason.message) > 0
+          reportNode(edit index, stageWellFormed(), Note(row.node, "invalid return type on GPU shader `" + owner + "`: " + reason.message, reason.hint))
+        end
+      end
+    end
+  end
+end

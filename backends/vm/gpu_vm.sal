@@ -1,0 +1,408 @@
+namespace backends.vm.gpu_vm
+  use types::bc
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat_check::gpu_stages
+
+  use backends::vm::compile_bc
+
+  use backends::vm::interp
+
+  use backends::vm::stack
+
+  use backends::vm::step
+
+  use backends::vm::value
+
+  use util::text
+
+  record GpuGridSize
+    width: Int
+    height: Int
+    depth: Int
+  end
+
+  choice GpuBufferBinding
+    GpuUniformBuffer(value: VmValue)
+    GpuReadBuffer(elements: List<VmValue>)
+    GpuReadWriteBuffer(elements: List<VmValue>)
+    GpuWorkgroupBuffer(size: Int, initialValue: VmValue)
+  end
+
+  record GpuDispatchRequest
+    module: MirModule
+    shaderName: String
+    workgroup: GpuWorkgroupSize
+    grid: GpuGridSize
+    bindings: List<GpuBufferBinding>
+    seed: Int
+    stepBudget: Int
+  end
+
+  record GpuExecutionStats
+    workgroupsExecuted: Int
+    invocationsExecuted: Int
+    barriersSynchronized: Int
+    stepsExecuted: Int
+  end
+
+  record GpuDispatchOutput
+    bindings: List<GpuBufferBinding>
+    stats: GpuExecutionStats
+  end
+
+  choice GpuDispatchResult
+    GpuDispatchSuccess(output: GpuDispatchOutput)
+    GpuDispatchTrapped(trap: VmTrap)
+  end
+
+  private record GpuCoordinates
+    localPoint: GpuGridSize
+    globalPoint: GpuGridSize
+    groupPoint: GpuGridSize
+    gridSize: GpuGridSize
+    localIndex: Int
+  end
+
+  private record GpuThread
+    machine: VmMachine
+    status: Int
+    coordinates: GpuCoordinates
+  end
+
+  private record GpuMemoryState
+    bindings: List<GpuBufferBinding>
+    workgroupArrays: List<List<VmValue>>
+  end
+
+  private record WorkgroupState
+    memory: GpuMemoryState
+    stats: GpuExecutionStats
+    threads: List<GpuThread>
+    randomState: Int
+  end
+
+  private choice GpuStepOutcome
+    GpuStepContinue
+    GpuStepBarrier
+    GpuStepDone
+    GpuStepTrap(trap: VmTrap)
+  end
+
+  private function vectorFromGrid(point: GpuGridSize) returns VmValue effects [alloc]
+  do
+    var lanes: List<VmValue> = listNew()
+    listPush(lanes, VmInteger(point.width as UInt128, BytecodeUInt32))
+    listPush(lanes, VmInteger(point.height as UInt128, BytecodeUInt32))
+    listPush(lanes, VmInteger(point.depth as UInt128, BytecodeUInt32))
+    return VmRecord("Vec3u", lanes)
+  end
+
+  private function gpuSlotValue(value: VmValue) returns Int
+  do
+    return match value
+      case VmHandle(handle)
+        handle
+      case VmInteger(bits, _)
+        bits as Int
+      else
+        -1
+    end
+  end
+
+  private function gpuBuiltinValue(symbol: String, coordinates: GpuCoordinates) returns Option<VmValue> effects [alloc]
+  do
+    if symbol == "$gpu.local_invocation_id"
+      return Some(vectorFromGrid(coordinates.localPoint))
+    else if symbol == "$gpu.global_invocation_id"
+      return Some(vectorFromGrid(coordinates.globalPoint))
+    else if symbol == "$gpu.workgroup_id"
+      return Some(vectorFromGrid(coordinates.groupPoint))
+    else if symbol == "$gpu.num_workgroups"
+      return Some(vectorFromGrid(coordinates.gridSize))
+    else if symbol == "$gpu.local_invocation_index"
+      return Some(VmInteger(coordinates.localIndex as UInt128, BytecodeUInt32))
+    end
+    return None
+  end
+
+  private function gpuExecuteMemory(edit memory: GpuMemoryState, symbol: String, items: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    let baseSymbol = if endsWith(symbol, "$unchecked")
+      stringSlice(symbol, 0, stringLength(symbol) - 10)
+    else
+      symbol
+    end
+    let slot = gpuSlotValue(listGet(items, 0))
+    if slot < 0 or slot >= listLength(memory.bindings)
+      return vmFault(Contract)
+    end
+    if baseSymbol == "$gpu.uniform_read"
+      return match listGet(memory.bindings, slot)
+        case GpuUniformBuffer(value)
+          VmSuccess(value)
+        else
+          vmFault(Contract)
+      end
+    end
+    let index = gpuSlotValue(listGet(items, 1))
+    if baseSymbol == "$gpu.workgroup_read_at" or baseSymbol == "$gpu.workgroup_write_at"
+      var shared = listGet(memory.workgroupArrays, slot)
+      if index < 0 or index >= listLength(shared)
+        return vmFault(Bounds)
+      end
+      if baseSymbol == "$gpu.workgroup_read_at"
+        return VmSuccess(listGet(shared, index))
+      end
+      listSet(shared, index, listGet(items, 2))
+      listSet(memory.workgroupArrays, slot, shared)
+      return VmSuccess(VmUnit)
+    end
+    match listGet(memory.bindings, slot)
+      case GpuReadBuffer(elements)
+        if baseSymbol != "$gpu.storage_read_at"
+          return vmFault(Contract)
+        end
+        if index < 0 or index >= listLength(elements)
+          return vmFault(Bounds)
+        end
+        return VmSuccess(listGet(elements, index))
+      case GpuReadWriteBuffer(elements)
+        if index < 0 or index >= listLength(elements)
+          return vmFault(Bounds)
+        end
+        if baseSymbol == "$gpu.storage_write_at"
+          var updated = listClone(elements)
+          listSet(updated, index, listGet(items, 2))
+          listSet(memory.bindings, slot, GpuReadWriteBuffer(updated))
+          return VmSuccess(VmUnit)
+        end
+        return VmSuccess(listGet(elements, index))
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  private function stepThread(edit thread: GpuThread, edit memory: GpuMemoryState, code: BytecodeModule) returns GpuStepOutcome
+    effects [alloc]
+  do
+    let caller = thread.machine.frame.functionIndex
+    let position = thread.machine.frame.address - thread.machine.frame.start
+    let instructions = listGet(code.functions, caller).code
+    if position >= listLength(instructions)
+      return GpuStepTrap(VmTrap(Contract, None, "program counter out of range", false))
+    end
+    let operation = listGet(instructions, position).operation
+    match operation
+      case BytecodeCallRuntime(symbol, arity, _)
+        if startsWith(symbol, "$gpu.")
+          thread.machine.frame.address = thread.machine.frame.address + 1
+          let items = vmTake(edit thread.machine, arity as Int)
+          if symbol == "$gpu.workgroup_barrier" or symbol == "$gpu.storage_barrier"
+            vmPush(edit thread.machine, VmUnit)
+            return GpuStepBarrier
+          end
+          match gpuBuiltinValue(symbol, thread.coordinates)
+            case Some(value)
+              vmPush(edit thread.machine, value)
+              return GpuStepContinue
+            case None
+          end
+          return match gpuExecuteMemory(edit memory, symbol, items)
+            case VmSuccess(value)
+              vmPush(edit thread.machine, value)
+              GpuStepContinue
+            case VmTrapped(fault)
+              GpuStepTrap(fault)
+          end
+        end
+      else
+    end
+    match vmSingle(edit thread.machine, code)
+      case None
+        return GpuStepContinue
+      case Some(outcome)
+        return match outcome
+          case VmSuccess(_)
+            GpuStepDone
+          case VmTrapped(fault)
+            GpuStepTrap(fault)
+        end
+    end
+  end
+
+  private function freshWorkgroupMemory(bindings: List<GpuBufferBinding>) returns List<List<VmValue>> effects [alloc]
+  do
+    var arrays: List<List<VmValue>> = listNew()
+    for index in 0..listLength(bindings)
+      var items: List<VmValue> = listNew()
+      match listGet(bindings, index)
+        case GpuWorkgroupBuffer(size, initialValue)
+          for _ in 0..size
+            listPush(items, vmDeepClone(initialValue))
+          end
+        else
+      end
+      listPush(arrays, items)
+    end
+    return arrays
+  end
+
+  private function createWorkgroupThreads(
+    request: GpuDispatchRequest,
+    bytecode: BytecodeModule,
+    groupPoint: GpuGridSize
+  ) returns Option<List<GpuThread>>
+    effects [alloc]
+  do
+    var arguments: List<VmValue> = listNew()
+    for index in 0..listLength(request.bindings)
+      listPush(arguments, VmHandle(index))
+    end
+    let functionCount = listLength(bytecode.functions)
+    var threads: List<GpuThread> = listNew()
+    var localIndex = 0
+    for localZ in 0..request.workgroup.depth
+      for localY in 0..request.workgroup.height
+        for localX in 0..request.workgroup.width
+          var machine = vmMachineNew(functionCount)
+          if not vmBootstrapMachine(edit machine, bytecode, arguments)
+            return None
+          end
+          let localPoint = GpuGridSize(localX, localY, localZ)
+          let globalPoint = GpuGridSize(groupPoint.width * request.workgroup.width + localX, groupPoint.height * request.workgroup.height + localY, groupPoint.depth * request.workgroup.depth + localZ)
+          listPush(threads, GpuThread(machine, 0, GpuCoordinates(localPoint, globalPoint, groupPoint, request.grid, localIndex)))
+          localIndex = localIndex + 1
+        end
+      end
+    end
+    return Some(threads)
+  end
+
+  private function pickActiveThread(threads: List<GpuThread>, randomValue: Int) returns Int effects [alloc]
+  do
+    var active: List<Int> = listNew()
+    for index in 0..listLength(threads)
+      if listGet(threads, index).status == 0
+        listPush(active, index)
+      end
+    end
+    if listLength(active) == 0
+      return -1
+    end
+    return listGet(active, randomValue % listLength(active))
+  end
+
+  private function runWorkgroupState(edit state: WorkgroupState, bytecode: BytecodeModule, stepBudget: Int) returns Option<VmTrap>
+    effects [alloc]
+  do
+    let threadCount = listLength(state.threads)
+    while true
+      let base = if state.randomState <= 0 or state.randomState % 2147483647 == 0
+        1
+      else
+        state.randomState % 2147483647
+      end
+      state.randomState = base * 48271 % 2147483647
+      let chosen = pickActiveThread(state.threads, state.randomState)
+      if chosen < 0
+        var barrierCount = 0
+        var doneCount = 0
+        for index in 0..threadCount
+          let status = listGet(state.threads, index).status
+          if status == 1
+            barrierCount = barrierCount + 1
+          else if status == 2
+            doneCount = doneCount + 1
+          end
+        end
+        if doneCount == threadCount
+          return None
+        end
+        if barrierCount == threadCount
+          state.stats.barriersSynchronized = state.stats.barriersSynchronized + 1
+          for index in 0..threadCount
+            var thread = listGet(state.threads, index)
+            thread.status = 0
+            listSet(state.threads, index, thread)
+          end
+          continue
+        end
+        return Some(VmTrap(Contract, None, "GPU barrier divergence: mismatched barrier counts across workgroup", false))
+      end
+      if state.stats.stepsExecuted >= stepBudget
+        return Some(VmTrap(Contract, None, "GPU VM step budget exhausted", true))
+      end
+      var thread = listGet(state.threads, chosen)
+      let outcome = stepThread(edit thread, edit state.memory, bytecode)
+      state.stats.stepsExecuted = state.stats.stepsExecuted + 1
+      match outcome
+        case GpuStepContinue
+        case GpuStepBarrier
+          thread.status = 1
+        case GpuStepDone
+          thread.status = 2
+          state.stats.invocationsExecuted = state.stats.invocationsExecuted + 1
+        case GpuStepTrap(fault)
+          return Some(fault)
+      end
+      listSet(state.threads, chosen, thread)
+    end
+    return None
+  end
+
+  function dispatchGpuCompute(request: GpuDispatchRequest) returns GpuDispatchResult effects [alloc]
+  do
+    if request.workgroup.width <= 0 or request.workgroup.height <= 0 or request.workgroup.depth <= 0 or request.grid.width <= 0 or request.grid.height <= 0 or request.grid.depth <= 0
+      return GpuDispatchTrapped(VmTrap(Contract, None, "invalid GPU workgroup or grid size", false))
+    end
+    let bytecode = compileMirToBytecode(request.module, request.shaderName)
+    var memory = GpuMemoryState(listClone(request.bindings), listNew())
+    var stats = GpuExecutionStats(0, 0, 0, 0)
+    var randomState = if request.seed <= 0
+      1
+    else
+      request.seed % 2147483647
+    end
+    for groupZ in 0..request.grid.depth
+      for groupY in 0..request.grid.height
+        for groupX in 0..request.grid.width
+          memory.workgroupArrays = freshWorkgroupMemory(memory.bindings)
+          match createWorkgroupThreads(request, bytecode, GpuGridSize(groupX, groupY, groupZ))
+            case None
+              return GpuDispatchTrapped(VmTrap(Contract, None, "failed to bootstrap GPU shader entry " + request.shaderName, false))
+            case Some(threads)
+              var state = WorkgroupState(memory, stats, listClone(threads), randomState)
+              match runWorkgroupState(edit state, bytecode, request.stepBudget)
+                case Some(fault)
+                  return GpuDispatchTrapped(fault)
+                case None
+                  memory = state.memory
+                  stats = state.stats
+                  randomState = state.randomState
+                  stats.workgroupsExecuted = stats.workgroupsExecuted + 1
+              end
+          end
+        end
+      end
+    end
+    return GpuDispatchSuccess(GpuDispatchOutput(memory.bindings, stats))
+  end
+
+  function gpuReadWriteBufferAt(output: GpuDispatchOutput, bindingIndex: Int) returns List<VmValue> effects [alloc]
+  do
+    if bindingIndex < 0 or bindingIndex >= listLength(output.bindings)
+      return listNew()
+    end
+    return match listGet(output.bindings, bindingIndex)
+      case GpuReadWriteBuffer(elements)
+        elements
+      else
+        listNew()
+    end
+  end
+end

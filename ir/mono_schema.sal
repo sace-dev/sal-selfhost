@@ -1,0 +1,425 @@
+namespace ir.mono_schema
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  use ir::mono_derive
+
+  use util::text
+
+  use kernels::effect
+
+  record JsonSchemaResult
+    schema: String
+    isValid: Bool
+    error: String
+  end
+
+  private record ObjectSchemaRequest
+    fields: MirSeq<MirField>
+    tagName: String
+    depth: Int
+  end
+
+  private function badSchema(error: String) returns JsonSchemaResult
+  do
+    return JsonSchemaResult("", false, error)
+  end
+
+  private function shortEscapeCode(byte: Int) returns UInt8
+  do
+    if byte == 34 or byte == 92
+      return byte as UInt8
+    else if byte == 8
+      return 98
+    else if byte == 12
+      return 102
+    else if byte == 10
+      return 110
+    else if byte == 13
+      return 114
+    else if byte == 9
+      return 116
+    end
+    return 0
+  end
+
+  -- Escapes `text` and wraps it in JSON double quotes.
+  function escapeJsonLiteral(text: String) returns String effects [alloc]
+  do
+    let output = bytesNew()
+    let hexDigits = "0123456789abcdef"
+    bytesPush(output, 34)
+    for index in 0..stringLength(text)
+      let byte = stringByteAt(text, index)
+      let escaped = shortEscapeCode(byte)
+      if escaped != 0
+        bytesPush(output, 92)
+        bytesPush(output, escaped)
+      else if byte < 32
+        bytesPush(output, 92)
+        bytesPush(output, 117)
+        bytesPush(output, 48)
+        bytesPush(output, 48)
+        bytesPush(output, stringByteAt(hexDigits, byte >> 4 & 15) as UInt8)
+        bytesPush(output, stringByteAt(hexDigits, byte & 15) as UInt8)
+      else
+        bytesPush(output, byte as UInt8)
+      end
+    end
+    bytesPush(output, 34)
+    return bytesToString(output)
+  end
+
+  -- Deterministic mangled type key covering containers, slices, secrets, and aggregates.
+  function codecTypeKey(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeContainer(name, arguments)
+        let parts: List<String> = listNew()
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              listPush(parts, codecTypeKey(unbox(head)))
+              cursor = unbox(tail)
+          end
+        end
+        if listLength(parts) == 0
+          encodedName(name)
+        else
+          encodedName(name) + "_L" + joinText(parts, "_S") + "_R"
+        end
+      case MirTypeOwn(inner)
+        "Own_L" + codecTypeKey(unbox(inner)) + "_R"
+      case MirTypeArray(element, length)
+        "_A" + codecTypeKey(unbox(element)) + "_S" + integerText(length as Int) + "_R"
+      case MirTypeSlice(element)
+        "Slice_L" + codecTypeKey(unbox(element)) + "_R"
+      case MirTypeSecret(inner)
+        "Secret_L" + codecTypeKey(unbox(inner)) + "_R"
+      case MirTypeStringSlice
+        "StringSlice"
+      else
+        aggregateKey(valueType)
+    end
+  end
+
+  function variantShortName(choiceName: String, variantName: String) returns String effects [alloc]
+  do
+    let prefix = choiceName + "__"
+    if startsWith(variantName, prefix)
+      return stringSlice(variantName, stringLength(prefix), stringLength(variantName))
+    end
+    return variantName
+  end
+
+  -- Returns `Some(innerType)` when `declaration` is a lowered `Option<T>` choice.
+  function optionInnerType(declaration: MirChoiceDeclaration) returns Option<MirType> effects [alloc]
+  do
+    var cursor = declaration.variants
+    var sawNone = false
+    var somePayload: Option<MirType> = None
+    var count = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let shortName = variantShortName(declaration.name, variant.name)
+          count = count + 1
+          if shortName == "None"
+            match variant.fields
+              case MirNil
+                sawNone = true
+              case MirCons(_, _)
+                return None
+            end
+          else if shortName == "Some"
+            match variant.fields
+              case MirCons(first, rest)
+                match unbox(rest)
+                  case MirNil
+                    somePayload = Some(unbox(first).valueType)
+                  case MirCons(_, _)
+                    return None
+                end
+              case MirNil
+                return None
+            end
+          else
+            return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if count == 2 and sawNone
+      return somePayload
+    end
+    return None
+  end
+
+  function isUnitOnlyChoice(declaration: MirChoiceDeclaration) returns Bool effects [alloc]
+  do
+    var cursor = declaration.variants
+    var count = 0
+    while true
+      match cursor
+        case MirNil
+          return count > 0
+        case MirCons(head, tail)
+          match unbox(head).fields
+            case MirCons(_, _)
+              return false
+            case MirNil
+              count = count + 1
+              cursor = unbox(tail)
+          end
+      end
+    end
+    return false
+  end
+
+  private function isOptionFieldType(layouts: LayoutIndex, valueType: MirType) returns Bool effects [alloc]
+  do
+    match valueType
+      case MirTypeChoice(name)
+        match indexedName(layouts.choices, name)
+          case Some(declaration)
+            return isSome(optionInnerType(declaration))
+          case None
+            return false
+        end
+      else
+        return false
+    end
+  end
+
+  private function emitObjectSchema(layouts: LayoutIndex, request: ObjectSchemaRequest) returns JsonSchemaResult effects [alloc]
+  do
+    let propertyParts: List<String> = listNew()
+    let requiredParts: List<String> = listNew()
+    if stringLength(request.tagName) > 0
+      listPush(propertyParts, "\"tag\":{\"const\":" + escapeJsonLiteral(request.tagName) + "}")
+      listPush(requiredParts, "\"tag\"")
+    end
+    var cursor = request.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let child = jsonSchemaDepth(layouts, field.valueType, request.depth - 1)
+          if not child.isValid
+            return badSchema("field `" + field.name + "`: " + child.error)
+          end
+          let quoted = escapeJsonLiteral(field.name)
+          listPush(propertyParts, quoted + ":" + child.schema)
+          if not isOptionFieldType(layouts, field.valueType)
+            listPush(requiredParts, quoted)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return JsonSchemaResult("{\"type\":\"object\",\"properties\":{" + joinText(propertyParts, ",") + "},\"required\":[" + joinText(requiredParts, ",") + "],\"additionalProperties\":false}", true, "")
+  end
+
+  private function emitContainerSchema(layouts: LayoutIndex, valueType: MirType, depth: Int) returns JsonSchemaResult
+    effects [alloc]
+  do
+    match valueType
+      case MirTypeContainer(name, arguments)
+        if name == "List"
+          match arguments
+            case MirCons(head, tail)
+              match unbox(tail)
+                case MirNil
+                  let inner = jsonSchemaDepth(layouts, unbox(head), depth - 1)
+                  if not inner.isValid
+                    return inner
+                  end
+                  return JsonSchemaResult("{\"type\":\"array\",\"items\":" + inner.schema + "}", true, "")
+                case MirCons(_, _)
+              end
+            case MirNil
+          end
+          return badSchema("List expects exactly one element type argument")
+        end
+        if name == "Map"
+          match arguments
+            case MirCons(keyHead, rest)
+              match unbox(rest)
+                case MirCons(valueHead, tail)
+                  match unbox(tail)
+                    case MirNil
+                      if unbox(keyHead) != MirTypeString
+                        return badSchema("JSON Schema Map keys must be String")
+                      end
+                      let inner = jsonSchemaDepth(layouts, unbox(valueHead), depth - 1)
+                      if not inner.isValid
+                        return inner
+                      end
+                      return JsonSchemaResult("{\"type\":\"object\",\"additionalProperties\":" + inner.schema + "}", true, "")
+                    case MirCons(_, _)
+                  end
+                case MirNil
+              end
+            case MirNil
+          end
+          return badSchema("Map expects String key and value type arguments")
+        end
+        return badSchema("unsupported container `" + name + "` in JSON Schema derivation")
+      else
+        return badSchema("expected container type")
+    end
+  end
+
+  private function emitChoiceSchema(layouts: LayoutIndex, choiceName: String, depth: Int) returns JsonSchemaResult effects [alloc]
+  do
+    let declaration = match indexedName(layouts.choices, choiceName)
+      case Some(found)
+        found
+      case None
+        return badSchema("missing MIR choice declaration `" + choiceName + "`")
+    end
+    match optionInnerType(declaration)
+      case Some(innerType)
+        let inner = jsonSchemaDepth(layouts, innerType, depth - 1)
+        if not inner.isValid
+          return inner
+        end
+        return JsonSchemaResult("{\"anyOf\":[" + inner.schema + ",{\"type\":\"null\"}]}", true, "")
+      case None
+    end
+    if isUnitOnlyChoice(declaration)
+      let names: List<String> = listNew()
+      var cursor = declaration.variants
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            listPush(names, escapeJsonLiteral(variantShortName(declaration.name, unbox(head).name)))
+            cursor = unbox(tail)
+        end
+      end
+      return JsonSchemaResult("{\"type\":\"string\",\"enum\":[" + joinText(names, ",") + "]}", true, "")
+    end
+    let variantParts: List<String> = listNew()
+    var cursor = declaration.variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let built = emitObjectSchema(layouts, ObjectSchemaRequest(variant.fields, variantShortName(declaration.name, variant.name), depth))
+          if not built.isValid
+            return built
+          end
+          listPush(variantParts, built.schema)
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(variantParts) == 0
+      return badSchema("choice `" + choiceName + "` has no variants")
+    end
+    return JsonSchemaResult("{\"anyOf\":[" + joinText(variantParts, ",") + "]}", true, "")
+  end
+
+  private function jsonSchemaDepth(layouts: LayoutIndex, valueType: MirType, depth: Int) returns JsonSchemaResult effects [alloc]
+  do
+    if depth <= 0
+      return badSchema("recursive type exceeds maximum JSON Schema nesting depth")
+    end
+    match valueType
+      case MirTypeSecret(_)
+        return badSchema("cannot derive JSON Schema for Secret<T>")
+      case MirTypeString
+        return JsonSchemaResult("{\"type\":\"string\"}", true, "")
+      case MirTypeStringSlice
+        return JsonSchemaResult("{\"type\":\"string\"}", true, "")
+      case MirTypeInteger(_)
+        return JsonSchemaResult("{\"type\":\"integer\"}", true, "")
+      case MirTypeFloat32
+        return JsonSchemaResult("{\"type\":\"number\"}", true, "")
+      case MirTypeFloat64
+        return JsonSchemaResult("{\"type\":\"number\"}", true, "")
+      case MirTypeDecimal
+        return JsonSchemaResult("{\"type\":\"number\"}", true, "")
+      case MirTypeBool
+        return JsonSchemaResult("{\"type\":\"boolean\"}", true, "")
+      case MirTypeUnit
+        return JsonSchemaResult("{\"type\":\"null\"}", true, "")
+      case MirTypeBytes
+        return JsonSchemaResult("{\"type\":\"string\",\"contentEncoding\":\"base64\"}", true, "")
+      case MirTypeOwn(inner)
+        return jsonSchemaDepth(layouts, unbox(inner), depth - 1)
+      case MirTypeSlice(element)
+        let inner = jsonSchemaDepth(layouts, unbox(element), depth - 1)
+        if not inner.isValid
+          return inner
+        end
+        return JsonSchemaResult("{\"type\":\"array\",\"items\":" + inner.schema + "}", true, "")
+      case MirTypeArray(element, length)
+        let inner = jsonSchemaDepth(layouts, unbox(element), depth - 1)
+        if not inner.isValid
+          return inner
+        end
+        let countText = integerText(length as Int)
+        return JsonSchemaResult("{\"type\":\"array\",\"items\":" + inner.schema + ",\"minItems\":" + countText + ",\"maxItems\":" + countText + "}", true, "")
+      case MirTypeContainer(_, _)
+        return emitContainerSchema(layouts, valueType, depth)
+      case MirTypeRecord(name)
+        match indexedName(layouts.records, name)
+          case Some(declaration)
+            return emitObjectSchema(layouts, ObjectSchemaRequest(declaration.fields, "", depth))
+          case None
+            return badSchema("missing MIR record declaration `" + name + "`")
+        end
+      case MirTypeChoice(name)
+        return emitChoiceSchema(layouts, name, depth)
+      case MirTypeHandle
+        return badSchema("opaque Handle cannot be represented in JSON Schema")
+    end
+  end
+
+  function jsonSchemaForType(layouts: LayoutIndex, valueType: MirType) returns JsonSchemaResult effects [alloc]
+  do
+    return jsonSchemaDepth(layouts, valueType, 16)
+  end
+
+  function jsonSchemaDocument(layouts: LayoutIndex, valueType: MirType) returns JsonSchemaResult effects [alloc]
+  do
+    let result = jsonSchemaDepth(layouts, valueType, 16)
+    if not result.isValid
+      return result
+    end
+    if startsWith(result.schema, "{")
+      let tail = stringSlice(result.schema, 1, stringLength(result.schema))
+      return JsonSchemaResult("{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"," + tail, true, "")
+    end
+    return result
+  end
+
+  function deriveJsonSchemaCall(edit state: DeriveState, valueType: MirType) returns MirExpression effects [alloc]
+  do
+    let result = jsonSchemaDocument(state.layouts, valueType)
+    if not result.isValid
+      listPush(state.errors, state.owner + ": " + result.error)
+      return MirExpression(MirExpressionString(""), MirTypeString)
+    end
+    let helperName = "__sal_json_schema_" + codecTypeKey(valueType)
+    if rememberLowerName(edit state.seen, helperName)
+      let body: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(MirExpression(MirExpressionString(result.schema), MirTypeString)))), own(MirNil))
+      state.functions = MirCons(own(MirFunction(helperName, MirNil, MirTypeString, effectSingle(EffectAllocate), body, None)), own(state.functions))
+    end
+    return MirExpression(MirExpressionCall(helperName, MirNil), MirTypeString)
+  end
+end

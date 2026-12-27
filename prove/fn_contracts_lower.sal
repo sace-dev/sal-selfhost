@@ -1,0 +1,355 @@
+namespace prove.fn_contracts_lower
+  use types::fir
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::contracts_function_types
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use ir::fir_types
+
+  use prove::fn_contracts_types
+
+  private record ClauseLowerContext
+    program: CheckedFlatProgram
+    variableNames: List<String>
+    variableIds: List<UInt32>
+  end
+
+  private record ExtractedSignature
+    parameterBindings: FirSeq<FirBinding>
+    ensuresBindings: FirSeq<FirBinding>
+    returnType: FirType
+    variableNames: List<String>
+    variableIds: List<UInt32>
+    ensuresNames: List<String>
+    ensuresIds: List<UInt32>
+  end
+
+  private function integerWidthForNode(program: CheckedFlatProgram, nodeId: Int) returns FirIntegerWidth
+  do
+    let checked = checkedNodeType(program, nodeId)
+    if checked > 0 and checked < scalarTypeCount() and isIntegerScalar(checked)
+      return firWidthFromScalar(checked)
+    end
+    return FirInt64
+  end
+
+  private function integerLiteralOf(index: FlatIndex, node: AstNode) returns Int128
+  do
+    let magnitude = if hasFlag(node, flagWide())
+      listGet(index.wides, node.links) as Int128
+    else
+      node.links as Int128
+    end
+    return if hasFlag(node, flagNegative())
+      0 - magnitude
+    else
+      magnitude
+    end
+  end
+
+  private function lookupClauseVariable(context: ClauseLowerContext, name: String) returns Option<UInt32>
+  do
+    for index in 0..listLength(context.variableNames)
+      if listGet(context.variableNames, index) == name
+        return Some(listGet(context.variableIds, index))
+      end
+    end
+    return None
+  end
+
+  private function twoFirOperands(left: FirExpression, right: FirExpression) returns FirSeq<FirExpression> effects [alloc]
+  do
+    return FirCons(own(left), own(FirCons(own(right), own(FirNil))))
+  end
+
+  private function binaryPrimitiveOf(
+    operator: Int,
+    leftWidth: FirIntegerWidth,
+    resultWidth: FirIntegerWidth
+  ) returns Option<FirPrimitive>
+  do
+    if operator == kindEqualEqual()
+      return Some(FirPrimitiveCompare(FirCompareEqual, Some(leftWidth)))
+    end
+    if operator == kindNotEqual()
+      return Some(FirPrimitiveCompare(FirCompareNotEqual, Some(leftWidth)))
+    end
+    if operator == kindLess()
+      return Some(FirPrimitiveCompare(FirCompareLess, Some(leftWidth)))
+    end
+    if operator == kindLessEqual()
+      return Some(FirPrimitiveCompare(FirCompareLessEqual, Some(leftWidth)))
+    end
+    if operator == kindGreater()
+      return Some(FirPrimitiveCompare(FirCompareGreater, Some(leftWidth)))
+    end
+    if operator == kindGreaterEqual()
+      return Some(FirPrimitiveCompare(FirCompareGreaterEqual, Some(leftWidth)))
+    end
+    if operator == kindPlus()
+      return Some(FirPrimitiveAdd(resultWidth))
+    end
+    if operator == kindMinus()
+      return Some(FirPrimitiveSubtract(resultWidth))
+    end
+    if operator == kindStar()
+      return Some(FirPrimitiveMultiply(resultWidth))
+    end
+    if operator == kindSlash()
+      return Some(FirPrimitiveDivide(resultWidth))
+    end
+    if operator == kindPercent()
+      return Some(FirPrimitiveRemainder(resultWidth))
+    end
+    return None
+  end
+
+  private function binaryClauseExpression(context: ClauseLowerContext, node: AstNode, nodeId: Int) returns Option<FirExpression>
+    effects [alloc]
+  do
+    let left = match lowerClauseExpression(context, leftOf(node))
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let right = match lowerClauseExpression(context, rightOf(node))
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let operator = nodeOperator(node)
+    if operator == kindAnd()
+      return Some(FirExpressionIfThenElse(own(left), own(right), own(FirExpressionLiteral(FirLiteralBool(false)))))
+    end
+    if operator == kindOr()
+      return Some(FirExpressionIfThenElse(own(left), own(FirExpressionLiteral(FirLiteralBool(true))), own(right)))
+    end
+    if operator == kindIdentifier()
+      return Some(FirExpressionIfThenElse(own(left), own(right), own(FirExpressionLiteral(FirLiteralBool(true)))))
+    end
+    return match binaryPrimitiveOf(operator, integerWidthForNode(context.program, leftOf(node)), integerWidthForNode(context.program, nodeId))
+      case Some(primitive)
+        Some(FirExpressionPrimitive(primitive, twoFirOperands(left, right)))
+      case None
+        None
+    end
+  end
+
+  private function lowerClauseCall(context: ClauseLowerContext, node: AstNode, nodeId: Int) returns Option<FirExpression>
+    effects [alloc]
+  do
+    var target = checkedNodeTarget(context.program, nodeId)
+    if target <= 0
+      target = checkedNodeTarget(context.program, leftOf(node))
+    end
+    if target <= 0 or target >= listLength(context.program.index.declarations)
+      return None
+    end
+    let row = listGet(context.program.index.declarations, target)
+    if declarationKind(row) != declaredFunction()
+      return None
+    end
+    let calleeName = pathName(context.program.index.types, row.path, "::")
+    let argumentsList = rightOf(node)
+    var reversed: FirSeq<FirExpression> = FirNil
+    for position in nodeExtra(node)..childListLength(context.program.index.tree, argumentsList)
+      var item = childAt(context.program.index.tree, argumentsList, position)
+      let itemNode = nodeAt(context.program.index.tree, item)
+      if nodeTag(itemNode) == tagArgument()
+        item = leftOf(itemNode)
+      end
+      match lowerClauseExpression(context, item)
+        case Some(lowered)
+          reversed = FirCons(own(lowered), own(reversed))
+        case None
+          return None
+      end
+    end
+    return Some(FirExpressionCall(calleeName, orderedFir(reversed)))
+  end
+
+  private function lowerClauseExpression(context: ClauseLowerContext, nodeId: Int) returns Option<FirExpression> effects [alloc]
+  do
+    if nodeId == 0
+      return None
+    end
+    let node = nodeAt(context.program.index.tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagGroup() or tag == tagUnitWrap() or tag == tagArgument()
+      return lowerClauseExpression(context, leftOf(node))
+    end
+    if tag == tagBool()
+      return Some(FirExpressionLiteral(FirLiteralBool(node.links != 0)))
+    end
+    if tag == tagInteger()
+      return Some(FirExpressionLiteral(FirLiteralInteger(integerLiteralOf(context.program.index, node), integerWidthForNode(context.program, nodeId))))
+    end
+    if tag == tagName()
+      let name = symbolText(context.program.index.types.names, rightOf(node))
+      return match lookupClauseVariable(context, name)
+        case Some(variableId)
+          Some(FirExpressionVariable(variableId))
+        case None
+          None
+      end
+    end
+    if tag == tagUnary()
+      let operand = match lowerClauseExpression(context, leftOf(node))
+        case Some(value)
+          value
+        case None
+          return None
+      end
+      if nodeOperator(node) == kindNot()
+        return Some(FirExpressionPrimitive(FirPrimitiveNot, FirCons(own(operand), own(FirNil))))
+      end
+      if nodeOperator(node) == kindMinus()
+        return Some(FirExpressionPrimitive(FirPrimitiveNegate(integerWidthForNode(context.program, nodeId)), FirCons(own(operand), own(FirNil))))
+      end
+      return None
+    end
+    if tag == tagBinary()
+      return binaryClauseExpression(context, node, nodeId)
+    end
+    if tag == tagFieldAccess()
+      return match lowerClauseExpression(context, leftOf(node))
+        case Some(base)
+          Some(FirExpressionField(own(base), symbolText(context.program.index.types.names, rightOf(node))))
+        case None
+          None
+      end
+    end
+    if tag == tagCast()
+      return match lowerClauseExpression(context, leftOf(node))
+        case Some(operand)
+          Some(FirExpressionPrimitive(FirPrimitiveCast(integerWidthForNode(context.program, leftOf(node)), integerWidthForNode(context.program, nodeId)), FirCons(own(operand), own(FirNil))))
+        case None
+          None
+      end
+    end
+    if tag == tagCall()
+      return lowerClauseCall(context, node, nodeId)
+    end
+    return None
+  end
+
+  private function extractContractSignature(
+    program: CheckedFlatProgram,
+    functionNodeId: Int,
+    typeNodeId: Int
+  ) returns ExtractedSignature
+    effects [alloc]
+  do
+    let checkedType = checkedNodeType(program, typeNodeId)
+    let typeRow = if checkedType > 0 and kindOf(program.index.types, canonicalOf(program.index.types, checkedType)) == kindFunctionType()
+      typeAt(program.index.types, canonicalOf(program.index.types, checkedType))
+    else
+      TypeRow(0, 0, 0)
+    end
+    let parametersList = leftOf(nodeAt(program.index.tree, functionNodeId))
+    let variableNames: List<String> = listNew()
+    let variableIds: List<UInt32> = listNew()
+    var reversedBindings: FirSeq<FirBinding> = FirNil
+    var checkedCursor = typeRow.first
+    let parameterCount = childListLength(program.index.tree, parametersList)
+    for position in 0..parameterCount
+      let itemId = childAt(program.index.tree, parametersList, position)
+      let nameSymbol = functionTypeParameterName(program.index.tree, itemId)
+      let name = if nameSymbol != 0
+        symbolText(program.index.types.names, nameSymbol)
+      else
+        "parameter_" + integerText(position)
+      end
+      var parameterType = FirTypeInteger(FirInt64)
+      if checkedCursor != 0
+        parameterType = firTypeFromChecked(program.index, listItem(program.index.types, checkedCursor) >> 2)
+        checkedCursor = listRest(program.index.types, checkedCursor)
+      end
+      let variableId = position as UInt32
+      reversedBindings = FirCons(own(FirBinding(variableId, parameterType, name)), own(reversedBindings))
+      listPush(variableNames, name)
+      listPush(variableIds, variableId)
+    end
+    let returnType = if typeRow.second > 0
+      firTypeFromChecked(program.index, typeRow.second)
+    else
+      FirTypeInteger(FirInt64)
+    end
+    let resultId = parameterCount as UInt32
+    let ensuresBindings = orderedFir(FirCons(own(FirBinding(resultId, returnType, "result")), own(reversedBindings)))
+    let ensuresNames = listClone(variableNames)
+    let ensuresIds = listClone(variableIds)
+    listPush(ensuresNames, "result")
+    listPush(ensuresIds, resultId)
+    return ExtractedSignature(orderedFir(reversedBindings), ensuresBindings, returnType, variableNames, variableIds, ensuresNames, ensuresIds)
+  end
+
+  function extractContractFromTypeNode(
+    program: CheckedFlatProgram,
+    site: ContractOwnerSite,
+    typeNodeId: Int
+  ) returns Option<FunctionTypeContract>
+    effects [alloc]
+  do
+    let clausesList = functionTypeContracts(program.index.tree, typeNodeId)
+    if clausesList == 0 or childListLength(program.index.tree, clausesList) == 0
+      return None
+    end
+    let functionNodeId = functionTypeNode(program.index.tree, typeNodeId)
+    if functionNodeId == 0
+      return None
+    end
+    let signature = extractContractSignature(program, functionNodeId, typeNodeId)
+    var requiresReverse: FirSeq<FirClause> = FirNil
+    var ensuresReverse: FirSeq<FirClause> = FirNil
+    var requiresIndex: UInt32 = 0
+    var ensuresIndex: UInt32 = 0
+    for position in 0..childListLength(program.index.tree, clausesList)
+      let clauseNode = nodeAt(program.index.tree, childAt(program.index.tree, clausesList, position))
+      if nodeTag(clauseNode) == tagEnsures()
+        match lowerClauseExpression(ClauseLowerContext(program, signature.ensuresNames, signature.ensuresIds), leftOf(clauseNode))
+          case Some(condition)
+            ensuresReverse = FirCons(own(FirClause(ensuresIndex, None, signature.ensuresBindings, FirExpressionReturn(own(condition)))), own(ensuresReverse))
+            ensuresIndex = ensuresIndex + 1
+          case None
+        end
+      else if nodeTag(clauseNode) == tagRequires()
+        match lowerClauseExpression(ClauseLowerContext(program, signature.variableNames, signature.variableIds), leftOf(clauseNode))
+          case Some(condition)
+            requiresReverse = FirCons(own(FirClause(requiresIndex, None, signature.parameterBindings, FirExpressionReturn(own(condition)))), own(requiresReverse))
+            requiresIndex = requiresIndex + 1
+          case None
+        end
+      end
+    end
+    let contractName = functionContractPrefix() + site.ownerName + "$" + site.bindingName
+    return Some(FunctionTypeContract(contractName, site.ownerName, site.bindingName, site.recordName, site.parameterIndex, signature.parameterBindings, signature.returnType, orderedFir(requiresReverse), orderedFir(ensuresReverse)))
+  end
+end

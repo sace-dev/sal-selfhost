@@ -1,0 +1,397 @@
+namespace ir.flat_declarations
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_checks
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::declare
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::wide_integers
+
+  use ir::flat_builtins
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_memory_at
+
+  use ir::flat_mono
+
+  use ir::flat_operators
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::lower_request
+
+  use ir::memory_operations
+
+  use ir::mir_util
+
+  -- Constant lowering query for one AST expression inside a `const` declaration.
+  private record ConstQuery
+    node: Int
+    valueType: Int
+    output: MirType
+  end
+
+  -- One evaluated call argument tagged with its target parameter slot.
+  private record IndexedArgument
+    slot: Int
+    argument: MirArgument
+  end
+
+  -- Reordered call plan mapping call-site arguments and defaults onto parameter slots.
+  private record MappedPlan
+    slotSources: List<Int>
+    slotDefaults: List<Bool>
+    orderSlots: List<Int>
+    orderNodes: List<Int>
+    orderModes: List<Int>
+  end
+
+  -- Lowers `unreachable()` to an unconditional contract trap with source blame.
+  function lowerUnreachableCall(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let span = flatSpan(edit state, id)
+    listPush(state.sites, TrapSite(state.instance.name, span, Contract, "unreachable"))
+    emitFlat(edit state, MirTrapIf(MirExpression(MirExpressionBool(true), MirTypeBool), Contract, ""))
+    return zeroValue(MirTypeUnit)
+  end
+
+  -- Whether an extern declaration name is lowered directly as a compiler/runtime intrinsic.
+  function isExternIntrinsic(externName: String) returns Bool
+  do
+    return externName == "unsafeAssume" or externName == "bytesUtf8CodepointCount" or externName == "intToString" or memoryIntrinsicSymbol(externName) != "" or ir::device_operations::deviceIntrinsicSymbol(externName) != "" or ir::hw_operations::hwIntrinsicSymbol(externName) != "" or ir::simd_operations::simdIntrinsicSymbol(externName) != "" or ir::mir_operations::floatBitsIntrinsicSymbol(externName) != "" or ir::mir_operations::listMutationIntrinsicSymbol(externName) != ""
+  end
+
+  -- Lowers a matched extern intrinsic or plain channel call, adding guards or proof tags.
+  function finishExternIntrinsic(edit state: FlatState, call: MemoryBuiltinCall, id: Int) returns Option<MirExpression>
+    effects [alloc]
+  do
+    if ir::flat_messages::isPlainChannelConstructor(edit state, call.name)
+      return Some(MirExpression(MirExpressionRuntime("sal_rt_chan_new_plain", call.operands, true), MirTypeInteger(MirInt64)))
+    end
+    let request = MemoryBuiltinCall(call.name, call.operands, call.output, state.request.mode == ProofMir)
+    match lowerMemoryOrAssume(request)
+      case Some(invocation)
+        if state.request.mode == ExecutableMir
+          match invocation.kind
+            case MirExpressionRuntime(symbol, arguments, _)
+              appendFlat(edit state, memoryBoundsGuardsWithOrigin(symbol, arguments, id))
+            else
+          end
+          return Some(invocation)
+        end
+        return Some(ir::memory_slice_operations::tagProofMemoryExpression(invocation, id))
+      case None
+        return None
+    end
+  end
+
+  -- Evaluates a `const` declaration directly into an immutable MIR constant expression.
+  function lowerConstValue(edit state: FlatState, declaration: Int, output: MirType) returns MirExpression effects [alloc]
+  do
+    let row = listGet(state.index.declarations, declaration)
+    let initializer = constInitializerNode(state.index, row)
+    let savedFile = state.file
+    let savedSite = state.index.site
+    let constFile = listGet(state.index.importScopes.rows, row.scope).file
+    state.file = constFile
+    state.index.site = CheckSite(constFile, declaration, row.scope, declarationNamespace(state.index, row), 0)
+    let value = lowerConstNode(edit state, ConstQuery(initializer, row.valueType, output))
+    state.file = savedFile
+    state.index.site = savedSite
+    return value
+  end
+
+  private function lowerConstNode(edit state: FlatState, query: ConstQuery) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, query.node)
+    let tag = nodeTag(node)
+    if tag == tagGroup()
+      return lowerConstNode(edit state, ConstQuery(leftOf(node), query.valueType, query.output))
+    end
+    if tag == tagName()
+      let target = findConstDeclaration(state.index, node)
+      if target != 0
+        return lowerConstValue(edit state, target, query.output)
+      end
+    end
+    if tag == tagText()
+      return MirExpression(MirExpressionString(textValue(state, node)), MirTypeString)
+    end
+    if tag == tagBool()
+      return MirExpression(MirExpressionBool(node.links != 0), MirTypeBool)
+    end
+    if tag == tagFloat()
+      return lowerNumber(edit state, query.node, query.output)
+    end
+    if tag == tagUnary() and nodeOperator(node) == kindMinus() and isConstantFloat(state.index, leftOf(node), 0)
+      let inner = lowerConstNode(edit state, ConstQuery(leftOf(node), query.valueType, query.output))
+      return unaryResult(kindMinus(), inner, query.output)
+    end
+    if tag == tagCast() and isConstantFloat(state.index, leftOf(node), 0)
+      let inner = lowerConstNode(edit state, ConstQuery(leftOf(node), query.valueType, query.output))
+      return MirExpression(MirExpressionCast(own(inner)), query.output)
+    end
+    let base = refinedBase(state.index, query.valueType)
+    let evaluated = evaluateForType(state.index, ConstantUse(query.node, base))
+    if evaluated.kind == constantInteger()
+      return MirExpression(MirExpressionInteger(evaluated.number as Int128), query.output)
+    end
+    if evaluated.kind == constantUnsigned()
+      return MirExpression(MirExpressionInteger(unsignedBits(evaluated.number) as Int128), query.output)
+    end
+    if evaluated.kind == constantBoolean()
+      return MirExpression(MirExpressionBool(evaluated.number != 0), MirTypeBool)
+    end
+    if evaluated.kind == constantText()
+      return MirExpression(MirExpressionString(evaluated.text), MirTypeString)
+    end
+    if isSome(literalAt(state.index, node))
+      return lowerNumber(edit state, query.node, query.output)
+    end
+    if tag == tagUnary() and nodeOperator(node) == kindMinus() and isSome(literalAt(state.index, flatNode(state, leftOf(node))))
+      let inner = lowerNumber(edit state, leftOf(node), query.output)
+      return unaryResult(kindMinus(), inner, query.output)
+    end
+    return flatFailure(edit state, "unsupported constant initializer")
+  end
+
+  -- Whether a call uses named arguments or omits defaulted parameters.
+  function needsMappedCall(state: FlatState, id: Int, target: Int) returns Bool
+  do
+    let row = listGet(state.index.declarations, target)
+    let node = flatNode(state, id)
+    let callee = flatNode(state, leftOf(node))
+    var provided = childListLength(state.index.tree, rightOf(node)) - nodeExtra(node)
+    if nodeTag(callee) == tagFieldAccess()
+      provided = provided + 1
+    end
+    if provided < row.memberCount
+      return true
+    end
+    for position in nodeExtra(node)..childListLength(state.index.tree, rightOf(node))
+      let argument = childAt(state.index.tree, rightOf(node), position)
+      let argumentNode = flatNode(state, argument)
+      if nodeTag(argumentNode) == tagArgument() and rightOf(argumentNode) != 0
+        return true
+      end
+    end
+    return false
+  end
+
+  private function findParameterSlot(state: FlatState, row: DeclarationRow, symbol: Int) returns Int
+  do
+    for slot in 0..row.memberCount
+      if listGet(state.index.parameters, row.firstMember + slot).symbol == symbol
+        return slot
+      end
+    end
+    return -1
+  end
+
+  private function buildMappedPlan(state: FlatState, id: Int, row: DeclarationRow) returns MappedPlan effects [alloc]
+  do
+    let total = row.memberCount
+    let slotSources: List<Int> = listNew()
+    let slotDefaults: List<Bool> = listNew()
+    let orderSlots: List<Int> = listNew()
+    let orderNodes: List<Int> = listNew()
+    let orderModes: List<Int> = listNew()
+    for _ in 0..total
+      listPush(slotSources, 0)
+      listPush(slotDefaults, false)
+    end
+    let node = flatNode(state, id)
+    let callee = flatNode(state, leftOf(node))
+    var positional = 0
+    if nodeTag(callee) == tagFieldAccess() and total > 0
+      let receiver = leftOf(callee)
+      let mode = listGet(state.index.parameters, row.firstMember).mode
+      listSet(slotSources, 0, receiver)
+      listPush(orderSlots, 0)
+      listPush(orderNodes, receiver)
+      listPush(orderModes, mode)
+      positional = 1
+    end
+    for position in nodeExtra(node)..childListLength(state.index.tree, rightOf(node))
+      let argument = childAt(state.index.tree, rightOf(node), position)
+      let argumentNode = flatNode(state, argument)
+      var slot = positional
+      var expressionId = argument
+      if nodeTag(argumentNode) == tagArgument()
+        expressionId = leftOf(argumentNode)
+        if rightOf(argumentNode) != 0
+          slot = findParameterSlot(state, row, rightOf(argumentNode))
+        else
+          positional = positional + 1
+        end
+      else
+        positional = positional + 1
+      end
+      if slot >= 0 and slot < total
+        let mode = listGet(state.index.parameters, row.firstMember + slot).mode
+        listSet(slotSources, slot, expressionId)
+        listPush(orderSlots, slot)
+        listPush(orderNodes, expressionId)
+        listPush(orderModes, mode)
+      end
+    end
+    for slot in 0..total
+      if listGet(slotSources, slot) == 0
+        let parameter = listGet(state.index.parameters, row.firstMember + slot)
+        let defaultNode = parameterDefaultNode(state.index.tree, flatNode(state, parameter.node))
+        listSet(slotSources, slot, defaultNode)
+        listSet(slotDefaults, slot, true)
+      end
+    end
+    return MappedPlan(slotSources, slotDefaults, orderSlots, orderNodes, orderModes)
+  end
+
+  private function findIndexedArgument(items: MirSeq<IndexedArgument>, slot: Int) returns Option<MirArgument> effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let entry = unbox(head)
+          if entry.slot == slot
+            return Some(entry.argument)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- Lowers a call with named arguments or omitted defaulted parameters.
+  function lowerMappedCall(edit state: FlatState, id: Int, target: Int) returns MirExpression effects [alloc]
+  do
+    let row = listGet(state.index.declarations, target)
+    let plan = buildMappedPlan(state, id, row)
+    let bindings = callBindings(edit state, id, plan.slotSources)
+    let calleeName = requestFunction(edit state, target, bindings)
+    var evaluated: MirSeq<IndexedArgument> = MirNil
+    var stores: MirSeq<MirStatement> = MirNil
+    for position in 0..listLength(plan.orderNodes)
+      let slot = listGet(plan.orderSlots, position)
+      let argumentId = listGet(plan.orderNodes, position)
+      let mode = listGet(plan.orderModes, position)
+      if nodeType(edit state, argumentId) == typeNever()
+        let _ = lowerValue(edit state, argumentId)
+        return zeroValue(nodeMirType(edit state, id))
+      end
+      if mode == 1
+        match lowerMemoryAt(edit state, argumentId)
+          case Some(borrowed)
+            stores = MirCons(own(borrowed.writeback), own(stores))
+            let place = MirArgumentPlace(PlaceLocal(borrowed.slotName, borrowed.itemType))
+            evaluated = MirCons(own(IndexedArgument(slot, place)), own(evaluated))
+            continue
+          case None
+        end
+        let value = lowerValue(edit state, argumentId)
+        let place = MirArgumentPlace(ir::mir_operations::concretePlace(value))
+        evaluated = MirCons(own(IndexedArgument(slot, place)), own(evaluated))
+      else
+        let rawValue = lowerValue(edit state, argumentId)
+        let rawType = listGet(state.index.parameters, row.firstMember + slot).valueType
+        let expected = if listLength(bindings.symbols) == 0
+          rawType
+        else
+          substituteType(edit state.index.types, rawType, bindings)
+        end
+        let actualType = nodeType(edit state, argumentId)
+        let coerced = ir::flat_closures::coerceFunctionValue(edit state, rawValue, ir::flat_closures::FunctionConversion(actualType, expected))
+        let saved = savedValue(edit state, coerced)
+        evaluated = MirCons(own(IndexedArgument(slot, MirArgumentValue(saved))), own(evaluated))
+      end
+    end
+    let calleeFile = listGet(state.index.importScopes.rows, row.scope).file
+    for slot in 0..row.memberCount
+      if listGet(plan.slotDefaults, slot)
+        let defaultNode = listGet(plan.slotSources, slot)
+        let savedFile = state.file
+        let savedScope = state.scope
+        let savedBindings = state.instance.bindings
+        state.file = calleeFile
+        state.scope = FlatScope(MirNil, MirNil, MirNil, 0, 0, None)
+        state.instance.bindings = bindings
+        let defaultValue = lowerValue(edit state, defaultNode)
+        state.file = savedFile
+        state.scope = savedScope
+        state.instance.bindings = savedBindings
+        let saved = savedValue(edit state, defaultValue)
+        evaluated = MirCons(own(IndexedArgument(slot, MirArgumentValue(saved))), own(evaluated))
+      end
+    end
+    var orderedArguments: MirSeq<MirArgument> = MirNil
+    var slot = row.memberCount
+    while slot > 0
+      slot = slot - 1
+      match findIndexedArgument(evaluated, slot)
+        case Some(argument)
+          orderedArguments = MirCons(own(argument), own(orderedArguments))
+        case None
+          let _ = flatFailure(edit state, "missing mapped call argument")
+      end
+    end
+    let output = nodeMirType(edit state, id)
+    let invocation = MirExpression(MirExpressionCall(calleeName, orderedArguments), output)
+    if not hasItems(stores)
+      return invocation
+    end
+    if output == MirTypeUnit
+      emitFlat(edit state, MirExpressionStatement(invocation))
+      appendFlat(edit state, orderedMir(stores))
+      return zeroValue(MirTypeUnit)
+    end
+    let savedResult = savedValue(edit state, invocation)
+    appendFlat(edit state, orderedMir(stores))
+    return savedResult
+  end
+
+  -- Whether a node is an element of an array in a local, or a field of one: `rows[0].items`.
+  function isElementPlace(state: FlatState, id: Int) returns Bool effects [alloc]
+  do
+    var node = flatNode(state, id)
+    var isElement = false
+    while true
+      let tag = nodeTag(node)
+      if tag == tagName()
+        return isElement and findSlot(state.scope.slots, rightOf(node)).name != ""
+      end
+      if tag != tagIndex() and tag != tagFieldAccess() and tag != tagGroup()
+        return false
+      end
+      isElement = isElement or tag == tagIndex()
+      node = flatNode(state, leftOf(node))
+    end
+    return false
+  end
+end

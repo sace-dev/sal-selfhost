@@ -1,0 +1,268 @@
+namespace prove.gpu_elision
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use kernels::elide
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::table
+
+  use ir::elide_apply
+
+  use ir::mir_util
+
+  use prove::elision
+
+  use prove::hmac
+
+  use prove::keys
+
+  use prove::gpu_elision_types
+
+  use prove::gpu_elision_walk
+
+  -- Complete GPU bounds elision result: per-access proof verdicts, authenticated facts, and elided MIR.
+  record GpuElisionResult
+    report: GpuBoundsReport
+    facts: ProvedFactSet
+    elidedModule: MirModule
+  end
+
+  private record GpuMirScan
+    functionName: String
+    obligations: List<GpuBoundsObligation>
+    statementIndex: Int
+    runtimeCursor: Int
+    arrayTrapCursor: Int
+    sites: MirSeq<ProvedSite>
+  end
+
+  private function gpuElisionSecret() returns String
+  do
+    return "sal3-release-elision-v4"
+  end
+
+  -- Extracts and proves GPU storage, workgroup, and fixed-array bounds obligations for all shaders.
+  function proveGpuBounds(program: CheckedFlatProgram) returns GpuBoundsReport effects [alloc]
+  do
+    return analyzeGpuProgramBounds(program)
+  end
+
+  -- Single-source convenience wrapper for GPU bounds proof analysis.
+  function proveGpuBoundsFromSource(source: String) returns GpuBoundsReport effects [alloc]
+  do
+    let program = checkFlatSource(source)
+    if listLength(program.diagnostics) > 0
+      return GpuBoundsReport(listNew(), 0, 0, 0)
+    end
+    return analyzeGpuProgramBounds(program)
+  end
+
+  private function obligationsForFunction(report: GpuBoundsReport, functionName: String) returns List<GpuBoundsObligation>
+    effects [alloc]
+  do
+    let filtered: List<GpuBoundsObligation> = listNew()
+    for index in 0..listLength(report.obligations)
+      let item = listGet(report.obligations, index)
+      if item.functionName == functionName
+        listPush(filtered, item)
+      end
+    end
+    return filtered
+  end
+
+  private function matchNextRuntimeObligation(edit scan: GpuMirScan, kind: GpuAccessKind) returns Bool
+  do
+    var cursor = scan.runtimeCursor
+    while cursor < listLength(scan.obligations)
+      let item = listGet(scan.obligations, cursor)
+      cursor = cursor + 1
+      if item.accessKind != GpuFixedArrayIndex
+        scan.runtimeCursor = cursor
+        return item.accessKind == kind and item.elidable
+      end
+    end
+    return false
+  end
+
+  private function matchNextArrayObligation(edit scan: GpuMirScan) returns Bool
+  do
+    var cursor = scan.arrayTrapCursor
+    while cursor < listLength(scan.obligations)
+      let item = listGet(scan.obligations, cursor)
+      cursor = cursor + 1
+      if item.accessKind == GpuFixedArrayIndex
+        scan.arrayTrapCursor = cursor
+        return item.elidable
+      end
+    end
+    return false
+  end
+
+  private function matchOriginObligation(obligations: List<GpuBoundsObligation>, origin: String) returns Bool
+  do
+    for index in 0..listLength(obligations)
+      let item = listGet(obligations, index)
+      if item.origin == origin
+        return item.elidable
+      end
+    end
+    return false
+  end
+
+  private function inspectRuntimeValue(edit scan: GpuMirScan, statement: MirStatement, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, _, _)
+        match gpuAccessKindFromRuntimeSymbol(symbol)
+          case Some(kind)
+            if matchNextRuntimeObligation(edit scan, kind)
+              let query = elideQuery(FactCertified, ElideBodySite, false)
+              scan.sites = MirCons(own(ProvedSite(scan.functionName, scan.statementIndex, statement, query)), own(scan.sites))
+            end
+          case None
+        end
+      else
+    end
+  end
+
+  private function scanGpuArms(edit scan: GpuMirScan, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanGpuStatements(edit scan, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanGpuStatements(edit scan: GpuMirScan, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          scan.statementIndex = scan.statementIndex + 1
+          match statement
+            case MirTrapIf(_, code, origin)
+              if code == Bounds
+                let allow = if startsWith(origin, "gpu_bounds:")
+                  matchOriginObligation(scan.obligations, origin)
+                else
+                  matchNextArrayObligation(edit scan)
+                end
+                if allow
+                  let query = elideQuery(FactCertified, ElideBodySite, false)
+                  scan.sites = MirCons(own(ProvedSite(scan.functionName, scan.statementIndex, statement, query)), own(scan.sites))
+                end
+              end
+            case MirLet(_, _, value)
+              inspectRuntimeValue(edit scan, statement, value)
+            case MirAssign(_, value)
+              inspectRuntimeValue(edit scan, statement, value)
+            case MirExpressionStatement(value)
+              inspectRuntimeValue(edit scan, statement, value)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  inspectRuntimeValue(edit scan, statement, value)
+                case None
+              end
+            case MirIf(_, thenBody, elseBody)
+              scanGpuStatements(edit scan, thenBody)
+              scanGpuStatements(edit scan, elseBody)
+            case MirWhile(_, inner)
+              scanGpuStatements(edit scan, inner)
+            case MirForRange(_, _, _, _, inner)
+              scanGpuStatements(edit scan, inner)
+            case MirMatch(_, arms)
+              scanGpuArms(edit scan, arms)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Collects `ProvedSite` entries in `ir::elide_apply` preorder for all proved GPU bounds checks.
+  function collectGpuBoundsElisionSites(report: GpuBoundsReport, executable: MirModule) returns MirSeq<ProvedSite>
+    effects [alloc]
+  do
+    if report.provedCount == 0
+      return MirNil
+    end
+    var sites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let owned = obligationsForFunction(report, routine.name)
+          if listLength(owned) > 0
+            var scan = GpuMirScan(routine.name, listClone(owned), 0, 0, 0, MirNil)
+            scanGpuStatements(edit scan, routine.body)
+            sites = reverseOnto(orderedMir(scan.sites), sites)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(sites)
+  end
+
+  -- Convenience entrypoint used by `prove::release_elision` directly from `FlatIndex` + `MirModule`.
+  function collectGpuBoundsSitesForIndex(index: FlatIndex, executable: MirModule) returns MirSeq<ProvedSite>
+    effects [alloc]
+  do
+    let report = analyzeGpuIndexBounds(index)
+    return collectGpuBoundsElisionSites(report, executable)
+  end
+
+  -- Signs proved GPU bounds elision sites into an authenticated `ProvedFactSet` for `ir::elide_apply`.
+  function gpuBoundsElisionFacts(report: GpuBoundsReport, executable: MirModule) returns ProvedFactSet effects [alloc]
+  do
+    let sites = collectGpuBoundsElisionSites(report, executable)
+    match sites
+      case MirNil
+        return noProvedFacts()
+      else
+    end
+    let places: List<String> = listNew()
+    var cursor = sites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          listPush(places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          cursor = unbox(tail)
+      end
+    end
+    let hash = framedField("gpu_bounds", "proved")
+    let signature = hmacText(gpuElisionSecret(), "SAL-FACT-MAC\n" + hash + joinText(places, ""))
+    return ProvedFactSet(hash, hash, signature, Some(signature), sites)
+  end
+
+  -- Proves GPU bounds obligations and applies authenticated elision to `executable`.
+  function proveGpuBoundsElision(program: CheckedFlatProgram, executable: MirModule) returns GpuElisionResult
+    effects [alloc]
+  do
+    let report = analyzeGpuProgramBounds(program)
+    let facts = gpuBoundsElisionFacts(report, executable)
+    let elided = applyElision(executable, facts)
+    return GpuElisionResult(report, facts, elided)
+  end
+end

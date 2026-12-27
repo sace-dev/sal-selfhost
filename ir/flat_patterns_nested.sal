@@ -1,0 +1,357 @@
+namespace ir.flat_patterns_nested
+  use util::text
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::literals
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use ir::flat_branches
+
+  use ir::flat_constructors
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_layouts
+
+  use ir::flat_patterns
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- One pending subpattern test against a lowered value of checked type `subject`.
+  private record PendingPattern
+    pattern: Int
+    value: MirExpression
+    subject: Int
+  end
+
+  -- What runs once every subpattern of an arm or `if let` succeeds.
+  private record MatchLeaf
+    guard: Int
+    bodyList: Int
+    matchedSlot: String
+    place: Option<MirPlace>
+  end
+
+  -- One pattern step together with the remaining pending subpatterns and leaf action.
+  private record PatternStep
+    first: PendingPattern
+    remaining: MirSeq<PendingPattern>
+    leaf: MatchLeaf
+  end
+
+  private function emitUnreachableTrap(edit state: FlatState, id: Int, detail: String) effects [alloc]
+  do
+    let span = flatSpan(edit state, id)
+    listPush(state.sites, TrapSite(state.instance.name, span, Contract, detail))
+    emitFlat(edit state, MirTrapIf(MirExpression(MirExpressionBool(true), MirTypeBool), Contract, ""))
+  end
+
+  -- Lowers a general `match` with nested, or, string, range, record, binding, or guarded arms.
+  function lowerDecisionMatch(edit state: FlatState, id: Int, place: Option<MirPlace>) effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let loweredScrutinee = lowerValue(edit state, leftOf(node))
+    let scrutinee = savedValue(edit state, loweredScrutinee)
+    let subject = nodeType(edit state, leftOf(node))
+    let armsList = rightOf(node)
+    let count = childListLength(state.index.tree, armsList)
+    let matchedSlot = freshName(edit state, "matched")
+    emitFlat(edit state, MirLet(matchedSlot, MirTypeBool, MirExpression(MirExpressionBool(false), MirTypeBool)))
+    var allDiverged = count > 0
+    for position in 0..count
+      let armNode = flatNode(state, childAt(state.index.tree, armsList, position))
+      let rawPattern = leftOf(armNode)
+      var patternId = rawPattern
+      var guardId = 0
+      if rawPattern != 0 and nodeTag(flatNode(state, rawPattern)) == tagPatternGuard()
+        let guardNode = flatNode(state, rawPattern)
+        patternId = leftOf(guardNode)
+        guardId = rightOf(guardNode)
+      end
+      let leaf = MatchLeaf(guardId, rightOf(armNode), matchedSlot, place)
+      let queue: MirSeq<PendingPattern> = MirCons(own(PendingPattern(patternId, scrutinee, subject)), own(MirNil))
+      let outer = state.scope
+      let savedBlock = state.reverse
+      state.reverse = MirNil
+      let diverged = matchQueue(edit state, queue, leaf)
+      let armStatements = orderedMir(state.reverse)
+      state.reverse = savedBlock
+      state.scope = outer
+      if position == 0
+        appendFlat(edit state, armStatements)
+      else
+        emitFlat(edit state, MirIf(negativeCondition(localValue(matchedSlot, MirTypeBool)), armStatements, MirNil))
+      end
+      allDiverged = allDiverged and diverged
+    end
+    if allDiverged
+      emitUnreachableTrap(edit state, id, "match")
+    end
+  end
+
+  -- Lowers an `if let` statement or expression.
+  function lowerIfLet(edit state: FlatState, id: Int, place: Option<MirPlace>) effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let scrutineeId = partOf(state.index.tree, rightOf(node), 0)
+    let thenList = partOf(state.index.tree, rightOf(node), 1)
+    let elseList = partOf(state.index.tree, rightOf(node), 2)
+    let loweredScrutinee = lowerValue(edit state, scrutineeId)
+    let scrutinee = savedValue(edit state, loweredScrutinee)
+    let subject = nodeType(edit state, scrutineeId)
+    let matchedSlot = freshName(edit state, "matched")
+    emitFlat(edit state, MirLet(matchedSlot, MirTypeBool, MirExpression(MirExpressionBool(false), MirTypeBool)))
+    let queue: MirSeq<PendingPattern> = MirCons(own(PendingPattern(leftOf(node), scrutinee, subject)), own(MirNil))
+    let outer = state.scope
+    let thenDiverged = matchQueue(edit state, queue, MatchLeaf(0, thenList, matchedSlot, place))
+    state.scope = outer
+    if hasFlag(node, flagSecond())
+      let elseBody = branchBody(edit state, elseList, place)
+      let elseDiverged = blockDiverges(elseBody)
+      emitFlat(edit state, MirIf(negativeCondition(localValue(matchedSlot, MirTypeBool)), elseBody, MirNil))
+      if thenDiverged and elseDiverged
+        emitUnreachableTrap(edit state, id, "if let")
+      end
+    end
+  end
+
+  private function matchQueue(edit state: FlatState, queue: MirSeq<PendingPattern>, leaf: MatchLeaf) returns Bool effects [alloc]
+  do
+    match queue
+      case MirNil
+        return emitMatchLeaf(edit state, leaf)
+      case MirCons(head, tail)
+        let first = unbox(head)
+        let remaining = unbox(tail)
+        if isWildcardPattern(state, first.pattern)
+          return matchQueue(edit state, remaining, leaf)
+        end
+        let node = flatNode(state, first.pattern)
+        let tag = nodeTag(node)
+        let step = PatternStep(first, remaining, leaf)
+        if tag == tagPatternOr()
+          return matchOrPattern(edit state, step)
+        end
+        if isDirectVariable(state, first.pattern)
+          let valueType = nodeType(edit state, first.pattern)
+          let local = bindLocal(edit state, rightOf(node), valueType)
+          emitFlat(edit state, MirLet(local, first.value.valueType, first.value))
+          return matchQueue(edit state, remaining, leaf)
+        end
+        let target = flatTarget(state, first.pattern)
+        if isVariantTarget(state, target)
+          return matchVariantStep(edit state, step, target)
+        end
+        if tag == tagPatternRecord()
+          return matchRecordStep(edit state, step)
+        end
+        return matchScalarStep(edit state, step)
+    end
+  end
+
+  private function emitMatchLeaf(edit state: FlatState, leaf: MatchLeaf) returns Bool effects [alloc]
+  do
+    let body = branchBody(edit state, leaf.bodyList, leaf.place)
+    let diverged = blockDiverges(body)
+    let mark = MirAssign(PlaceLocal(leaf.matchedSlot, MirTypeBool), MirExpression(MirExpressionBool(true), MirTypeBool))
+    let action: MirSeq<MirStatement> = MirCons(own(mark), own(body))
+    if leaf.guard != 0
+      let guardValue = lowerValue(edit state, leaf.guard)
+      emitFlat(edit state, MirIf(guardValue, action, MirNil))
+    else
+      appendFlat(edit state, action)
+    end
+    return diverged
+  end
+
+  private function matchOrPattern(edit state: FlatState, step: PatternStep) returns Bool effects [alloc]
+  do
+    let list = leftOf(flatNode(state, step.first.pattern))
+    let count = childListLength(state.index.tree, list)
+    var allDiverged = count > 0
+    for position in 0..count
+      let alternative = childAt(state.index.tree, list, position)
+      let pending = PendingPattern(alternative, step.first.value, step.first.subject)
+      let branchQueue: MirSeq<PendingPattern> = MirCons(own(pending), own(step.remaining))
+      let outer = state.scope
+      let savedBlock = state.reverse
+      state.reverse = MirNil
+      let diverged = matchQueue(edit state, branchQueue, step.leaf)
+      let branchStatements = orderedMir(state.reverse)
+      state.reverse = savedBlock
+      state.scope = outer
+      if position == 0
+        appendFlat(edit state, branchStatements)
+      else
+        let condition = negativeCondition(localValue(step.leaf.matchedSlot, MirTypeBool))
+        emitFlat(edit state, MirIf(condition, branchStatements, MirNil))
+      end
+      allDiverged = allDiverged and diverged
+    end
+    return allDiverged
+  end
+
+  private function matchVariantStep(edit state: FlatState, step: PatternStep, target: Int) returns Bool effects [alloc]
+  do
+    let shape = Construction(shapeOf(state.index, step.first.subject), target)
+    let owner = layoutName(edit state, shape.valueType)
+    let label = targetLabel(edit state, owner, shape.target)
+    let tag = variantTag(state, shape.target)
+    let node = flatNode(state, step.first.pattern)
+    let outer = state.scope
+    let savedBlock = state.reverse
+    state.reverse = MirNil
+    var reverseBindings: MirSeq<MirBinding> = MirNil
+    var reversePending: MirSeq<PendingPattern> = MirNil
+    if nodeTag(node) == tagPatternVariant()
+      let list = leftOf(node)
+      for position in 0..childListLength(state.index.tree, list)
+        let child = childAt(state.index.tree, list, position)
+        if isWildcardPattern(state, child)
+          continue
+        end
+        let stored = payloadOf(edit state, shape, position)
+        if stored == 0
+          let childType = nodeType(edit state, child)
+          reversePending = MirCons(own(PendingPattern(child, zeroValue(MirTypeUnit), childType)), own(reversePending))
+          continue
+        end
+        let field = payloadName(edit state, shape.target, position)
+        let output = mirType(edit state, stored)
+        if isDirectVariable(state, child)
+          let childType = nodeType(edit state, child)
+          let childSymbol = rightOf(flatNode(state, child))
+          let local = bindLocal(edit state, childSymbol, childType)
+          reverseBindings = MirCons(own(MirBinding(local, field, output)), own(reverseBindings))
+        else
+          let local = freshName(edit state, "payload")
+          reverseBindings = MirCons(own(MirBinding(local, field, output)), own(reverseBindings))
+          reversePending = MirCons(own(PendingPattern(child, localValue(local, output), stored)), own(reversePending))
+        end
+      end
+    end
+    let nextQueue = reverseOnto(reversePending, step.remaining)
+    let diverged = matchQueue(edit state, nextQueue, step.leaf)
+    let innerBody = orderedMir(state.reverse)
+    state.reverse = savedBlock
+    state.scope = outer
+    let variantArm = MirArm(MirPatternVariant(label, tag, orderedMir(reverseBindings)), innerBody)
+    let missArm = MirArm(MirPatternWildcard, MirNil)
+    let arms: MirSeq<MirArm> = MirCons(own(variantArm), own(MirCons(own(missArm), own(MirNil))))
+    emitFlat(edit state, MirMatch(step.first.value, arms))
+    return diverged
+  end
+
+  private function matchRecordStep(edit state: FlatState, step: PatternStep) returns Bool effects [alloc]
+  do
+    let node = flatNode(state, step.first.pattern)
+    let isRuntime = state.request.mode == ExecutableMir
+    var reversePending: MirSeq<PendingPattern> = MirNil
+    for position in 0..childListLength(state.index.tree, leftOf(node))
+      let child = childAt(state.index.tree, leftOf(node), position)
+      let part = flatNode(state, child)
+      let fieldSymbol = leftOf(part)
+      if isRuntime and isGhostField(state, step.first.subject, fieldSymbol)
+        bindParts(edit state, rightOf(part), zeroValue(MirTypeUnit))
+        continue
+      end
+      let fieldType = nodeType(edit state, child)
+      let output = mirType(edit state, fieldType)
+      let fieldName = flatSymbol(edit state, fieldSymbol)
+      let extracted = savedValue(edit state, MirExpression(MirExpressionField(own(step.first.value), fieldName), output))
+      reversePending = MirCons(own(PendingPattern(rightOf(part), extracted, fieldType)), own(reversePending))
+    end
+    let nextQueue = reverseOnto(reversePending, step.remaining)
+    return matchQueue(edit state, nextQueue, step.leaf)
+  end
+
+  private function matchScalarStep(edit state: FlatState, step: PatternStep) returns Bool effects [alloc]
+  do
+    let node = flatNode(state, step.first.pattern)
+    let tag = nodeTag(node)
+    let outer = state.scope
+    let savedBlock = state.reverse
+    state.reverse = MirNil
+    let diverged = matchQueue(edit state, step.remaining, step.leaf)
+    let innerBody = orderedMir(state.reverse)
+    state.reverse = savedBlock
+    state.scope = outer
+    if tag == tagBool()
+      let condition = if node.links != 0
+        step.first.value
+      else
+        negativeCondition(step.first.value)
+      end
+      emitFlat(edit state, MirIf(condition, innerBody, MirNil))
+      return diverged
+    end
+    if tag == tagText()
+      let source = flatSource(state)
+      let start = nodeOffset(node)
+      let text = unescapedText(source, ByteRange(start + 1, tokenEndAt(source, start) - 1))
+      let expected = MirExpression(MirExpressionString(text), MirTypeString)
+      let condition = MirExpression(MirExpressionBinary(MirOperatorEqual, own(step.first.value), own(expected)), MirTypeBool)
+      emitFlat(edit state, MirIf(condition, innerBody, MirNil))
+      return diverged
+    end
+    if tag == tagPatternRange()
+      let lowerBound = integerPatternValue(edit state, leftOf(node), step.first.value.valueType)
+      let upperBound = integerPatternValue(edit state, rightOf(node), step.first.value.valueType)
+      let lowerCheck = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(step.first.value), own(lowerBound)), MirTypeBool)
+      let upperOperator = if hasFlag(node, flagSecond())
+        MirOperatorLessEqual
+      else
+        MirOperatorLess
+      end
+      let upperCheck = MirExpression(MirExpressionBinary(upperOperator, own(step.first.value), own(upperBound)), MirTypeBool)
+      let nested: MirSeq<MirStatement> = MirCons(own(MirIf(upperCheck, innerBody, MirNil)), own(MirNil))
+      emitFlat(edit state, MirIf(lowerCheck, nested, MirNil))
+      return diverged
+    end
+    match literalAt(state.index, node)
+      case Some(literal)
+        let expected = MirExpression(MirExpressionInteger(ir::mir_operations::integerMagnitude(literal.magnitude, literal.isNegative)), step.first.value.valueType)
+        let condition = MirExpression(MirExpressionBinary(MirOperatorEqual, own(step.first.value), own(expected)), MirTypeBool)
+        emitFlat(edit state, MirIf(condition, innerBody, MirNil))
+        return diverged
+      case None
+    end
+    let _ = flatFailure(edit state, "unsupported pattern")
+    return diverged
+  end
+
+  private function integerPatternValue(edit state: FlatState, id: Int, output: MirType) returns MirExpression effects [alloc]
+  do
+    match literalAt(state.index, flatNode(state, id))
+      case Some(literal)
+        return MirExpression(MirExpressionInteger(ir::mir_operations::integerMagnitude(literal.magnitude, literal.isNegative)), output)
+      case None
+        let _ = flatFailure(edit state, "invalid integer pattern")
+        return zeroValue(output)
+    end
+  end
+end
