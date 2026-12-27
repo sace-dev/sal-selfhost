@@ -8,7 +8,7 @@
 
 use crate::ffi_helpers;
 
-use crate::handles::{ERR_EOF, ERR_INVALID_ARG, ERR_LIMIT, ERR_NOT_FOUND, ERR_OK};
+use crate::handles::{ERR_EOF, ERR_INVALID_ARG, ERR_LIMIT, ERR_NOT_FOUND};
 
 use crate::rt_bridge::read_sal_str;
 

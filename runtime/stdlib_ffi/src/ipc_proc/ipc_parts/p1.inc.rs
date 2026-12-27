@@ -1,5 +1,3 @@
-/// Largest single `unixRead` request; bigger `max_bytes` values are clamped to it.
-pub const IPC_MAX_READ: i64 = 16 * 1024 * 1024;
 /// A bound listener and the identity of the socket file it created.
 struct BoundListener {
     sock: UnixListener,
@@ -33,9 +31,7 @@ fn ipc_bind(path: PathBuf) -> io::Result<BoundListener> {
 }
 // @sace-calls ipc_bind
 // @sace-calls read_name
-/// Binds a Unix-domain listener at the SAL `String` `path`, which must not exist yet.
-#[unsafe(no_mangle)]
-pub extern "C" fn sal_std_ipc_unix_bind(path: i64, out: Option<&mut i64>) -> i32 {
+pub(super) fn unix_bind(path: i64, out: Option<&mut i64>) -> i32 {
     let (Some(slot), Some(path)) = (out, read_name(path)) else { return ERR_INVALID_ARG };
     match ipc_bind(PathBuf::from(path)) {
         Ok(bound) => LISTENERS.insert_out(Arc::new(bound), slot),
@@ -44,9 +40,7 @@ pub extern "C" fn sal_std_ipc_unix_bind(path: i64, out: Option<&mut i64>) -> i32
 }
 // @sace-calls poll_accept
 // @sace-calls deadline_after
-/// Accepts one connection, waiting at most `timeout_ms` (`<= 0`: until one arrives).
-#[unsafe(no_mangle)]
-pub extern "C" fn sal_std_ipc_unix_accept(listener: i64, timeout_ms: i64, out: Option<&mut i64>) -> i32 {
+pub(super) fn unix_accept(listener: i64, timeout_ms: i64, out: Option<&mut i64>) -> i32 {
     let Some(slot) = out else { return ERR_INVALID_ARG };
     let Some(bound) = LISTENERS.with(listener, Arc::clone) else { return ERR_INVALID_HANDLE };
     // Some platforms let the accepted socket inherit `O_NONBLOCK`.
@@ -60,15 +54,11 @@ pub extern "C" fn sal_std_ipc_unix_accept(listener: i64, timeout_ms: i64, out: O
         Err(code) => code,
     }
 }
-/// Closes a listener; its socket file disappears once no `accept` is still using it.
-#[unsafe(no_mangle)]
-pub extern "C" fn sal_std_ipc_unix_listener_close(listener: i64) -> i32 {
+pub(super) fn unix_listener_close(listener: i64) -> i32 {
     LISTENERS.remove_status(listener)
 }
 // @sace-calls read_name
-/// Connects to the listener at the SAL `String` `path`.
-#[unsafe(no_mangle)]
-pub extern "C" fn sal_std_ipc_unix_connect(path: i64, out: Option<&mut i64>) -> i32 {
+pub(super) fn unix_connect(path: i64, out: Option<&mut i64>) -> i32 {
     let (Some(slot), Some(path)) = (out, read_name(path)) else { return ERR_INVALID_ARG };
     match UnixStream::connect(path) {
         Ok(stream) => STREAMS.insert_out(Arc::new(stream), slot),
@@ -80,10 +70,7 @@ fn ipc_timeout(ms: i64) -> Option<Duration> {
     u64::try_from(ms).ok().filter(|m| *m > 0).map(Duration::from_millis)
 }
 // @sace-calls ipc_timeout
-/// Sets the read and write timeouts of a stream (`<= 0`: block forever). A read or write that
-/// times out returns `ERR_TIMEOUT`.
-#[unsafe(no_mangle)]
-pub extern "C" fn sal_std_ipc_unix_set_timeout(stream: i64, read_ms: i64, write_ms: i64) -> i32 {
+pub(super) fn unix_set_timeout(stream: i64, read_ms: i64, write_ms: i64) -> i32 {
     let Some(sock) = STREAMS.with(stream, Arc::clone) else { return ERR_INVALID_HANDLE };
     match sock.set_read_timeout(ipc_timeout(read_ms)).and_then(|()| sock.set_write_timeout(ipc_timeout(write_ms))) {
         Ok(()) => ERR_OK,

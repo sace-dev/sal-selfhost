@@ -43,11 +43,8 @@ extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
 }
 // @sace-calls on_shutdown_signal
 // @sace-calls io_status
-/// Installs the shutdown-flag handler for `SIGINT` and `SIGTERM` (`SA_RESTART`, so blocking
-/// reads resume instead of failing with `EINTR`). Idempotent.
 #[cfg(unix)]
-#[unsafe(no_mangle)]
-pub extern "C" fn sal_std_os_install_shutdown_handler() -> i32 {
+fn install_shutdown_handler_unix() -> i32 {
     // SAFETY: `libc::sigaction` is a plain C struct of integers, a handler address and a
     // `sigset_t`; all-zero bytes are a valid value of every field.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -64,13 +61,24 @@ pub extern "C" fn sal_std_os_install_shutdown_handler() -> i32 {
             return ffi_helpers::io_status(&io::Error::last_os_error());
         }
     }
-    ERR_OK
+    crate::handles::ERR_OK
 }
-/// Installs the Windows console control handler for shutdown events. Idempotent.
-#[cfg(windows)]
+/// Installs the shutdown-flag handler (`SIGINT`/`SIGTERM` with `SA_RESTART` on Unix, console
+/// control handler on Windows). Idempotent.
 #[unsafe(no_mangle)]
 pub extern "C" fn sal_std_os_install_shutdown_handler() -> i32 {
-    super::win_os::install_shutdown_handler(&SHUTDOWN)
+    #[cfg(unix)]
+    {
+        install_shutdown_handler_unix()
+    }
+    #[cfg(windows)]
+    {
+        super::win_os::install_shutdown_handler(&SHUTDOWN)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        crate::handles::ERR_IO
+    }
 }
 /// `1` once `SIGINT` / `SIGTERM` arrived after [`sal_std_os_install_shutdown_handler`] (or the
 /// test hook requested shutdown), else `0`.
