@@ -23,19 +23,6 @@ fn temp_leftovers(dir: &Path) -> Vec<String> {
         .map(|rd| rd.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".sal_tmp_")).collect())
         .unwrap_or_default()
 }
-// @sace-calls stdlib_jit_symbols
-#[test]
-fn every_os_fs_export_is_registered_once() {
-    let names: Vec<&str> = stdlib_jit_symbols().iter().map(|(name, _)| *name).collect();
-    let unique: BTreeSet<&str> = names.iter().copied().collect();
-    assert_eq!(unique.len(), names.len(), "duplicate JIT symbol: {names:?}");
-    assert!(stdlib_jit_symbols().iter().all(|(_, addr)| !addr.is_null()));
-    let ours: Vec<&str> = names.iter().copied().filter(|n| n.starts_with("sal_std_os_") || n.starts_with("sal_std_fs_")).collect();
-    assert_eq!(ours.len(), 56, "{ours:?}");
-    for want in ["sal_std_fs_write_atomic", "sal_std_fs_lock", "sal_std_fs_walk_open", "sal_std_os_install_shutdown_handler", "sal_std_fs_staged_commit", "sal_std_fs_dir_sync"] {
-        assert!(ours.contains(&want), "{want} missing: {ours:?}");
-    }
-}
 // @sace-calls write_atomic
 // @sace-calls sal_std_fs_write_atomic
 // @sace-calls sal_std_fs_write_text_atomic

@@ -30,10 +30,6 @@ use sal_stdlib_ffi::os_fs::fs::{
 
 use sal_stdlib_ffi::rt_bridge::{read_sal_bytes, read_sal_str};
 
-use sal_stdlib_ffi::stdlib_jit_symbols;
-
-use std::collections::BTreeSet;
-
 use std::fs;
 
 use std::os::unix::fs::{PermissionsExt, symlink};

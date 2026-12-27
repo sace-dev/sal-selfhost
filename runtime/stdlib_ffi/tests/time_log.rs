@@ -7,8 +7,6 @@
 
 mod common;
 
-use sal_stdlib_ffi::stdlib_jit_symbols;
-
 use sal_stdlib_ffi::time_log::{
     log_write_text, sal_std_log_captured_byte, sal_std_log_captured_len, sal_std_log_clear_captured, sal_std_log_set_capture,
     sal_std_log_write, sal_std_time_monotonic_ns, sal_std_time_sleep_ms, sal_std_time_unix_ms, take_captured_text,

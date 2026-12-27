@@ -31,10 +31,6 @@ use sal_stdlib_ffi::handles::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, ERR_LIMIT, ER
 
 use sal_stdlib_ffi::rt_bridge::read_sal_bytes;
 
-use sal_stdlib_ffi::stdlib_jit_symbols;
-
-use std::collections::BTreeSet;
-
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 include!("crypto_parts/p1.inc.rs");

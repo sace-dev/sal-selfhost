@@ -47,7 +47,7 @@ def invoke(command, environment=None):
 
 
 def abi_objects(compiler, folder, kind="", extra_flags=()):
-    """Emit and compile all 12 pure-SAL runtime ABI objects + 4 grouped runtime units."""
+    """Emit and compile all 10 pure-SAL runtime ABI objects + 4 grouped runtime units."""
     compiler = compiler or shutil.which("sal3") or (Path.home() / ".local" / "bin" / "sal3")
     probe = subprocess.run(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
                            input="", capture_output=True, text=True, check=False).stdout
