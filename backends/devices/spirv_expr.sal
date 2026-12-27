@@ -1,0 +1,417 @@
+namespace backends.devices.spirv_expr
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_bindings
+
+  use backends::devices::spirv_intrinsics
+
+  use util::text
+
+  -- SPIR-V 1.6 SSA expression lowering for scalars, composites, casts, and math.
+
+  private function binaryOpcode(operator: MirBinaryOperator, operandType: MirType) returns UInt32
+  do
+    let floating = spirvIsFloatType(operandType)
+    let unsigned = spirvIsUnsignedType(operandType)
+    return match operator
+      case MirOperatorAdd
+        if floating
+          129
+        else
+          128
+        end
+      case MirOperatorSubtract
+        if floating
+          131
+        else
+          130
+        end
+      case MirOperatorMultiply
+        if floating
+          133
+        else
+          132
+        end
+      case MirOperatorDivide
+        if floating
+          136
+        else if unsigned
+          134
+        else
+          135
+        end
+      case MirOperatorRemainder
+        if unsigned
+          137
+        else
+          138
+        end
+      case MirOperatorEqual
+        if floating
+          180
+        else
+          170
+        end
+      case MirOperatorNotEqual
+        if floating
+          183
+        else
+          171
+        end
+      case MirOperatorLess
+        if floating
+          184
+        else if unsigned
+          176
+        else
+          177
+        end
+      case MirOperatorLessEqual
+        if floating
+          188
+        else if unsigned
+          178
+        else
+          179
+        end
+      case MirOperatorGreater
+        if floating
+          186
+        else if unsigned
+          172
+        else
+          173
+        end
+      case MirOperatorGreaterEqual
+        if floating
+          190
+        else if unsigned
+          174
+        else
+          175
+        end
+      case MirOperatorAnd
+        167
+      case MirOperatorOr
+        166
+      case MirOperatorBitAnd
+        199
+      case MirOperatorBitOr
+        197
+      case MirOperatorBitXor
+        198
+      case MirOperatorShiftLeft
+        196
+      case MirOperatorShiftRight
+        if unsigned
+          194
+        else
+          195
+        end
+      case MirOperatorImplies
+        166
+    end
+  end
+
+  private function floatMathInstruction(operator: MirFloatOperation) returns UInt32
+  do
+    return match operator
+      case MirFloatSquareRoot
+        31
+      case MirFloatAbsolute
+        4
+      case MirFloatFloor
+        8
+      case MirFloatCeiling
+        9
+      case MirFloatTruncate
+        3
+      case MirFloatMinimum
+        37
+      case MirFloatMaximum
+        40
+      case MirFloatSine
+        13
+      case MirFloatCosine
+        14
+      case MirFloatTangent
+        15
+      case MirFloatExponential
+        27
+      case MirFloatNaturalLog
+        28
+      case MirFloatArcTangent2
+        25
+      case MirFloatPower
+        26
+      else
+        0
+    end
+  end
+
+  private function fieldMemberIndex(emitter: SpirvEmitter, recordType: MirType, fieldName: String) returns Int effects [alloc]
+  do
+    let recordName = match recordType
+      case MirTypeRecord(name)
+        name
+      case MirTypeContainer(name, _)
+        name
+      else
+        ""
+    end
+    match findRecordDeclaration(emitter.records, recordName)
+      case None
+        return -1
+      case Some(declaration)
+        var cursor = declaration.fields
+        var index = 0
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if unbox(head).name == fieldName
+                return index
+              end
+              index = index + 1
+              cursor = unbox(tail)
+          end
+        end
+        return -1
+    end
+  end
+
+  private function bindingFromExpression(emitter: SpirvEmitter, expression: MirExpression) returns Option<SpirvBindingEntry>
+    effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        spirvFindBinding(emitter, name)
+      else
+        None
+    end
+  end
+
+  function spirvEmitExpressionList(edit emitter: SpirvEmitter, expressions: MirSeq<MirExpression>) returns List<UInt32>
+    effects [alloc]
+  do
+    let resultIds: List<UInt32> = listNew()
+    var cursor = expressions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(resultIds, spirvEmitExpression(edit emitter, unbox(head)))
+          cursor = unbox(tail)
+      end
+    end
+    return resultIds
+  end
+
+  private function emitGpuAccess(edit emitter: SpirvEmitter, value: MirExpression) returns UInt32 effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "$gpu.workgroup_barrier" or symbol == "$gpu.storage_barrier" or symbol == "$gpu.subgroup_barrier"
+          return spirvEmitBarrier(edit emitter, symbol)
+        end
+        if symbol == "$gpu.subgroup_ballot" or symbol == "$gpu.subgroup_add"
+          let operandIds = spirvEmitExpressionList(edit emitter, arguments)
+          return spirvEmitSubgroup(edit emitter, value, operandIds)
+        end
+        let builtinLoaded = spirvEmitBuiltinLoad(edit emitter, symbol)
+        if builtinLoaded != 0
+          return builtinLoaded
+        end
+        let unchecked = endsWith(symbol, "$unchecked")
+        let baseSymbol = if unchecked
+          stringSlice(symbol, 0, stringLength(symbol) - 10)
+        else
+          symbol
+        end
+        match arguments
+          case MirCons(first, rest)
+            match bindingFromExpression(emitter, unbox(first))
+              case None
+                return spirvFail(edit emitter, "unknown SPIR-V GPU binding")
+              case Some(binding)
+                if baseSymbol == "$gpu.uniform_read"
+                  let elementPointer = spirvTypePointer(edit emitter, 2, binding.elementTypeId)
+                  let zeroId = spirvConstantUInt32(edit emitter, 0)
+                  let fieldPointer = spirvNextId(edit emitter)
+                  spirvAppendBinary(edit emitter.sections.functions, 65, SpirvBinaryTriple(elementPointer, fieldPointer, binding.variableId, zeroId))
+                  let loadedId = spirvNextId(edit emitter)
+                  spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(binding.elementTypeId, loadedId, fieldPointer))
+                  return loadedId
+                end
+                match unbox(rest)
+                  case MirCons(second, afterIndex)
+                    let indexId = spirvEmitExpression(edit emitter, unbox(second))
+                    if baseSymbol == "$gpu.storage_write_at" or baseSymbol == "$gpu.workgroup_write_at"
+                      match unbox(afterIndex)
+                        case MirCons(third, _)
+                          let writtenId = spirvEmitExpression(edit emitter, unbox(third))
+                          let pointerId = spirvEmitIndexedPointer(edit emitter, SpirvAccessRequest(binding, indexId, unchecked))
+                          spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, writtenId, 0))
+                          return 0
+                        case MirNil
+                          return spirvFail(edit emitter, "buffer write missing value")
+                      end
+                    end
+                    let pointerId = spirvEmitIndexedPointer(edit emitter, SpirvAccessRequest(binding, indexId, unchecked))
+                    let loadedId = spirvNextId(edit emitter)
+                    spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(binding.elementTypeId, loadedId, pointerId))
+                    return loadedId
+                  case MirNil
+                    return spirvFail(edit emitter, "buffer access missing index")
+                end
+            end
+          case MirNil
+            return spirvFail(edit emitter, "GPU intrinsic missing binding")
+        end
+      else
+        return spirvFail(edit emitter, "invalid GPU intrinsic expression")
+    end
+  end
+
+  private function emitCastExpression(
+    edit emitter: SpirvEmitter,
+    targetType: MirType,
+    operandExpression: MirExpression
+  ) returns UInt32
+    effects [alloc]
+  do
+    let resultType = spirvMirType(edit emitter, targetType)
+    let operandId = spirvEmitExpression(edit emitter, operandExpression)
+    let targetFloat = spirvIsFloatType(targetType)
+    let sourceFloat = spirvIsFloatType(operandExpression.valueType)
+    let opcode: UInt32 = if targetFloat and not sourceFloat
+      if spirvIsUnsignedType(operandExpression.valueType)
+        112
+      else
+        111
+      end
+    else if not targetFloat and sourceFloat
+      if spirvIsUnsignedType(targetType)
+        109
+      else
+        110
+      end
+    else if targetFloat
+      115
+    else if spirvIsUnsignedType(targetType)
+      113
+    else
+      114
+    end
+    let resultId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, opcode, SpirvTernaryOperands(resultType, resultId, operandId))
+    return resultId
+  end
+
+  function spirvEmitExpression(edit emitter: SpirvEmitter, expression: MirExpression) returns UInt32 effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(number)
+        if spirvIsUnsignedType(expression.valueType)
+          spirvConstantUInt32(edit emitter, number as UInt32)
+        else
+          spirvConstantInt32(edit emitter, number as Int32)
+        end
+      case MirExpressionFloat(number)
+        spirvConstantFloat32(edit emitter, number as Float32)
+      case MirExpressionBool(truth)
+        spirvConstantBool(edit emitter, truth)
+      case MirExpressionLocal(name)
+        match spirvFindLocal(emitter, name)
+          case Some(localEntry)
+            let loadedId = spirvNextId(edit emitter)
+            spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(localEntry.spirvTypeId, loadedId, localEntry.variableId))
+            loadedId
+          case None
+            spirvConstantUInt32(edit emitter, 0)
+        end
+      case MirExpressionField(baseBox, fieldName)
+        let resultType = spirvMirType(edit emitter, expression.valueType)
+        let baseExpression = unbox(baseBox)
+        let baseId = spirvEmitExpression(edit emitter, baseExpression)
+        let memberIndex = fieldMemberIndex(emitter, baseExpression.valueType, fieldName)
+        if memberIndex < 0
+          spirvFail(edit emitter, "unknown SPIR-V field " + fieldName)
+        else
+          let extractedId = spirvNextId(edit emitter)
+          spirvAppendBinary(edit emitter.sections.functions, 81, SpirvBinaryTriple(resultType, extractedId, baseId, memberIndex as UInt32))
+          extractedId
+        end
+      case MirExpressionUnary(operator, operandBox)
+        let resultType = spirvMirType(edit emitter, expression.valueType)
+        let operandExpression = unbox(operandBox)
+        let operandId = spirvEmitExpression(edit emitter, operandExpression)
+        let opcode: UInt32 = match operator
+          case MirOperatorNegate
+            if spirvIsFloatType(operandExpression.valueType)
+              127
+            else
+              126
+            end
+          case MirOperatorNot
+            168
+          case MirOperatorBitNot
+            200
+        end
+        let resultId = spirvNextId(edit emitter)
+        spirvAppendThree(edit emitter.sections.functions, opcode, SpirvTernaryOperands(resultType, resultId, operandId))
+        resultId
+      case MirExpressionBinary(operator, leftBox, rightBox)
+        let resultType = spirvMirType(edit emitter, expression.valueType)
+        let leftExpression = unbox(leftBox)
+        let leftId = spirvEmitExpression(edit emitter, leftExpression)
+        let rightId = spirvEmitExpression(edit emitter, unbox(rightBox))
+        let opcode = binaryOpcode(operator, leftExpression.valueType)
+        let resultId = spirvNextId(edit emitter)
+        spirvAppendBinary(edit emitter.sections.functions, opcode, SpirvBinaryTriple(resultType, resultId, leftId, rightId))
+        resultId
+      case MirExpressionCast(operandBox)
+        emitCastExpression(edit emitter, expression.valueType, unbox(operandBox))
+      case MirExpressionFloatMath(operator, arguments)
+        let resultType = spirvMirType(edit emitter, expression.valueType)
+        let operandIds = spirvEmitExpressionList(edit emitter, arguments)
+        let glslInstruction = floatMathInstruction(operator)
+        if glslInstruction == 0
+          spirvFail(edit emitter, "unsupported SPIR-V float math operation")
+        else
+          let resultId = spirvNextId(edit emitter)
+          let operands: List<UInt32> = listNew()
+          listPush(operands, resultType)
+          listPush(operands, resultId)
+          listPush(operands, emitter.glslExtendedId)
+          listPush(operands, glslInstruction)
+          for index in 0..listLength(operandIds)
+            listPush(operands, listGet(operandIds, index))
+          end
+          spirvAppendInstruction(edit emitter.sections.functions, 12, operands)
+          resultId
+        end
+      case MirExpressionVariant(_, tag, _)
+        spirvConstantUInt32(edit emitter, tag as UInt32)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if startsWith(symbol, "$simd.")
+          let operandIds = spirvEmitExpressionList(edit emitter, arguments)
+          spirvEmitSimdCall(edit emitter, expression, operandIds)
+        else if startsWith(symbol, "$gpu.")
+          emitGpuAccess(edit emitter, expression)
+        else
+          spirvFail(edit emitter, "unsupported SPIR-V runtime call " + symbol)
+        end
+      else
+        spirvConstantUInt32(edit emitter, 0)
+    end
+  end
+end

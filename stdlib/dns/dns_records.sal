@@ -1,0 +1,364 @@
+namespace stdlib.dns
+  -- Errors returned by RFC 1035 DNS wire encoding and decoding.
+  choice DnsError
+    TruncatedPacket
+    InvalidLabelLength
+    NameTooLong
+    CompressionLoop
+    InvalidPointerOffset
+    InvalidRecordData
+    InvalidIpv4Address
+  end
+
+  -- Common DNS resource record types (RFC 1035, RFC 2782, RFC 3596).
+  choice DnsRecordType
+    AddressA
+    CanonicalName
+    MailExchange
+    TextData
+    AddressAaaa
+    ServiceLocator
+    Unknown(code: UInt16)
+  end
+
+  -- Typed payload of a decoded or outbound DNS resource record.
+  choice DnsRecordData
+    Ipv4(octets: List<UInt8>)
+    Ipv6(octets: List<UInt8>)
+    CnameTarget(domainName: String)
+    TxtChunks(chunks: List<String>)
+    MxEntry(preference: UInt16, exchange: String)
+    SrvEntry(priority: UInt16, weight: UInt16, port: UInt16, target: String)
+    RawPayload(payload: List<UInt8>)
+  end
+
+  -- Decoded domain name and wire offset immediately following the name field.
+  record DecodedName
+    domainName: String
+    nextOffset: Int
+  end
+
+  -- Converts a `Bytes` buffer into an owned `List<UInt8>` suitable for record storage.
+  function bytesToOctets(data: Bytes) returns List<UInt8> effects [alloc]
+  do
+    let output: List<UInt8> = listNew()
+    let byteCount = bytesLength(data)
+    for cursor in 0..byteCount
+      listPush(output, bytesGet(data, cursor))
+    end
+    return output
+  end
+
+  -- Converts a `List<UInt8>` back into a contiguous `Bytes` buffer.
+  function octetsToBytes(octets: List<UInt8>) returns Bytes effects [alloc]
+  do
+    let output = bytesNew()
+    let byteCount = listLength(octets)
+    for cursor in 0..byteCount
+      bytesPush(output, listGet(octets, cursor))
+    end
+    return output
+  end
+
+  -- Converts a typed `DnsRecordType` to its 16-bit wire QTYPE/TYPE code.
+  function recordTypeToCode(recordType: DnsRecordType) returns UInt16
+  do
+    return match recordType
+      case DnsRecordType::AddressA
+        1 as UInt16
+      case DnsRecordType::CanonicalName
+        5 as UInt16
+      case DnsRecordType::MailExchange
+        15 as UInt16
+      case DnsRecordType::TextData
+        16 as UInt16
+      case DnsRecordType::AddressAaaa
+        28 as UInt16
+      case DnsRecordType::ServiceLocator
+        33 as UInt16
+      case DnsRecordType::Unknown(code)
+        code
+    end
+  end
+
+  -- Parses a 16-bit wire TYPE/QTYPE code into a typed `DnsRecordType`.
+  function recordTypeFromCode(wireCode: UInt16) returns DnsRecordType
+  do
+    if wireCode == 1 as UInt16
+      return DnsRecordType::AddressA
+    end
+    if wireCode == 5 as UInt16
+      return DnsRecordType::CanonicalName
+    end
+    if wireCode == 15 as UInt16
+      return DnsRecordType::MailExchange
+    end
+    if wireCode == 16 as UInt16
+      return DnsRecordType::TextData
+    end
+    if wireCode == 28 as UInt16
+      return DnsRecordType::AddressAaaa
+    end
+    if wireCode == 33 as UInt16
+      return DnsRecordType::ServiceLocator
+    end
+    return DnsRecordType::Unknown(code: wireCode)
+  end
+
+  -- Encodes an RFC 1035 domain name into length-prefixed labels ending with 0x00.
+  function encodeDomainName(edit writer: stdlib::bytes::ByteWriter, domainName: String) returns Result<Unit, DnsError>
+    effects [alloc]
+  do
+    let totalLength = stringLength(domainName)
+    if totalLength == 0 or domainName == "."
+      stdlib::bytes::writeU8(edit writer, 0 as UInt8)
+      return Ok()
+    end
+    var effectiveLength = totalLength
+    if stringByteAt(domainName, effectiveLength - 1) == 46
+      effectiveLength = effectiveLength - 1
+    end
+    var wireLength = 0
+    var labelStart = 0
+    var cursor = 0
+    while cursor <= effectiveLength
+      let atDot = cursor == effectiveLength or stringByteAt(domainName, cursor) == 46
+      if atDot
+        let labelBytes = cursor - labelStart
+        if labelBytes <= 0 or labelBytes > 63
+          return Err(DnsError::InvalidLabelLength)
+        end
+        wireLength = wireLength + 1 + labelBytes
+        if wireLength + 1 > 255
+          return Err(DnsError::NameTooLong)
+        end
+        stdlib::bytes::writeU8(edit writer, labelBytes as UInt8)
+        stdlib::bytes::writeBytes(edit writer, bytesFromString(stringSlice(domainName, labelStart, cursor)))
+        labelStart = cursor + 1
+      end
+      cursor = cursor + 1
+    end
+    stdlib::bytes::writeU8(edit writer, 0 as UInt8)
+    return Ok()
+  end
+
+  private function offsetSeen(visited: List<Int>, target: Int) returns Bool
+  do
+    let count = listLength(visited)
+    for cursor in 0..count
+      if listGet(visited, cursor) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Decodes an RFC 1035 domain name at `offset` with compression pointer following and loop guards.
+  function decodeDomainName(packet: Bytes, offset: Int) returns Result<DecodedName, DnsError> effects [alloc]
+  do
+    let packetLength = bytesLength(packet)
+    if offset < 0 or offset >= packetLength
+      return Err(DnsError::TruncatedPacket)
+    end
+    let visited: List<Int> = listNew()
+    let nameBytes = bytesNew()
+    var cursor = offset
+    var jumped = false
+    var resumeOffset = offset
+    var jumpCount = 0
+    var wireAccumulated = 0
+    while true
+      if cursor < 0 or cursor >= packetLength
+        return Err(DnsError::TruncatedPacket)
+      end
+      let tag = bytesGet(packet, cursor) as Int
+      if tag == 0
+        let finalNext = if jumped
+          resumeOffset
+        else
+          cursor + 1
+        end
+        return Ok(DecodedName(domainName: bytesToString(nameBytes), nextOffset: finalNext))
+      end
+      let highBits = tag & 192
+      if highBits == 192
+        if cursor + 1 >= packetLength
+          return Err(DnsError::TruncatedPacket)
+        end
+        let pointerTarget = (tag & 63) * 256 + bytesGet(packet, cursor + 1) as Int
+        if pointerTarget >= packetLength
+          return Err(DnsError::InvalidPointerOffset)
+        end
+        if pointerTarget == cursor or offsetSeen(visited, pointerTarget) or offsetSeen(visited, cursor) or jumpCount >= 16
+          return Err(DnsError::CompressionLoop)
+        end
+        listPush(visited, cursor)
+        jumpCount = jumpCount + 1
+        if not jumped
+          resumeOffset = cursor + 2
+          jumped = true
+        end
+        cursor = pointerTarget
+      else if highBits != 0
+        return Err(DnsError::InvalidLabelLength)
+      else
+        if cursor + 1 + tag > packetLength
+          return Err(DnsError::TruncatedPacket)
+        end
+        wireAccumulated = wireAccumulated + 1 + tag
+        if wireAccumulated >= 255
+          return Err(DnsError::NameTooLong)
+        end
+        if bytesLength(nameBytes) > 0
+          bytesPush(nameBytes, 46 as UInt8)
+        end
+        let labelSlice = bytesSlice(packet, cursor + 1, cursor + 1 + tag)
+        bytesAppend(nameBytes, labelSlice)
+        cursor = cursor + 1 + tag
+      end
+    end
+    return Err(DnsError::CompressionLoop)
+  end
+
+  -- Encodes typed DNS record RDATA into wire bytes.
+  function encodeRecordData(recordData: DnsRecordData) returns Result<Bytes, DnsError> effects [alloc]
+  do
+    var writer = stdlib::bytes::writerNew()
+    match recordData
+      case DnsRecordData::Ipv4(octets)
+        if listLength(octets) != 4
+          return Err(DnsError::InvalidRecordData)
+        end
+        stdlib::bytes::writeBytes(edit writer, octetsToBytes(octets))
+      case DnsRecordData::Ipv6(octets)
+        if listLength(octets) != 16
+          return Err(DnsError::InvalidRecordData)
+        end
+        stdlib::bytes::writeBytes(edit writer, octetsToBytes(octets))
+      case DnsRecordData::CnameTarget(domainName)
+        try encodeDomainName(edit writer, domainName)
+      case DnsRecordData::TxtChunks(chunks)
+        let count = listLength(chunks)
+        for cursor in 0..count
+          let chunkBytes = bytesFromString(listGet(chunks, cursor))
+          let chunkLength = bytesLength(chunkBytes)
+          if chunkLength > 255
+            return Err(DnsError::InvalidRecordData)
+          end
+          stdlib::bytes::writeU8(edit writer, chunkLength as UInt8)
+          stdlib::bytes::writeBytes(edit writer, chunkBytes)
+        end
+      case DnsRecordData::MxEntry(preference, exchange)
+        stdlib::bytes::writeU16Be(edit writer, preference)
+        try encodeDomainName(edit writer, exchange)
+      case DnsRecordData::SrvEntry(priority, weight, port, target)
+        stdlib::bytes::writeU16Be(edit writer, priority)
+        stdlib::bytes::writeU16Be(edit writer, weight)
+        stdlib::bytes::writeU16Be(edit writer, port)
+        try encodeDomainName(edit writer, target)
+      case DnsRecordData::RawPayload(payload)
+        stdlib::bytes::writeBytes(edit writer, octetsToBytes(payload))
+    end
+    return Ok(stdlib::bytes::writerFinish(take writer))
+  end
+
+  -- Span of an RDATA slice inside the full DNS packet (needed for compression pointer decoding).
+  record RecordDataSpan
+    recordType: DnsRecordType
+    offset: Int
+    byteLength: Int
+  end
+
+  private function readU16BeAt(data: Bytes, offset: Int) returns UInt16
+  do
+    return bytesGet(data, offset) as UInt16 << 8 | bytesGet(data, offset + 1) as UInt16
+  end
+
+  -- Decodes typed DNS record RDATA from `packet` at `span`.
+  function decodeRecordData(packet: Bytes, span: RecordDataSpan) returns Result<DnsRecordData, DnsError> effects [alloc]
+  do
+    let endOffset = span.offset + span.byteLength
+    if span.offset < 0 or span.byteLength < 0 or endOffset > bytesLength(packet)
+      return Err(DnsError::TruncatedPacket)
+    end
+    return match span.recordType
+      case DnsRecordType::AddressA
+        if span.byteLength != 4
+          Err(DnsError::InvalidRecordData)
+        else
+          Ok(DnsRecordData::Ipv4(octets: bytesToOctets(bytesSlice(packet, span.offset, endOffset))))
+        end
+      case DnsRecordType::AddressAaaa
+        if span.byteLength != 16
+          Err(DnsError::InvalidRecordData)
+        else
+          Ok(DnsRecordData::Ipv6(octets: bytesToOctets(bytesSlice(packet, span.offset, endOffset))))
+        end
+      case DnsRecordType::CanonicalName
+        let decoded = try decodeDomainName(packet, span.offset)
+        if decoded.nextOffset != endOffset
+          Err(DnsError::InvalidRecordData)
+        else
+          Ok(DnsRecordData::CnameTarget(domainName: decoded.domainName))
+        end
+      case DnsRecordType::TextData
+        let chunks: List<String> = listNew()
+        var cursor = span.offset
+        while cursor < endOffset
+          let chunkLength = bytesGet(packet, cursor) as Int
+          cursor = cursor + 1
+          if cursor + chunkLength > endOffset
+            return Err(DnsError::InvalidRecordData)
+          end
+          listPush(chunks, bytesToString(bytesSlice(packet, cursor, cursor + chunkLength)))
+          cursor = cursor + chunkLength
+        end
+        Ok(DnsRecordData::TxtChunks(chunks: chunks))
+      case DnsRecordType::MailExchange
+        if span.byteLength < 3
+          Err(DnsError::InvalidRecordData)
+        else
+          let preference = readU16BeAt(packet, span.offset)
+          let exchange = try decodeDomainName(packet, span.offset + 2)
+          if exchange.nextOffset != endOffset
+            Err(DnsError::InvalidRecordData)
+          else
+            Ok(DnsRecordData::MxEntry(preference: preference, exchange: exchange.domainName))
+          end
+        end
+      case DnsRecordType::ServiceLocator
+        if span.byteLength < 7
+          Err(DnsError::InvalidRecordData)
+        else
+          let priority = readU16BeAt(packet, span.offset)
+          let weight = readU16BeAt(packet, span.offset + 2)
+          let port = readU16BeAt(packet, span.offset + 4)
+          let target = try decodeDomainName(packet, span.offset + 6)
+          if target.nextOffset != endOffset
+            Err(DnsError::InvalidRecordData)
+          else
+            Ok(DnsRecordData::SrvEntry(priority: priority, weight: weight, port: port, target: target.domainName))
+          end
+        end
+      case DnsRecordType::Unknown(_)
+        Ok(DnsRecordData::RawPayload(payload: bytesToOctets(bytesSlice(packet, span.offset, endOffset))))
+    end
+  end
+
+  -- Formats a 4-byte IPv4 address into dotted-decimal notation.
+  function formatIpv4(octets: List<UInt8>) returns Result<String, DnsError> effects [alloc]
+  do
+    if listLength(octets) != 4
+      return Err(DnsError::InvalidIpv4Address)
+    end
+    var output = ""
+    for cursor in 0..4
+      if cursor > 0
+        output = stringConcat(output, ".")
+      end
+      let octetValue = listGet(octets, cursor) as UInt64
+      output = stringConcat(output, stdlib::text::formatUInt64(octetValue))
+    end
+    return Ok(output)
+  end
+end

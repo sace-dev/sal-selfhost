@@ -1,0 +1,390 @@
+namespace stdlib.gpu.mesh
+  use stdlib::gpu
+
+  use stdlib::gpu::scene
+
+  -- Pure-SAL meshlet builder, bounding-sphere + normal-cone packer (standard 64-vertex /
+  -- 124-triangle meshlets), and GPU-compatible frustum + backface cone culling.
+
+  record MeshletBuildConfig
+    vertexLimit: Int
+    primitiveLimit: Int
+  end
+
+  record MeshGeometry
+    positions: List<Vector3>
+    triangleIndices: List<Int>
+  end
+
+  record PackedNormalCone
+    axisX: Int8
+    axisY: Int8
+    axisZ: Int8
+    cutoff: Int8
+  end
+
+  record MeshletBounds
+    center: Vector3
+    radius: Float64
+    coneApex: Vector3
+    coneAxis: Vector3
+    coneCutoff: Float64
+    packedCone: PackedNormalCone
+  end
+
+  record Meshlet
+    vertexIndices: List<Int>
+    primitiveIndices: List<UInt8>
+    bounds: MeshletBounds
+  end
+
+  record MeshletBuildResult
+    meshlets: List<Meshlet>
+    totalVertices: Int
+    totalPrimitives: Int
+  end
+
+  record MeshletCullStats
+    totalCount: Int
+    frustumVisibleCount: Int
+    visibleIndices: List<Int>
+  end
+
+  function meshletDefaultVertexLimit() returns Int
+  do
+    return 64
+  end
+
+  function meshletDefaultPrimitiveLimit() returns Int
+  do
+    return 124
+  end
+
+  function meshletDefaultConfig() returns MeshletBuildConfig
+  do
+    return MeshletBuildConfig(vertexLimit: 64, primitiveLimit: 124)
+  end
+
+  private function packSignedNorm(value: Float64) returns Int8
+  do
+    var clamped = value
+    if clamped < -1.0
+      clamped = -1.0
+    else if clamped > 1.0
+      clamped = 1.0
+    end
+    let scaled = clamped * 127.0
+    var rounded = 0
+    if scaled >= 0.0
+      rounded = (scaled + 0.5) as Int
+    else
+      rounded = (scaled - 0.5) as Int
+    end
+    if rounded > 127
+      rounded = 127
+    else if rounded < -127
+      rounded = -127
+    end
+    return rounded as Int8
+  end
+
+  private function packCutoffConservative(cutoff: Float64) returns Int8
+  do
+    if cutoff >= 1.0
+      return 127
+    end
+    if cutoff <= -1.0
+      return -127
+    end
+    let scaled = cutoff * 127.0
+    var quantized = scaled as Int
+    if (quantized as Float64) < scaled
+      quantized = quantized + 1
+    end
+    if quantized > 127
+      quantized = 127
+    else if quantized < -127
+      quantized = -127
+    end
+    return quantized as Int8
+  end
+
+  private function computeBoundingSphere(positions: List<Vector3>, vertexIndices: List<Int>) returns Vector4
+  do
+    let count = listLength(vertexIndices)
+    if count == 0
+      return Vector4(axisX: 0.0, axisY: 0.0, axisZ: 0.0, axisW: 0.0)
+    end
+    let firstPoint = listGet(positions, listGet(vertexIndices, 0))
+    var minimumX = firstPoint.axisX
+    var maximumX = firstPoint.axisX
+    var minimumY = firstPoint.axisY
+    var maximumY = firstPoint.axisY
+    var minimumZ = firstPoint.axisZ
+    var maximumZ = firstPoint.axisZ
+    for index in 1..count
+      let point = listGet(positions, listGet(vertexIndices, index))
+      if point.axisX < minimumX
+        minimumX = point.axisX
+      end
+      if point.axisX > maximumX
+        maximumX = point.axisX
+      end
+      if point.axisY < minimumY
+        minimumY = point.axisY
+      end
+      if point.axisY > maximumY
+        maximumY = point.axisY
+      end
+      if point.axisZ < minimumZ
+        minimumZ = point.axisZ
+      end
+      if point.axisZ > maximumZ
+        maximumZ = point.axisZ
+      end
+    end
+    let center = Vector3(axisX: (minimumX + maximumX) * 0.5, axisY: (minimumY + maximumY) * 0.5, axisZ: (minimumZ + maximumZ) * 0.5)
+    var radiusSquared = 0.0
+    for index in 0..count
+      let point = listGet(positions, listGet(vertexIndices, index))
+      let delta = vector3Subtract(point, center)
+      let distSquared = vector3Dot(delta, delta)
+      if distSquared > radiusSquared
+        radiusSquared = distSquared
+      end
+    end
+    return Vector4(axisX: center.axisX, axisY: center.axisY, axisZ: center.axisZ, axisW: f64Sqrt(radiusSquared))
+  end
+
+  private function computeMeshletBounds(
+    positions: List<Vector3>,
+    vertexIndices: List<Int>,
+    primitiveIndices: List<UInt8>
+  ) returns MeshletBounds
+    effects [alloc]
+  do
+    let sphere = computeBoundingSphere(positions, vertexIndices)
+    let center = Vector3(axisX: sphere.axisX, axisY: sphere.axisY, axisZ: sphere.axisZ)
+    let radius = sphere.axisW
+    let triangleCount = listLength(primitiveIndices) / 3
+    let normals: List<Vector3> = listNew()
+    var sumNormal = vector3Zero()
+    for triangle in 0..triangleCount
+      let localZero = listGet(primitiveIndices, triangle * 3) as Int
+      let localOne = listGet(primitiveIndices, triangle * 3 + 1) as Int
+      let localTwo = listGet(primitiveIndices, triangle * 3 + 2) as Int
+      let pointZero = listGet(positions, listGet(vertexIndices, localZero))
+      let pointOne = listGet(positions, listGet(vertexIndices, localOne))
+      let pointTwo = listGet(positions, listGet(vertexIndices, localTwo))
+      let edgeOne = vector3Subtract(pointOne, pointZero)
+      let edgeTwo = vector3Subtract(pointTwo, pointZero)
+      let areaNormal = vector3Cross(edgeOne, edgeTwo)
+      let magnitude = vector3Length(areaNormal)
+      if magnitude > 0.0000000001
+        let unitNormal = vector3Scale(areaNormal, 1.0 / magnitude)
+        listPush(normals, unitNormal)
+        sumNormal = vector3Add(sumNormal, unitNormal)
+      end
+    end
+    let axisMagnitude = vector3Length(sumNormal)
+    if listLength(normals) == 0 or axisMagnitude <= 0.0000000001
+      let degenerateCone = PackedNormalCone(axisX: 0, axisY: 0, axisZ: 0, cutoff: 127)
+      return MeshletBounds(
+        center: center,
+        radius: radius,
+        coneApex: center,
+        coneAxis: vector3Zero(),
+        coneCutoff: 1.0,
+        packedCone: degenerateCone,
+      )
+    end
+    let coneAxis = vector3Scale(sumNormal, 1.0 / axisMagnitude)
+    var minimumDot = 1.0
+    for index in 0..listLength(normals)
+      let alignment = vector3Dot(listGet(normals, index), coneAxis)
+      if alignment < minimumDot
+        minimumDot = alignment
+      end
+    end
+    var coneCutoff = 1.0
+    if minimumDot > 0.0
+      let squaredSine = 1.0 - minimumDot * minimumDot
+      if squaredSine <= 0.0
+        coneCutoff = 0.0
+      else
+        coneCutoff = f64Sqrt(squaredSine)
+      end
+    end
+    let packed = PackedNormalCone(
+      axisX: packSignedNorm(coneAxis.axisX),
+      axisY: packSignedNorm(coneAxis.axisY),
+      axisZ: packSignedNorm(coneAxis.axisZ),
+      cutoff: packCutoffConservative(coneCutoff),
+    )
+    return MeshletBounds(
+      center: center,
+      radius: radius,
+      coneApex: center,
+      coneAxis: coneAxis,
+      coneCutoff: coneCutoff,
+      packedCone: packed,
+    )
+  end
+
+  private function findLocalVertex(vertexIndices: List<Int>, globalVertex: Int) returns Int
+  do
+    for index in 0..listLength(vertexIndices)
+      if listGet(vertexIndices, index) == globalVertex
+        return index
+      end
+    end
+    return -1
+  end
+
+  private function countNewVertices(vertexIndices: List<Int>, triangle: List<Int>) returns Int
+  do
+    let vertexZero = listGet(triangle, 0)
+    let vertexOne = listGet(triangle, 1)
+    let vertexTwo = listGet(triangle, 2)
+    var added = 0
+    if findLocalVertex(vertexIndices, vertexZero) < 0
+      added = added + 1
+    end
+    if vertexOne != vertexZero and findLocalVertex(vertexIndices, vertexOne) < 0
+      added = added + 1
+    end
+    if vertexTwo != vertexZero and vertexTwo != vertexOne and findLocalVertex(vertexIndices, vertexTwo) < 0
+      added = added + 1
+    end
+    return added
+  end
+
+  private function appendLocalVertex(edit vertexIndices: List<Int>, globalVertex: Int) returns UInt8 effects [alloc]
+  do
+    let existing = findLocalVertex(vertexIndices, globalVertex)
+    if existing >= 0
+      return existing as UInt8
+    end
+    let slot = listLength(vertexIndices)
+    listPush(vertexIndices, globalVertex)
+    return slot as UInt8
+  end
+
+  -- Splits indexed triangle geometry into vertex-deduplicated meshlets with bounding spheres
+  -- and packed normal cones (default: 64 vertices, 124 triangles per meshlet).
+  function buildMeshlets(geometry: MeshGeometry, config: MeshletBuildConfig) returns Result<MeshletBuildResult, GpuError>
+    effects [alloc]
+  do
+    let positionCount = listLength(geometry.positions)
+    let indexCount = listLength(geometry.triangleIndices)
+    if positionCount == 0 or indexCount == 0
+      return Err(GpuInvalidLayout(reason: "mesh geometry must contain at least one vertex and triangle"))
+    end
+    if indexCount % 3 != 0
+      return Err(GpuInvalidLayout(reason: "mesh triangle index count must be a multiple of 3"))
+    end
+    if config.vertexLimit < 3 or config.vertexLimit > 256
+      return Err(GpuInvalidLayout(reason: "meshlet vertex limit must be in 3..256"))
+    end
+    if config.primitiveLimit < 1 or config.primitiveLimit > 256
+      return Err(GpuInvalidLayout(reason: "meshlet primitive limit must be in 1..256"))
+    end
+    for index in 0..indexCount
+      let vertexIndex = listGet(geometry.triangleIndices, index)
+      if vertexIndex < 0 or vertexIndex >= positionCount
+        return Err(GpuOutOfBounds(reason: "mesh triangle index out of vertex bounds"))
+      end
+    end
+
+    let meshlets: List<Meshlet> = listNew()
+    var currentVertices: List<Int> = listNew()
+    var currentPrimitives: List<UInt8> = listNew()
+    var totalVertices = 0
+    let triangleCount = indexCount / 3
+    for triangle in 0..triangleCount
+      let triTuple: List<Int> = listNew()
+      let firstVertex = listGet(geometry.triangleIndices, triangle * 3)
+      let secondVertex = listGet(geometry.triangleIndices, triangle * 3 + 1)
+      let thirdVertex = listGet(geometry.triangleIndices, triangle * 3 + 2)
+      listPush(triTuple, firstVertex)
+      listPush(triTuple, secondVertex)
+      listPush(triTuple, thirdVertex)
+      let neededVertices = countNewVertices(currentVertices, triTuple)
+      let currentPrimCount = listLength(currentPrimitives) / 3
+      let exceedsVertices = listLength(currentVertices) + neededVertices > config.vertexLimit
+      let exceedsPrimitives = currentPrimCount + 1 > config.primitiveLimit
+      if (exceedsVertices or exceedsPrimitives) and currentPrimCount > 0
+        let bounds = computeMeshletBounds(geometry.positions, currentVertices, currentPrimitives)
+        totalVertices = totalVertices + listLength(currentVertices)
+        listPush(meshlets, Meshlet(vertexIndices: currentVertices, primitiveIndices: currentPrimitives, bounds: bounds))
+        currentVertices = listNew()
+        currentPrimitives = listNew()
+      end
+      let localZero = appendLocalVertex(edit currentVertices, firstVertex)
+      let localOne = appendLocalVertex(edit currentVertices, secondVertex)
+      let localTwo = appendLocalVertex(edit currentVertices, thirdVertex)
+      listPush(currentPrimitives, localZero)
+      listPush(currentPrimitives, localOne)
+      listPush(currentPrimitives, localTwo)
+    end
+    if listLength(currentPrimitives) > 0
+      let bounds = computeMeshletBounds(geometry.positions, currentVertices, currentPrimitives)
+      totalVertices = totalVertices + listLength(currentVertices)
+      listPush(meshlets, Meshlet(vertexIndices: currentVertices, primitiveIndices: currentPrimitives, bounds: bounds))
+    end
+    return Ok(MeshletBuildResult(meshlets: meshlets, totalVertices: totalVertices, totalPrimitives: triangleCount))
+  end
+
+  -- Returns `true` when every triangle in the meshlet is provably backfacing from `cameraPosition`.
+  function cullMeshletCone(bounds: MeshletBounds, cameraPosition: Vector3) returns Bool
+  do
+    if bounds.coneCutoff >= 1.0
+      return false
+    end
+    let delta = vector3Subtract(bounds.center, cameraPosition)
+    let distance = vector3Length(delta)
+    if distance <= bounds.radius
+      return false
+    end
+    return vector3Dot(delta, bounds.coneAxis) >= bounds.coneCutoff * distance + bounds.radius
+  end
+
+  -- GPU-equivalent 8-bit quantized normal-cone culling matching shader SNORM decoding.
+  function cullMeshletConePacked(bounds: MeshletBounds, cameraPosition: Vector3) returns Bool
+  do
+    let cutoff = bounds.packedCone.cutoff as Float64 / 127.0
+    if cutoff >= 1.0
+      return false
+    end
+    let axis = Vector3(
+      axisX: bounds.packedCone.axisX as Float64 / 127.0,
+      axisY: bounds.packedCone.axisY as Float64 / 127.0,
+      axisZ: bounds.packedCone.axisZ as Float64 / 127.0,
+    )
+    let delta = vector3Subtract(bounds.center, cameraPosition)
+    let distance = vector3Length(delta)
+    if distance <= bounds.radius
+      return false
+    end
+    return vector3Dot(delta, axis) >= cutoff * distance + bounds.radius
+  end
+
+  -- Performs two-stage task-shader culling: bounding-sphere frustum test followed by normal-cone culling.
+  function cullMeshlets(meshlets: List<Meshlet>, frustum: FrustumPlanes, cameraPosition: Vector3) returns MeshletCullStats
+    effects [alloc]
+  do
+    let visibleIndices: List<Int> = listNew()
+    var frustumVisible = 0
+    let totalCount = listLength(meshlets)
+    for index in 0..totalCount
+      let meshlet = listGet(meshlets, index)
+      if frustumContainsSphere(frustum, meshlet.bounds.center, meshlet.bounds.radius)
+        frustumVisible = frustumVisible + 1
+        if not cullMeshletCone(meshlet.bounds, cameraPosition)
+          listPush(visibleIndices, index)
+        end
+      end
+    end
+    return MeshletCullStats(totalCount: totalCount, frustumVisibleCount: frustumVisible, visibleIndices: visibleIndices)
+  end
+end

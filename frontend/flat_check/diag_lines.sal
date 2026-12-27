@@ -1,0 +1,263 @@
+namespace frontend.flat_check.diag_lines
+  use kernels::scan
+
+  use types::span
+
+  use util::text
+
+  -- 1-based line and UTF-8 code-point column in a source file.
+  record LineColumn
+    line: Int
+    column: Int
+  end
+
+  -- Precomputed 1-based line start byte offsets for O(log n) span lookups.
+  record LineOffsetIndex
+    lineStarts: List<Int>
+    sourceLength: Int
+  end
+
+  -- Byte span input for constructing a `Span` through a `LineOffsetIndex`.
+  record SpanByteInput
+    fileIdentifier: Int
+    startOffset: Int
+    endOffset: Int
+  end
+
+  -- Multi-file cache of `LineOffsetIndex` values keyed by file index.
+  record FileLineCache
+    fileIds: List<Int>
+    indices: List<LineOffsetIndex>
+    lastSlot: Int
+  end
+
+  -- Line break byte width at `offset`, or 0. Matches `frontend::flat::spans::breakWidthAt`:
+  -- `\r` immediately before `\n` yields 0 so `\n` owns the break.
+  function lineBreakWidthAt(source: String, offset: Int) returns Int
+  do
+    let firstByte = byteAt(source, offset)
+    if firstByte == 13 and byteAt(source, offset + 1) == 10
+      return 0
+    end
+    if firstByte < 128
+      return lineBreakCodePointWidth(firstByte)
+    end
+    return lineBreakStepWidth(BreakBytes(firstByte, byteAt(source, offset + 1), byteAt(source, offset + 2)))
+  end
+
+  -- Precomputes every line start byte offset in a single linear pass over `source`.
+  -- Line 1 starts after an optional UTF-8 BOM.
+  function buildLineOffsetIndex(source: String) returns LineOffsetIndex effects [alloc]
+  do
+    let starts: List<Int> = listNew()
+    let totalBytes = stringLength(source)
+    listPush(starts, bomWidth(source))
+    for offset in 0..totalBytes
+      let byte = stringByteAt(source, offset)
+      if byte == 10
+        listPush(starts, offset + 1)
+      else if byte == 13
+        if offset + 1 >= totalBytes or stringByteAt(source, offset + 1) != 10
+          listPush(starts, offset + 1)
+        end
+      else if byte >= 194
+        let width = lineBreakWidthAt(source, offset)
+        if width > 0
+          listPush(starts, offset + width)
+        end
+      end
+    end
+    return LineOffsetIndex(starts, totalBytes)
+  end
+
+  -- Number of 1-based lines tracked by `index`.
+  function indexedLineCount(index: LineOffsetIndex) returns Int
+  do
+    return listLength(index.lineStarts)
+  end
+
+  -- Byte offset where 1-based `lineNumber` begins, or -1 if out of range.
+  function lineStartAt(index: LineOffsetIndex, lineNumber: Int) returns Int
+  do
+    if lineNumber < 1 or lineNumber > listLength(index.lineStarts)
+      return -1
+    end
+    return listGet(index.lineStarts, lineNumber - 1)
+  end
+
+  -- Exclusive byte offset of the content end of 1-based `lineNumber` (excluding its terminator),
+  -- or -1 if `lineNumber` is out of range.
+  function lineEndAt(index: LineOffsetIndex, source: String, lineNumber: Int) returns Int
+  do
+    let count = listLength(index.lineStarts)
+    if lineNumber < 1 or lineNumber > count
+      return -1
+    end
+    let startOffset = listGet(index.lineStarts, lineNumber - 1)
+    if lineNumber == count
+      return index.sourceLength
+    end
+    var limit = listGet(index.lineStarts, lineNumber)
+    if limit > startOffset and limit <= index.sourceLength
+      let previousByte = stringByteAt(source, limit - 1)
+      if previousByte == 10
+        limit = limit - 1
+        if limit > startOffset and stringByteAt(source, limit - 1) == 13
+          limit = limit - 1
+        end
+      else if previousByte == 13
+        limit = limit - 1
+      else if limit - 2 >= startOffset and stringByteAt(source, limit - 2) == 194 and previousByte == 133
+        limit = limit - 2
+      else if limit - 3 >= startOffset and stringByteAt(source, limit - 3) == 226 and stringByteAt(source, limit - 2) == 128 and (previousByte == 168 or previousByte == 169)
+        limit = limit - 3
+      end
+    end
+    return limit
+  end
+
+  -- O(log n) binary search mapping a byte `offset` to its 1-based line number.
+  function offsetToLine(index: LineOffsetIndex, offset: Int) returns Int
+  do
+    let count = listLength(index.lineStarts)
+    if count == 0
+      return 1
+    end
+    var lower = 0
+    var upper = count
+    while upper - lower > 1
+      let middle = lower + (upper - lower) / 2
+      if listGet(index.lineStarts, middle) <= offset
+        lower = middle
+      else
+        upper = middle
+      end
+    end
+    return lower + 1
+  end
+
+  -- O(log n) binary search for line plus single-line UTF-8 code-point column count.
+  -- Matches `frontend::flat::spans::positionIn` bit-for-bit on all valid offsets.
+  function offsetToLineColumn(index: LineOffsetIndex, source: String, offset: Int) returns LineColumn
+  do
+    let lineNumber = offsetToLine(index, offset)
+    let lineStart = lineStartAt(index, lineNumber)
+    let targetOffset = if offset < lineStart
+      lineStart
+    else if offset > index.sourceLength
+      index.sourceLength
+    else
+      offset
+    end
+    var column = 1
+    var cursor = lineStart
+    while cursor < targetOffset
+      cursor = cursor + utf8Step(source, cursor)
+      column = column + 1
+    end
+    return LineColumn(lineNumber, column)
+  end
+
+  -- Constructs a `Span` from byte offsets in O(log n) time.
+  function spanFromByteRange(index: LineOffsetIndex, source: String, range: SpanByteInput) returns Span
+  do
+    let place = offsetToLineColumn(index, source, range.startOffset)
+    return Span(
+      file: range.fileIdentifier as UInt32,
+      line: place.line as UInt32,
+      column: place.column as UInt32,
+      startOffset: range.startOffset as UInt32,
+      endOffset: range.endOffset as UInt32,
+    )
+  end
+
+  function newFileLineCache() returns FileLineCache effects [alloc]
+  do
+    return FileLineCache(listNew(), listNew(), -1)
+  end
+
+  -- Returns the cache slot for `fileIdentifier`, building its `LineOffsetIndex` at most once.
+  function cacheLineIndex(edit cache: FileLineCache, fileIdentifier: Int, source: String) returns Int effects [alloc]
+  do
+    if cache.lastSlot >= 0 and listGet(cache.fileIds, cache.lastSlot) == fileIdentifier
+      return cache.lastSlot
+    end
+    let count = listLength(cache.fileIds)
+    for slot in 0..count
+      if listGet(cache.fileIds, slot) == fileIdentifier
+        cache.lastSlot = slot
+        return slot
+      end
+    end
+    listPush(cache.fileIds, fileIdentifier)
+    listPush(cache.indices, buildLineOffsetIndex(source))
+    cache.lastSlot = count
+    return count
+  end
+
+  -- Cached multi-file O(log n) offset -> (line, column) lookup.
+  function cachedLineColumn(edit cache: FileLineCache, fileIdentifier: Int, source: String) returns LineOffsetIndex
+    effects [alloc]
+  do
+    let slot = cacheLineIndex(edit cache, fileIdentifier, source)
+    return listGet(cache.indices, slot)
+  end
+
+  private function byteTriplet(values: Array<Int, 3>) returns String effects [alloc]
+  do
+    let output = bytesNew()
+    for position in 0..3
+      bytesPush(output, arrayGet(values, position) as UInt8)
+    end
+    return bytesToString(output)
+  end
+
+  private function bytePair(values: Array<Int, 2>) returns String effects [alloc]
+  do
+    let output = bytesNew()
+    for position in 0..2
+      bytesPush(output, arrayGet(values, position) as UInt8)
+    end
+    return bytesToString(output)
+  end
+
+  test "diag_lines binary search matches line breaks, BOM, CRLF, Unicode and boundaries" effects [alloc]
+  do
+    let bom = byteTriplet([239, 187, 191])
+    let nel = bytePair([194, 133])
+    let separator = byteTriplet([226, 128, 168])
+    let sample = bom + "alpha\r\nbeta" + nel + "gammé" + separator + "delta\n"
+    let index = buildLineOffsetIndex(sample)
+    assertEq(indexedLineCount(index), 5)
+    assertEq(lineStartAt(index, 1), 3)
+    assertEq(lineStartAt(index, 0), -1)
+    assertEq(lineStartAt(index, 6), -1)
+    assertEq(stringSlice(sample, lineStartAt(index, 1), lineEndAt(index, sample, 1)), "alpha")
+    assertEq(stringSlice(sample, lineStartAt(index, 2), lineEndAt(index, sample, 2)), "beta")
+    assertEq(stringSlice(sample, lineStartAt(index, 3), lineEndAt(index, sample, 3)), "gammé")
+    assertEq(stringSlice(sample, lineStartAt(index, 4), lineEndAt(index, sample, 4)), "delta")
+    assertEq(stringSlice(sample, lineStartAt(index, 5), lineEndAt(index, sample, 5)), "")
+    let firstPlace = offsetToLineColumn(index, sample, 3)
+    assertEq(firstPlace.line, 1)
+    assertEq(firstPlace.column, 1)
+    let secondPlace = offsetToLineColumn(index, sample, lineStartAt(index, 2) + 2)
+    assertEq(secondPlace.line, 2)
+    assertEq(secondPlace.column, 3)
+    let unicodePlace = offsetToLineColumn(index, sample, lineStartAt(index, 3) + 6)
+    assertEq(unicodePlace.line, 3)
+    assertEq(unicodePlace.column, 6)
+    let clampedLow = offsetToLineColumn(index, sample, -5)
+    assertEq(clampedLow.line, 1)
+    assertEq(clampedLow.column, 1)
+    let builtSpan = spanFromByteRange(index, sample, SpanByteInput(2, lineStartAt(index, 4) + 1, lineStartAt(index, 4) + 4))
+    assertEq(builtSpan.file, 2)
+    assertEq(builtSpan.line, 4)
+    assertEq(builtSpan.column, 2)
+    var cache = newFileLineCache()
+    let firstSlot = cacheLineIndex(edit cache, 7, "one\ntwo")
+    let secondSlot = cacheLineIndex(edit cache, 9, "a\nb\nc")
+    assertEq(cacheLineIndex(edit cache, 7, "one\ntwo"), firstSlot)
+    assertEq(cacheLineIndex(edit cache, 9, "a\nb\nc"), secondSlot)
+    assertEq(listLength(cache.fileIds), 2)
+  end
+end

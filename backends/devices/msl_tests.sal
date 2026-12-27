@@ -1,0 +1,182 @@
+namespace backends.devices.msl_tests
+  use types::mir
+
+  use kernels::effect
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::msl_emit
+
+  use util::text
+
+  private function emitMslForSource(source: String) returns Result<String, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("unchecked: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower-error: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitMslShaders(lowered.module, shaders)
+  end
+
+  private function rewriteUnchecked(expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
+          mirExpressionOf(MirExpressionRuntime(symbol + "$unchecked", arguments, false), expression.valueType)
+        else
+          mirExpressionOf(MirExpressionRuntime(symbol, arguments, checked), expression.valueType)
+        end
+      else
+        expression
+    end
+  end
+
+  private function rewriteBodyUnchecked(statements: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, valueType, rewriteUnchecked(value))
+            case MirExpressionStatement(value)
+              MirExpressionStatement(rewriteUnchecked(value))
+            else
+              unbox(head)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function markMslUnchecked(module: MirModule) returns MirModule effects [alloc]
+  do
+    var reverse: MirSeq<MirFunction> = MirNil
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var updated = unbox(head)
+          updated.body = rewriteBodyUnchecked(updated.body)
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    var result = module
+    result.functions = orderedMir(reverse)
+    return result
+  end
+
+  test "MSL 3.1 emits compute kernel with Metal address spaces, builtins, and threadgroup barriers" effects [alloc]
+  do
+    let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(params: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(params)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let groupIndex = vec3uGet(workgroupId(), 0)\n" + "  let totalGroups = vec3uGet(numWorkgroups(), 0)\n" + "  let localX = vec3uGet(localInvocationId(), 0)\n" + "  let sample = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sample * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  if groupIndex < totalGroups and localX < 64\n" + "    storageWriteAt(edit output, globalIndex, cached)\n" + "  end\n" + "end\n"
+    match emitMslForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(mslText)
+        assert(containsText(mslText, "#include <metal_stdlib>"))
+        assert(containsText(mslText, "using namespace metal;"))
+        assert(containsText(mslText, "kernel void sal_ns_4demo5saxpy("))
+        assert(containsText(mslText, "constant sal_ns_4demo12FrameUniform& params [[buffer(0)]]"))
+        assert(containsText(mslText, "device const float* input [[buffer(1)]]"))
+        assert(containsText(mslText, "device float* output [[buffer(2)]]"))
+        assert(containsText(mslText, "threadgroup float* shared [[threadgroup(0)]]"))
+        assert(containsText(mslText, "[[thread_position_in_grid]]"))
+        assert(containsText(mslText, "[[thread_position_in_threadgroup]]"))
+        assert(containsText(mslText, "[[threadgroup_position_in_grid]]"))
+        assert(containsText(mslText, "[[threadgroups_per_grid]]"))
+        assert(containsText(mslText, "[[thread_index_in_threadgroup]]"))
+        assert(containsText(mslText, "threadgroup_barrier(mem_flags::mem_threadgroup);"))
+        assert(containsText(mslText, "threadgroup_barrier(mem_flags::mem_device);"))
+        assert(containsText(mslText, "sal_fault"))
+    end
+  end
+
+  test "MSL 3.1 emits vertex and fragment stages, half/float4x4 types, and payload-free choice constants" effects [alloc]
+  do
+    let source = "choice BlendMode\n" + "  Opaque\n" + "  Additive\n" + "end\n" + "gpu_layout record CameraUniform\n" + "  viewProj: Mat4f\n" + "  normalMatrix: Mat3f\n" + "  tint: Vec4h\n" + "  gain: Float16\n" + "  color: Vec4f\n" + "end\n" + "gpu vertex function projectVertex(camera: Uniform<CameraUniform>, position: Vec3f, uv: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let homogeneous = vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)\n" + "  let offset = vec2fGet(uv, 0) + vec2fGet(uv, 1)\n" + "  return vec4fAdd(vec4fMul(config.color, homogeneous), vec4fSplat(offset))\n" + "end\n" + "gpu fragment function shadeFragment(camera: Uniform<CameraUniform>, uv: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let weight = vec4fDot(config.color, vec4fSplat(vec2fGet(uv, 0)))\n" + "  let mode = Additive\n" + "  if mode == Additive\n" + "    return vec4fAdd(config.color, vec4fSplat(weight))\n" + "  end\n" + "  return config.color\n" + "end\n"
+    match emitMslForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(mslText)
+        assert(containsText(mslText, "constant uint sal_ns_4demo9BlendMode_Opaque = 0u;"))
+        assert(containsText(mslText, "constant uint sal_ns_4demo9BlendMode_Additive = 1u;"))
+        assert(containsText(mslText, "float4x4 viewProj;"))
+        assert(containsText(mslText, "float3x3 normalMatrix;"))
+        assert(containsText(mslText, "half4 tint;"))
+        assert(containsText(mslText, "half gain;"))
+        assert(containsText(mslText, "vertex sal_ns_4demo13projectVertex_out sal_ns_4demo13projectVertex("))
+        assert(containsText(mslText, "[[position]]"))
+        assert(containsText(mslText, "[[stage_in]]"))
+        assert(containsText(mslText, "fragment float4 sal_ns_4demo13shadeFragment("))
+        assert(containsText(mslText, "dot("))
+    end
+  end
+
+  test "MSL 3.1 elides bounds checks for unchecked accesses and lowers simdgroup intrinsics" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (32, 1, 1)) function copy(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let item = storageReadAt(input, lane)\n" + "  storageWriteAt(edit output, lane, item)\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    let uncheckedModule = markMslUnchecked(lowered.module)
+    match emitMslShaders(uncheckedModule, shaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(mslText)
+        assert(containsText(mslText, "output["))
+        assert(not containsText(mslText, "sal_fault"))
+        assert(not containsText(mslText, "sal_storage_limit"))
+    end
+
+    let sumCall = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_add", MirCons(own(mirExpressionOf(MirExpressionFloat(3.0), MirTypeFloat32)), own(MirNil)), false), MirTypeFloat32)
+    let shuffleCall = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_shuffle", MirCons(own(sumCall), own(MirCons(own(mirExpressionOf(MirExpressionInteger(1), MirTypeInteger(MirUInt32))), own(MirNil)))), false), MirTypeFloat32)
+    let barrierCall = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_barrier", MirNil, false), MirTypeUnit)
+    let body: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(barrierCall)), own(MirCons(own(MirReturn(Some(shuffleCall))), own(MirNil))))
+    let simdFunction = MirFunction(
+      name: "waveCombine",
+      parameters: MirNil,
+      returnType: MirTypeFloat32,
+      effectMask: effectNone(),
+      body: body,
+      span: None,
+    )
+    let syntheticModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(simdFunction), own(MirNil)), listNew())
+    match emitMslSource(syntheticModule)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(mslText)
+        assert(containsText(mslText, "simdgroup_barrier(mem_flags::mem_none);"))
+        assert(containsText(mslText, "simd_sum(3.0f)"))
+        assert(containsText(mslText, "simd_shuffle("))
+    end
+  end
+end

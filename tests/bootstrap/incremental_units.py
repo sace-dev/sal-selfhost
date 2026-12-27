@@ -78,10 +78,10 @@ ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "channel", "s
 def pure_sal_runtime_groups(root=Path("."), triple=None):
     sal_dir = Path(root) / "runtime" / "sal"
     target = triple or host_triple()
-    is_darwin = "apple" in target or "darwin" in target
+    is_windows = any(tok in target for tok in ("windows", "mingw", "msvc"))
+    skip = ("poller_epoll", "poller_kqueue") if is_windows else (("rt_os_windows", "poller_epoll") if ("apple" in target or "darwin" in target) else ("rt_os_windows", "poller_kqueue"))
     os_files = [p for p in sorted(sal_dir.glob("rt_os_*.sal"))
-                if (not is_darwin or "poller_epoll" not in p.name)
-                and (is_darwin or "poller_kqueue" not in p.name)]
+                if not p.name.endswith("_tests.sal") and not any(s in p.name for s in skip)]
     groups = [(f"sal_rt_{abi}_sal", [sal_dir / f"{abi}_abi.sal"]) for abi in ABI_MODULES]
     groups.extend([
         ("sal_rt_group_core", sorted(sal_dir.glob("rt_core_*.sal"))),

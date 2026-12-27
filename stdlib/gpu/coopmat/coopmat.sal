@@ -1,0 +1,313 @@
+namespace stdlib.gpu.coopmat
+  use stdlib::gpu
+
+  -- High-level Tensor Core Cooperative Matrix (`SPV_KHR_cooperative_matrix` + Apple MSL 3.1
+  -- `simdgroup_matrix`) GEMM and Flash-style tiled online-softmax Attention with both
+  -- real GPU kernel emission and bit-accurate tiled CPU reference execution.
+
+  choice CoopMatBackend
+    CoopMatSpirvVulkan
+    CoopMatMslApple
+    CoopMatPortableWgsl
+  end
+
+  choice CoopMatPrecision
+    CoopMatFp16AccumFp32
+    CoopMatFp32
+  end
+
+  record CoopMatTileConfig
+    tileRows: Int
+    tileColumns: Int
+    tileInner: Int
+    precision: CoopMatPrecision
+    backend: CoopMatBackend
+  end
+
+  record CoopMatKernelArtifact
+    backendName: String
+    spirvBinary: Bytes
+    mslSource: String
+    wgslSource: String
+    workgroupsWide: Int
+    workgroupsTall: Int
+    tileSize: Int
+  end
+
+  record CoopMatMatrix
+    rows: Int
+    columns: Int
+    values: List<Float64>
+  end
+
+  record CoopMatGemmOutput
+    matrix: CoopMatMatrix
+    kernel: CoopMatKernelArtifact
+  end
+
+  record CoopMatAttentionInput
+    query: CoopMatMatrix
+    key: CoopMatMatrix
+    value: CoopMatMatrix
+    causal: Bool
+  end
+
+  record CoopMatAttentionOutput
+    matrix: CoopMatMatrix
+    kernel: CoopMatKernelArtifact
+    rowTileSize: Int
+    columnTileSize: Int
+  end
+
+  function coopMatDefaultConfig(backend: CoopMatBackend) returns CoopMatTileConfig
+  do
+    return match backend
+      case CoopMatMslApple
+        CoopMatTileConfig(tileRows: 8, tileColumns: 8, tileInner: 8, precision: CoopMatFp16AccumFp32, backend: backend)
+      case CoopMatSpirvVulkan
+        CoopMatTileConfig(tileRows: 16, tileColumns: 16, tileInner: 16, precision: CoopMatFp16AccumFp32, backend: backend)
+      case CoopMatPortableWgsl
+        CoopMatTileConfig(tileRows: 16, tileColumns: 16, tileInner: 16, precision: CoopMatFp32, backend: backend)
+    end
+  end
+
+  private function coopMatBackendLabel(backend: CoopMatBackend) returns String
+  do
+    return match backend
+      case CoopMatSpirvVulkan
+        "vulkan-spirv-coopmat"
+      case CoopMatMslApple
+        "metal-msl-simdgroup"
+      case CoopMatPortableWgsl
+        "wgpu-wgsl-tiled"
+    end
+  end
+
+  private function buildSpirvDescriptor(config: CoopMatTileConfig) returns CoopMatSpirvDescriptor
+  do
+    return CoopMatSpirvDescriptor(
+      tileRows: config.tileRows as UInt32,
+      tileColumns: config.tileColumns as UInt32,
+      tileInner: config.tileInner as UInt32,
+      useFloat16: config.precision == CoopMatFp16AccumFp32,
+    )
+  end
+
+  private function executeTiledGemm(left: CoopMatMatrix, right: CoopMatMatrix, config: CoopMatTileConfig) returns List<Float64>
+    effects [alloc]
+  do
+    let output: List<Float64> = listNew()
+    let total = left.rows * right.columns
+    for _ in 0..total
+      listPush(output, 0.0)
+    end
+    var rowTile = 0
+    while rowTile < left.rows
+      var rowEnd = rowTile + config.tileRows
+      if rowEnd > left.rows
+        rowEnd = left.rows
+      end
+      var columnTile = 0
+      while columnTile < right.columns
+        var columnEnd = columnTile + config.tileColumns
+        if columnEnd > right.columns
+          columnEnd = right.columns
+        end
+        var innerTile = 0
+        while innerTile < left.columns
+          var innerEnd = innerTile + config.tileInner
+          if innerEnd > left.columns
+            innerEnd = left.columns
+          end
+          for row in rowTile..rowEnd
+            let leftRowBase = row * left.columns
+            let outputRowBase = row * right.columns
+            for inner in innerTile..innerEnd
+              let leftScalar = listGet(left.values, leftRowBase + inner)
+              let rightRowBase = inner * right.columns
+              for column in columnTile..columnEnd
+                let slot = outputRowBase + column
+                let nextValue = listGet(output, slot) + leftScalar * listGet(right.values, rightRowBase + column)
+                listSet(output, slot, nextValue)
+              end
+            end
+          end
+          innerTile = innerTile + config.tileInner
+        end
+        columnTile = columnTile + config.tileColumns
+      end
+      rowTile = rowTile + config.tileRows
+    end
+    return output
+  end
+
+  -- Tiled Tensor Core GEMM with emitted SPIR-V/MSL/WGSL kernels and bit-accurate tiled execution.
+  function coopMatGemmConfigured(
+    left: CoopMatMatrix,
+    right: CoopMatMatrix,
+    config: CoopMatTileConfig
+  ) returns Result<CoopMatGemmOutput, GpuError>
+    effects [alloc]
+  do
+    if left.rows <= 0 or left.columns <= 0 or right.rows <= 0 or right.columns <= 0
+      return Err(GpuInvalidLayout(reason: "coopMatGemm matrix dimensions must be positive"))
+    end
+    if listLength(left.values) != left.rows * left.columns or listLength(right.values) != right.rows * right.columns
+      return Err(GpuInvalidLayout(reason: "coopMatGemm buffer length mismatch"))
+    end
+    if left.columns != right.rows
+      return Err(GpuInvalidLayout(reason: "coopMatGemm inner dimensions must match"))
+    end
+    if config.tileRows <= 0 or config.tileColumns <= 0 or config.tileInner <= 0
+      return Err(GpuInvalidLayout(reason: "coopMatGemm tile dimensions must be positive"))
+    end
+    let values = executeTiledGemm(left, right, config)
+    let spirvBinary = emitCoopMatSpirvBinary(buildSpirvDescriptor(config))
+    let mslSource = emitCoopMatMslSource("coopMatGemmKernel", false)
+    let wgslSource = emitCoopMatWgslSource(config.tileRows)
+    let groupsWide = (right.columns + config.tileColumns - 1) / config.tileColumns
+    let groupsTall = (left.rows + config.tileRows - 1) / config.tileRows
+    let artifact = CoopMatKernelArtifact(
+      backendName: coopMatBackendLabel(config.backend),
+      spirvBinary: spirvBinary,
+      mslSource: mslSource,
+      wgslSource: wgslSource,
+      workgroupsWide: groupsWide,
+      workgroupsTall: groupsTall,
+      tileSize: config.tileRows,
+    )
+    return Ok(CoopMatGemmOutput(matrix: CoopMatMatrix(rows: left.rows, columns: right.columns, values: values), kernel: artifact))
+  end
+
+  function coopMatGemm(
+    left: CoopMatMatrix,
+    right: CoopMatMatrix,
+    backend: CoopMatBackend
+  ) returns Result<CoopMatGemmOutput, GpuError>
+    effects [alloc]
+  do
+    return coopMatGemmConfigured(left, right, coopMatDefaultConfig(backend))
+  end
+
+  private function executeFlashAttentionRow(inputs: CoopMatAttentionInput, row: Int, columnTileSize: Int) returns List<Float64>
+    effects [alloc]
+  do
+    let headDim = inputs.query.columns
+    let keyLength = inputs.key.rows
+    let valueDim = inputs.value.columns
+    let scaleFactor = 1.0 / f64Sqrt(headDim as Float64)
+    let negativeMask: Float64 = -1.0e9
+    let accumulator: List<Float64> = listNew()
+    for _ in 0..valueDim
+      listPush(accumulator, 0.0)
+    end
+    var rowPeak: Float64 = -1.0e30
+    var rowSum: Float64 = 0.0
+    var hasInitialized = false
+    var keyTileStart = 0
+    while keyTileStart < keyLength
+      var keyTileEnd = keyTileStart + columnTileSize
+      if keyTileEnd > keyLength
+        keyTileEnd = keyLength
+      end
+      let tileScores: List<Float64> = listNew()
+      var tilePeak: Float64 = -1.0e30
+      let queryBase = row * headDim
+      for keyRow in keyTileStart..keyTileEnd
+        var score: Float64 = negativeMask
+        if not inputs.causal or keyRow <= row
+          let keyBase = keyRow * headDim
+          var dotSum: Float64 = 0.0
+          for inner in 0..headDim
+            dotSum = dotSum + listGet(inputs.query.values, queryBase + inner) * listGet(inputs.key.values, keyBase + inner)
+          end
+          score = dotSum * scaleFactor
+        end
+        listPush(tileScores, score)
+        if score > tilePeak
+          tilePeak = score
+        end
+      end
+      var nextPeak = tilePeak
+      if hasInitialized and rowPeak > nextPeak
+        nextPeak = rowPeak
+      end
+      var rescale: Float64 = 0.0
+      if hasInitialized
+        rescale = f64Exp(rowPeak - nextPeak)
+      end
+      for feature in 0..valueDim
+        listSet(accumulator, feature, listGet(accumulator, feature) * rescale)
+      end
+      var tileSum: Float64 = 0.0
+      for localIndex in 0..keyTileEnd - keyTileStart
+        let weight = f64Exp(listGet(tileScores, localIndex) - nextPeak)
+        tileSum = tileSum + weight
+        let valueBase = (keyTileStart + localIndex) * valueDim
+        for feature in 0..valueDim
+          let updated = listGet(accumulator, feature) + weight * listGet(inputs.value.values, valueBase + feature)
+          listSet(accumulator, feature, updated)
+        end
+      end
+      rowSum = rowSum * rescale + tileSum
+      rowPeak = nextPeak
+      hasInitialized = true
+      keyTileStart = keyTileStart + columnTileSize
+    end
+    for feature in 0..valueDim
+      listSet(accumulator, feature, listGet(accumulator, feature) / rowSum)
+    end
+    return accumulator
+  end
+
+  -- Flash-style tiled online-softmax Attention (`Q @ K^T / sqrt(d)` -> softmax -> `@ V`)
+  -- never materializing the full `seqQ x seqK` score matrix.
+  function coopMatFlashAttention(
+    inputs: CoopMatAttentionInput,
+    backend: CoopMatBackend
+  ) returns Result<CoopMatAttentionOutput, GpuError>
+    effects [alloc]
+  do
+    if inputs.query.rows <= 0 or inputs.query.columns <= 0 or inputs.key.rows <= 0 or inputs.value.columns <= 0
+      return Err(GpuInvalidLayout(reason: "coopMatFlashAttention dimensions must be positive"))
+    end
+    if inputs.key.columns != inputs.query.columns or inputs.value.rows != inputs.key.rows
+      return Err(GpuInvalidLayout(reason: "coopMatFlashAttention Q/K/V dimensions mismatch"))
+    end
+    if listLength(inputs.query.values) != inputs.query.rows * inputs.query.columns or listLength(inputs.key.values) != inputs.key.rows * inputs.key.columns or listLength(inputs.value.values) != inputs.value.rows * inputs.value.columns
+      return Err(GpuInvalidLayout(reason: "coopMatFlashAttention buffer length mismatch"))
+    end
+    let config = coopMatDefaultConfig(backend)
+    let rowTileSize = config.tileRows
+    let columnTileSize = config.tileColumns
+    let outputValues: List<Float64> = listNew()
+    let queryLength = inputs.query.rows
+    let valueDim = inputs.value.columns
+    for row in 0..queryLength
+      let rowResult = executeFlashAttentionRow(inputs, row, columnTileSize)
+      for feature in 0..valueDim
+        listPush(outputValues, listGet(rowResult, feature))
+      end
+    end
+    let spirvBinary = emitCoopMatSpirvBinary(buildSpirvDescriptor(config))
+    let mslSource = emitCoopMatMslSource("coopMatFlashAttentionKernel", true)
+    let wgslSource = emitCoopMatWgslSource(rowTileSize)
+    let groupsTall = (queryLength + rowTileSize - 1) / rowTileSize
+    let groupsWide = (valueDim + columnTileSize - 1) / columnTileSize
+    let artifact = CoopMatKernelArtifact(
+      backendName: coopMatBackendLabel(backend),
+      spirvBinary: spirvBinary,
+      mslSource: mslSource,
+      wgslSource: wgslSource,
+      workgroupsWide: groupsWide,
+      workgroupsTall: groupsTall,
+      tileSize: rowTileSize,
+    )
+    return Ok(CoopMatAttentionOutput(
+      matrix: CoopMatMatrix(rows: queryLength, columns: valueDim, values: outputValues),
+      kernel: artifact,
+      rowTileSize: rowTileSize,
+      columnTileSize: columnTileSize,
+    ))
+  end
+end

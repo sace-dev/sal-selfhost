@@ -1,0 +1,333 @@
+namespace stdlib.gpu.metal
+  use stdlib::gpu
+
+  -- Safe SAL Metal 3 native driver with Apple Silicon zero-copy unified memory
+  -- (`MTLStorageModeShared`), MSL 3.1 compute & render pipeline validation,
+  -- Tier 2 bindless argument heaps, indirect command buffers, and headless simulation.
+
+  function metalCreateSimulatedDevice() returns MetalDevice effects [alloc]
+  do
+    return MetalDevice(
+      deviceHandle: 3001,
+      commandQueueHandle: 3002,
+      profile: metalAppleSiliconProfile(),
+      nextResourceId: 4000,
+      commitCounter: 0,
+      isSimulated: true,
+      backendName: "metal-3-apple-sim",
+    )
+  end
+
+  function metalDeviceClose(take device: MetalDevice)
+  do
+    let MetalDevice(deviceHandle: _, commandQueueHandle: _, profile: _, nextResourceId: _, commitCounter: _, isSimulated: _, backendName: _) = take device
+    return
+  end
+
+  function metalCreateBuffer(
+    edit device: MetalDevice,
+    byteLength: Int,
+    storageMode: MetalStorageMode
+  ) returns Result<MetalBuffer, GpuError>
+    effects [alloc]
+  do
+    if device.deviceHandle <= 0
+      return Err(GpuNoAdapter)
+    end
+    if byteLength <= 0
+      return Err(GpuInvalidLayout(reason: "Metal buffer byte length must be positive"))
+    end
+    let aligned = gpuAlignUp(byteLength, 16)
+    let backing = bytesNew()
+    for _ in 0..aligned
+      bytesPush(backing, 0)
+    end
+    let resourceId = device.nextResourceId
+    device.nextResourceId = resourceId + 1
+    let zeroCopy = storageMode == MetalStorageShared and device.profile.hasUnifiedMemory
+    let address: UInt64 = if zeroCopy
+      resourceId as UInt64 * 4096
+    else
+      0
+    end
+    return Ok(MetalBuffer(
+      handle: resourceId,
+      byteLength: aligned,
+      storageMode: storageMode,
+      resourceOptions: metalResourceOptions(storageMode),
+      isUnifiedZeroCopy: zeroCopy,
+      contentsAddress: address,
+      isSimulated: device.isSimulated,
+      hostData: backing,
+    ))
+  end
+
+  function metalCreateSharedBuffer(edit device: MetalDevice, byteLength: Int) returns Result<MetalBuffer, GpuError>
+    effects [alloc]
+  do
+    return metalCreateBuffer(edit device, byteLength, MetalStorageShared)
+  end
+
+  function metalBufferWriteUnified(edit buffer: MetalBuffer, offset: Int, data: Bytes) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not buffer.isUnifiedZeroCopy
+      return Err(GpuInvalidLayout(reason: "cannot CPU-write MetalStoragePrivate buffer without blit staging"))
+    end
+    if offset < 0 or offset + bytesLength(data) > buffer.byteLength
+      return Err(GpuOutOfBounds(reason: "Metal unified buffer write exceeds allocated byte length"))
+    end
+    for index in 0..bytesLength(data)
+      let _ = bytesSet(buffer.hostData, offset + index, bytesGet(data, index))
+    end
+    return Ok()
+  end
+
+  function metalBufferReadUnified(edit buffer: MetalBuffer, offset: Int, byteCount: Int) returns Result<Bytes, GpuError>
+    effects [alloc]
+  do
+    if not buffer.isUnifiedZeroCopy
+      return Err(GpuInvalidLayout(reason: "cannot CPU-read MetalStoragePrivate buffer without blit staging"))
+    end
+    if offset < 0 or byteCount < 0 or offset + byteCount > buffer.byteLength
+      return Err(GpuOutOfBounds(reason: "Metal unified buffer read exceeds allocated byte length"))
+    end
+    return Ok(bytesSlice(buffer.hostData, offset, offset + byteCount))
+  end
+
+  function metalBufferClose(take buffer: MetalBuffer)
+  do
+    let MetalBuffer(handle: _, byteLength: _, storageMode: _, resourceOptions: _, isUnifiedZeroCopy: _, contentsAddress: _, isSimulated: _, hostData: _) = take buffer
+    return
+  end
+
+  function metalValidateMslLibrary(mslSource: String, entryPoint: String, isCompute: Bool) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if stringLength(mslSource) == 0 or stringLength(entryPoint) == 0
+      return Err(GpuShaderCompileFailed(reason: "MSL source and entry point cannot be empty"))
+    end
+    if not gpuTextContains(mslSource, "#include <metal_stdlib>")
+      return Err(GpuShaderCompileFailed(reason: "MSL 3.1 source must include `<metal_stdlib>`"))
+    end
+    if isCompute and not gpuTextContains(mslSource, "kernel ")
+      return Err(GpuShaderCompileFailed(reason: "Metal compute shader must declare a `kernel` entry point"))
+    end
+    if not isCompute and not gpuTextContains(mslSource, "vertex ") and not gpuTextContains(mslSource, "fragment ")
+      return Err(GpuShaderCompileFailed(reason: "Metal render shader must declare `vertex` or `fragment` entry points"))
+    end
+    if not gpuTextContains(mslSource, entryPoint)
+      return Err(GpuShaderCompileFailed(reason: "MSL source missing entry point `" + entryPoint + "`"))
+    end
+    return Ok()
+  end
+
+  function metalCreatePipeline(
+    edit device: MetalDevice,
+    descriptor: MetalPipelineDescriptor
+  ) returns Result<MetalPipeline, GpuError>
+    effects [alloc]
+  do
+    if descriptor.expectedBufferSlots < 0 or descriptor.expectedBufferSlots > device.profile.maximumBufferSlots
+      return Err(GpuBindingMismatch(reason: "Metal buffer slot count exceeds 31-slot argument table limit"))
+    end
+    if descriptor.threadgroupMemoryBytes < 0 or descriptor.threadgroupMemoryBytes > device.profile.maximumThreadgroupMemoryBytes
+      return Err(GpuInvalidLayout(reason: "Metal threadgroup memory exceeds 32768-byte Apple Silicon limit"))
+    end
+    match metalValidateMslLibrary(descriptor.mslSource, descriptor.entryPoint, descriptor.isCompute)
+      case Err(error)
+        return Err(error)
+      case Ok(_)
+        let resourceId = device.nextResourceId
+        device.nextResourceId = resourceId + 2
+        return Ok(MetalPipeline(
+          handle: resourceId,
+          libraryHandle: resourceId + 1,
+          shaderName: descriptor.shaderName,
+          entryPoint: descriptor.entryPoint,
+          isCompute: descriptor.isCompute,
+          expectedBufferSlots: descriptor.expectedBufferSlots,
+          threadgroupMemoryBytes: descriptor.threadgroupMemoryBytes,
+          isSimulated: device.isSimulated,
+        ))
+    end
+  end
+
+  function metalPipelineClose(take pipeline: MetalPipeline)
+  do
+    let MetalPipeline(handle: _, libraryHandle: _, shaderName: _, entryPoint: _, isCompute: _, expectedBufferSlots: _, threadgroupMemoryBytes: _, isSimulated: _) = take pipeline
+    return
+  end
+
+  function metalBeginCommandBuffer(edit device: MetalDevice) returns MetalCommandBuffer
+  do
+    let resourceId = device.nextResourceId
+    device.nextResourceId = resourceId + 1
+    return MetalCommandBuffer(
+      handle: resourceId,
+      isEncoding: true,
+      boundPipelineHandle: 0,
+      boundPipelineIsCompute: false,
+      buffersBoundCount: 0,
+      inlineBytesEncoded: 0,
+      threadgroupMemoryBytes: 0,
+      argumentHeapsBound: 0,
+      indirectBatchesExecuted: 0,
+      dispatchCount: 0,
+      usedUnifiedZeroCopy: false,
+      isSimulated: device.isSimulated,
+    )
+  end
+
+  function metalEncodeSetPipeline(
+    edit commandBuffer: MetalCommandBuffer,
+    edit pipeline: MetalPipeline
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    commandBuffer.boundPipelineHandle = pipeline.handle
+    commandBuffer.boundPipelineIsCompute = pipeline.isCompute
+    return Ok()
+  end
+
+  function metalEncodeSetBuffer(
+    edit commandBuffer: MetalCommandBuffer,
+    slotIndex: Int,
+    edit buffer: MetalBuffer
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    if slotIndex < 0 or slotIndex >= 31
+      return Err(GpuBindingMismatch(reason: "Metal buffer slot index must be in 0..30"))
+    end
+    commandBuffer.buffersBoundCount = commandBuffer.buffersBoundCount + 1
+    if buffer.isUnifiedZeroCopy
+      commandBuffer.usedUnifiedZeroCopy = true
+    end
+    return Ok()
+  end
+
+  function metalEncodeSetBytes(
+    edit commandBuffer: MetalCommandBuffer,
+    slotIndex: Int,
+    payload: Bytes
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    if slotIndex < 0 or slotIndex >= 31
+      return Err(GpuBindingMismatch(reason: "Metal inline bytes slot index must be in 0..30"))
+    end
+    let byteCount = bytesLength(payload)
+    if byteCount <= 0 or byteCount > 4096
+      return Err(GpuInvalidLayout(reason: "Metal setBytes payload must be between 1 and 4096 bytes"))
+    end
+    commandBuffer.inlineBytesEncoded = commandBuffer.inlineBytesEncoded + byteCount
+    return Ok()
+  end
+
+  function metalEncodeThreadgroupMemory(
+    edit commandBuffer: MetalCommandBuffer,
+    slotIndex: Int,
+    byteLength: Int
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    if slotIndex < 0 or slotIndex >= 31
+      return Err(GpuBindingMismatch(reason: "Metal threadgroup slot index must be in 0..30"))
+    end
+    if byteLength <= 0 or byteLength % 16 != 0 or commandBuffer.threadgroupMemoryBytes + byteLength > 32768
+      return Err(GpuInvalidLayout(reason: "Metal threadgroup memory must be 16-byte aligned and within 32768 bytes"))
+    end
+    commandBuffer.threadgroupMemoryBytes = commandBuffer.threadgroupMemoryBytes + byteLength
+    return Ok()
+  end
+
+  function metalEncodeArgumentHeap(
+    edit commandBuffer: MetalCommandBuffer,
+    descriptorCount: Int
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    if descriptorCount <= 0
+      return Err(GpuBindingMismatch(reason: "Metal bindless argument heap must contain at least one resource"))
+    end
+    commandBuffer.argumentHeapsBound = commandBuffer.argumentHeapsBound + 1
+    return Ok()
+  end
+
+  function metalEncodeExecuteIndirect(
+    edit commandBuffer: MetalCommandBuffer,
+    commandCount: Int
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    if commandCount <= 0
+      return Err(GpuInvalidLayout(reason: "Metal indirect command batch count must be positive"))
+    end
+    commandBuffer.indirectBatchesExecuted = commandBuffer.indirectBatchesExecuted + commandCount
+    return Ok()
+  end
+
+  function metalEncodeDispatchThreadgroups(
+    edit commandBuffer: MetalCommandBuffer,
+    grid: MetalDispatchGrid
+  ) returns Result<Unit, GpuError>
+    effects [alloc]
+  do
+    if not commandBuffer.isEncoding
+      return Err(GpuDeviceLost(reason: "Metal command buffer is not encoding"))
+    end
+    if commandBuffer.boundPipelineHandle == 0 or not commandBuffer.boundPipelineIsCompute
+      return Err(GpuBindingMismatch(reason: "must bind a Metal compute pipeline before dispatching threadgroups"))
+    end
+    if grid.threadgroups.width <= 0 or grid.threadgroups.height <= 0 or grid.threadgroups.depth <= 0
+      return Err(GpuInvalidLayout(reason: "Metal threadgroup grid dimensions must be positive"))
+    end
+    if grid.threadsPerThreadgroup.width <= 0 or grid.threadsPerThreadgroup.height <= 0 or grid.threadsPerThreadgroup.depth <= 0
+      return Err(GpuInvalidLayout(reason: "Metal threads-per-threadgroup dimensions must be positive"))
+    end
+    commandBuffer.dispatchCount = commandBuffer.dispatchCount + 1
+    return Ok()
+  end
+
+  function metalCommitAndWait(
+    edit device: MetalDevice,
+    take commandBuffer: MetalCommandBuffer
+  ) returns Result<MetalCommitReceipt, GpuError>
+    effects [alloc]
+  do
+    let MetalCommandBuffer(handle: _, isEncoding: encoding, boundPipelineHandle: _, boundPipelineIsCompute: _, buffersBoundCount: _, inlineBytesEncoded: inlineBytes, threadgroupMemoryBytes: sharedBytes, argumentHeapsBound: heaps, indirectBatchesExecuted: indirectCount, dispatchCount: dispatches, usedUnifiedZeroCopy: zeroCopy, isSimulated: _) = take commandBuffer
+    if not encoding
+      return Err(GpuDeviceLost(reason: "cannot commit closed Metal command buffer"))
+    end
+    device.commitCounter = device.commitCounter + 1
+    return Ok(MetalCommitReceipt(
+      commitSequence: device.commitCounter,
+      dispatchesExecuted: dispatches,
+      indirectBatchesExecuted: indirectCount,
+      argumentHeapsBound: heaps,
+      inlineBytesEncoded: inlineBytes,
+      threadgroupMemoryBytes: sharedBytes,
+      usedUnifiedZeroCopy: zeroCopy,
+      backendName: device.backendName,
+    ))
+  end
+end
