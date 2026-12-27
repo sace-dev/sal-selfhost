@@ -111,7 +111,10 @@ compile_android_abi() {
   exec_android_step mkdir -p "${abi_build}" "${jni_dir}"
   exec_android_step "${SAL_BIN}" emit llvm --triple "${triple}${MIN_SDK}" -o "${abi_build}/sal_app.ll" "${ENTRY_FILE}"
   exec_android_step "${clang_bin}" -O2 -fPIC -c "${abi_build}/sal_app.ll" -o "${abi_build}/sal_app.o"
-  exec_android_step "${LLVM_AR}" rcs "${jni_dir}/libsal_app.a" "${abi_build}/sal_app.o"
+  local bridge_src="${SCRIPT_DIR}/app/src/main/cpp/sal_android_bridge.c"
+  if [[ ! -f "${bridge_src}" ]]; then bridge_src="${SCRIPT_DIR}/sal_android_bridge.c"; fi
+  exec_android_step "${clang_bin}" -O2 -fPIC -std=c11 -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/app/src/main/cpp" -c "${bridge_src}" -o "${abi_build}/sal_android_bridge.o"
+  exec_android_step "${LLVM_AR}" rcs "${jni_dir}/libsal_app.a" "${abi_build}/sal_app.o" "${abi_build}/sal_android_bridge.o"
 }
 
 case "${ABI_MODE}" in

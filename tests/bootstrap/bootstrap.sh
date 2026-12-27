@@ -47,7 +47,7 @@ list_sources() {
             [[ -n $listing ]] || die "no SAL sources under $folder/"
             printf '%s\n' "$listing"
         done
-        for folder in stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path; do
+        for folder in stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path packages/sal-web packages/sal-mobile; do
             [[ -d $folder ]] || die "missing $folder/"
             listing=$(find "$folder" -type f -name '*.sal' ! -name '*_tests.sal' -print)
             [[ -n $listing ]] || die "no SAL sources under $folder/"

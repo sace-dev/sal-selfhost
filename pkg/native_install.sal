@@ -1,0 +1,414 @@
+namespace pkg.cli
+  use util::text
+
+  use stdlib::args
+
+  use stdlib::path
+
+  use pkg::cache
+
+  use pkg::host_io
+
+  use pkg::http_transport
+
+  use pkg::lockfile
+
+  use pkg::registry
+
+  use pkg::semver
+
+  use pkg::toml_manifest
+
+  -- Native package dependency installation, transitive BFS resolution with cycle
+  -- detection, lockfile verification, and cache extraction.
+  record InstallEnvironment
+    cacheRoot: String
+    registryUrl: String
+    authToken: String
+    scratchFolder: String
+  end
+
+  record PendingDependency
+    dependency: ManifestDependency
+    baseDirectory: String
+    parentChain: List<String>
+  end
+
+  record ResolvedInstallNode
+    lockedPackage: LockedPackage
+    children: List<PendingDependency>
+  end
+
+  private function authorizationHeaderFor(token: String) returns String effects [alloc]
+  do
+    if token == ""
+      return ""
+    end
+    return "Bearer " + token
+  end
+
+  private function resolveLocalDependencyPath(baseDirectory: String, localPath: String) returns String effects [alloc]
+  do
+    if pathIsAbsolute(localPath) or baseDirectory == "" or baseDirectory == "."
+      return pathNormalize(localPath)
+    end
+    return pathJoin(baseDirectory, localPath)
+  end
+
+  private function extendParentChain(parentChain: List<String>, packageName: String) returns List<String> effects [alloc]
+  do
+    let nextChain = listClone(parentChain)
+    listPush(nextChain, packageName)
+    return nextChain
+  end
+
+  private function cacheAndExtractTarball(
+    cacheRoot: String,
+    tarballBytes: Bytes,
+    expectedDigest: String
+  ) returns Result<String, String>
+    effects [alloc, ffi]
+  do
+    let unpackedFiles = match unpackVerifiedTarball(tarballBytes, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(files)
+        files
+    end
+    let entryFolder = match cacheEntryDirectory(cacheRoot, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(folder)
+        folder
+    end
+    let tarballPath = match cacheTarballPath(cacheRoot, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(path)
+        path
+    end
+    if not hostWriteBinaryFile(tarballPath, tarballBytes)
+      return Err("cannot write cached tarball: " + tarballPath)
+    end
+    let _ = try hostWriteUnpackedFiles(entryFolder, unpackedFiles)
+    return Ok(entryFolder)
+  end
+
+  private function installPathDependency(
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, ffi]
+  do
+    let dependency = pending.dependency
+    let resolvedPath = resolveLocalDependencyPath(pending.baseDirectory, dependency.localPath)
+    let manifestPath = pathJoin(resolvedPath, "sal.toml")
+    let manifestText = match hostReadTextFile(manifestPath)
+      case None
+        return Err("local path dependency `" + dependency.name + "` missing sal.toml at " + manifestPath)
+      case Some(text)
+        text
+    end
+    let targetManifest = try parseSalTomlManifest(manifestText)
+    let parsedVersion = try parseSemver(targetManifest.version)
+    if dependency.versionRange != ""
+      let range = try parseSemverRange(dependency.versionRange)
+      if not semverMatchesRange(parsedVersion, range)
+        return Err("local path dependency `" + dependency.name + "` has version " + targetManifest.version + ", which does not satisfy " + dependency.versionRange)
+      end
+    end
+    let files = try hostCollectPackageFiles(resolvedPath)
+    let packed = match packPackageFiles(files)
+      case Err(problem)
+        return Err("failed to pack local dependency `" + dependency.name + "`: " + problem.message)
+      case Ok(result)
+        result
+    end
+    let _ = try cacheAndExtractTarball(environment.cacheRoot, packed.tarballBytes, packed.sha256Digest)
+    let childDependencies: List<String> = listNew()
+    let childQueue: List<PendingDependency> = listNew()
+    let nextChain = extendParentChain(pending.parentChain, dependency.name)
+    for index in 0..listLength(targetManifest.dependencies)
+      let child = listGet(targetManifest.dependencies, index)
+      if not child.isDevelopment
+        listPush(childDependencies, child.name)
+        listPush(childQueue, PendingDependency(child, resolvedPath, nextChain))
+      end
+    end
+    let locked = LockedPackage(dependency.name, targetManifest.version, SourcePath(resolvedPath), packed.sha256Digest, "", childDependencies)
+    return Ok(ResolvedInstallNode(locked, childQueue))
+  end
+
+  private function loadOrFetchVerifiedTarball(
+    environment: InstallEnvironment,
+    downloadUrl: String,
+    expectedDigest: String
+  ) returns Result<Bytes, String>
+    effects [alloc, ffi]
+  do
+    let tarballPath = match cacheTarballPath(environment.cacheRoot, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(path)
+        path
+    end
+    if hostFileExists(tarballPath)
+      match hostReadBinaryFile(tarballPath)
+        case Ok(cachedBytes)
+          match verifyTarballDigest(cachedBytes, expectedDigest)
+            case Ok(_)
+              return Ok(cachedBytes)
+            case Err(_)
+              let _ = 0
+          end
+        case Err(_)
+          let _ = 0
+      end
+    end
+    let scratchFile = pathJoin(environment.scratchFolder, expectedDigest + ".tar.gz")
+    let target = HttpDownloadTarget(downloadUrl, authorizationHeaderFor(environment.authToken), scratchFile)
+    let downloaded = try hostHttpDownloadBytes(target)
+    match verifyTarballDigest(downloaded, expectedDigest)
+      case Err(problem)
+        return Err("downloaded tarball failed verification for " + downloadUrl + ": " + problem.message)
+      case Ok(_)
+        return Ok(downloaded)
+    end
+  end
+
+  private function installRegistryDependency(
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, ffi]
+  do
+    let dependency = pending.dependency
+    let config = RegistryConfig(environment.registryUrl, environment.authToken)
+    let indexRequest = try buildIndexRequest(config, dependency.name)
+    let indexJson = try hostHttpGetText(indexRequest.url, indexRequest.authorizationHeader)
+    let indexRecord = try parseRegistryIndexJson(indexJson)
+    let rangeText = if dependency.versionRange != ""
+      dependency.versionRange
+    else
+      "*"
+    end
+    let chosen = try resolveRegistryVersion(indexRecord, rangeText)
+    let tarballUrl = try resolveEntryTarballUrl(environment.registryUrl, dependency.name, chosen)
+    let tarballBytes = try loadOrFetchVerifiedTarball(environment, tarballUrl, chosen.sha256Digest)
+    let _ = try cacheAndExtractTarball(environment.cacheRoot, tarballBytes, chosen.sha256Digest)
+    let childDependencies: List<String> = listNew()
+    let childQueue: List<PendingDependency> = listNew()
+    let nextChain = extendParentChain(pending.parentChain, dependency.name)
+    for index in 0..listLength(chosen.dependencies)
+      let childRequirement = listGet(chosen.dependencies, index)
+      listPush(childDependencies, childRequirement.name)
+      let childDependency = ManifestDependency(childRequirement.name, childRequirement.requirement, "", "", false)
+      listPush(childQueue, PendingDependency(childDependency, "", nextChain))
+    end
+    let locked = LockedPackage(dependency.name, chosen.version, SourceRegistry(environment.registryUrl), chosen.sha256Digest, chosen.unsafeAuditDigest, childDependencies)
+    return Ok(ResolvedInstallNode(locked, childQueue))
+  end
+
+  private function gitArchiveUrl(cloneUrl: String, revision: String) returns String effects [alloc]
+  do
+    let base = if endsWith(cloneUrl, ".git")
+      stringSlice(cloneUrl, 0, stringLength(cloneUrl) - 4)
+    else
+      cloneUrl
+    end
+    return base + "/archive/" + revision + ".tar.gz"
+  end
+
+  private function installGitDependency(
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, ffi]
+  do
+    let dependency = pending.dependency
+    let parts = splitText(dependency.gitUrl, "#")
+    let cloneUrl = listGet(parts, 0)
+    let revision = if listLength(parts) > 1
+      listGet(parts, 1)
+    else
+      "main"
+    end
+    let archiveUrl = gitArchiveUrl(cloneUrl, revision)
+    let scratchFile = pathJoin(environment.scratchFolder, dependency.name + "-git.tar.gz")
+    let target = HttpDownloadTarget(archiveUrl, authorizationHeaderFor(environment.authToken), scratchFile)
+    let downloaded = try hostHttpDownloadBytes(target)
+    let digest = computeTarballSha256(downloaded)
+    let _ = try cacheAndExtractTarball(environment.cacheRoot, downloaded, digest)
+    let locked = LockedPackage(dependency.name, revision, SourceGit(cloneUrl, revision), digest, "", listNew())
+    return Ok(ResolvedInstallNode(locked, listNew()))
+  end
+
+  private function checkGraphCycleFrom(
+    resolvedPackages: List<LockedPackage>,
+    startName: String,
+    ancestors: List<String>
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let visited: List<String> = listNew()
+    let frontier: List<String> = listNew()
+    listPush(visited, startName)
+    listPush(frontier, startName)
+    var cursor = 0
+    while cursor < listLength(frontier)
+      let currentName = listGet(frontier, cursor)
+      cursor = cursor + 1
+      match findLockedPackageByName(resolvedPackages, currentName)
+        case None
+          let _ = 0
+        case Some(entry)
+          for childIndex in 0..listLength(entry.dependencies)
+            let childName = listGet(entry.dependencies, childIndex)
+            if listHas(ancestors, childName)
+              return Err("dependency cycle detected involving `" + startName + "` and `" + childName + "`")
+            end
+            if not listHas(visited, childName)
+              listPush(visited, childName)
+              listPush(frontier, childName)
+            end
+          end
+      end
+    end
+    return Ok(0)
+  end
+
+  private function verifyResolvedCompatibility(pending: PendingDependency, existing: LockedPackage) returns Result<Int, String>
+    effects [alloc]
+  do
+    let dependency = pending.dependency
+    if dependency.localPath != ""
+      let resolvedPath = resolveLocalDependencyPath(pending.baseDirectory, dependency.localPath)
+      match existing.source
+        case SourcePath(existingPath)
+          if pathNormalize(existingPath) != resolvedPath
+            return Err("conflicting local paths for `" + dependency.name + "`: " + existingPath + " vs " + resolvedPath)
+          end
+        case SourceRegistry(_)
+          return Err("conflicting sources for `" + dependency.name + "`: registry vs path")
+        case SourceGit(_, _)
+          return Err("conflicting sources for `" + dependency.name + "`: git vs path")
+      end
+    end
+    if dependency.versionRange != ""
+      let existingVersion = try parseSemver(existing.version)
+      let range = try parseSemverRange(dependency.versionRange)
+      if not semverMatchesRange(existingVersion, range)
+        return Err("conflicting version requirements for `" + dependency.name + "`: resolved " + existing.version + " does not satisfy " + dependency.versionRange)
+      end
+    end
+    return Ok(0)
+  end
+
+  private function verifyLockedPackage(entry: LockedPackage, environment: InstallEnvironment) returns Result<Int, String>
+    effects [alloc, ffi]
+  do
+    match entry.source
+      case SourcePath(localPath)
+        let files = try hostCollectPackageFiles(localPath)
+        let packed = match packPackageFiles(files)
+          case Err(problem)
+            return Err("failed to pack locked path dependency `" + entry.name + "`: " + problem.message)
+          case Ok(result)
+            result
+        end
+        if packed.sha256Digest != entry.sha256Digest
+          return Err("locked SHA-256 mismatch for `" + entry.name + "`: lockfile has " + entry.sha256Digest + ", disk has " + packed.sha256Digest)
+        end
+        let _ = try cacheAndExtractTarball(environment.cacheRoot, packed.tarballBytes, entry.sha256Digest)
+        return Ok(0)
+      case SourceRegistry(sourceRegistry)
+        let tarballUrl = try registryTarballUrl(sourceRegistry, PackageCoordinate(entry.name, entry.version))
+        let tarballBytes = try loadOrFetchVerifiedTarball(environment, tarballUrl, entry.sha256Digest)
+        let _ = try cacheAndExtractTarball(environment.cacheRoot, tarballBytes, entry.sha256Digest)
+        return Ok(0)
+      case SourceGit(repositoryUrl, revision)
+        let archiveUrl = gitArchiveUrl(repositoryUrl, revision)
+        let tarballBytes = try loadOrFetchVerifiedTarball(environment, archiveUrl, entry.sha256Digest)
+        let _ = try cacheAndExtractTarball(environment.cacheRoot, tarballBytes, entry.sha256Digest)
+        return Ok(0)
+    end
+  end
+
+  function executeNativeInstall(
+    parsed: ParsedCommand,
+    context: PackageCommandContext,
+    environment: InstallEnvironment
+  ) returns Result<List<String>, String>
+    effects [alloc, ffi]
+  do
+    let manifestText = match context.manifestText
+      case None
+        return Err("no sal.toml found in current workspace (run `sal pkg init`)")
+      case Some(text)
+        text
+    end
+    let manifest = try parseSalTomlManifest(manifestText)
+    if parsedHasFlag(parsed, "locked")
+      let lockText = match context.lockfileText
+        case None
+          return Err("`--locked` requires an existing sal.lock")
+        case Some(text)
+          text
+      end
+      let lockfile = try parseSalLockfile(lockText)
+      let _ = try validateLockfileAgainstManifest(manifest, lockfile)
+      for index in 0..listLength(lockfile.packages)
+        let _ = try verifyLockedPackage(listGet(lockfile.packages, index), environment)
+      end
+      let lines: List<String> = listNew()
+      listPush(lines, "Verified and installed " + integerText(listLength(lockfile.packages)) + " locked package(s) from sal.lock")
+      return Ok(lines)
+    end
+    let rootChain: List<String> = listNew()
+    listPush(rootChain, manifest.name)
+    let queue: List<PendingDependency> = listNew()
+    for index in 0..listLength(manifest.dependencies)
+      listPush(queue, PendingDependency(listGet(manifest.dependencies, index), ".", rootChain))
+    end
+    let resolvedPackages: List<LockedPackage> = listNew()
+    var queueIndex = 0
+    while queueIndex < listLength(queue)
+      let pending = listGet(queue, queueIndex)
+      queueIndex = queueIndex + 1
+      if listHas(pending.parentChain, pending.dependency.name)
+        return Err("dependency cycle detected: " + joinText(pending.parentChain, " -> ") + " -> " + pending.dependency.name)
+      end
+      match findLockedPackageByName(resolvedPackages, pending.dependency.name)
+        case Some(existing)
+          let _ = try checkGraphCycleFrom(resolvedPackages, existing.name, pending.parentChain)
+          let _ = try verifyResolvedCompatibility(pending, existing)
+        case None
+          let installed = if pending.dependency.localPath != ""
+            try installPathDependency(pending, environment)
+          else if pending.dependency.gitUrl != ""
+            try installGitDependency(pending, environment)
+          else
+            try installRegistryDependency(pending, environment)
+          end
+          listPush(resolvedPackages, installed.lockedPackage)
+          for childIndex in 0..listLength(installed.children)
+            listPush(queue, listGet(installed.children, childIndex))
+          end
+      end
+    end
+    var lockfile = emptySalLockfile()
+    lockfile.packages = resolvedPackages
+    let renderedLock = renderSalLockfile(lockfile)
+    if not hostWriteTextFile("sal.lock", renderedLock)
+      return Err("failed to write sal.lock")
+    end
+    let verb = if parsed.subcommand == "update"
+      "Updated"
+    else
+      "Installed"
+    end
+    let lines: List<String> = listNew()
+    listPush(lines, verb + " " + integerText(listLength(lockfile.packages)) + " package(s) into sal.lock")
+    return Ok(lines)
+  end
+end

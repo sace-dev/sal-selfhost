@@ -1,6 +1,6 @@
 # SAL Prover Guide & Verification Architecture (`PROVER_GUIDE.md`)
 
-Grounded in Stage 1 `sal-selfhost` (`prove/`, `kernels/elide.sal`, `ir/elide_apply.sal`, `proofs/`, `backends/formal/`, and `shell/cli_args.sal`).
+Grounded in Stage 1 `sal-selfhost` (`prove/`, `kernels/elide.sal`, `ir/elide_apply.sal`, `proofs/`, `backends/formal/`, `backends/vm/sim_faults.sal`, and `shell/cli_args.sal`).
 
 ---
 
@@ -10,11 +10,11 @@ Choose the weakest/fastest engine that decisively discharges the obligation—ne
 
 | Engine | Exact CLI Invocation (`shell/cli_args.sal`) | Best For | Don't Force Here | Trust Level |
 |---|---|---|---|---|
-| **Tier 0 (Intervals + Certs)** | `sal prove` / `sal prove --solver rust` | Body bounds, overflow, checked casts, refined record fields, bounded call-site `requires` (ms-scale) | Non-linear arithmetic, loops with invariants, recursion | **`Certified`** |
+| **Tier 0 (Intervals + Certs)** | `sal prove` / `sal prove --solver rust` | Body bounds, overflow, checked casts, refined record fields & entry assumptions (D2), interval & bitmask narrowing (D3), `Fn`-type & GPU bounds proofs (ms-scale) | Non-linear arithmetic, loops without invariants, recursion | **`Certified`** |
 | **SMT (Z3)** | `sal prove --solver z3` / `sal prove --solver auto` | Bit-accurate overflow, bitwise ops, `Decimal128`, refined ints, sequences, fast counterexamples | Loops, recursive `Own<T>` ADTs, quantifiers, multi-step state | `SmtChecked` |
-| **Lean 4 Kernel** | `sal prove --lean` / `sal prove --solver lean` | Loops (`invariant` + `decreases`), algebraic `law`s (`proof auto`), fail-closed kernel proofs | Recursive functions (`UNKNOWN` for now), multi-step protocol search, I/O | **`Certified`** (`kernel` trust, zero `sorry`) |
-| **Quint + `--replay`** | `sal emit quint` (or `sal prove --target quint`) + `sal test --replay TRACE` | Multi-step state lifecycles (`cow`, `pool`, `mvs`, secret scrub-on-drop, protocols) | Deep bit arithmetic, unbounded structures | Bounded model check + trace replay |
-| **Fuzz & Simulation (DST)** | `sal test --fuzz [--seed N] [--max-tests N]`, `sal test --simulate [--seed N]` | Differential parity, deterministic fiber/fault simulation, rapid falsification | Proving absence of bugs | Empirical falsification |
+| **Lean 4 Kernel** | `sal prove --lean` / `sal prove --solver lean` | Loops (`invariant` + `decreases`), algebraic `law`s (`proof auto`), signed `Int64` div/mod/alignment (D8), `SimdVec` laws (D9), fail-closed kernel proofs | Recursive functions (`UNKNOWN` for now), multi-step protocol search, I/O | **`Certified`** (`kernel` trust, zero `sorry`) |
+| **Quint + `--mbt` + `--replay`** | `sal emit quint` (`quint_mbt.sal`, D4) + `sal test --replay TRACE` | Multi-step state lifecycles (`cow`, `pool`, `mvs`, secret scrub-on-drop, protocols) | Deep bit arithmetic, unbounded structures | Bounded model check + trace replay |
+| **Fuzz & VOPR DST** | `sal test --fuzz [--seed N] [--max-tests N]`, `sal test --simulate [--seed N]` | Differential parity, deterministic fiber/network/disk fault simulation (`sim_faults.sal`), rapid falsification | Proving absence of bugs | Empirical falsification |
 
 ### Exact Verification & Elision CLI Reference (`shell/cli_args.sal`, `shell/cli_validate.sal`)
 - **`sal prove`:** `--solver rust|auto|z3|lean`, `--lean` *(shorthand for `--solver lean`)*, `--no-cache`, `--cache-dir PATH`, `--target smt|lean|quint`, `--write-proofs`, `--proofs PATH`.
@@ -29,134 +29,65 @@ Choose the weakest/fastest engine that decisively discharges the obligation—ne
 | Layer | Effects | Required Verification |
 |---|---|---|
 | **`kernels/`** (17 microkernels) | `effects none` | **100% proved by `sal prove --lean`** (zero `sorry`, zero custom axioms). Stateful lifecycles (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) **must also** pass Quint model checking + `sal test --replay` (preserving every planted negative bug). |
-| **`proofs/MemoryModel/`** | Lean 4 formalization | **44 Lean 4 theorems, 0 `sorry`, 0 custom axioms** proving SAL's linear `Memory<item>` allocation, linearity, range ops, slice lending, free soundness, and ghost erasure (`Types.lean`, `Step.lean`, `RangeOps.lean`, `Lemmas.lean`, `AllocLemmas.lean`, `SafetyLinearity.lean`, `Soundness{Basic,Range,Free,Lend}.lean`, `Erasure.lean`, `ErasureRuntime.lean`). |
+| **`proofs/MemoryModel/`** | Lean 4 formalization | **44 Lean 4 theorems, 0 `sorry`, 0 custom axioms** proving SAL's linear `Memory<item>` allocation, linearity, range ops, slice lending, free soundness, and ghost erasure. |
 | **`frontend/`, `ir/`, `diag/`, `prove/`, `backends/`, `pkg/`, `stdlib/`** | `effects none` or `effects [alloc]` | Delegate soundness/safety rules to `kernels/`. Discharge bounds/overflow/contract checks with `sal prove` and verify against `tests/oracle/` and `tests/parity/`. |
 | **`shell/` & `runtime/sal/`** | `effects [alloc, io, ffi]` | **Tested only (`sal test` + sanitizers), never proved.** Keep thin: parse args, read/write files, invoke `clang`/`z3`/`lean`/`quint`, format diagnostics. |
 
 ---
 
-## 3. Fail-Closed Check Elision (`kernels/elide.sal`, `ir/elide_apply.sal`)
+## 3. Fail-Closed Check Elision & GPU Bounds `$unchecked` Elision
 
-Check elision is **fail-closed** (`kernels/elide.sal`, applied in `ir/elide_apply.sal`). In `sal build --release`, `--elide-proved` defaults on (pass `--no-elide-proved` to disable); on non-release `build` and `emit llvm`, pass `--elide-proved` explicitly.
+Check elision is **fail-closed** (`kernels/elide.sal`, applied in `ir/elide_apply.sal`). In `sal build --release`, `--elide-proved` defaults on (pass `--no-elide-proved` to disable).
 
-1. **Valid Signature & Exact `FIR` Hash:** `ProvedFactSet` must carry a valid HMAC signature and its recorded target-resolved `FIR` hash must match the module currently being compiled (any edit to the function or a transitive callee invalidates facts).
-2. **Trust Gate (`FactTrust`):** `FactCertified` facts (Tier 0 intervals/certificates or Lean 4 `kernel`) may elide body checks, variant checks, `f$proved` clones, and contracts. `FactUnproved` never elides, and `FactSmtChecked` never elides body sites or `f$proved` clones (`ReasonCertifiedOnly`).
-3. **Contract Elision Rules:**
-   - `ensures` clause `i` is elided only if both its well-definedness and truth sites are proved.
-   - `requires` clause `i` is **never** elided on exported `--entry` functions; for internal functions it is elided only when all callers' call-site `requires` obligations are proved, or via a `requires`-free `f$proved` clone called exclusively from certified call sites.
-   - Generic functions are never elided directly (only monomorphized instances).
+1. **Valid Signature & Exact `FIR` Hash:** `ProvedFactSet` must carry a valid HMAC signature and its recorded target-resolved `FIR` hash must match the module being compiled.
+2. **Trust Gate (`FactTrust`):** Only `FactCertified` (Tier 0 intervals/certificates or Lean 4 `kernel`) may elide body checks, variant checks, `f$proved` clones, and contracts. `FactUnproved` and `FactSmtChecked` never elide body sites (`ReasonCertifiedOnly`).
+3. **Contract Elision Rules:** `ensures` clause `i` is elided only when well-definedness and truth sites are proved; `requires` is never elided on exported `--entry` functions, and internal `requires` is elided only when all callers' call-site obligations are proved (or via `f$proved`).
+4. **GPU Storage & Workgroup Bounds Elision (`prove/gpu_elision.sal`, `ir/elide_apply.sal`):**
+   - `proveGpuBounds` / `proveGpuBoundsElision` analyzes `StorageRead<T>`, `StorageReadWrite<T>`, and `Workgroup<T>` indexing inside GPU kernels against workgroup dimensions, loop bounds, and guard conditions.
+   - Certified in-bounds sites are rewritten in `ir/elide_apply.sal` to `$unchecked` intrinsics (e.g. `$gpu.storage_read_at$unchecked`, `$gpu.workgroup_write_at$unchecked`). WGSL, GLSL, SPIR-V 1.6, and Apple MSL 3.1 emit direct unchecked loads/stores for `$unchecked` sites while retaining `sal_fault` bounds checks on unproven accesses.
 
 ---
 
 ## 4. Trusted 7-Rule Certificate Kernel & Committed `sal.proofs` Replay
 
-Tier 0 emits machine-checkable proof certificates verified independently by the small, fail-closed trusted kernel in `prove/cert_rules.sal` and `prove/cert_check.sal`:
+Tier 0 emits machine-checkable proof certificates verified independently by the trusted kernel in `prove/cert_rules.sal` and `prove/cert_check.sal`:
 
 | # | Rule (`CertStep`) | Soundness Rule Checked by Kernel |
 |---:|---|---|
 | **1** | `CertKnown` | Retrieve an in-scope environment fact by index (rejects out-of-bounds indices). |
-| **2** | `CertCombine` | Nonnegative linear combination of proved equalities/inequalities (rejects negative inequality multipliers, disequalities, and coefficient overflow). |
-| **3** | `CertDivRound` | Divide an exact linear equality/inequality by a strictly positive common factor with integer floor rounding (derives contradiction if an equality offset is indivisible). |
-| **4** | `CertCaseSplit` | Split on `P` and `not P` with isolated per-branch memo tables and a shared step budget; accepts when both branches agree or one derives contradiction. |
-| **5** | `CertMulNonNeg` | Multiply two proved nonnegative linear factors (`a >= 0` and `b >= 0` ⇒ `a * b >= 0`) against registered product atoms. |
-| **6** | `CertCongruence` | Congruence closure for pure functions (`x == y` ⇒ `f(x) == f(y)`; rejects impure functions or arity mismatches). |
-| **7** | `CertLaw` | Instantiate a closed, proved, pure, trap-free, total `law` with strict substitutions and proved premises (records cited law in assumptions). |
+| **2** | `CertCombine` | Nonnegative linear combination of proved equalities/inequalities (checked arithmetic). |
+| **3** | `CertDivRound` | Divide an exact linear equality/inequality by a strictly positive common factor with integer floor rounding. |
+| **4** | `CertCaseSplit` | Split on `P` and `not P` with isolated branch memo tables and shared step budget. |
+| **5** | `CertMulNonNeg` | Multiply two proved nonnegative linear factors (`a >= 0` and `b >= 0` ⇒ `a * b >= 0`). |
+| **6** | `CertCongruence` | Congruence closure for pure functions (`x == y` ⇒ `f(x) == f(y)`). |
+| **7** | `CertLaw` | Instantiate a closed, proved, pure, trap-free, total `law` with proved premises. |
 
-The kernel enforces a recursion depth cap (`256`), a step budget (`10,000`), strictly acyclic step indices (`index < limit`), and exact overflow-checked arithmetic.
-
-- **Committed `sal.proofs` Replay (`--write-proofs`, `--proofs PATH`):** `sal prove --write-proofs` writes deterministic proof witnesses to `sal.proofs` (or `--proofs PATH`) so repositories can version-control verified certificates. Subsequent `sal prove` runs replay saved entries with exact match, version revocation, stale-hint detection, budget fallback, and rejection of forged or oversized (>256 steps) certificates.
+Caps: recursion depth `256`, step budget `10,000`, strictly acyclic indices. `sal prove --write-proofs` commits deterministic witnesses to `sal.proofs` (or `--proofs PATH`) for verified replay.
 
 ---
 
-## 5. Discard Ledger, Audit & Prover Extensions
+## 5. Shipped Phase 2–7 Prover, Formal & VOPR Extensions
 
-- **`.sal/proof-log.jsonl` Discard Ledger (`prove/ledger.sal`):** Deterministically logs every unproved (`unknown`), `refuted`, `skipped`, and `assumed` obligation along with its location, blocker, and affected runtime check classes (`Overflow`, `DivZero`, `Cast`, `Bounds`, `Contract`, `Assert`, `Assume`). Inspect coverage and retained checks with `sal check --coverage` and `sal check --discarded`, and unsafe/hardware assumptions with `sal check --audit`.
-- **Refined Record Fields (`prove/refined_fields.sal`):** Wired into live Tier-0 proving and `--elide-proved` release elision. Instruments record construction in `FIR` with `SiteContract` obligations in exact left-to-right initializer order so valid record constructions are proved and elided while invalid constructions are refuted.
-- **Semantic Diff Proving (`prove/diff_prove.sal`):** Compares old and new versions of a function and reports `DiffSame`, `DiffDifferent(example)` (with concrete inputs and diverging outputs), or `DiffUnknown(reason)`.
-- **Board Manifest Assumptions (`prove/board_assumptions.sal`):** Converts PLC/MMIO `BoardManifest` register descriptors into canonically sorted `AssumedObligation` entries tagged `board:manifest` for `sal check --audit` and `.sal/proof-log.jsonl`.
+- **`Fn`-Type Contract Proving (`prove/fn_contracts*.sal`):** Extracts `requires`/`ensures` attached to `Fn`/`FnOnce` types, synthesizes contract specification stubs for call sites (verifying caller `requires` and assuming `ensures`), and synthesizes behavioral subtyping verifiers (`buildSubtypingVerifier`) at every function/closure passing site.
+- **Refined Record/Choice Field Entry Assumptions (D2, `prove/refined_params.sal`, `prove/refined_fields.sal`):** Construction sites check refined record fields in left-to-right order (eligible for `--elide-proved`). On function and `law` parameters of record or choice types (including nested records), `assumeRefinedParameters` automatically injects field refinement predicates as FIR entry assumptions whenever the field does not escape via `edit` borrows—eliminating redundant `requires` clauses.
+- **Tier-0 Closed Interval Propagation (D3, `prove/tier0_intervals.sal`):** Exact `ClosedInterval` propagation across `+`, `-`, `*` (preserving strictly positive lower bounds even when upper bounds are open), truncated constant/range division (`/`), constant remainder (`%`), and bitwise mask narrowing (`intervalBitAndMask`: `x & mask` → `[0, mask]`).
+- **Runnable Quint `--mbt` State-Machine Emission (D4, `backends/formal/quint_mbt.sal`):** `emitQuintStateMachine` / `emitQuintStateMachineNamed` inspects FIR modules to identify initial-state constructors, state transitions, and boolean invariants, emitting runnable Quint `var`, `action init`, `action step`, and invariant checks directly alongside pure `pure def`s.
+- **Signed `Int64` (D8) & `SimdVec` (D9) Lean 4 Prelude Proofs (`backends/formal/lean_signed_simd.sal`):** Standard-axiom Lean 4 proofs (zero `sorry`, zero custom axioms, zero `native_decide`) integrated into `leanPrelude()`:
+  - **Signed `Int64` (D8):** `val_Int64_range`, `align_up_tmod_zero`, `align_up_bounds`, `tdiv_fits_Int64`, `val_shiftRight_nonneg_Int64`, `val_shiftLeft_nonneg_Int64`, `val_bitAnd_nonneg_Int64`, `val_bitAnd_mask_Int64`, `val_bitOr_nonneg_Int64`.
+  - **`SimdVec` (D9):** `structure SimdVec` with abbreviations `SimdVec4f`, `SimdVec4i`, `SimdVec8i`, `SimdVec16u8`, `SimdVec2f`, `SimdVec3f`, `SimdVec4u` and lane theorems `get_splat`, `get_set_same`, `get_set_other`, `get_zipWith`, `zipWith_comm`, `zipWith_assoc`.
+- **VOPR Fault-Injectable `net` & `io` Simulation (`backends/vm/sim_faults.sal`):** Deterministic seeded chaos simulation (`SimFaultConfig`, `SimFaultState`, `simFaultConfigChaos`) injecting packet drops, delivery delays/reordering, symmetric/asymmetric network partitions (`simPartitionSplit`/`simPartitionHeal`), torn disk writes (`simIoWrite`), `fsync` crash loss (`simIoFsync`), and node crash/restart (`simNodeCrashAndRestart`) with reproducible event traces (`formatSimFaultTrace`).
+- **Discard Ledger, Diff Proving & Board Manifests:** `.sal/proof-log.jsonl` (`prove/ledger.sal`), semantic diff prover (`prove/diff_prove.sal`), and `board:manifest` assumptions (`prove/board_assumptions.sal`).
 
 ---
 
 ## 6. Proof-Cache Span-Invariance Law (`prove/keys.sal`, `prove/cache.sal`)
 
-A proof verdict is keyed by a deterministic SHA-256 **`ProofKey`** (`prove/keys.sal`, schema `SAL-PROOF/1`) over tagged length-prefixed fields (`framedField`):
-1. Domain separator, schema version, and `ToolchainIdentity` (exact compiler, SMT solver, and Lean kernel versions).
-2. Canonical alpha-normal **`FIR`** of the owner (function or law), its `requires`/`ensures`, and reachable records/choices.
-3. Sorted transitive callee closure:
-   - **Shallow key** (Tier 0 & SMT): contract-only `FIR` for opaque/target-overridden callees with contracts; full `FIR` for transparent callees and spec helpers.
-   - **Deep key** (Lean 4 kernel proofs & counterexample replays): full `FIR` of every transitive callee.
-4. Solver identity and prelude digests.
-
-Entries are stored in `proofs.cache` (`sal-proof-cache/1`) and authenticated with `SAL-PROOF-MAC` HMAC (`prove/cache.sal`). **Strictly excluded from `ProofKey`:** source `Span`s (file/line/col/byte offsets), comments, whitespace, `TrapSite`, timeouts, thread counts, and RNG seeds. Reformatting or adding comments **must** yield a 100% cache hit.
+Every verdict is keyed by a deterministic SHA-256 `ProofKey` (`SAL-PROOF/1`) over `ToolchainIdentity`, canonical alpha-normal `FIR`, sorted transitive callee closure (shallow contract-only for Tier 0/SMT; deep full `FIR` for Lean/replays), and solver/prelude digests, authenticated with `SAL-PROOF-MAC` HMAC. Source `Span`s, comments, whitespace, `TrapSite`, timeouts, thread counts, and RNG seeds are strictly excluded: reformatting yields a 100% cache hit.
 
 ---
 
-## 7. The 4 Mechanical Anti-Poisoned-Oracle Safeguards
+## 7. Anti-Poisoned-Oracle Safeguards & Tier-0 Semantics
 
-Every reference oracle or compiler generation is treated as a **disagreement detector, never unquestioned truth**. All four safeguards are mandatory:
-
-1. **Spec-Authored `-- EXPECT:` Headers (`tests/oracle/*.sal`):**
-   Every oracle fixture declares its expected verdict directly from `docs/spec/` using `-- EXPECT:` comment directives (`ok`, `error(<substr>)`, `run(<fn>, <args>) == <val>`, `trap(<fn>, <args>) -> <kind>`). Fixtures are **never** generated by snapshotting compiler output blindly.
-2. **Multi-Backend Cross-Voting (`-- CROSS_CHECK:` & `-- PROVE:`):**
-   Execution fixtures opt into cross-backend voting (e.g. `-- CROSS_CHECK: native,wasm` or `-- PROVE: tier0|lean`). Disagreement between backends or against a `Certified` proof fails immediately.
-3. **No Quarantine (`tests/oracle/run_oracle.sh`):**
-   The runner **fails loudly** whenever the compiler disagrees with a spec `-- EXPECT:`. No fixture is exempt: check the rule against `docs/spec/`, then fix the compiler.
-4. **Mandatory Blind Red-Team Audit Gate:**
-   No agent may silently exempt a fixture, weaken a `-- EXPECT:` header, or advance a wave without an independent audit verifying the claim directly against `docs/spec/` and formal semantics.
-
----
-
-## 8. What a Self-Hosted Tier 0 Proof Means (`prove/`)
-
-**Tier 0 proves partial correctness, not termination.** `PROVED ... (tier0)` means: every run that reaches the site satisfies it. It does not say that the site is reached, or that the function returns.
-
-- A call that Tier 0 does not expand contributes its `ensures` as facts that hold *when it returns*. This includes a recursive call to the function being proved.
-- A loop is treated the same way: code after it is analysed for runs that exit it.
-- `invariant` and `decreases` are obligations of their own (`SiteContract`): each invariant on entry and after every iteration, and a measure that starts an iteration at zero or above and ends it smaller.
-
-This is safe for check elision, which only removes a check that no returning run can fail. It is **not** a claim of total correctness:
-- **Lean proves `while` loops** that have at least one `invariant` and a `decreases` measure, proving termination first so a `PROVED (kernel)` loop also ends.
-- **Still `UNKNOWN` in Lean:** `for` loops, loops containing `return`, `while` loops missing `invariant` or `decreases`, and recursive functions.
-- **SMT** models neither loops nor recursive functions; they stay `UNKNOWN` unless Tier 0 proves them.
-
-**Bounded by work, not time:** the walk of one owner has a step limit, one entailment query examines at most 200,000 constraints, and all queries of one walk share 20,000,000. Verdicts are deterministic across machines; out of budget means `UNKNOWN`, never `PROVED`.
-
----
-
-## 9. External Solvers (`prove/external.sal`, `shell/native_prove.sal`)
-
-`prove/` spawns no processes. It emits `ExternalSolverRequest` values, and `shell/native_prove.sal` runs them and feeds back `ExternalSolverResponse`. Without `--solver`, or with `--solver rust`, only Tier 0 runs.
-
-| `--solver` | Order |
-|---|---|
-| `rust` *(default)* | Tier 0 only |
-| `auto` | Tier 0, then Z3, then Lean for what Z3 leaves open |
-| `z3` | Tier 0, then Z3 |
-| `lean` | Lean alone (`--lean` is shorthand for `--solver lean`) |
-
-Concrete inputs are tried first in every mode so false claims are refuted without invoking external solvers. Lean is located via `$SAL_LEAN`, `PATH`, or `~/.elan/bin`; Z3 comes from `PATH`.
-
-Finished verdicts are kept in `proofs.cache` under `--cache-dir`, `$SAL_CACHE_DIR`, or `~/.cache/sal/sal3`, signed with `~/.cache/sal/sal3/proofs.key`. Tampered or mismatched entries are ignored; `--no-cache` disables the cache.
-
-| Answer | Verdict |
-|---|---|
-| Z3: `unsat` and exit code 0 | `PROVED (smt)` |
-| Z3: `sat`, and the model breaks the site in the evaluator | `REFUTED` with those inputs |
-| Z3: `sat` otherwise, `unknown`, timeout, error, missing tool | `UNKNOWN` |
-| Lean: exit code 0, no error, no `sorry`, axiom report subset of `{propext, Classical.choice, Quot.sound}` | `PROVED (kernel)` |
-| Lean: anything else | `UNKNOWN` |
-
-Any `REFUTED` or `UNKNOWN` exits with status `1`. The proof cache stores proofs only.
-
----
-
-## 10. What the Emitted Lean File Contains (`backends/formal/`)
-
-`sal emit lean` (or `sal prove --target lean`) writes one standalone Lean 4 file: prelude, definitions, and theorems in dependency order, requiring no external Mathlib/Lake library.
-
-- **Goals** are `«f.noFault»`, `«f.ensures.N»`, and `«law.ensures.N»`. Only these count as obligations.
-- **Lemmas** connect them: `«f.returns»` summarizes a closed call (termination + every `ensures`), and `«__sal_eq_T.decides»` bridges derived equality to Lean equality.
-- **A `while` loop** `N` of `f` emits `«f.loop.N.holds»` (invariants), `«f.loop.N.measure»` (`decreases`), `«f.loop.N.pass»` (one iteration), and `«f.loop.N.returns»`. Unmodelable loops (§8) produce a `not modeled` warning and report `UNKNOWN`.
-- **Proof attempts** try unfolding definitions, modular `«f.returns»` rewriting, splitting small choice parameters, and direct search—never emitting `sorry`, custom axioms, or `native_decide`.
-
-`goalDocument` slices one goal with its cited lemmas so obligations can be checked and cached independently. Alongside the 17 proved microkernels, `proofs/MemoryModel/` provides the standalone Lean 4 memory-model formalization (**44 theorems, 0 `sorry`, 0 custom axioms**).
+- **4 Mandatory Safeguards:** (1) Spec-authored `-- EXPECT:` headers in `tests/oracle/*.sal`; (2) multi-backend `-- CROSS_CHECK:` & `-- PROVE:` voting; (3) zero quarantine in `tests/oracle/run_oracle.sh`; (4) independent blind audit before weakening expectations.
+- **Tier 0 = Partial Correctness (Work-Bounded):** `PROVED (tier0)` guarantees every returning run reaching a site satisfies it (200k constraints/query, 20M/walk; out-of-budget ⇒ `UNKNOWN`). Lean proves total correctness of `while` loops carrying `invariant` + `decreases`. `for` loops, loops with `return`, and recursive functions stay `UNKNOWN` in Lean.
+- **External Solvers (`prove/external.sal`, `shell/native_prove.sal`):** `--solver rust` (Tier 0 only), `--solver auto` (Tier 0 → Z3 → Lean), `--solver z3`, `--solver lean` (`--lean`). Verdicts require Z3 `unsat` (`PROVED (smt)`) or Lean exit 0 with zero `sorry` and axioms ⊆ `{propext, Classical.choice, Quot.sound}` (`PROVED (kernel)`). Any `REFUTED` or `UNKNOWN` exits with status `1`.

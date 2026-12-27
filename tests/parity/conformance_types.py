@@ -1,0 +1,117 @@
+"""Shared types, fixture parser, and diagnostic classifiers for cross-backend conformance."""
+from dataclasses import dataclass
+import json, re, subprocess
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+DEFAULT_TIMEOUT = 10
+ALL_BACKENDS = ("vm", "native-dev", "native-release", "wasm", "c11", "rust", "js", "swift", "kotlin")
+TARGET_LABELS = {
+    "vm": ("vm backend", "target `vm`"),
+    "native-dev": ("llvm backend", "native backend", "target `native`"),
+    "native-release": ("llvm backend", "native backend", "target `native`"),
+    "wasm": ("wasm backend", "target `wasm`"),
+    "c11": ("c11 backend", "target `c`", "target `c11`"),
+    "rust": ("rust backend", "target `rust`"),
+    "js": ("javascript backend", "target `js`"),
+    "swift": ("swift backend", "target `swift`"),
+    "kotlin": ("kotlin backend", "target `kotlin`"),
+}
+CASE_RE = re.compile(r"^--\s*CONFORMANCE_CASE:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+TRAP_RE = re.compile(r"^--\s*CONFORMANCE_TRAP:\s*([A-Za-z_][A-Za-z0-9_]*)\s+(\d+)\s*$")
+
+
+@dataclass(frozen=True)
+class EntrySpec:
+    name: str
+    expected_trap: int = 0
+
+
+@dataclass(frozen=True)
+class Fixture:
+    name: str
+    path: Path
+    entries: Tuple[EntrySpec, ...]
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str  # OK, TRAP, UNSUPPORTED_EXPLICIT, TOOL_MISSING, FAIL
+    value: Optional[int] = None
+    trap: int = 0
+    detail: str = ""
+
+
+def is_explicit_unsupported(target: str, text: str) -> bool:
+    labels = TARGET_LABELS.get(target, ())
+    if not labels:
+        return False
+    alt = "|".join(re.escape(label) for label in labels)
+    pattern = re.compile(rf"^(?:(?:error|rejected):\s*)?(?:{alt})\s+does\s+not\s+support\b", re.IGNORECASE)
+    return any(pattern.match(line.strip()) for line in text.splitlines())
+
+
+def short_detail(text: str, limit: int = 160) -> str:
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    joined = " | ".join(lines[:3]) if lines else ""
+    return joined[:limit] + ("..." if len(joined) > limit else "")
+
+
+def run_cmd(cmd: List[str], timeout: int = DEFAULT_TIMEOUT, cwd: Optional[Path] = None) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            [str(p) for p in cmd], capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return -999, "", f"timeout after {timeout}s"
+    except OSError as exc:
+        return -998, "", str(exc)
+
+
+def parse_json_outcomes(rout: str) -> Dict[str, Outcome]:
+    data = json.loads(rout.strip().splitlines()[-1])
+    results: Dict[str, Outcome] = {}
+    for name, item in data.items():
+        if item["status"] == "OK":
+            raw = item.get("value")
+            try:
+                results[name] = Outcome("OK", value=int(str(raw)))
+            except (TypeError, ValueError):
+                results[name] = Outcome("FAIL", detail=f"non-integer result: {raw!r}")
+        else:
+            results[name] = Outcome(item["status"], trap=item.get("trap", 0), detail=item.get("detail", ""))
+    return results
+
+
+def parse_fixture(path: Path) -> Fixture:
+    entries: List[EntrySpec] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = CASE_RE.match(line.strip())
+        if m:
+            entries.append(EntrySpec(m.group(1), 0))
+            continue
+        t = TRAP_RE.match(line.strip())
+        if t:
+            entries.append(EntrySpec(t.group(1), int(t.group(2))))
+    stem = path.name[:-8] if path.name.endswith(".fixture") else path.name
+    return Fixture(name=stem[:-4] if stem.endswith(".sal") else stem, path=path, entries=tuple(entries))
+
+
+def discover_fixtures(root: Path) -> List[Fixture]:
+    found = sorted(p for p in root.iterdir() if p.is_file() and (p.name.endswith(".sal") or p.name.endswith(".sal.fixture")))
+    return [parse_fixture(path) for path in found]
+
+
+def matches_reference(backend: str, observed: Outcome, ref: Outcome) -> Tuple[str, str]:
+    if observed.status in ("UNSUPPORTED_EXPLICIT", "TOOL_MISSING", "FAIL"):
+        return observed.status, observed.detail
+    if ref.status == "OK":
+        if observed.status == "OK" and observed.value == ref.value:
+            return "PASS", ""
+        return "MISMATCH", f"got {observed.status}(val={observed.value}, trap={observed.trap}) vs ref OK({ref.value})"
+    if ref.status == "TRAP":
+        if observed.status == "TRAP" and observed.trap == ref.trap and observed.trap > 0:
+            return "PASS", ""
+        return "MISMATCH", f"got {observed.status}(val={observed.value}, trap={observed.trap}) vs ref TRAP({ref.trap})"
+    return "FAIL", f"invalid reference {ref}"

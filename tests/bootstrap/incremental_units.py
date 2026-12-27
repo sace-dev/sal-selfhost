@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-roots = "kernels types util diag frontend pkg ir prove backends bindgen lsp docgen repl runtime shell stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path".split()
+roots = "kernels types util diag frontend pkg ir prove backends bindgen lsp docgen repl runtime shell stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path packages/sal-web packages/sal-mobile".split()
 
 
 def source_paths():
@@ -15,7 +15,7 @@ def source_paths():
         for root in roots
         for path in Path(root).rglob("*.sal")
         if not str(path).startswith("runtime/sal/")
-        and not (root.startswith("stdlib/") and path.name.endswith("_tests.sal"))
+        and not ((root.startswith("stdlib/") or root.startswith("packages/")) and path.name.endswith("_tests.sal"))
     )
 
 
