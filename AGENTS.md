@@ -37,7 +37,7 @@
 2. **`kernels/` (`effects none`)** — ~14 small (~100–300 line) pure mathematical microkernels (`arith`, `decimal`, `utf8`, `layout`, `cow`, `pool`, `mvs`, `effects`, `seq`, `intern`, `scan`, `types`, `elide`, `mir_verify`). **Must be 100% proved by `sal3 prove --lean`**; stateful lifecycles (`cow`, `pool`, `mvs`) are also extracted via `sal3 emit quint` + `quint typecheck` and model-checked via a companion `--mbt` `.qnt` driver + multi-trace `sal3 test --replay`.
 3. **`util/` (`effects none` or `[alloc]`)** — Compact shared text, UTF-8, and sorted-list helpers wrapping `kernels/`.
 4. **`frontend/`, `ir/`, `diag/`, `prove/`, `backends/`, `pkg/`, `stdlib/` (`effects [alloc]` or pure)** — Delegate all soundness/safety decisions to `kernels/`. Verify safety/bounds with `sal3 prove` and behavior with the oracle fixtures and the parity suite (model vs. VM vs. native).
-5. **`shell/` (`effects [alloc, io, ffi]`) & `runtime/c_shim/`** — CLI, filesystem, external tool runners (`clang`, `z3`, `lean`, `quint`), diagnostic printing, minimal C11 runtime shim. **Tested only (`sal3 test`), never proved.**
+5. **`shell/` (`effects [alloc, io, ffi]`) & `runtime/sal/`** — CLI, filesystem, external tool runners (`clang`, `z3`, `lean`, `quint`), diagnostic printing, minimal C11 runtime shim. **Tested only (`sal3 test`), never proved.**
 
 ## Prover Decision Table
 

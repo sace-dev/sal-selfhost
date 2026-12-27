@@ -1,0 +1,322 @@
+namespace runtime.sal.rt_os_blocking
+  extern function sal_os_wake_fiber(fiberAddress: UInt64) effects [ffi]
+
+  -- Pure-SAL blocking job thread pool (for DNS `getaddrinfo`) and deadline wait helper.
+  -- Matches `sal_rt_blocking_pool.inc` and `wait_until` in `sal_rt_net_wait.inc`.
+  -- Zero traps, zero `sal_literals`.
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function pthread_mutex_init(mutexAddress: UInt64, attributeAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_unlock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_init(conditionAddress: UInt64, attributeAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_wait(conditionAddress: UInt64, mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_signal(conditionAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_broadcast(conditionAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_create(
+    threadSlot: UInt64,
+    attributeAddress: UInt64,
+    startRoutine: UInt64,
+    argument: UInt64
+  ) returns Int32
+    effects [ffi]
+
+  extern function pthread_join(threadHandle: UInt64, returnSlot: UInt64) returns Int32 effects [ffi]
+
+  extern function sal_rt_fiber_current() returns Int effects [concurrent]
+
+  extern function sal_channel_claim_waiter(waiterAddress: UInt64, winner: Int64) returns UInt64 effects [ffi]
+
+  extern function sal_reactor_winner_status(winner: Int64) returns Int64 effects [ffi]
+
+  extern function sal_os_await_winner(waiterAddress: UInt64, timedArm: Int64, count: Int64) returns Int64 effects [ffi]
+
+  extern function sal_os_now_nanos() returns Int64 effects [ffi]
+
+  private global var blockingPoolAddress: UInt64 = 0
+
+  private function ensureBlockingPool() returns UInt64 effects [ffi]
+  do
+    let existing = unsafe do
+      blockingPoolAddress
+    end
+    if existing != 0 as UInt64
+      return existing
+    end
+    let pool = calloc(1 as UInt64, 288 as UInt64)
+    if pool != 0 as UInt64
+      let _ = pthread_mutex_init(pool, 0 as UInt64)
+      let _ = pthread_cond_init(wrappingAdd(pool, 64 as UInt64), 0 as UInt64)
+      unsafe do
+        blockingPoolAddress = pool
+      end
+    end
+    return pool
+  end
+
+  private function nanosToWaitMillis(remaining: Int64) returns Int64
+  do
+    if remaining <= 0 as Int64
+      return 0 as Int64
+    end
+    let ceiling = wrappingAdd(remaining as UInt64, 999999 as UInt64)
+    var quotient: UInt64 = 0 as UInt64
+    var bit: UInt32 = 64 as UInt32
+    var partial: UInt64 = 0 as UInt64
+    while bit > 0 as UInt32
+      bit = wrappingSub(bit, 1 as UInt32)
+      partial = partial << 1 as UInt32 | ceiling >> bit & 1 as UInt64
+      quotient = quotient << 1 as UInt32
+      if partial >= 1000000 as UInt64
+        partial = wrappingSub(partial, 1000000 as UInt64)
+        quotient = quotient | 1 as UInt64
+      end
+    end
+    return quotient as Int64
+  end
+
+  export "sal_os_wait_until" function osWaitUntil(waiterAddress: UInt64, due: Int64) returns Int64 effects [ffi]
+  do
+    let now = sal_os_now_nanos()
+    var left: Int64 = 0 as Int64
+    if due != -1 as Int64 and due > now
+      left = wrappingSub(due, now)
+    end
+    let limitArm = calloc(1 as UInt64, 64 as UInt64)
+    if limitArm == 0 as UInt64
+      return -1 as Int64
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(limitArm, 16 as UInt64), nanosToWaitMillis(left))
+      ptrWrite(wrappingAdd(waiterAddress, 8 as UInt64), limitArm)
+    end
+    var winner: Int64 = 0 as Int64
+    if due == -1 as Int64
+      winner = sal_os_await_winner(waiterAddress, -1 as Int64, 0 as Int64)
+    else if left > 0 as Int64
+      winner = sal_os_await_winner(waiterAddress, 0 as Int64, 0 as Int64)
+    else if sal_channel_claim_waiter(waiterAddress, 0 as Int64) == 0 as UInt64
+      winner = unsafe do
+        atomicLoad<Int64>(wrappingAdd(waiterAddress, 16 as UInt64), SeqCst)
+      end
+    end
+
+    free(limitArm)
+    return sal_reactor_winner_status(winner)
+  end
+
+  export "sal_os_release_job" function osReleaseBlockingJob(jobAddress: UInt64) effects [ffi]
+  do
+    let pool = ensureBlockingPool()
+    let _ = pthread_mutex_lock(pool)
+    let ownersSlot = wrappingAdd(jobAddress, 40 as UInt64)
+    let remaining = wrappingSub(unsafe do
+      ptrRead<Int32>(ownersSlot)
+    end, 1 as Int32)
+    unsafe do
+      ptrWrite(ownersSlot, remaining)
+    end
+    let _ = pthread_mutex_unlock(pool)
+    if remaining == 0 as Int32
+      free(jobAddress)
+    end
+  end
+
+  private function runBlockingJobs(unused: UInt64) returns UInt64 effects [ffi]
+  do
+    let pool = ensureBlockingPool()
+    let _ = pthread_mutex_lock(pool)
+    var running = true
+    while running
+      let idleSlot = wrappingAdd(pool, 136 as UInt64)
+      unsafe do
+        ptrWrite(idleSlot, wrappingAdd(ptrRead<Int64>(idleSlot), 1 as Int64))
+      end
+      while (unsafe do
+        ptrRead<UInt64>(wrappingAdd(pool, 112 as UInt64))
+      end) == 0 as UInt64 and (unsafe do
+        ptrRead<UInt8>(wrappingAdd(pool, 152 as UInt64))
+      end) == 0 as UInt8
+        let _ = pthread_cond_wait(wrappingAdd(pool, 64 as UInt64), pool)
+      end
+      unsafe do
+        ptrWrite(idleSlot, wrappingSub(ptrRead<Int64>(idleSlot), 1 as Int64))
+      end
+      let job = unsafe do
+        ptrRead<UInt64>(wrappingAdd(pool, 112 as UInt64))
+      end
+      if job == 0 as UInt64
+        running = false
+      else
+        let nextJob = unsafe do
+          ptrRead<UInt64>(wrappingAdd(job, 32 as UInt64))
+        end
+        unsafe do
+          ptrWrite(wrappingAdd(pool, 112 as UInt64), nextJob)
+          let queuedSlot = wrappingAdd(pool, 128 as UInt64)
+          ptrWrite(queuedSlot, wrappingSub(ptrRead<Int64>(queuedSlot), 1 as Int64))
+        end
+        let _ = pthread_mutex_unlock(pool)
+        if (unsafe do
+          atomicLoad<Int64>(wrappingAdd(job, 16 as UInt64), SeqCst)
+        end) == -1 as Int64
+          let callback = unsafe do
+            ptrRead<UInt64>(wrappingAdd(job, 24 as UInt64))
+          end
+          let _ = unsafe do
+            callFnPtr1(callback, job)
+          end
+        end
+        let _ = pthread_mutex_lock(pool)
+        if sal_channel_claim_waiter(job, 1 as Int64) != 0 as UInt64
+          let fiber = unsafe do
+            ptrRead<UInt64>(job)
+          end
+          sal_os_wake_fiber(fiber)
+        end
+        let ownersSlot = wrappingAdd(job, 40 as UInt64)
+        let remaining = wrappingSub(unsafe do
+          ptrRead<Int32>(ownersSlot)
+        end, 1 as Int32)
+        unsafe do
+          ptrWrite(ownersSlot, remaining)
+        end
+        if remaining == 0 as Int32
+          free(job)
+        end
+      end
+    end
+    let _ = pthread_mutex_unlock(pool)
+    return unused
+  end
+
+  export "sal_os_run_blocking" function osRunBlocking(jobAddress: UInt64, due: Int64) returns Int64 effects [concurrent, ffi]
+  do
+    unsafe do
+      ptrWrite(jobAddress, sal_rt_fiber_current() as UInt64)
+      ptrWrite(wrappingAdd(jobAddress, 8 as UInt64), 0 as UInt64)
+      atomicStore<Int64>(wrappingAdd(jobAddress, 16 as UInt64), -1 as Int64, SeqCst)
+      ptrWrite(wrappingAdd(jobAddress, 32 as UInt64), 0 as UInt64)
+      ptrWrite(wrappingAdd(jobAddress, 40 as UInt64), 2 as Int32)
+    end
+    let pool = ensureBlockingPool()
+    let _ = pthread_mutex_lock(pool)
+    let queued = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 128 as UInt64))
+    end
+    let idle = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 136 as UInt64))
+    end
+    var count = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 144 as UInt64))
+    end
+    if queued >= idle and count < 16 as Int64
+      -- @sace-calls runBlockingJobs
+      let entry = unsafe do
+        functionAddress(runBlockingJobs)
+      end
+      let threadSlot = wrappingAdd(pool, wrappingAdd(160 as UInt64, wrappingMul(count as UInt64, 8 as UInt64)))
+      if pthread_create(threadSlot, 0 as UInt64, entry, 0 as UInt64) == 0 as Int32
+        count = wrappingAdd(count, 1 as Int64)
+        unsafe do
+          ptrWrite(wrappingAdd(pool, 144 as UInt64), count)
+        end
+      end
+    end
+    let accepted = count > 0 as Int64
+    if accepted
+      let first = unsafe do
+        ptrRead<UInt64>(wrappingAdd(pool, 112 as UInt64))
+      end
+      if first != 0 as UInt64
+        let last = unsafe do
+          ptrRead<UInt64>(wrappingAdd(pool, 120 as UInt64))
+        end
+        unsafe do
+          ptrWrite(wrappingAdd(last, 32 as UInt64), jobAddress)
+        end
+      else
+        unsafe do
+          ptrWrite(wrappingAdd(pool, 112 as UInt64), jobAddress)
+        end
+      end
+      unsafe do
+        ptrWrite(wrappingAdd(pool, 120 as UInt64), jobAddress)
+        ptrWrite(wrappingAdd(pool, 128 as UInt64), wrappingAdd(queued, 1 as Int64))
+      end
+      let _ = pthread_cond_signal(wrappingAdd(pool, 64 as UInt64))
+    else
+      unsafe do
+        ptrWrite(wrappingAdd(jobAddress, 40 as UInt64), 1 as Int32)
+      end
+    end
+    let _ = pthread_mutex_unlock(pool)
+    if accepted
+      return osWaitUntil(jobAddress, due)
+    end
+    return -1 as Int64
+  end
+
+  export "sal_os_end_blocking_pool" function osEndBlockingPool() effects [ffi]
+  do
+    let pool = unsafe do
+      blockingPoolAddress
+    end
+    if pool == 0 as UInt64
+      return
+    end
+    let savedThreads = calloc(16 as UInt64, 8 as UInt64)
+    let _ = pthread_mutex_lock(pool)
+    let count = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 144 as UInt64))
+    end
+    var copyIndex: Int64 = 0 as Int64
+    while copyIndex < count and savedThreads != 0 as UInt64
+      let offset = wrappingMul(copyIndex as UInt64, 8 as UInt64)
+      let handle = unsafe do
+        ptrRead<UInt64>(wrappingAdd(pool, wrappingAdd(160 as UInt64, offset)))
+      end
+      unsafe do
+        ptrWrite(wrappingAdd(savedThreads, offset), handle)
+      end
+      copyIndex = wrappingAdd(copyIndex, 1 as Int64)
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(pool, 144 as UInt64), 0 as Int64)
+      ptrWrite(wrappingAdd(pool, 152 as UInt64), 1 as UInt8)
+    end
+    let _ = pthread_cond_broadcast(wrappingAdd(pool, 64 as UInt64))
+    let _ = pthread_mutex_unlock(pool)
+    var joinIndex: Int64 = 0 as Int64
+    while joinIndex < count and savedThreads != 0 as UInt64
+      let handle = unsafe do
+        ptrRead<UInt64>(wrappingAdd(savedThreads, wrappingMul(joinIndex as UInt64, 8 as UInt64)))
+      end
+      let _ = pthread_join(handle, 0 as UInt64)
+      joinIndex = wrappingAdd(joinIndex, 1 as Int64)
+    end
+    if savedThreads != 0 as UInt64
+      free(savedThreads)
+    end
+    let _ = pthread_mutex_lock(pool)
+    unsafe do
+      ptrWrite(wrappingAdd(pool, 152 as UInt64), 0 as UInt8)
+    end
+    let _ = pthread_mutex_unlock(pool)
+  end
+
+  export "sal_os_ensure_blocking" function blockingPoolStateInit() effects [ffi]
+  do
+    let _ = ensureBlockingPool()
+  end
+end

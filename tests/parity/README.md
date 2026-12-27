@@ -26,7 +26,7 @@ Of every ten cases, seven are positive and three negative.
 - **Positive:** `check` exits 0, and `run` returns exactly the text or trap code
   the model predicts. About one in seven programs ends in a planned trap.
 - **Native** (`--native N`, spread evenly over the positive cases): `emit llvm`,
-  `clang -O2` and `runtime/c_shim/sal_rt_{core,collections,values,os}.c` give the
+  `clang -O2` and `runtime/sal/` give the
   same text or trap, with zero live allocations before the runtime is reset.
   This holds on trap paths too.
 - **Negative:** `check` exits 1 and prints the diagnostic for the planted error.
@@ -59,7 +59,7 @@ standard library are not generated.
 
 ## Related checks
 
-- `runtime/c_shim/native_probes.py` holds fixed feature probes compared with Stage 0,
-  run with `python3 runtime/c_shim/native_runner.py`.
-- `runtime/c_shim/recursive_drop.py` frees a 10,000-node tree under sanitizers.
+- `tests/native/native_probes.py` holds fixed feature probes compared with Stage 0,
+  run with `python3 tests/native/native_runner.py`.
+- `tests/native/recursive_drop.py` frees a 10,000-node tree under sanitizers.
 - `tests/oracle/` holds the hand-written fixtures.

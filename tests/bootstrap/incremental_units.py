@@ -74,30 +74,44 @@ def emitted_units(cache, key, command):
 ABI_MODULES = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
 
 
+def pure_sal_runtime_groups(root=Path("."), triple=None):
+    sal_dir = Path(root) / "runtime" / "sal"
+    target = triple or host_triple()
+    is_darwin = "apple" in target or "darwin" in target
+    os_files = [p for p in sorted(sal_dir.glob("rt_os_*.sal"))
+                if (not is_darwin or "poller_epoll" not in p.name)
+                and (is_darwin or "poller_kqueue" not in p.name)]
+    groups = [(f"sal_rt_{abi}_sal", [sal_dir / f"{abi}_abi.sal"]) for abi in ABI_MODULES]
+    groups.extend([
+        ("sal_rt_group_core", sorted(sal_dir.glob("rt_core_*.sal"))),
+        ("sal_rt_group_collections", sorted(sal_dir.glob("rt_collections_*.sal"))),
+        ("sal_rt_group_values", [sal_dir / "rt_values_dec.sal", sal_dir / "rt_values_queue.sal"]),
+        ("sal_rt_group_os", os_files),
+    ])
+    return groups
+
+
 def runtime_units(compiler=None, shards=None):
-    runtime = Path("runtime/c_shim")
-    headers = sorted([*runtime.glob("*.h"), *runtime.glob("*.inc")])
-    dependencies = b"".join(str(path).encode() + digest(path.read_bytes()).encode() for path in headers)
     bridge = Path("tests/bootstrap/sal1_main.c")
-    for path in [bridge, *(runtime / f"sal_rt_{name}.c" for name in ("core", "collections", "values", "os"))]:
-        yield path.stem, path.read_bytes(), ["-std=c11", "-pthread", "-DSAL_SELFHOST",
-                                              str(path)], dependencies
+    yield bridge.stem, bridge.read_bytes(), ["-std=c11", "-pthread", "-DSAL_SELFHOST", str(bridge)], b""
     if compiler is None or shards is None:
         return
     triple = host_triple()
     compiler_hash = digest(Path(compiler).read_bytes()).encode()
     shards_dir = Path(shards)
-    for abi in ABI_MODULES:
-        source = Path(f"runtime/sal/{abi}_abi.sal")
-        name = f"sal_rt_{abi}_sal"
-        source_bytes = source.read_bytes()
-        abi_key = digest(compiler_hash + triple.encode() + source_bytes)
+    groups = pure_sal_runtime_groups(Path("."), triple)
+    host_sources = sorted(Path("runtime/sal").glob("rt_host_*.sal"))
+    if host_sources:
+        groups.append(("sal_rt_host_sal", host_sources))
+    for name, unit_sources in groups:
+        unit_bytes = b"".join(str(p).encode() + p.read_bytes() for p in unit_sources)
+        unit_key = digest(compiler_hash + triple.encode() + unit_bytes)
         ll_path = shards_dir / f"{name}.ll"
         key_path = shards_dir / f"{name}.key"
-        if not ll_path.is_file() or not key_path.is_file() or key_path.read_text() != abi_key:
+        if not ll_path.is_file() or not key_path.is_file() or key_path.read_text() != unit_key:
             tmp_ll = shards_dir / f"{name}.ll.tmp.{os.getpid()}"
             subprocess.run([str(compiler), "emit", "llvm", "--elide-proved", "--triple", triple,
-                            str(source), "-o", str(tmp_ll)], check=True)
+                            *(str(p) for p in unit_sources), "-o", str(tmp_ll)], check=True)
             tmp_ll.replace(ll_path)
-            key_path.write_text(abi_key)
-        yield name, source_bytes, ["-x", "ir", str(ll_path)], abi_key.encode()
+            key_path.write_text(unit_key)
+        yield name, unit_bytes, ["-x", "ir", str(ll_path)], unit_key.encode()

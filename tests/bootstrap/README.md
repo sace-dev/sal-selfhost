@@ -31,8 +31,10 @@ generator makes other modules than this tree does. The driver then moves
 A seed with the literal format from before sharding first builds a temporary
 compiler as one -O0 module with its own literal ABI.
 
-The seed must accept the source of this tree. To use a new language feature
-in the compiler itself, first land the feature, then replace the seed.
+The seed must accept the source of this tree and emit all pure-SAL runtime
+ABIs (use a `seed-v3` release or a current `sal3` binary; the legacy C fallback
+stage has been removed). To use a new language feature in the compiler itself,
+first land the feature, then replace the seed.
 
 Use a single writer: each live run replaces `build/sal3` and `build/sal4`.
 Compare on the same host with an unchanged toolchain and shard count.
@@ -104,7 +106,7 @@ Failures report line numbers or the first differing byte and both sizes.
 ```sh
 python3 tests/bootstrap/native_diff_harness.py --self-test --asan
 python3 tests/bootstrap/native_diff_harness.py --compiler ./build/sal3 \
-  --runtime runtime/c_shim --asan tests/oracle/0[1-7]*.sal
+  --runtime runtime/sal --asan tests/oracle/0[1-7]*.sal
 python3 tests/bootstrap/native_diff_harness.py \
   --emitter 'sal3 emit llvm --entry {entry} {source}' tests/oracle/01*.sal
 ```

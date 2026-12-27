@@ -1,0 +1,350 @@
+namespace runtime.sal.rt_os_select
+  extern function sal_os_park_fiber() effects [ffi]
+
+  -- Pure-SAL multi-arm select and waiter parking.
+  -- Matches `runtime/c_shim/sal_rt_select.inc`. Zero traps, zero `sal_literals`.
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_unlock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function sal_rt_fiber_current() returns Int effects [concurrent]
+
+  extern function sal_rt_fiber_is_cancelled() returns Int effects [concurrent]
+
+  extern function sal_rt_share_promote(handle: Int) returns Int effects [concurrent]
+
+  extern function sal_os_set_trap(code: Int64) returns Int64 effects [ffi]
+
+  extern function sal_os_next_random() returns UInt64 effects [ffi]
+
+  extern function sal_os_unsigned_rem(value: UInt64, modulus: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_os_start_timer(timerAddress: UInt64, milliseconds: Int64) returns Bool effects [ffi]
+
+  extern function sal_os_stop_timer(timerAddress: UInt64) effects [ffi]
+
+  extern function sal_channel_claim_waiter(waiterAddress: UInt64, winner: Int64) returns UInt64 effects [ffi]
+
+  extern function sal_channel_enqueue_arm(queueAddress: UInt64, armAddress: UInt64) effects [ffi]
+
+  extern function sal_channel_next_channel(armsAddress: UInt64, count: UInt64, afterAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_channel_receive_now(stateAddress: UInt64, armAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_channel_send_now(stateAddress: UInt64, armAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_channel_select_leave(armsAddress: UInt64, count: UInt64) effects [ffi]
+
+  private function armsAreValid(armsAddress: UInt64, count: Int64) returns Bool
+  do
+    var index: Int64 = 0 as Int64
+    while index < count
+      let arm = wrappingAdd(armsAddress, wrappingMul(index as UInt64, 64 as UInt64))
+      let kind = unsafe do
+        ptrRead<Int64>(arm)
+      end
+      let channel = unsafe do
+        ptrRead<UInt64>(wrappingAdd(arm, 8 as UInt64))
+      end
+      if kind == 0 as Int64 or kind == 1 as Int64
+        if channel == 0 as UInt64
+          return false
+        end
+      else if kind != 2 as Int64 and kind != 3 as Int64
+        return false
+      end
+
+      index = wrappingAdd(index, 1 as Int64)
+    end
+    return true
+  end
+
+  private function findArmByKind(armsAddress: UInt64, count: Int64, wantedKind: Int64) returns Int64
+  do
+    var found: Int64 = -1 as Int64
+    var index: Int64 = 0 as Int64
+    while index < count
+      let arm = wrappingAdd(armsAddress, wrappingMul(index as UInt64, 64 as UInt64))
+      let kind = unsafe do
+        ptrRead<Int64>(arm)
+      end
+      if kind == wantedKind
+        if found < 0 as Int64
+          found = index
+        else if wantedKind == 2 as Int64
+          let currentValue = unsafe do
+            ptrRead<Int64>(wrappingAdd(arm, 16 as UInt64))
+          end
+          let foundArm = wrappingAdd(armsAddress, wrappingMul(found as UInt64, 64 as UInt64))
+          let foundValue = unsafe do
+            ptrRead<Int64>(wrappingAdd(foundArm, 16 as UInt64))
+          end
+          if currentValue < foundValue
+            found = index
+          end
+        end
+      end
+
+      index = wrappingAdd(index, 1 as Int64)
+    end
+    return found
+  end
+
+  private function shareSendValues(armsAddress: UInt64, count: Int64) returns Bool effects [concurrent]
+  do
+    var index: Int64 = 0 as Int64
+    while index < count
+      let arm = wrappingAdd(armsAddress, wrappingMul(index as UInt64, 64 as UInt64))
+      let kind = unsafe do
+        ptrRead<Int64>(arm)
+      end
+      if kind == 1 as Int64
+        let channel = unsafe do
+          ptrRead<UInt64>(wrappingAdd(arm, 8 as UInt64))
+        end
+        let holdsHandles = unsafe do
+          ptrRead<UInt8>(wrappingAdd(channel, 81 as UInt64))
+        end
+        let value = unsafe do
+          ptrRead<Int64>(wrappingAdd(arm, 16 as UInt64))
+        end
+        if holdsHandles != 0 as UInt8 and value > 0 as Int64
+          if sal_rt_share_promote(value as Int) == 0
+            return false
+          end
+        end
+      end
+      index = wrappingAdd(index, 1 as Int64)
+    end
+    return true
+  end
+
+  private function lockSelectChannels(armsAddress: UInt64, count: UInt64) effects [ffi]
+  do
+    var channel = sal_channel_next_channel(armsAddress, count, 0 as UInt64)
+    while channel != 0 as UInt64
+      let _ = pthread_mutex_lock(channel)
+      channel = sal_channel_next_channel(armsAddress, count, channel)
+    end
+  end
+
+  private function unlockSelectChannels(armsAddress: UInt64, count: UInt64) effects [ffi]
+  do
+    var channel = sal_channel_next_channel(armsAddress, count, 0 as UInt64)
+    while channel != 0 as UInt64
+      let nextChannel = sal_channel_next_channel(armsAddress, count, channel)
+      let _ = pthread_mutex_unlock(channel)
+      channel = nextChannel
+    end
+  end
+
+  private function trySelectArms(armsAddress: UInt64, count: Int64) returns Int64 effects [ffi]
+  do
+    var start: Int64 = 0 as Int64
+    if count > 1 as Int64
+      start = sal_os_unsigned_rem(sal_os_next_random(), count as UInt64) as Int64
+    end
+    var offset: Int64 = 0 as Int64
+    while offset < count
+      var index = wrappingAdd(start, offset)
+      if index >= count
+        index = wrappingSub(index, count)
+      end
+      let arm = wrappingAdd(armsAddress, wrappingMul(index as UInt64, 64 as UInt64))
+      let kind = unsafe do
+        ptrRead<Int64>(arm)
+      end
+      let channel = unsafe do
+        ptrRead<UInt64>(wrappingAdd(arm, 8 as UInt64))
+      end
+      if kind == 0 as Int64
+        if sal_channel_receive_now(wrappingAdd(channel, 72 as UInt64), arm) != 0 as UInt64
+          return index
+        end
+      end
+      if kind == 1 as Int64
+        if sal_channel_send_now(wrappingAdd(channel, 72 as UInt64), arm) != 0 as UInt64
+          return index
+        end
+      end
+      offset = wrappingAdd(offset, 1 as Int64)
+    end
+    return -1 as Int64
+  end
+
+  private function joinSelectQueues(armsAddress: UInt64, count: Int64, waiterAddress: UInt64) effects [ffi]
+  do
+    var index: Int64 = 0 as Int64
+    while index < count
+      let arm = wrappingAdd(armsAddress, wrappingMul(index as UInt64, 64 as UInt64))
+      let kind = unsafe do
+        ptrRead<Int64>(arm)
+      end
+      let channel = unsafe do
+        ptrRead<UInt64>(wrappingAdd(arm, 8 as UInt64))
+      end
+      unsafe do
+        ptrWrite(wrappingAdd(arm, 32 as UInt64), 0 as UInt64)
+        ptrWrite(wrappingAdd(arm, 40 as UInt64), waiterAddress)
+      end
+      if kind == 0 as Int64
+        sal_channel_enqueue_arm(wrappingAdd(channel, 104 as UInt64), arm)
+      end
+      if kind == 1 as Int64
+        sal_channel_enqueue_arm(wrappingAdd(channel, 88 as UInt64), arm)
+      end
+      index = wrappingAdd(index, 1 as Int64)
+    end
+  end
+
+  export "sal_os_await_winner" function osAwaitWinner(waiterAddress: UInt64, timedArm: Int64, count: Int64) returns Int64 effects [concurrent, ffi]
+  do
+    var timerAddress: UInt64 = 0 as UInt64
+    if timedArm >= 0 as Int64
+      timerAddress = calloc(1 as UInt64, 32 as UInt64)
+      if timerAddress != 0 as UInt64
+        unsafe do
+          ptrWrite(wrappingAdd(timerAddress, 8 as UInt64), waiterAddress)
+          ptrWrite(wrappingAdd(timerAddress, 16 as UInt64), timedArm)
+        end
+        let armsAddress = unsafe do
+          ptrRead<UInt64>(wrappingAdd(waiterAddress, 8 as UInt64))
+        end
+        let timedSlot = wrappingAdd(armsAddress, wrappingMul(timedArm as UInt64, 64 as UInt64))
+        let delayMillis = unsafe do
+          ptrRead<Int64>(wrappingAdd(timedSlot, 16 as UInt64))
+        end
+        if not sal_os_start_timer(timerAddress, delayMillis)
+          if sal_channel_claim_waiter(waiterAddress, -3 as Int64) != 0 as UInt64
+            let _ = unsafe do
+              callFnPtr1(functionAddress(sal_os_set_trap), 1 as UInt64)
+            end
+          end
+        end
+      else if sal_channel_claim_waiter(waiterAddress, -3 as Int64) != 0 as UInt64
+        let _ = unsafe do
+          callFnPtr1(functionAddress(sal_os_set_trap), 1 as UInt64)
+        end
+      end
+    end
+
+    while (unsafe do
+      atomicLoad<Int64>(wrappingAdd(waiterAddress, 16 as UInt64), SeqCst)
+    end) == -1 as Int64
+      if sal_rt_fiber_is_cancelled() != 0
+        let _ = sal_channel_claim_waiter(waiterAddress, -2 as Int64)
+      else
+        sal_os_park_fiber()
+      end
+    end
+    if timerAddress != 0 as UInt64
+      let _ = unsafe do
+        callFnPtr1(functionAddress(sal_os_stop_timer), timerAddress)
+      end
+      let _ = unsafe do
+        callFnPtr1(functionAddress(free), timerAddress)
+      end
+    end
+    if count > 0 as Int64
+      let armsAddress = unsafe do
+        ptrRead<UInt64>(wrappingAdd(waiterAddress, 8 as UInt64))
+      end
+      let _ = unsafe do
+        callFnPtr2(functionAddress(sal_channel_select_leave), armsAddress, count as UInt64)
+      end
+    end
+    return unsafe do
+      atomicLoad<Int64>(wrappingAdd(waiterAddress, 16 as UInt64), SeqCst)
+    end
+  end
+
+  export "sal_os_select_dispatch" function selectArmsDispatch(armsAddress: UInt64, count: Int64) returns UInt64 effects [concurrent, ffi]
+  do
+    return unsafe do
+      callFnPtr2(functionAddress(selectArms), armsAddress, count as UInt64)
+    end
+  end
+
+  export "sal_rt_select" function selectArms(armsAddress: UInt64, count: Int64) returns Int64 effects [concurrent, ffi]
+  do
+    if not armsAreValid(armsAddress, count)
+      let _ = unsafe do
+        callFnPtr1(functionAddress(sal_os_set_trap), 1 as UInt64)
+      end
+      return -1 as Int64
+    end
+    let cancelled = findArmByKind(armsAddress, count, 3 as Int64)
+    let timed = findArmByKind(armsAddress, count, 2 as Int64)
+    if sal_rt_fiber_is_cancelled() != 0
+      return cancelled
+    end
+    let sharedReady = unsafe do
+      -- @sace-calls shareSendValues
+      callFnPtr2(functionAddress(shareSendValues), armsAddress, count as UInt64)
+    end
+    if sharedReady & 255 as UInt64 == 0 as UInt64
+      return -1 as Int64
+    end
+    let waiter = calloc(1 as UInt64, 24 as UInt64)
+    if waiter == 0 as UInt64
+      let _ = unsafe do
+        callFnPtr1(functionAddress(sal_os_set_trap), 1 as UInt64)
+      end
+      return -1 as Int64
+    end
+    unsafe do
+      ptrWrite(waiter, sal_rt_fiber_current() as UInt64)
+      ptrWrite(wrappingAdd(waiter, 8 as UInt64), armsAddress)
+      atomicStore<Int64>(wrappingAdd(waiter, 16 as UInt64), -1 as Int64, SeqCst)
+    end
+    var armCount: UInt64 = 0 as UInt64
+    if count > 0 as Int64
+      armCount = count as UInt64
+    end
+    lockSelectChannels(armsAddress, armCount)
+    var winner = trySelectArms(armsAddress, count)
+    if winner < 0 as Int64 and timed >= 0 as Int64
+      let timedArm = wrappingAdd(armsAddress, wrappingMul(timed as UInt64, 64 as UInt64))
+      if (unsafe do
+        ptrRead<Int64>(wrappingAdd(timedArm, 16 as UInt64))
+      end) <= 0 as Int64
+        winner = timed
+      end
+    end
+    if winner < 0 as Int64
+      joinSelectQueues(armsAddress, count, waiter)
+    end
+    unlockSelectChannels(armsAddress, armCount)
+    if winner < 0 as Int64
+      var timedBits: UInt64 = 0 as UInt64
+      if timed < 0 as Int64
+        timedBits = wrappingAdd(9223372036854775808 as UInt64, wrappingSub(timed, wrappingSub(-9223372036854775807 as Int64, 1 as Int64)) as UInt64)
+      else
+        timedBits = timed as UInt64
+      end
+      let rawWinner = unsafe do
+        callFnPtr3(functionAddress(osAwaitWinner), waiter, timedBits, count as UInt64)
+      end
+      if rawWinner >= 9223372036854775808 as UInt64
+        winner = wrappingAdd(wrappingSub(-9223372036854775807 as Int64, 1 as Int64), wrappingSub(rawWinner, 9223372036854775808 as UInt64) as Int64)
+      else
+        winner = rawWinner as Int64
+      end
+    end
+    let _ = unsafe do
+      callFnPtr1(functionAddress(free), waiter)
+    end
+    if winner == -2 as Int64
+      return cancelled
+    end
+    if winner == -3 as Int64
+      return -1 as Int64
+    end
+    return winner
+  end
+end

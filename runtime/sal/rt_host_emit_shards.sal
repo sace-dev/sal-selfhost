@@ -1,0 +1,287 @@
+namespace runtime.sal.rt_host_emit_shards
+  use runtime::sal::rt_host_platform
+
+  use runtime::sal::rt_host_stat
+
+  use runtime::sal::rt_host_emit_render
+
+  -- Pure-SAL replacement for `sal_emit_shards.inc` (parallel shard worker pool).
+  -- ShardPool (192 bytes):
+  --    0: snapshot   8: batch   16: plans   24: count   32: directory
+  --   40: streamFd (Int32)  48: next (atomic UInt64)  56: turn (Int64)
+  --   64..128: lock (pthread_mutex_t)  128..192: ready (pthread_cond_t)
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function creat(pathAddress: UInt64, mode: UInt32) returns Int32 effects [ffi]
+
+  extern function close(descriptor: Int32) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_init(mutexAddress: UInt64, attributeAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_destroy(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_unlock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_init(conditionAddress: UInt64, attributeAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_destroy(conditionAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_wait(conditionAddress: UInt64, mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_cond_broadcast(conditionAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_join(threadHandle: UInt64, returnSlot: UInt64) returns Int32 effects [ffi]
+
+  extern function abort() effects [ffi]
+
+  extern function sal_host_rt_bytes_new() returns Int64 effects [ffi]
+
+  extern function sal_host_rt_bytes_len(handle: Int64) returns Int64 effects [ffi]
+
+  extern function sal_host_rt_has_arith_error() returns Int64 effects [ffi]
+
+  extern function sal_host_rt_reset_runtime() effects [ffi]
+
+  extern function sal_host_rt_freeze_immortal() returns UInt64 effects [ffi]
+
+  extern function sal_host_rt_attach_immortal(snapshot: UInt64) effects [ffi]
+
+  extern function sal_host_rt_pin_immortal() effects [ffi]
+
+  extern function sal_fn_shell_3a_3anative_5fentry_3a_3anativeEmitShard(
+    lookup: Int64,
+    plans: Int64,
+    shardAddress: UInt64
+  ) returns Int64
+    effects [ffi]
+
+  private function writeShard(pool: UInt64, index: Int64) returns Bool effects [ffi]
+  do
+    let batch = unsafe do
+      ptrRead<UInt64>(wrappingAdd(pool, 8 as UInt64))
+    end
+    let plans = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 16 as UInt64))
+    end
+    let count = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 24 as UInt64))
+    end
+    let directory = unsafe do
+      ptrRead<UInt64>(wrappingAdd(pool, 32 as UInt64))
+    end
+    let shard = calloc(1 as UInt64, 24 as UInt64)
+    if shard == 0 as UInt64
+      return false
+    end
+    let marked = if directory == 0 as UInt64 and count > 1 as Int64
+      1 as UInt8
+    else
+      0 as UInt8
+    end
+    unsafe do
+      ptrWrite(shard, index)
+      ptrWrite(wrappingAdd(shard, 8 as UInt64), marked)
+      ptrWrite(wrappingAdd(shard, 16 as UInt64), sal_host_rt_bytes_new())
+    end
+    let lookup = unsafe do
+      ptrRead<Int64>(wrappingAdd(batch, 48 as UInt64))
+    end
+    let parts = sal_fn_shell_3a_3anative_5fentry_3a_3anativeEmitShard(lookup, plans, shard)
+    let outHandle = unsafe do
+      ptrRead<Int64>(wrappingAdd(shard, 16 as UInt64))
+    end
+    var success = parts != 0 as Int64 and sal_host_rt_bytes_len(outHandle) > 0 as Int64 and sal_host_rt_has_arith_error() == 0 as Int64
+    if directory != 0 as UInt64
+      success = success and hostPublishShard(directory, ShardRenderContext(batch, shard, parts))
+    else
+      let lock = wrappingAdd(pool, 64 as UInt64)
+      let ready = wrappingAdd(pool, 128 as UInt64)
+      let _ = pthread_mutex_lock(lock)
+      while success
+        let currentTurn = unsafe do
+          ptrRead<Int64>(wrappingAdd(pool, 56 as UInt64))
+        end
+        if currentTurn < 0 as Int64 or index == currentTurn
+          break
+        end
+        let _ = pthread_cond_wait(ready, lock)
+      end
+      let turn = unsafe do
+        ptrRead<Int64>(wrappingAdd(pool, 56 as UInt64))
+      end
+      let streamDescriptor = unsafe do
+        ptrRead<Int32>(wrappingAdd(pool, 40 as UInt64))
+      end
+      success = success and turn >= 0 as Int64 and hostStreamShard(streamDescriptor, ShardRenderContext(batch, shard, parts))
+      unsafe do
+        ptrWrite(wrappingAdd(pool, 56 as UInt64), if success
+          wrappingAdd(index, 1 as Int64)
+        else
+          -1 as Int64
+        end)
+      end
+      let _ = pthread_cond_broadcast(ready)
+      let _ = pthread_mutex_unlock(lock)
+    end
+    free(shard)
+    return success
+  end
+
+  private function shardWorker(argument: UInt64) returns UInt64 effects [ffi]
+  do
+    let pool = argument
+    let count = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 24 as UInt64)) as UInt64
+    end
+    let snapshot = unsafe do
+      ptrRead<UInt64>(pool)
+    end
+    var running = true
+    while running
+      let index = unsafe do
+        atomicFetchAdd<UInt64>(wrappingAdd(pool, 48 as UInt64), 1 as UInt64, Relaxed)
+      end
+      if index >= count
+        running = false
+      else
+        sal_host_rt_attach_immortal(snapshot)
+        let succeeded = writeShard(pool, index as Int64)
+        sal_host_rt_reset_runtime()
+        if not succeeded
+          unsafe do
+            atomicStore<UInt64>(wrappingAdd(pool, 48 as UInt64), count, Relaxed)
+          end
+          return pool
+        end
+      end
+    end
+    return 0 as UInt64
+  end
+
+  private function runShards(pool: UInt64, requestedJobs: UInt64) returns Bool effects [ffi]
+  do
+    let count = unsafe do
+      ptrRead<Int64>(wrappingAdd(pool, 24 as UInt64)) as UInt64
+    end
+    if count == 1 as UInt64
+      return writeShard(pool, 0 as Int64)
+    end
+    var jobs = requestedJobs
+    if jobs > count
+      jobs = count
+    end
+    let threads = calloc(jobs, 8 as UInt64)
+    if threads == 0 as UInt64
+      return false
+    end
+    let snapshot = sal_host_rt_freeze_immortal()
+    unsafe do
+      ptrWrite(pool, snapshot)
+    end
+    -- @sace-calls shardWorker
+    let entry = unsafe do
+      functionAddress(shardWorker)
+    end
+    var started: UInt64 = 0 as UInt64
+    var creating = snapshot != 0 as UInt64
+    while creating and started < jobs
+      if hostStartWorker(wrappingAdd(threads, wrappingMul(started, 8 as UInt64)), WorkerStartSpec(entry, pool)) == 0 as Int32
+        started = wrappingAdd(started, 1 as UInt64)
+      else
+        creating = false
+      end
+    end
+    var success = started != 0 as UInt64
+    let resultSlot = calloc(1 as UInt64, 8 as UInt64)
+    var index: UInt64 = 0 as UInt64
+    while index < started
+      let thread = unsafe do
+        ptrRead<UInt64>(wrappingAdd(threads, wrappingMul(index, 8 as UInt64)))
+      end
+      if pthread_join(thread, resultSlot) != 0 as Int32
+        abort()
+      end
+      if resultSlot != 0 as UInt64
+        let workerResult = unsafe do
+          ptrRead<UInt64>(resultSlot)
+        end
+        if workerResult != 0 as UInt64
+          success = false
+        end
+      end
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+    free(resultSlot)
+    free(threads)
+    sal_host_rt_pin_immortal()
+    return success
+  end
+
+  function hostOutputShards(request: UInt64, batch: UInt64, plans: Int64) returns Bool effects [ffi]
+  do
+    let pool = calloc(1 as UInt64, 192 as UInt64)
+    if pool == 0 as UInt64
+      return false
+    end
+    let directory = unsafe do
+      ptrRead<UInt64>(wrappingAdd(request, 40 as UInt64))
+    end
+    let path = unsafe do
+      ptrRead<UInt64>(wrappingAdd(request, 16 as UInt64))
+    end
+    let length = unsafe do
+      ptrRead<Int64>(wrappingAdd(request, 48 as UInt64))
+    end
+    let shards = unsafe do
+      ptrRead<Int64>(wrappingAdd(request, 72 as UInt64))
+    end
+    let jobs = unsafe do
+      ptrRead<UInt64>(wrappingAdd(request, 8 as UInt64))
+    end
+    let only = unsafe do
+      ptrRead<Int64>(wrappingAdd(request, 88 as UInt64))
+    end
+    var streamDescriptor: Int32 = -1 as Int32
+    if directory == 0 as UInt64
+      if length == 0 as Int64
+        streamDescriptor = 1 as Int32
+      else
+        let outPath = hostCopyPath(path, length)
+        if outPath != 0 as UInt64
+          streamDescriptor = creat(outPath, 438 as UInt32)
+          free(outPath)
+        end
+      end
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(pool, 8 as UInt64), batch)
+      ptrWrite(wrappingAdd(pool, 16 as UInt64), plans)
+      ptrWrite(wrappingAdd(pool, 24 as UInt64), shards)
+      ptrWrite(wrappingAdd(pool, 32 as UInt64), directory)
+      ptrWrite(wrappingAdd(pool, 40 as UInt64), streamDescriptor)
+    end
+    let lock = wrappingAdd(pool, 64 as UInt64)
+    let ready = wrappingAdd(pool, 128 as UInt64)
+    let _ = pthread_mutex_init(lock, 0 as UInt64)
+    let _ = pthread_cond_init(ready, 0 as UInt64)
+    var success = if only >= 0 as Int64
+      writeShard(pool, only)
+    else
+      (directory != 0 as UInt64 or streamDescriptor >= 0 as Int32) and runShards(pool, jobs)
+    end
+    if streamDescriptor > 1 as Int32
+      if close(streamDescriptor) != 0 as Int32
+        success = false
+      end
+    end
+    let _ = pthread_cond_destroy(ready)
+    let _ = pthread_mutex_destroy(lock)
+    free(pool)
+    return success
+  end
+end

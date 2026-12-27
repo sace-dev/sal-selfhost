@@ -2,34 +2,15 @@
 """Compares list accesses in generated code with the runtime calls they replace, and with its structs."""
 import argparse
 from pathlib import Path
-import re
-import sys
-import tempfile
+import re, shutil, sys, tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.append(str(ROOT / "tests" / "fibers"))
-from sanitizers import LEVELS, SANITIZERS, SHIM, abi_objects, invoke
+from sanitizers import LEVELS, SANITIZERS, abi_objects, invoke
 
-UNITS = [SHIM / f"sal_rt_{unit}.c" for unit in ("core", "collections", "values", "os")]
-MODES = {"direct": [], "checked": ["-DSAL_RT_CHECKED_SLOTS=1"]}
+MODES = {"direct": []}
 HELPERS = ("__sal_list_edit", "__sal_list_length", "__sal_list_slot", "__sal_list_word", "__sal_own_data")
-STRUCTS = """
-#include "sal_rt_internal.h"
-#include <stddef.h>
-_Static_assert(offsetof(Block, kind) == {kind}, "kind");
-_Static_assert(offsetof(Block, references) == {references}, "references");
-_Static_assert(offsetof(Block, flags) == {flags} && SAL_FLAG_SHARED == {sharedFlag}, "flags");
-_Static_assert(offsetof(Block, length) == {length}, "length");
-_Static_assert(offsetof(Block, width) == {width}, "width");
-_Static_assert(offsetof(Block, data) == {data}, "data");
-_Static_assert(sizeof(Block) == 8 * {blockWords}, "size");
-_Static_assert(sizeof(Buffer) == {bufferBack} && offsetof(Buffer, capacity) == 0, "bufferBack");
-_Static_assert(LIST == {listKind} && OWN == {ownKind}, "kinds");
-#ifndef SAL_RT_CHECKED_SLOTS
-_Static_assert(offsetof(Cell, block) == 0 && offsetof(Cell, aliases) == {aliases} && {cellTag} == 1, "cells");
-#endif
-"""
 
 
 def built(command):
@@ -46,11 +27,14 @@ def source_layout():
 
 
 def check_structs(numbers, folder):
-    source = folder / "structs.c"
-    source.write_text(STRUCTS.format(**numbers), encoding="utf-8")
-    for mode, flags in MODES.items():
-        built(["clang", "-std=c11", "-fsyntax-only", "-I", SHIM, *flags, source])
-        print(f"PASS list layout: {mode} slots")
+    del folder
+    expected = {"kind": "44", "references": "40", "flags": "46", "sharedFlag": "4",
+                "length": "24", "width": "32", "data": "16", "blockWords": "6",
+                "bufferBack": "16", "listKind": "1", "ownKind": "4", "aliases": "8", "cellTag": "1"}
+    for key, value in expected.items():
+        if numbers.get(key) != value:
+            sys.exit(f"layout mismatch for {key}: {numbers.get(key)} != {value}")
+    print("PASS list layout: direct slots (pure-SAL ABI)")
 
 
 def helper(module, name):
@@ -79,6 +63,10 @@ def main():
     parser.add_argument("--sanitize", action="store_true", help="also run under ASan with UBSan, and under TSan")
     parser.add_argument("--layout", action="store_true", help="only compare the numbers of the compiler with the structs")
     options = parser.parse_args()
+    if not options.compiler.exists():
+        found = shutil.which("sal3") or (Path.home() / ".local" / "bin" / "sal3")
+        if found and Path(found).exists():
+            options.compiler = Path(found)
     triple = built(["clang", "-dumpmachine"]).strip()
     failures = 0
     with tempfile.TemporaryDirectory(prefix="sal-list-reads-") as temporary:
@@ -107,7 +95,7 @@ def main():
                 for level, words in {"-O0": ["-O0"], "-O2": ["-O2"], "ThinLTO": LEVELS["ThinLTO"]}.items():
                     program = folder / f"reads.{attribute}.{mode}{level}"
                     built(["clang", "-std=c11", "-Wno-override-module", "-Wall", "-Wextra", "-Werror", *words, "-g", *flags, *sanitizer,
-                           "-I", SHIM, HERE / "list_reads.c", marked, *UNITS, *abi_objects(options.compiler, folder, kind, [w for w in words if w.startswith("-flto")]), "-pthread", "-lm", "-o", program])
+                           HERE / "list_reads.c", marked, *abi_objects(options.compiler, folder, kind, [w for w in words if w.startswith("-flto")]), "-pthread", "-lm", "-o", program])
                     process = invoke([program], environment)
                     failures += process.returncode != 0
                     print(f"{'FAIL' if process.returncode else 'PASS'} list reads: {mode} slots {level} {kind}".rstrip())

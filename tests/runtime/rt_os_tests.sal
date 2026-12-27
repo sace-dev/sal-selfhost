@@ -1,0 +1,258 @@
+namespace runtime.sal.rt_os_tests
+  -- Pure-SAL runtime tests covering `sal_rt_test_os.inc`, `sal_rt_test_process.inc`,
+  -- `sal_rt_test_host.inc`, `sal_rt_test_reactor.inc`, `sal_rt_test_echo.inc`,
+  -- and `sal_rt_test_datagrams.inc`.
+
+  use stdlib::concurrent
+
+  use stdlib::net
+
+  extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function getenv(nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function setenv(nameAddress: UInt64, entryAddress: UInt64, overwrite: Int32) returns Int32 effects [ffi]
+
+  extern function unsetenv(nameAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function system(commandAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function time(timeSlot: UInt64) returns Int64 effects [ffi]
+
+  private function toCString(text: String) returns UInt64 effects [ffi]
+  do
+    let count = stringLength(text)
+    let address = malloc((count + 1) as UInt64)
+    assert(address != 0 as UInt64)
+    var index = 0
+    while index < count
+      let byteValue = stringByteAt(text, index) as UInt8
+      unsafe do
+        -- Safety: `address` has `count + 1` writable bytes.
+        atomicStore<UInt8>(wrappingAdd(address, index as UInt64), byteValue, Relaxed)
+      end
+      index = index + 1
+    end
+    unsafe do
+      -- Safety: NUL-terminate at `address + count`.
+      atomicStore<UInt8>(wrappingAdd(address, count as UInt64), 0 as UInt8, Relaxed)
+    end
+    return address
+  end
+
+  private function loopbackAddress(port: Int) returns NetAddress
+  do
+    return NetAddress(host: "127.0.0.1", port: port)
+  end
+
+  private function openLoopbackListener() returns TcpListener effects [concurrent, io, net]
+  do
+    match tcpListen(loopbackAddress(0))
+      case Ok(listener)
+        return listener
+      case Err(_)
+        assert(false)
+        return TcpListener(handle: 0)
+    end
+  end
+
+  private function openLoopbackStream(port: Int) returns TcpStream effects [concurrent, io, net]
+  do
+    match tcpConnect(loopbackAddress(port), 5000)
+      case Ok(stream)
+        return stream
+      case Err(_)
+        assert(false)
+        return TcpStream(handle: 0)
+    end
+  end
+
+  private function acceptLoopbackStream(edit listener: TcpListener) returns TcpStream effects [concurrent, io, net]
+  do
+    match tcpAccept(edit listener, 5000)
+      case Ok(stream)
+        return stream
+      case Err(_)
+        assert(false)
+        return TcpStream(handle: 0)
+    end
+  end
+
+  private function openLoopbackUdp() returns UdpSocket effects [concurrent, io, net]
+  do
+    match udpBind(loopbackAddress(0))
+      case Ok(socket)
+        return socket
+      case Err(_)
+        assert(false)
+        return UdpSocket(handle: 0)
+    end
+  end
+
+  test "rt_os tcp loopback echo roundtrip and reactor timeout" effects [alloc, concurrent, io, net]
+  do
+    var listener = openLoopbackListener()
+    let port = match tcpLocalPort(edit listener)
+      case Ok(boundPort)
+        boundPort
+      case Err(_)
+        assert(false)
+        0
+    end
+    assert(port > 0)
+
+    match tcpAccept(edit listener, 0)
+      case Ok(unexpected)
+        tcpCloseStream(take unexpected)
+        assert(false)
+      case Err(reason)
+        assertEq(reason, NetError::NetTimedOut)
+    end
+
+    scope echoScope do
+      spawn(edit echoScope, take listener) do
+        var accepted = acceptLoopbackStream(edit listener)
+        let incoming = match tcpRead(edit accepted, 64, 5000)
+          case Ok(received)
+            received
+          case Err(_)
+            assert(false)
+            bytesNew()
+        end
+        assert(stringEquals(bytesToString(incoming), "ping-from-sal"))
+        let written = match tcpWrite(edit accepted, bytesFromString("pong-from-sal"), 5000)
+          case Ok(count)
+            count
+          case Err(_)
+            assert(false)
+            0
+        end
+        assertEq(written, 13)
+        tcpCloseStream(take accepted)
+        tcpCloseListener(take listener)
+      end
+
+      var client = openLoopbackStream(port)
+      let sent = match tcpWrite(edit client, bytesFromString("ping-from-sal"), 5000)
+        case Ok(count)
+          count
+        case Err(_)
+          assert(false)
+          0
+      end
+      assertEq(sent, 13)
+      let reply = match tcpRead(edit client, 64, 5000)
+        case Ok(received)
+          received
+        case Err(_)
+          assert(false)
+          bytesNew()
+      end
+      assert(stringEquals(bytesToString(reply), "pong-from-sal"))
+      tcpCloseStream(take client)
+    end
+  end
+
+  test "rt_os tcp cancelled wait and sleep wakeup" effects [alloc, concurrent, io, net]
+  do
+    var listener = openLoopbackListener()
+    let ready = channelNewInt(1)
+    let ChannelPair(sender: readySender, receiver: readyReceiver) = take ready
+    scope cancelScope do
+      spawn(edit cancelScope, take listener, take readySender) do
+        select
+          case send(edit readySender, 1)
+        end
+        closeSender(take readySender)
+        match tcpAccept(edit listener, 5000)
+          case Ok(unexpected)
+            tcpCloseStream(take unexpected)
+            assert(false)
+          case Err(reason)
+            assertEq(reason, NetError::NetCancelled)
+        end
+        tcpCloseListener(take listener)
+      end
+      select
+        case recv(edit readyReceiver) => signal
+          assertEq(signal, 1)
+      end
+      let _ = sleepMs(10)
+      scopeCancel(edit cancelScope)
+    end
+    closeReceiver(take readyReceiver)
+  end
+
+  test "rt_os udp loopback datagram send receive and timeout" effects [alloc, concurrent, io, net]
+  do
+    var receiver = openLoopbackUdp()
+    var sender = openLoopbackUdp()
+    let receiverPort = match udpLocalPort(edit receiver)
+      case Ok(boundPort)
+        boundPort
+      case Err(_)
+        assert(false)
+        0
+    end
+    assert(receiverPort > 0)
+
+    match udpRecv(edit receiver, 64, 0)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assertEq(reason, NetError::NetTimedOut)
+    end
+
+    let sent = match udpSendTo(edit sender, loopbackAddress(receiverPort), bytesFromString("hello-udp"))
+      case Ok(count)
+        count
+      case Err(_)
+        assert(false)
+        0
+    end
+    assertEq(sent, 9)
+
+    let packet = match udpRecv(edit receiver, 64, 5000)
+      case Ok(received)
+        received
+      case Err(_)
+        assert(false)
+        bytesNew()
+    end
+    assert(stringEquals(bytesToString(packet), "hello-udp"))
+    udpClose(take sender)
+    udpClose(take receiver)
+  end
+
+  test "rt_os clock sleep environment temp file and subprocess exit status" effects [alloc, concurrent, ffi]
+  do
+    -- Wall clock advances monotonically across fiber sleep.
+    let firstSeconds = time(0 as UInt64)
+    assert(isOk(sleepMs(2)))
+    let secondSeconds = time(0 as UInt64)
+    assert(secondSeconds >= firstSeconds and firstSeconds > 1000000000 as Int64)
+
+    -- Environment set / get / unset roundtrip.
+    let keyText = toCString("SAL_RT_OS_TEST_VAR")
+    let valueText = toCString("expected_value")
+    assertEq(setenv(keyText, valueText, 1 as Int32), 0 as Int32)
+    assert(getenv(keyText) != 0 as UInt64)
+    assertEq(unsetenv(keyText), 0 as Int32)
+    assertEq(getenv(keyText), 0 as UInt64)
+    free(keyText)
+    free(valueText)
+
+    -- Subprocess exit status and temp file read/write roundtrip.
+    let trueCommand = toCString("true")
+    let falseCommand = toCString("false")
+    let fileCommand = toCString("f=$(mktemp /tmp/sal_rt_os_test.XXXXXX) && printf 'ok' > \"$f\" && grep -qx 'ok' \"$f\" && rm -f \"$f\"")
+    assertEq(system(trueCommand), 0 as Int32)
+    assert(system(falseCommand) != 0 as Int32)
+    assertEq(system(fileCommand), 0 as Int32)
+    free(trueCommand)
+    free(falseCommand)
+    free(fileCommand)
+  end
+end

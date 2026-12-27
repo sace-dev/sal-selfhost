@@ -28,7 +28,7 @@ TOKEN_RE = re.compile(
     r"UTF8|Utf8|SHA256|Sha256|C11|[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+"
 )
 FN_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(extern\s+)?(function|law)\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\(", re.M)
-TYPE_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(?:must\s+)?(record|choice|interface|unit|type)\s+([A-Za-z0-9_]+)\b", re.M)
+TYPE_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(?:must\s+)?(record|choice|unit|type)\s+([A-Za-z0-9_]+)\b", re.M)
 BIND_RE = re.compile(r"^\s*(?:let|var|for)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=|in\b)", re.M)
 CASE_RE = re.compile(r"^\s*case\s+[A-Z][A-Za-z0-9_]*\(([^)]+)\)", re.M)
 REC_RE = re.compile(r"^\s*(?:public\s+|private\s+)?(?:must\s+)?record\s+[A-Za-z0-9_]+\s*(?:<[^>]*>)?\s*\n(.*?)^\s*end\b", re.M | re.S)

@@ -90,8 +90,8 @@ def inputs():
     sources = [(path, fingerprint(path)) for path in [str(compiler), *paths]]
     runtime = [(name, digest(content + dependencies), arguments)
                for name, content, arguments, dependencies in runtime_units(compiler, shards)]
-    shim = Path("runtime/c_shim")
-    dependencies = [*shim.glob("*.h"), *shim.glob("*.inc"), *(args[-1] for _, _, args in runtime)]
+    sal_rt = Path("runtime/sal")
+    dependencies = [*sal_rt.glob("*.sal"), *(args[-1] for _, _, args in runtime)]
     # Detect an edit and revert during compilation even if the final bytes agree.
     stamps = {name: records[name][0] for name, _ in identity + sources}
     stamps.update({str(path): stamp(path) for path in dependencies})

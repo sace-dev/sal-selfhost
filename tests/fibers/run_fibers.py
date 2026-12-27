@@ -2,9 +2,7 @@
 """Runs the fiber fixtures on the VM and natively, and on request under the sanitizers."""
 import argparse
 from pathlib import Path
-import re
-import sys
-import tempfile
+import re, shutil, sys, tempfile
 
 from sanitizers import ROOT, SANITIZERS, invoke, sanitize, sanitize_builds
 from thread_locals import check_ir_tls, unsafe_functions
@@ -95,6 +93,8 @@ def main():
     parser.add_argument("--module", type=Path, help="only run the sanitizers, on a program that --emit wrote")
     parser.add_argument("--triple", help="the target of that program (default: this machine)")
     options = parser.parse_args()
+    if not options.compiler.exists():
+        options.compiler = Path(shutil.which("sal3") or (Path.home() / ".local" / "bin" / "sal3"))
     if not options.triple and not options.module:
         options.triple = invoke(["clang", "-dumpmachine"]).stdout.strip()
     with tempfile.TemporaryDirectory(prefix="sal-fibers-") as temporary:

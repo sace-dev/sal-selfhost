@@ -58,6 +58,8 @@ namespace shell.native_entry
     let options = words("-flto=thin")
     listPush(options, "-O" + integerText(session.build.optimization))
     listPush(options, "-Wl,-mllvm,-cold-callsite-rel-freq=0")
+    listPush(options, "-Wl,-mllvm,-import-instr-limit=300")
+    listPush(options, "-Wl,-mllvm,-inline-threshold=400")
     let folder = session.build.cacheFolder + "/thinlto"
     listPush(options, "-Xlinker")
     if isDarwinTriple(session.target.triple)
@@ -69,21 +71,6 @@ namespace shell.native_entry
       listPush(options, "-Wl,--thinlto-jobs=" + integerText(session.linkJobs))
     end
     return options
-  end
-
-  -- The C files of the runtime with these names; none and a failure if one is missing.
-  private function runtimeSources(edit session: SymbolSession, names: List<String>) returns List<String> effects [alloc, ffi]
-  do
-    let sources: List<String> = listNew()
-    for position in 0..listLength(names)
-      let path = runtimeFile(session.build.executablePath, "c_shim/" + listGet(names, position) + ".c")
-      if path == ""
-        session.report.failure = "the build needs the runtime sources: run beside ./runtime or set SAL_RUNTIME"
-        return listNew()
-      end
-      listPush(sources, path)
-    end
-    return sources
   end
 
   -- Source list, object basename, and compiler stamp for one release ABI bitcode unit.
@@ -102,7 +89,8 @@ namespace shell.native_entry
     effects [alloc, ffi]
   do
     if listLength(target.sources) == 0
-      return true
+      session.report.failure = "the build needs the pure-SAL runtime sources: run beside ./runtime or set SAL_RUNTIME"
+      return false
     end
     let sourceVersion = integerText(slabSourceHash(target.sources))
     let objectKey = "thinlto-" + target.objectName + "-" + session.target.triple + "-" + sourceVersion + "-" + target.compiler
@@ -112,34 +100,25 @@ namespace shell.native_entry
     end
     let moduleIr = stagedObject(session.store, objectKey) + ".ll"
     let emitWords = emitSlabIrWords(SlabEmitRequest(session.build.executablePath, session.target.triple, moduleIr), target.sources)
-    if not runSymbolStep(edit session, oneCommand(emitWords))
-      return false
-    end
+    listPush(batch.emits, HostCommand(emitWords, "", "", 1200))
     let irFlags = "-x ir " + codeFlags(session.build) + " --target=" + session.target.triple
     listPush(batch.compiles, compileStep(CompileTask(irFlags, moduleIr, stagedObject(session.store, objectKey))))
     listPush(batch.outputs, objectKey)
     return true
   end
 
-  -- Adds the C runtime to the libraries as bitcode, one object per file of `names`, because joining them
-  -- would make machine code. The sources come with every SAL, so the Clang that links also made these.
-  -- @sace-calls runtimeSources
+  -- Adds the pure-SAL runtime to the libraries as ThinLTO bitcode objects (12 ABIs + 4 groups).
   -- @sace-calls takeObject
   -- @sace-calls storeObjects
-  private function useReleaseRuntime(edit session: SymbolSession, names: List<String>) returns Bool effects [alloc, ffi]
+  private function useReleaseRuntime(edit session: SymbolSession) returns Bool effects [alloc, ffi]
   do
-    let sources = runtimeSources(edit session, names)
-    if listLength(sources) == 0
+    let folder = runtimeSalFolder(session.build.executablePath)
+    if folder == ""
+      session.report.failure = "the build needs the pure-SAL runtime sources: run beside ./runtime or set SAL_RUNTIME"
       return false
     end
-    let folder = parentFolder(listGet(sources, 0))
-    let version = integerText(nativeSourceHash(asStrSlice(folder)))
     let compiler = stampText(compilerStamp(session.build.executablePath))
-    let abiFlags = runtimeAbiFlags(session.build.executablePath)
-    let abiTags = runtimeAbiReleaseTags(session.build.executablePath)
-    var compiles: List<HostCommand> = listNew()
-    var keys: List<String> = listNew()
-    var releaseBatch = AbiStageBatch(compiles, keys)
+    var releaseBatch = AbiStageBatch(listNew(), listNew(), listNew())
     let entries = runtimeAbiEntries()
     for entryIndex in 0..listLength(entries)
       let entry = listGet(entries, entryIndex)
@@ -148,21 +127,18 @@ namespace shell.native_entry
         return false
       end
     end
-    compiles = releaseBatch.compiles
-    keys = releaseBatch.outputs
-    for position in 0..listLength(sources)
-      let key = "thinlto-" + listGet(names, position) + "-" + session.target.triple + "-" + version + abiTags
-      listPush(session.libraries, symbolObjectPath(session.build.cacheFolder, key))
-      if not takeObject(edit session.store, key)
-        let flags = "-std=c11 " + codeFlags(session.build) + " -pthread" + abiFlags + " --target=" + session.target.triple
-        listPush(compiles, compileStep(CompileTask(flags, listGet(sources, position), stagedObject(session.store, key))))
-        listPush(keys, key)
+    let groups = runtimeGroupNames()
+    for groupIndex in 0..listLength(groups)
+      let groupName = listGet(groups, groupIndex)
+      let groupSources = runtimeGroupSources(RuntimeGroupRequest(session.build.executablePath, session.target.triple, groupName))
+      if not stageReleaseAbiObject(edit session, edit releaseBatch, ReleaseAbiTarget(groupSources, "sal_" + groupName, compiler))
+        return false
       end
     end
-    if listLength(keys) == 0
+    if listLength(releaseBatch.outputs) == 0
       return true
     end
-    return runSymbolStep(edit session, compiles) and storeObjects(edit session, keys)
+    return runSymbolStep(edit session, releaseBatch.emits) and runSymbolStep(edit session, releaseBatch.compiles) and storeObjects(edit session, releaseBatch.outputs)
   end
 
   -- After a failed link: when not even an empty program links, the tools are to blame and not the
@@ -222,10 +198,10 @@ namespace shell.native_entry
     let plain = driverLink(exampleSession(false, "x86_64-pc-linux-gnu"), words("a.o"), "app")
     assertEq(joinText(plain, " "), "clang -pthread --target=x86_64-pc-linux-gnu -fuse-ld=lld -Wl,--threads=4 -Wl,--gc-sections a.o -lm -ldl -o app")
     let linux = driverLink(exampleSession(true, "x86_64-pc-linux-gnu"), words("a.o"), "app")
-    let extra = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Xlinker --thinlto-cache-dir=my,cache/thinlto -Wl,--thinlto-jobs=6"
+    let extra = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Wl,-mllvm,-import-instr-limit=300 -Wl,-mllvm,-inline-threshold=400 -Xlinker --thinlto-cache-dir=my,cache/thinlto -Wl,--thinlto-jobs=6"
     assertEq(joinText(linux, " "), "clang -pthread --target=x86_64-pc-linux-gnu -fuse-ld=lld -Wl,--threads=4 -Wl,--gc-sections " + extra + " a.o -lm -ldl -o app")
     let mac = driverLink(exampleSession(true, "arm64-apple-macosx14.0.0"), words("a.o"), "app")
-    let folder = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Xlinker -cache_path_lto -Xlinker my,cache/thinlto"
+    let folder = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Wl,-mllvm,-import-instr-limit=300 -Wl,-mllvm,-inline-threshold=400 -Xlinker -cache_path_lto -Xlinker my,cache/thinlto"
     assertEq(joinText(mac, " "), "clang -pthread --target=arm64-apple-macosx14.0.0 -Wl,-dead_strip " + folder + " a.o -lm -ldl -o app")
   end
 end
