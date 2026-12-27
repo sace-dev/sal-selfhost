@@ -1,6 +1,6 @@
 # SAL Stage 1 Self-Hosted Compiler (`sal-selfhost`)
 
-**Design SAL code with [`docs/THINKING_IN_SAL.md`](docs/THINKING_IN_SAL.md)**.
+**Follow [`docs/TENETS.md`](docs/TENETS.md)** (core philosophy, hard nos, and the 4-question feature gate) and **design SAL code with [`docs/THINKING_IN_SAL.md`](docs/THINKING_IN_SAL.md)**.
 
 ## Workflow & SACE Rules
 - Edit and commit directly on SACE `main` via `sgp`. Skip raw disk edits and Git worktrees.
