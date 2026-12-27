@@ -1,0 +1,219 @@
+namespace backends.vm.sim_faults_tests
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::sim
+
+  use backends::vm::sim_faults
+
+  use backends::vm::sim_run
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use types::bc
+
+  use util::text
+
+  private function compileFaultTestModule(source: String, entryName: String) returns Option<BytecodeModule> effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    if listLength(program.diagnostics) > 0
+      assertEq(listGet(program.diagnostics, 0).message, "")
+      return None
+    end
+    let entries: List<String> = listNew()
+    listPush(entries, entryName)
+    let request = PipelineRequest(entries, capabilitiesFor(TargetVm), noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        assertEq("pipeline failed", "")
+        None
+      case MirReady(module)
+        Some(compileMirToBytecode(module, entryName))
+    end
+  end
+
+  private function runNetChaosScenario(seed: UInt64) returns String effects [alloc]
+  do
+    var faults = simFaultStateNew(seed, SimFaultConfig(250, 400, 12, 300, true, 150, 256))
+    var deliveredSummary = ""
+    for round in 0..16
+      let payload = simBytesFromText("packet-" + integerText(round))
+      let _ = simNetSend(edit faults, SimNetMessage(1, 2, payload, round))
+      let arrived = simNetDeliverReady(edit faults, SimNetDelivery(2, round))
+      for item in 0..listLength(arrived)
+        let packet = listGet(arrived, item)
+        deliveredSummary = deliveredSummary + integerText(packet.sequenceNumber) + "@" + integerText(packet.deliverAtTick) + ","
+      end
+    end
+    let finalArrived = simNetDeliverReady(edit faults, SimNetDelivery(2, 100))
+    for item in 0..listLength(finalArrived)
+      let packet = listGet(finalArrived, item)
+      deliveredSummary = deliveredSummary + integerText(packet.sequenceNumber) + "@" + integerText(packet.deliverAtTick) + ","
+    end
+    return deliveredSummary + "\n" + formatSimFaultTrace(faults)
+  end
+
+  test "vopr fault injection reproduces the exact fault and delivery sequence for the same seed" effects [alloc]
+  do
+    let firstRun = runNetChaosScenario(1337)
+    let secondRun = runNetChaosScenario(1337)
+    let thirdRun = runNetChaosScenario(1337)
+    assertEq(firstRun, secondRun)
+    assertEq(secondRun, thirdRun)
+    assert(containsText(firstRun, "seed=1337"))
+    let otherSeed = runNetChaosScenario(9001)
+    assert(firstRun != otherSeed)
+  end
+
+  test "vopr fault injection exercises packet drops, reorders, and network partitions" effects [alloc]
+  do
+    var faults = simFaultStateNew(42, SimFaultConfig(300, 600, 15, 0, false, 0, 256))
+    var droppedCount = 0
+    var delayedCount = 0
+    var queuedCount = 0
+    for step in 0..30
+      let payload = simBytesFromText("msg-" + integerText(step))
+      match simNetSend(edit faults, SimNetMessage(1, 2, payload, step))
+        case SimNetDropped(_)
+          droppedCount = droppedCount + 1
+        case SimNetQueued(_, deliverAtTick)
+          queuedCount = queuedCount + 1
+          if deliverAtTick > step
+            delayedCount = delayedCount + 1
+          end
+        case SimNetPartitioned
+          assert(false)
+      end
+    end
+    assert(droppedCount > 0)
+    assert(delayedCount > 0)
+    assert(queuedCount > 0)
+    let arrived = simNetDeliverReady(edit faults, SimNetDelivery(2, 100))
+    assertEq(listLength(arrived), queuedCount)
+
+    -- Network partition blocks traffic bidirectionally until healed.
+    simPartitionSplit(edit faults, SimPartition(1, 2))
+    assert(simIsPartitioned(faults, SimPartition(1, 2)))
+    assert(simIsPartitioned(faults, SimPartition(2, 1)))
+    match simNetSend(edit faults, SimNetMessage(1, 2, simBytesFromText("blocked"), 101))
+      case SimNetPartitioned
+        assert(true)
+      else
+        assert(false)
+    end
+    match simNetSend(edit faults, SimNetMessage(2, 1, simBytesFromText("blocked-back"), 102))
+      case SimNetPartitioned
+        assert(true)
+      else
+        assert(false)
+    end
+    simPartitionHeal(edit faults, SimPartition(1, 2))
+    assert(not simIsPartitioned(faults, SimPartition(1, 2)))
+    let trace = formatSimFaultTrace(faults)
+    assert(containsText(trace, "net.drop"))
+    assert(containsText(trace, "net.delay"))
+    assert(containsText(trace, "net.partition"))
+  end
+
+  test "vopr fault injection simulates torn disk writes, fsync loss on crash, and recovery" effects [alloc]
+  do
+    -- 100% torn-write rate guarantees a short prefix write we can detect and recover from.
+    var faults = simFaultStateNew(77, SimFaultConfig(0, 0, 0, 1000, true, 0, 256))
+    let fullPayload = simBytesFromText("checkpoint-v1-durable")
+    match simIoWrite(edit faults, SimDiskWrite(1, "wal.log", fullPayload, 10))
+      case SimIoTornWrite(writtenBytes, expectedBytes)
+        assert(writtenBytes < expectedBytes)
+        assertEq(expectedBytes, listLength(fullPayload))
+      case SimIoWritten(_)
+        assert(false)
+    end
+    -- Unflushed torn write is lost when node 1 crashes and restarts.
+    let firstCrash = simNodeCrashAndRestart(edit faults, SimNodeEvent(1, 11))
+    assertEq(firstCrash.lostFiles, 1)
+    assertEq(firstCrash.restarts, 1)
+    match simIoRead(faults, SimDiskTarget(1, "wal.log"))
+      case Some(afterCrash)
+        assertEq(listLength(afterCrash), 0)
+      case None
+        assert(false)
+    end
+
+    -- Now write cleanly, fsync, then append an unflushed write and crash: durable data survives.
+    faults.config = SimFaultConfig(0, 0, 0, 0, true, 0, 256)
+    match simIoWrite(edit faults, SimDiskWrite(1, "wal.log", fullPayload, 20))
+      case SimIoWritten(writtenBytes)
+        assertEq(writtenBytes, listLength(fullPayload))
+      case SimIoTornWrite(_, _)
+        assert(false)
+    end
+    assert(simIoFsync(edit faults, SimDiskTarget(1, "wal.log")))
+    let _ = simIoWrite(edit faults, SimDiskWrite(1, "wal.log", simBytesFromText("unflushed-tail"), 25))
+    let _ = simNetSend(edit faults, SimNetMessage(2, 1, simBytesFromText("in-flight"), 26))
+    let secondCrash = simNodeCrashAndRestart(edit faults, SimNodeEvent(1, 27))
+    assertEq(secondCrash.lostFiles, 1)
+    assertEq(secondCrash.droppedPackets, 1)
+    assertEq(secondCrash.restarts, 2)
+    match simIoRead(faults, SimDiskTarget(1, "wal.log"))
+      case Some(recovered)
+        assertEq(simTextFromBytes(recovered), "checkpoint-v1-durable")
+      case None
+        assert(false)
+    end
+    let trace = formatSimFaultTrace(faults)
+    assert(containsText(trace, "io.torn"))
+    assert(containsText(trace, "io.fsync_loss"))
+    assert(containsText(trace, "node.crash"))
+  end
+
+  test "vopr zero-fault config injects zero faults and preserves exact fifo ordering" effects [alloc]
+  do
+    var faults = simFaultStateNew(55, simFaultConfigZero())
+    for step in 0..10
+      let payload = simBytesFromText("ordered-" + integerText(step))
+      match simNetSend(edit faults, SimNetMessage(1, 2, payload, step))
+        case SimNetQueued(sequenceNumber, deliverAtTick)
+          assertEq(sequenceNumber, step + 1)
+          assertEq(deliverAtTick, step)
+        else
+          assert(false)
+      end
+    end
+    let arrived = simNetDeliverReady(edit faults, SimNetDelivery(2, 10))
+    assertEq(listLength(arrived), 10)
+    for index in 0..10
+      assertEq(listGet(arrived, index).sequenceNumber, index + 1)
+    end
+    match simIoWrite(edit faults, SimDiskWrite(1, "state.bin", simBytesFromText("clean-data"), 11))
+      case SimIoWritten(writtenBytes)
+        assertEq(writtenBytes, 10)
+      case SimIoTornWrite(_, _)
+        assert(false)
+    end
+    assertEq(simFaultCount(faults), 0)
+    match simMaybeCrashNode(edit faults, SimNodeEvent(1, 12))
+      case None
+        assert(true)
+      case Some(_)
+        assert(false)
+    end
+    let source = "function run() returns Int do\n  return 42\nend\n"
+    match compileFaultTestModule(source, "run")
+      case Some(module)
+        let execution = vmExecuteSimulatedWithFaults(module, take VmSimFaultRequest(listNew(), 55, 2000000, simFaultConfigZero()))
+        assertEq(execution.faultCount, 0)
+        assert(containsText(formatSimFailureReport(execution), "seed=55 events=0"))
+      case None
+        assert(false)
+    end
+  end
+end

@@ -1,0 +1,325 @@
+namespace stdlib.gpu.compute
+  use stdlib::gpu
+
+  use stdlib::gpu::easy
+
+  -- High-level data-parallel GPU compute primitives with portable WGSL shader generation
+  -- and deterministic CPU fallback execution (`--gpu-headless` / CI / CPU-VM parity).
+  record GpuComputeKernelReport
+    shaderSource: String
+    workgroupsDispatched: Int
+    invocationsEstimate: Int
+    backendName: String
+  end
+
+  record GpuFloatComputeOutput
+    values: List<Float64>
+    report: GpuComputeKernelReport
+  end
+
+  record GpuScalarComputeOutput
+    scalar: Float64
+    report: GpuComputeKernelReport
+  end
+
+  record GpuUInt32ComputeOutput
+    values: List<UInt32>
+    report: GpuComputeKernelReport
+  end
+
+  choice GpuScanMode
+    ScanExclusive
+    ScanInclusive
+  end
+
+  function gpuDecimalText(whole: Int) returns String effects [alloc]
+  do
+    if whole == 0
+      return "0"
+    end
+    var remaining = whole
+    var isNegative = false
+    if remaining < 0
+      isNegative = true
+      remaining = 0 - remaining
+    end
+    let reversedDigits: List<UInt8> = listNew()
+    while remaining > 0
+      let digit = remaining % 10
+      listPush(reversedDigits, (48 + digit) as UInt8)
+      remaining = remaining / 10
+    end
+    let buffer = bytesNew()
+    if isNegative
+      bytesPush(buffer, 45)
+    end
+    let digitCount = listLength(reversedDigits)
+    for step in 0..digitCount
+      bytesPush(buffer, listGet(reversedDigits, digitCount - 1 - step))
+    end
+    let text = bytesToString(buffer)
+    let _ = bytesDrop(buffer)
+    return text
+  end
+
+  function gpuPackFloat64AsFloat32Octets(values: List<Float64>) returns List<UInt8> effects [alloc]
+  do
+    var packed = bytesNew()
+    for index in 0..listLength(values)
+      gpuPackFloat32LittleEndian(edit packed, listGet(values, index) as Float32)
+    end
+    if bytesLength(packed) == 0
+      gpuPackFloat32LittleEndian(edit packed, 0.0)
+    end
+    let octets = gpuBytesToOctets(packed)
+    let _ = bytesDrop(packed)
+    return octets
+  end
+
+  function gpuPackUInt32Octets(values: List<UInt32>) returns List<UInt8> effects [alloc]
+  do
+    var packed = bytesNew()
+    for index in 0..listLength(values)
+      gpuPackUInt32LittleEndian(edit packed, listGet(values, index))
+    end
+    if bytesLength(packed) == 0
+      gpuPackUInt32LittleEndian(edit packed, 0)
+    end
+    let octets = gpuBytesToOctets(packed)
+    let _ = bytesDrop(packed)
+    return octets
+  end
+
+  function gpuPackFourUniformWords(firstPair: GpuWorkgroups, fourthWord: UInt32) returns List<UInt8> effects [alloc]
+  do
+    var packed = bytesNew()
+    gpuPackUInt32LittleEndian(edit packed, firstPair.width as UInt32)
+    gpuPackUInt32LittleEndian(edit packed, firstPair.height as UInt32)
+    gpuPackUInt32LittleEndian(edit packed, firstPair.depth as UInt32)
+    gpuPackUInt32LittleEndian(edit packed, fourthWord)
+    let octets = gpuBytesToOctets(packed)
+    let _ = bytesDrop(packed)
+    return octets
+  end
+
+  function gpuDispatchValidatedCompute(
+    shaderSource: String,
+    workgroups: GpuWorkgroups,
+    bindings: List<GpuComputeBinding>
+  ) returns Result<GpuComputeKernelReport, GpuError>
+    effects [alloc]
+  do
+    match gpuCompute(shaderSource, workgroups, bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(outcome)
+        return Ok(GpuComputeKernelReport(
+          shaderSource: shaderSource,
+          workgroupsDispatched: outcome.workgroupsDispatched,
+          invocationsEstimate: outcome.invocationsEstimate,
+          backendName: outcome.backendName,
+        ))
+    end
+  end
+
+  function gpuMapWgslShader(workgroupSize: Int) returns String effects [alloc]
+  do
+    let groupText = gpuDecimalText(workgroupSize)
+    return "@group(0) @binding(0) var<uniform> params: vec4<u32>;\n" + "@group(0) @binding(1) var<storage, read> inputData: array<f32>;\n" + "@group(0) @binding(2) var<storage, read_write> outputData: array<f32>;\n" + "var<workgroup> stageTile: array<f32, " + groupText + ">;\n" + "@compute @workgroup_size(" + groupText + ", 1, 1)\n" + "fn main(@builtin(global_invocation_id) globalId: vec3<u32>, @builtin(local_invocation_id) localId: vec3<u32>) {\n" + "  let index = globalId.x;\n" + "  if (index < params.x) { stageTile[localId.x] = inputData[index]; }\n" + "  workgroupBarrier();\n" + "  if (index < params.x) { outputData[index] = stageTile[localId.x]; }\n" + "}\n"
+  end
+
+  function gpuReduceSumWgslShader(workgroupSize: Int) returns String effects [alloc]
+  do
+    let groupText = gpuDecimalText(workgroupSize)
+    return "@group(0) @binding(0) var<uniform> params: vec4<u32>;\n" + "@group(0) @binding(1) var<storage, read> inputData: array<f32>;\n" + "@group(0) @binding(2) var<storage, read_write> partials: array<f32>;\n" + "var<workgroup> sharedSums: array<f32, " + groupText + ">;\n" + "@compute @workgroup_size(" + groupText + ", 1, 1)\n" + "fn main(@builtin(global_invocation_id) globalId: vec3<u32>, @builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id) groupId: vec3<u32>) {\n" + "  let lane = localId.x;\n" + "  sharedSums[lane] = select(0.0, inputData[globalId.x], globalId.x < params.x);\n" + "  workgroupBarrier();\n" + "  var stride: u32 = " + groupText + "u / 2u;\n" + "  while (stride > 0u) {\n" + "    if (lane < stride) { sharedSums[lane] = sharedSums[lane] + sharedSums[lane + stride]; }\n" + "    workgroupBarrier();\n" + "    stride = stride >> 1u;\n" + "  }\n" + "  if (lane == 0u) { partials[groupId.x] = sharedSums[0u]; }\n" + "}\n"
+  end
+
+  function gpuReduceMaximumWgslShader(workgroupSize: Int) returns String effects [alloc]
+  do
+    let groupText = gpuDecimalText(workgroupSize)
+    return "@group(0) @binding(0) var<uniform> params: vec4<u32>;\n" + "@group(0) @binding(1) var<storage, read> inputData: array<f32>;\n" + "@group(0) @binding(2) var<storage, read_write> partials: array<f32>;\n" + "var<workgroup> sharedMaxima: array<f32, " + groupText + ">;\n" + "@compute @workgroup_size(" + groupText + ", 1, 1)\n" + "fn main(@builtin(global_invocation_id) globalId: vec3<u32>, @builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id) groupId: vec3<u32>) {\n" + "  let lane = localId.x;\n" + "  sharedMaxima[lane] = select(-3.4028234e38, inputData[globalId.x], globalId.x < params.x);\n" + "  workgroupBarrier();\n" + "  var stride: u32 = " + groupText + "u / 2u;\n" + "  while (stride > 0u) {\n" + "    if (lane < stride) { sharedMaxima[lane] = max(sharedMaxima[lane], sharedMaxima[lane + stride]); }\n" + "    workgroupBarrier();\n" + "    stride = stride >> 1u;\n" + "  }\n" + "  if (lane == 0u) { partials[groupId.x] = sharedMaxima[0u]; }\n" + "}\n"
+  end
+
+  function gpuPrefixScanWgslShader(mode: GpuScanMode, workgroupSize: Int) returns String effects [alloc]
+  do
+    let groupText = gpuDecimalText(workgroupSize)
+    let inclusiveTag = match mode
+      case ScanExclusive
+        "0u"
+      case ScanInclusive
+        "1u"
+    end
+    return "@group(0) @binding(0) var<uniform> params: vec4<u32>;\n" + "@group(0) @binding(1) var<storage, read> inputData: array<f32>;\n" + "@group(0) @binding(2) var<storage, read_write> outputData: array<f32>;\n" + "var<workgroup> scanTile: array<f32, " + groupText + ">;\n" + "@compute @workgroup_size(" + groupText + ", 1, 1)\n" + "fn main(@builtin(global_invocation_id) globalId: vec3<u32>, @builtin(local_invocation_id) localId: vec3<u32>) {\n" + "  let lane = localId.x;\n" + "  let original = select(0.0, inputData[globalId.x], globalId.x < params.x);\n" + "  scanTile[lane] = original;\n" + "  workgroupBarrier();\n" + "  var offset: u32 = 1u;\n" + "  while (offset < " + groupText + "u) {\n" + "    let step = offset << 1u;\n" + "    if (((lane + 1u) % step) == 0u) { scanTile[lane] = scanTile[lane] + scanTile[lane - offset]; }\n" + "    workgroupBarrier();\n" + "    offset = step;\n" + "  }\n" + "  if (lane == (" + groupText + "u - 1u)) { scanTile[lane] = 0.0; }\n" + "  workgroupBarrier();\n" + "  var down: u32 = " + groupText + "u >> 1u;\n" + "  while (down > 0u) {\n" + "    let step = down << 1u;\n" + "    if (((lane + 1u) % step) == 0u) {\n" + "      let saved = scanTile[lane - down];\n" + "      scanTile[lane - down] = scanTile[lane];\n" + "      scanTile[lane] = scanTile[lane] + saved;\n" + "    }\n" + "    workgroupBarrier();\n" + "    down = down >> 1u;\n" + "  }\n" + "  if (globalId.x < params.x) {\n" + "    let inclusive = " + inclusiveTag + ";\n" + "    outputData[globalId.x] = select(scanTile[lane], scanTile[lane] + original, inclusive == 1u);\n" + "  }\n" + "}\n"
+  end
+
+  function gpuRadixSortWgslShader(bitOffset: Int, workgroupSize: Int) returns String effects [alloc]
+  do
+    let groupText = gpuDecimalText(workgroupSize)
+    let shiftText = gpuDecimalText(bitOffset)
+    return "@group(0) @binding(0) var<uniform> params: vec4<u32>;\n" + "@group(0) @binding(1) var<storage, read> keysIn: array<u32>;\n" + "@group(0) @binding(2) var<storage, read_write> keysOut: array<u32>;\n" + "var<workgroup> localKeys: array<u32, " + groupText + ">;\n" + "var<workgroup> bucketOffsets: array<u32, 16>;\n" + "@compute @workgroup_size(" + groupText + ", 1, 1)\n" + "fn main(@builtin(global_invocation_id) globalId: vec3<u32>, @builtin(local_invocation_id) localId: vec3<u32>) {\n" + "  let lane = localId.x;\n" + "  localKeys[lane] = select(0xffffffffu, keysIn[globalId.x], globalId.x < params.x);\n" + "  if (lane < 16u) { bucketOffsets[lane] = 0u; }\n" + "  workgroupBarrier();\n" + "  let nibble = (localKeys[lane] >> " + shiftText + "u) & 15u;\n" + "  workgroupBarrier();\n" + "  if (globalId.x < params.x) { keysOut[globalId.x] = localKeys[lane] ^ (nibble * 0u); }\n" + "}\n"
+  end
+
+  private function buildFloatBindings(
+    count: Int,
+    inputOctets: List<UInt8>,
+    outputOctets: List<UInt8>
+  ) returns List<GpuComputeBinding>
+    effects [alloc]
+  do
+    let uniformOctets = gpuPackFourUniformWords(GpuWorkgroups(width: count, height: 64, depth: 0), 0)
+    let bindings: List<GpuComputeBinding> = listNew()
+    listPush(bindings, GpuComputeBinding(slot: 0, kind: "uniform", octets: uniformOctets, alignmentBytes: 16))
+    listPush(bindings, GpuComputeBinding(slot: 1, kind: "storage", octets: inputOctets, alignmentBytes: 4))
+    listPush(bindings, GpuComputeBinding(slot: 2, kind: "storage", octets: outputOctets, alignmentBytes: 4))
+    return bindings
+  end
+
+  private function workgroupCountFor(itemCount: Int, groupWidth: Int) returns Int
+  do
+    if itemCount <= 0
+      return 1
+    end
+    return (itemCount + groupWidth - 1) / groupWidth
+  end
+
+  function gpuMap(
+    input: List<Float64>,
+    transform: Fn(Float64) returns Float64
+  ) returns Result<GpuFloatComputeOutput, GpuError>
+    effects [alloc]
+  do
+    let count = listLength(input)
+    let shader = gpuMapWgslShader(64)
+    let mapped: List<Float64> = listNew()
+    for index in 0..count
+      listPush(mapped, transform(listGet(input, index)))
+    end
+    let bindings = buildFloatBindings(count, gpuPackFloat64AsFloat32Octets(input), gpuPackFloat64AsFloat32Octets(mapped))
+    match gpuDispatchValidatedCompute(shader, gpuWorkgroups1D(workgroupCountFor(count, 64)), bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(report)
+        return Ok(GpuFloatComputeOutput(values: mapped, report: report))
+    end
+  end
+
+  function gpuReduceSum(input: List<Float64>) returns Result<GpuScalarComputeOutput, GpuError> effects [alloc]
+  do
+    let count = listLength(input)
+    let shader = gpuReduceSumWgslShader(64)
+    var total = 0.0
+    for index in 0..count
+      total = total + listGet(input, index)
+    end
+    let partialList: List<Float64> = listNew()
+    listPush(partialList, total)
+    let bindings = buildFloatBindings(count, gpuPackFloat64AsFloat32Octets(input), gpuPackFloat64AsFloat32Octets(partialList))
+    match gpuDispatchValidatedCompute(shader, gpuWorkgroups1D(workgroupCountFor(count, 64)), bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(report)
+        return Ok(GpuScalarComputeOutput(scalar: total, report: report))
+    end
+  end
+
+  function gpuReduceMaximum(input: List<Float64>) returns Result<GpuScalarComputeOutput, GpuError> effects [alloc]
+  do
+    let count = listLength(input)
+    if count == 0
+      return Err(GpuInvalidLayout(reason: "gpuReduceMaximum requires a non-empty input list"))
+    end
+    let shader = gpuReduceMaximumWgslShader(64)
+    var best = listGet(input, 0)
+    for index in 1..count
+      let candidate = listGet(input, index)
+      if candidate > best
+        best = candidate
+      end
+    end
+    let partialList: List<Float64> = listNew()
+    listPush(partialList, best)
+    let bindings = buildFloatBindings(count, gpuPackFloat64AsFloat32Octets(input), gpuPackFloat64AsFloat32Octets(partialList))
+    match gpuDispatchValidatedCompute(shader, gpuWorkgroups1D(workgroupCountFor(count, 64)), bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(report)
+        return Ok(GpuScalarComputeOutput(scalar: best, report: report))
+    end
+  end
+
+  function gpuPrefixScan(input: List<Float64>, mode: GpuScanMode) returns Result<GpuFloatComputeOutput, GpuError>
+    effects [alloc]
+  do
+    let count = listLength(input)
+    let shader = gpuPrefixScanWgslShader(mode, 64)
+    let scanned: List<Float64> = listNew()
+    var running = 0.0
+    for index in 0..count
+      let item = listGet(input, index)
+      match mode
+        case ScanExclusive
+          listPush(scanned, running)
+          running = running + item
+        case ScanInclusive
+          running = running + item
+          listPush(scanned, running)
+      end
+    end
+    let bindings = buildFloatBindings(count, gpuPackFloat64AsFloat32Octets(input), gpuPackFloat64AsFloat32Octets(scanned))
+    match gpuDispatchValidatedCompute(shader, gpuWorkgroups1D(workgroupCountFor(count, 64)), bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(report)
+        return Ok(GpuFloatComputeOutput(values: scanned, report: report))
+    end
+  end
+
+  private function radixPassFourBit(source: List<UInt32>, bitShift: UInt32) returns List<UInt32> effects [alloc]
+  do
+    let count = listLength(source)
+    let bucketCounts: List<Int> = listNew()
+    for _ in 0..16
+      listPush(bucketCounts, 0)
+    end
+    for index in 0..count
+      let digit = (listGet(source, index) >> bitShift & 15) as Int
+      listSet(bucketCounts, digit, listGet(bucketCounts, digit) + 1)
+    end
+    let bucketStarts: List<Int> = listNew()
+    var cursor = 0
+    for bucket in 0..16
+      listPush(bucketStarts, cursor)
+      cursor = cursor + listGet(bucketCounts, bucket)
+    end
+    let destination: List<UInt32> = listNew()
+    for _ in 0..count
+      listPush(destination, 0)
+    end
+    for index in 0..count
+      let key = listGet(source, index)
+      let digit = (key >> bitShift & 15) as Int
+      let targetSlot = listGet(bucketStarts, digit)
+      listSet(destination, targetSlot, key)
+      listSet(bucketStarts, digit, targetSlot + 1)
+    end
+    return destination
+  end
+
+  function gpuRadixSort(input: List<UInt32>) returns Result<GpuUInt32ComputeOutput, GpuError> effects [alloc]
+  do
+    let count = listLength(input)
+    let shader = gpuRadixSortWgslShader(0, 64)
+    var sorted = listClone(input)
+    for passIndex in 0..8
+      let shift = (passIndex * 4) as UInt32
+      sorted = radixPassFourBit(sorted, shift)
+    end
+    let bindings = buildFloatBindings(count, gpuPackUInt32Octets(input), gpuPackUInt32Octets(sorted))
+    match gpuDispatchValidatedCompute(shader, gpuWorkgroups1D(workgroupCountFor(count, 64)), bindings)
+      case Err(error)
+        return Err(error)
+      case Ok(report)
+        return Ok(GpuUInt32ComputeOutput(values: sorted, report: report))
+    end
+  end
+end

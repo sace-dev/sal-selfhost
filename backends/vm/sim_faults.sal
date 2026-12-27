@@ -1,0 +1,401 @@
+namespace backends.vm.sim_faults
+  use util::text
+
+  -- Deterministic VOPR fault-injection engine for simulated `net` and `io`.
+  -- Probabilities are in per-mille (0..1000). Zero rates give clean FIFO mode.
+  record SimFaultConfig
+    packetDropPerMille: Int
+    packetReorderPerMille: Int
+    delayWindowTicks: Int
+    tornWritePerMille: Int
+    fsyncLossOnCrash: Bool
+    crashPerMille: Int
+    traceLimit: Int
+  end
+
+  record SimPartition
+    sourceNode: Int
+    targetNode: Int
+  end
+
+  record SimPacket
+    sourceNode: Int
+    targetNode: Int
+    payload: List<UInt8>
+    deliverAtTick: Int
+    sequenceNumber: Int
+  end
+
+  record SimDiskFile
+    nodeId: Int
+    filePath: String
+    durableBytes: List<UInt8>
+    pendingBytes: List<UInt8>
+    hasUnflushedWrite: Bool
+  end
+
+  choice SimFaultEvent
+    SimFaultPacketDrop(tick: Int, sourceNode: Int, targetNode: Int, sequenceNumber: Int)
+    SimFaultPacketDelay(tick: Int, sourceNode: Int, targetNode: Int, sequenceNumber: Int, delayTicks: Int)
+    SimFaultPartitionBlocked(tick: Int, sourceNode: Int, targetNode: Int)
+    SimFaultTornWrite(tick: Int, nodeId: Int, filePath: String, writtenBytes: Int, expectedBytes: Int)
+    SimFaultFsyncLoss(tick: Int, nodeId: Int, filePath: String)
+    SimFaultNodeCrash(tick: Int, nodeId: Int, lostFiles: Int, droppedPackets: Int)
+  end
+
+  record SimFaultState
+    seed: UInt64
+    prngWord: UInt64
+    config: SimFaultConfig
+    partitions: List<SimPartition>
+    inFlight: List<SimPacket>
+    files: List<SimDiskFile>
+    events: List<SimFaultEvent>
+    nextSequence: Int
+    restarts: Int
+  end
+
+  record SimNetMessage
+    sourceNode: Int
+    targetNode: Int
+    payload: List<UInt8>
+    nowTick: Int
+  end
+
+  record SimNetDelivery
+    targetNode: Int
+    nowTick: Int
+  end
+
+  choice SimNetSendOutcome
+    SimNetQueued(sequenceNumber: Int, deliverAtTick: Int)
+    SimNetDropped(sequenceNumber: Int)
+    SimNetPartitioned
+  end
+
+  record SimDiskWrite
+    nodeId: Int
+    filePath: String
+    payload: List<UInt8>
+    nowTick: Int
+  end
+
+  record SimDiskTarget
+    nodeId: Int
+    filePath: String
+  end
+
+  choice SimIoWriteOutcome
+    SimIoWritten(writtenBytes: Int)
+    SimIoTornWrite(writtenBytes: Int, expectedBytes: Int)
+  end
+
+  record SimNodeEvent
+    nodeId: Int
+    nowTick: Int
+  end
+
+  record SimCrashOutcome
+    nodeId: Int
+    lostFiles: Int
+    droppedPackets: Int
+    restarts: Int
+  end
+
+  function simBytesFromText(text: String) returns List<UInt8> effects [alloc]
+  do
+    let result: List<UInt8> = listNew()
+    for index in 0..stringLength(text)
+      listPush(result, stringByteAt(text, index) as UInt8)
+    end
+    return result
+  end
+
+  function simTextFromBytes(data: List<UInt8>) returns String effects [alloc]
+  do
+    let output = bytesNew()
+    for index in 0..listLength(data)
+      bytesPush(output, listGet(data, index))
+    end
+    return bytesToString(output)
+  end
+
+  function simFaultConfigZero() returns SimFaultConfig
+  do
+    return SimFaultConfig(0, 0, 0, 0, false, 0, 256)
+  end
+
+  function simFaultConfigChaos() returns SimFaultConfig
+  do
+    return SimFaultConfig(100, 150, 20, 100, true, 50, 512)
+  end
+
+  function simFaultStateNew(seed: UInt64, config: SimFaultConfig) returns SimFaultState effects [alloc]
+  do
+    let mixed = seed ^ 1609587929392839161
+    let initialWord: UInt64 = if mixed == 0
+      2685821657736338717
+    else
+      mixed
+    end
+    return SimFaultState(seed, initialWord, config, listNew(), listNew(), listNew(), listNew(), 1, 0)
+  end
+
+  function simFaultNextWord(edit faults: SimFaultState) returns UInt64
+  do
+    var word = faults.prngWord
+    if word == 0
+      word = 1609587929392839161
+    end
+    word = word ^ word >> 12
+    word = word ^ word << 25
+    word = word ^ word >> 27
+    faults.prngWord = word
+    return wrappingMul(word, 2685821657736338717)
+  end
+
+  function simFaultNextBelow(edit faults: SimFaultState, limit: Int) returns Int
+  do
+    if limit <= 1
+      return 0
+    end
+    return (simFaultNextWord(edit faults) % limit as UInt64) as Int
+  end
+
+  private function simRecordFault(edit faults: SimFaultState, event: SimFaultEvent) effects [alloc]
+  do
+    if listLength(faults.events) < faults.config.traceLimit
+      listPush(faults.events, event)
+    end
+  end
+
+  function simFaultCount(faults: SimFaultState) returns Int
+  do
+    return listLength(faults.events)
+  end
+
+  function simIsPartitioned(faults: SimFaultState, link: SimPartition) returns Bool
+  do
+    for index in 0..listLength(faults.partitions)
+      let entry = listGet(faults.partitions, index)
+      if entry.sourceNode == link.sourceNode and entry.targetNode == link.targetNode
+        return true
+      end
+    end
+    return false
+  end
+
+  function simPartitionLink(edit faults: SimFaultState, link: SimPartition) effects [alloc]
+  do
+    if not simIsPartitioned(faults, link)
+      listPush(faults.partitions, link)
+    end
+  end
+
+  function simPartitionSplit(edit faults: SimFaultState, link: SimPartition) effects [alloc]
+  do
+    simPartitionLink(edit faults, link)
+    simPartitionLink(edit faults, SimPartition(link.targetNode, link.sourceNode))
+  end
+
+  function simPartitionHeal(edit faults: SimFaultState, link: SimPartition) effects [alloc]
+  do
+    let kept: List<SimPartition> = listNew()
+    for index in 0..listLength(faults.partitions)
+      let entry = listGet(faults.partitions, index)
+      let sameForward = entry.sourceNode == link.sourceNode and entry.targetNode == link.targetNode
+      let sameReverse = entry.sourceNode == link.targetNode and entry.targetNode == link.sourceNode
+      if not sameForward and not sameReverse
+        listPush(kept, entry)
+      end
+    end
+    faults.partitions = kept
+  end
+
+  function simNetSend(edit faults: SimFaultState, message: SimNetMessage) returns SimNetSendOutcome effects [alloc]
+  do
+    if simIsPartitioned(faults, SimPartition(message.sourceNode, message.targetNode))
+      simRecordFault(edit faults, SimFaultPartitionBlocked(message.nowTick, message.sourceNode, message.targetNode))
+      return SimNetPartitioned
+    end
+    let sequenceNumber = faults.nextSequence
+    faults.nextSequence = sequenceNumber + 1
+    if faults.config.packetDropPerMille > 0 and simFaultNextBelow(edit faults, 1000) < faults.config.packetDropPerMille
+      simRecordFault(edit faults, SimFaultPacketDrop(message.nowTick, message.sourceNode, message.targetNode, sequenceNumber))
+      return SimNetDropped(sequenceNumber)
+    end
+    var deliverAtTick = message.nowTick
+    let window = faults.config.delayWindowTicks
+    if faults.config.packetReorderPerMille > 0 and window > 0 and simFaultNextBelow(edit faults, 1000) < faults.config.packetReorderPerMille
+      let delayTicks = 1 + simFaultNextBelow(edit faults, window)
+      deliverAtTick = message.nowTick + delayTicks
+      simRecordFault(edit faults, SimFaultPacketDelay(message.nowTick, message.sourceNode, message.targetNode, sequenceNumber, delayTicks))
+    end
+    listPush(faults.inFlight, SimPacket(message.sourceNode, message.targetNode, message.payload, deliverAtTick, sequenceNumber))
+    return SimNetQueued(sequenceNumber, deliverAtTick)
+  end
+
+  private function insertSortedPacket(edit ordered: List<SimPacket>, packet: SimPacket) effects [alloc]
+  do
+    listPush(ordered, packet)
+    var position = listLength(ordered) - 1
+    while position > 0
+      let earlier = listGet(ordered, position - 1)
+      let current = listGet(ordered, position)
+      let before = current.deliverAtTick < earlier.deliverAtTick or current.deliverAtTick == earlier.deliverAtTick and current.sequenceNumber < earlier.sequenceNumber
+      if before
+        listSet(ordered, position - 1, current)
+        listSet(ordered, position, earlier)
+        position = position - 1
+      else
+        break
+      end
+    end
+  end
+
+  function simNetDeliverReady(edit faults: SimFaultState, query: SimNetDelivery) returns List<SimPacket> effects [alloc]
+  do
+    var delivered: List<SimPacket> = listNew()
+    let remaining: List<SimPacket> = listNew()
+    for index in 0..listLength(faults.inFlight)
+      let packet = listGet(faults.inFlight, index)
+      if packet.targetNode == query.targetNode and packet.deliverAtTick <= query.nowTick
+        insertSortedPacket(edit delivered, packet)
+      else
+        listPush(remaining, packet)
+      end
+    end
+    faults.inFlight = remaining
+    return delivered
+  end
+
+  private function findDiskFile(faults: SimFaultState, target: SimDiskTarget) returns Int
+  do
+    for index in 0..listLength(faults.files)
+      let entry = listGet(faults.files, index)
+      if entry.nodeId == target.nodeId and entry.filePath == target.filePath
+        return index
+      end
+    end
+    return -1
+  end
+
+  function simIoWrite(edit faults: SimFaultState, write: SimDiskWrite) returns SimIoWriteOutcome effects [alloc]
+  do
+    let expectedBytes = listLength(write.payload)
+    var writtenBytes = expectedBytes
+    var storedPayload = write.payload
+    var isTorn = false
+    if faults.config.tornWritePerMille > 0 and expectedBytes > 0 and simFaultNextBelow(edit faults, 1000) < faults.config.tornWritePerMille
+      writtenBytes = simFaultNextBelow(edit faults, expectedBytes)
+      let prefix: List<UInt8> = listNew()
+      for index in 0..writtenBytes
+        listPush(prefix, listGet(write.payload, index))
+      end
+      storedPayload = prefix
+      isTorn = true
+      simRecordFault(edit faults, SimFaultTornWrite(write.nowTick, write.nodeId, write.filePath, writtenBytes, expectedBytes))
+    end
+    let existingIndex = findDiskFile(faults, SimDiskTarget(write.nodeId, write.filePath))
+    if existingIndex >= 0
+      let existing = listGet(faults.files, existingIndex)
+      listSet(faults.files, existingIndex, SimDiskFile(existing.nodeId, existing.filePath, existing.durableBytes, storedPayload, true))
+    else
+      listPush(faults.files, SimDiskFile(write.nodeId, write.filePath, listNew(), storedPayload, true))
+    end
+    if isTorn
+      return SimIoTornWrite(writtenBytes, expectedBytes)
+    end
+    return SimIoWritten(writtenBytes)
+  end
+
+  function simIoFsync(edit faults: SimFaultState, target: SimDiskTarget) returns Bool effects [alloc]
+  do
+    let existingIndex = findDiskFile(faults, target)
+    if existingIndex < 0
+      return false
+    end
+    let existing = listGet(faults.files, existingIndex)
+    listSet(faults.files, existingIndex, SimDiskFile(existing.nodeId, existing.filePath, existing.pendingBytes, existing.pendingBytes, false))
+    return true
+  end
+
+  function simIoRead(faults: SimFaultState, target: SimDiskTarget) returns Option<List<UInt8>> effects [alloc]
+  do
+    let existingIndex = findDiskFile(faults, target)
+    if existingIndex < 0
+      return None
+    end
+    let existing = listGet(faults.files, existingIndex)
+    if existing.hasUnflushedWrite
+      return Some(existing.pendingBytes)
+    end
+    return Some(existing.durableBytes)
+  end
+
+  function simNodeCrashAndRestart(edit faults: SimFaultState, nodeEvent: SimNodeEvent) returns SimCrashOutcome
+    effects [alloc]
+  do
+    var lostFiles = 0
+    if faults.config.fsyncLossOnCrash
+      for index in 0..listLength(faults.files)
+        let entry = listGet(faults.files, index)
+        if entry.nodeId == nodeEvent.nodeId and entry.hasUnflushedWrite
+          listSet(faults.files, index, SimDiskFile(entry.nodeId, entry.filePath, entry.durableBytes, entry.durableBytes, false))
+          lostFiles = lostFiles + 1
+          simRecordFault(edit faults, SimFaultFsyncLoss(nodeEvent.nowTick, entry.nodeId, entry.filePath))
+        end
+      end
+    end
+    let keptPackets: List<SimPacket> = listNew()
+    var droppedPackets = 0
+    for index in 0..listLength(faults.inFlight)
+      let packet = listGet(faults.inFlight, index)
+      if packet.targetNode == nodeEvent.nodeId
+        droppedPackets = droppedPackets + 1
+      else
+        listPush(keptPackets, packet)
+      end
+    end
+    faults.inFlight = keptPackets
+    faults.restarts = faults.restarts + 1
+    simRecordFault(edit faults, SimFaultNodeCrash(nodeEvent.nowTick, nodeEvent.nodeId, lostFiles, droppedPackets))
+    return SimCrashOutcome(nodeEvent.nodeId, lostFiles, droppedPackets, faults.restarts)
+  end
+
+  function simMaybeCrashNode(edit faults: SimFaultState, nodeEvent: SimNodeEvent) returns Option<SimCrashOutcome>
+    effects [alloc]
+  do
+    if faults.config.crashPerMille > 0 and simFaultNextBelow(edit faults, 1000) < faults.config.crashPerMille
+      return Some(simNodeCrashAndRestart(edit faults, nodeEvent))
+    end
+    return None
+  end
+
+  private function formatSimFaultEvent(event: SimFaultEvent) returns String effects [alloc]
+  do
+    return match event
+      case SimFaultPacketDrop(tick, sourceNode, targetNode, sequenceNumber)
+        "[t=" + integerText(tick) + "] net.drop #" + integerText(sequenceNumber) + " " + integerText(sourceNode) + "->" + integerText(targetNode)
+      case SimFaultPacketDelay(tick, sourceNode, targetNode, sequenceNumber, delayTicks)
+        "[t=" + integerText(tick) + "] net.delay #" + integerText(sequenceNumber) + " " + integerText(sourceNode) + "->" + integerText(targetNode) + " +" + integerText(delayTicks)
+      case SimFaultPartitionBlocked(tick, sourceNode, targetNode)
+        "[t=" + integerText(tick) + "] net.partition " + integerText(sourceNode) + "->" + integerText(targetNode)
+      case SimFaultTornWrite(tick, nodeId, filePath, writtenBytes, expectedBytes)
+        "[t=" + integerText(tick) + "] io.torn node=" + integerText(nodeId) + " " + filePath + " " + integerText(writtenBytes) + "/" + integerText(expectedBytes)
+      case SimFaultFsyncLoss(tick, nodeId, filePath)
+        "[t=" + integerText(tick) + "] io.fsync_loss node=" + integerText(nodeId) + " " + filePath
+      case SimFaultNodeCrash(tick, nodeId, lostFiles, droppedPackets)
+        "[t=" + integerText(tick) + "] node.crash node=" + integerText(nodeId) + " lost_files=" + integerText(lostFiles) + " dropped_packets=" + integerText(droppedPackets)
+    end
+  end
+
+  function formatSimFaultTrace(faults: SimFaultState) returns String effects [alloc]
+  do
+    var report = "seed=" + integerText(faults.seed as Int) + " events=" + integerText(listLength(faults.events)) + " restarts=" + integerText(faults.restarts)
+    for index in 0..listLength(faults.events)
+      report = report + "\n  " + formatSimFaultEvent(listGet(faults.events, index))
+    end
+    return report
+  end
+end

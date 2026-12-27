@@ -1,0 +1,376 @@
+namespace pkg.registry
+  use util::text
+
+  use pkg::cache
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use pkg::semver
+
+  -- Registry protocol client (`GET /index/<name>.json`, `GET /tarballs/<name>/<version>.tar.gz`,
+  -- `POST /publish`) and Git/GitHub shorthand (`github:owner/repo@v1.0.0`) resolver.
+  record PackageCoordinate
+    name: String
+    version: String
+  end
+
+  record RegistryConfig
+    baseUrl: String
+    authToken: String
+  end
+
+  record RegistryHttpRequest
+    method: String
+    url: String
+    authorizationHeader: String
+    contentType: String
+    body: Bytes
+  end
+
+  record RegistryDependencyRequirement
+    name: String
+    requirement: String
+  end
+
+  record RegistryVersionEntry
+    version: String
+    sha256Digest: String
+    yanked: Bool
+    tarballUrl: String
+    unsafeAuditDigest: String
+    dependencies: List<RegistryDependencyRequirement>
+  end
+
+  record RegistryIndexRecord
+    name: String
+    versions: List<RegistryVersionEntry>
+  end
+
+  record GitPackageTarget
+    host: String
+    owner: String
+    repository: String
+    reference: String
+    cloneUrl: String
+    tarballUrl: String
+  end
+
+  record PublishPayload
+    coordinate: PackageCoordinate
+    tarballBytes: Bytes
+    sha256Digest: String
+    unsafeAuditDigest: String
+  end
+
+  function defaultRegistryUrl() returns String
+  do
+    return "https://pkg.sal-lang.org"
+  end
+
+  function defaultRegistryConfig(authToken: String) returns RegistryConfig
+  do
+    return RegistryConfig(defaultRegistryUrl(), authToken)
+  end
+
+  private function stripTrailingSlash(url: String) returns String effects [alloc]
+  do
+    var endIndex = stringLength(url)
+    while endIndex > 0 and byteAt(url, endIndex - 1) == 47
+      endIndex = endIndex - 1
+    end
+    return stringSlice(url, 0, endIndex)
+  end
+
+  function isValidPackageSlug(name: String) returns Bool
+  do
+    let total = stringLength(name)
+    if total == 0 or total > 64
+      return false
+    end
+    let first = byteAt(name, 0)
+    if not (first >= 97 and first <= 122)
+      return false
+    end
+    for index in 0..total
+      let byte = byteAt(name, index)
+      let allowed = byte >= 97 and byte <= 122 or byte >= 48 and byte <= 57 or byte == 45 or byte == 95
+      if not allowed
+        return false
+      end
+    end
+    return true
+  end
+
+  function registryIndexUrl(baseUrl: String, packageName: String) returns Result<String, String> effects [alloc]
+  do
+    if not isValidPackageSlug(packageName)
+      return Err("invalid package name for registry lookup: " + packageName)
+    end
+    let root = stripTrailingSlash(baseUrl)
+    if root == ""
+      return Err("registry base URL cannot be empty")
+    end
+    return Ok(root + "/index/" + packageName + ".json")
+  end
+
+  function registryTarballUrl(baseUrl: String, coordinate: PackageCoordinate) returns Result<String, String>
+    effects [alloc]
+  do
+    if not isValidPackageSlug(coordinate.name)
+      return Err("invalid package name for tarball download: " + coordinate.name)
+    end
+    let _ = try parseSemver(coordinate.version)
+    let root = stripTrailingSlash(baseUrl)
+    if root == ""
+      return Err("registry base URL cannot be empty")
+    end
+    return Ok(root + "/tarballs/" + coordinate.name + "/" + coordinate.version + ".tar.gz")
+  end
+
+  private function bearerHeader(token: String) returns String effects [alloc]
+  do
+    if token == ""
+      return ""
+    end
+    return "Bearer " + token
+  end
+
+  function buildIndexRequest(config: RegistryConfig, packageName: String) returns Result<RegistryHttpRequest, String>
+    effects [alloc]
+  do
+    let url = try registryIndexUrl(config.baseUrl, packageName)
+    return Ok(RegistryHttpRequest("GET", url, bearerHeader(config.authToken), "application/json", bytesNew()))
+  end
+
+  function buildTarballRequest(
+    config: RegistryConfig,
+    coordinate: PackageCoordinate
+  ) returns Result<RegistryHttpRequest, String>
+    effects [alloc]
+  do
+    let url = try registryTarballUrl(config.baseUrl, coordinate)
+    return Ok(RegistryHttpRequest("GET", url, bearerHeader(config.authToken), "application/gzip", bytesNew()))
+  end
+
+  function buildPublishRequest(
+    config: RegistryConfig,
+    payload: PublishPayload
+  ) returns Result<RegistryHttpRequest, String>
+    effects [alloc]
+  do
+    if config.authToken == ""
+      return Err("registry authentication token is required to publish")
+    end
+    if not isValidPackageSlug(payload.coordinate.name)
+      return Err("invalid package name for publish: " + payload.coordinate.name)
+    end
+    let _ = try parseSemver(payload.coordinate.version)
+    match verifyTarballDigest(payload.tarballBytes, payload.sha256Digest)
+      case Err(problem)
+        return Err("publish payload digest verification failed: " + problem.message)
+      case Ok(_)
+        let _ = 0
+    end
+    let root = stripTrailingSlash(config.baseUrl)
+    let url = root + "/publish?name=" + payload.coordinate.name + "&version=" + payload.coordinate.version + "&sha256=" + payload.sha256Digest
+    return Ok(RegistryHttpRequest("POST", url, bearerHeader(config.authToken), "application/gzip", payload.tarballBytes))
+  end
+
+  private function jsonStringField(nodes: List<JsonNode>, objectIndex: Int, key: String) returns Option<String>
+  do
+    let found = memberOf(nodes, objectIndex, key)
+    if found < 0
+      return None
+    end
+    let node = listGet(nodes, found)
+    if node.kind == JsonString
+      return Some(node.text)
+    end
+    return None
+  end
+
+  private function jsonBoolField(nodes: List<JsonNode>, objectIndex: Int, key: String) returns Bool
+  do
+    let found = memberOf(nodes, objectIndex, key)
+    if found < 0
+      return false
+    end
+    let node = listGet(nodes, found)
+    return node.kind == JsonBool and node.text == "true"
+  end
+
+  private function parseIndexDependencies(nodes: List<JsonNode>, versionIndex: Int) returns List<RegistryDependencyRequirement>
+    effects [alloc]
+  do
+    let dependencies: List<RegistryDependencyRequirement> = listNew()
+    let dependenciesNode = memberOf(nodes, versionIndex, "dependencies")
+    if dependenciesNode < 0
+      return dependencies
+    end
+    let container = listGet(nodes, dependenciesNode)
+    if container.kind != JsonObject
+      return dependencies
+    end
+    let children = childrenOf(nodes, dependenciesNode)
+    for index in 0..listLength(children)
+      let child = listGet(nodes, listGet(children, index))
+      if child.kind == JsonString
+        listPush(dependencies, RegistryDependencyRequirement(child.key, child.text))
+      end
+    end
+    return dependencies
+  end
+
+  function parseRegistryIndexJson(source: String) returns Result<RegistryIndexRecord, String> effects [alloc]
+  do
+    let document = parseJsonDoc(source, 0)
+    match document.error
+      case Some(problem)
+        return Err("invalid registry index JSON: " + problem.message)
+      case None
+        let _ = 0
+    end
+    let nodes = document.nodes
+    if listLength(nodes) == 0 or listGet(nodes, 0).kind != JsonObject
+      return Err("registry index root must be a JSON object")
+    end
+    let packageName = match jsonStringField(nodes, 0, "name")
+      case Some(found)
+        found
+      case None
+        return Err("registry index JSON missing `name`")
+    end
+    let versionsNode = memberOf(nodes, 0, "versions")
+    if versionsNode < 0 or listGet(nodes, versionsNode).kind != JsonArray
+      return Err("registry index JSON missing `versions` array")
+    end
+    let versionItems = childrenOf(nodes, versionsNode)
+    let versions: List<RegistryVersionEntry> = listNew()
+    for index in 0..listLength(versionItems)
+      let entryIndex = listGet(versionItems, index)
+      if listGet(nodes, entryIndex).kind != JsonObject
+        return Err("registry version entry must be a JSON object")
+      end
+      let version = match jsonStringField(nodes, entryIndex, "version")
+        case Some(found)
+          found
+        case None
+          return Err("registry version entry missing `version`")
+      end
+      let sha256Digest = match jsonStringField(nodes, entryIndex, "sha256")
+        case Some(found)
+          found
+        case None
+          return Err("registry version entry missing `sha256`")
+      end
+      let tarballUrl = match jsonStringField(nodes, entryIndex, "tarball_url")
+        case Some(found)
+          found
+        case None
+          defaultRegistryUrl() + "/tarballs/" + packageName + "/" + version + ".tar.gz"
+      end
+      let unsafeAuditDigest = match jsonStringField(nodes, entryIndex, "unsafe_audit_digest")
+        case Some(found)
+          found
+        case None
+          ""
+      end
+      let yanked = jsonBoolField(nodes, entryIndex, "yanked")
+      let dependencies = parseIndexDependencies(nodes, entryIndex)
+      listPush(versions, RegistryVersionEntry(version, sha256Digest, yanked, tarballUrl, unsafeAuditDigest, dependencies))
+    end
+    return Ok(RegistryIndexRecord(packageName, versions))
+  end
+
+  function resolveRegistryVersion(
+    indexRecord: RegistryIndexRecord,
+    rangeText: String
+  ) returns Result<RegistryVersionEntry, String>
+    effects [alloc]
+  do
+    let range = try parseSemverRange(rangeText)
+    let candidates: List<SemverVersion> = listNew()
+    let activeEntries: List<RegistryVersionEntry> = listNew()
+    for index in 0..listLength(indexRecord.versions)
+      let entry = listGet(indexRecord.versions, index)
+      if not entry.yanked
+        match parseSemver(entry.version)
+          case Ok(parsed)
+            listPush(candidates, parsed)
+            listPush(activeEntries, entry)
+          case Err(_)
+            let _ = 0
+        end
+      end
+    end
+    match selectHighestCompatible(candidates, range)
+      case None
+        return Err("no non-yanked version of " + indexRecord.name + " satisfies " + rangeText)
+      case Some(best)
+        let bestText = formatSemver(best)
+        for index in 0..listLength(activeEntries)
+          let entry = listGet(activeEntries, index)
+          if entry.version == bestText
+            return Ok(entry)
+          end
+        end
+        return Err("resolved version missing from index: " + bestText)
+    end
+  end
+
+  private function buildHostGitTarget(host: String, pathAndReference: String) returns Result<GitPackageTarget, String>
+    effects [alloc]
+  do
+    let atParts = splitText(pathAndReference, "@")
+    let repoPath = listGet(atParts, 0)
+    let reference = if listLength(atParts) > 1
+      listGet(atParts, 1)
+    else
+      "main"
+    end
+    let segments = splitText(repoPath, "/")
+    if listLength(segments) != 2
+      return Err("expected owner/repository in Git package shorthand: " + pathAndReference)
+    end
+    let owner = listGet(segments, 0)
+    var repository = listGet(segments, 1)
+    if endsWith(repository, ".git")
+      repository = stringSlice(repository, 0, stringLength(repository) - 4)
+    end
+    if owner == "" or repository == ""
+      return Err("empty owner or repository in Git package shorthand: " + pathAndReference)
+    end
+    let cloneUrl = "https://" + host + "/" + owner + "/" + repository + ".git"
+    let tarballUrl = if host == "github.com"
+      "https://github.com/" + owner + "/" + repository + "/archive/" + reference + ".tar.gz"
+    else
+      "https://" + host + "/" + owner + "/" + repository + "/-/archive/" + reference + "/" + repository + "-" + reference + ".tar.gz"
+    end
+    return Ok(GitPackageTarget(host, owner, repository, reference, cloneUrl, tarballUrl))
+  end
+
+  function parseGitShorthand(rawShorthand: String) returns Result<GitPackageTarget, String> effects [alloc]
+  do
+    if startsWith(rawShorthand, "github:")
+      let body = stringSlice(rawShorthand, 7, stringLength(rawShorthand))
+      return buildHostGitTarget("github.com", body)
+    end
+    if startsWith(rawShorthand, "gitlab:")
+      let body = stringSlice(rawShorthand, 7, stringLength(rawShorthand))
+      return buildHostGitTarget("gitlab.com", body)
+    end
+    if startsWith(rawShorthand, "git+https://")
+      let body = stringSlice(rawShorthand, 12, stringLength(rawShorthand))
+      let slashParts = splitText(body, "/")
+      if listLength(slashParts) < 3
+        return Err("invalid git+https URL: " + rawShorthand)
+      end
+      let host = listGet(slashParts, 0)
+      let remainder = stringSlice(body, stringLength(host) + 1, stringLength(body))
+      return buildHostGitTarget(host, remainder)
+    end
+    return Err("unsupported Git shorthand (expected github:owner/repo@ref, gitlab:..., or git+https://...): " + rawShorthand)
+  end
+end

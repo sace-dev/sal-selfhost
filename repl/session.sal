@@ -1,0 +1,349 @@
+namespace repl.session
+  use util::text
+
+  use diag::render
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::type_text
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use repl::syntax
+
+  use repl::value_format
+
+  -- Stateful SAL REPL session accumulating imports, declarations, and local bindings,
+  -- checking via `frontend::flat_check` and evaluating via `backends::vm`.
+  record ReplSession
+    imports: List<String>
+    declarations: List<String>
+    statements: List<String>
+    pendingBuffer: String
+    evaluationCount: Int
+  end
+
+  choice ReplStepKind
+    ReplOutput
+    ReplContinue
+    ReplError
+    ReplQuit
+  end
+
+  record ReplStepOutcome
+    kind: ReplStepKind
+    text: String
+  end
+
+  function newReplSession() returns ReplSession effects [alloc]
+  do
+    return ReplSession(listNew(), listNew(), listNew(), "", 0)
+  end
+
+  function resetReplSession(edit session: ReplSession) effects [alloc]
+  do
+    session.imports = listNew()
+    session.declarations = listNew()
+    session.statements = listNew()
+    session.pendingBuffer = ""
+    session.evaluationCount = 0
+  end
+
+  private function buildSyntheticProgram(session: ReplSession, functionHeader: String, tailLine: String) returns String
+    effects [alloc]
+  do
+    let preambleParts: List<String> = listNew()
+    for index in 0..listLength(session.imports)
+      listPush(preambleParts, listGet(session.imports, index))
+    end
+    for index in 0..listLength(session.declarations)
+      listPush(preambleParts, listGet(session.declarations, index))
+    end
+    let statementParts: List<String> = listNew()
+    for index in 0..listLength(session.statements)
+      listPush(statementParts, indentReplBlock(listGet(session.statements, index)))
+    end
+    var body = functionHeader + "\ndo\n"
+    if listLength(statementParts) > 0
+      body = body + joinText(statementParts, "\n") + "\n"
+    end
+    if tailLine != ""
+      body = body + indentReplBlock(tailLine) + "\n"
+    end
+    body = body + "end\n"
+    if listLength(preambleParts) > 0
+      return joinText(preambleParts, "\n\n") + "\n\n" + body
+    end
+    return body
+  end
+
+  private function checkSyntheticSource(source: String) returns CheckedFlatProgram effects [alloc]
+  do
+    let files: List<SourceFile> = listNew()
+    listPush(files, SourceFile("<repl>", source))
+    return checkFlatSources(files, false)
+  end
+
+  private function formatFirstDiagnostic(checked: CheckedFlatProgram) returns String effects [alloc]
+  do
+    if listLength(checked.diagnostics) == 0
+      return "error: unknown compiler error"
+    end
+    return "error: " + listGet(checked.diagnostics, 0).message
+  end
+
+  private function inferExpressionType(session: ReplSession, expression: String) returns Result<String, String> effects [alloc]
+  do
+    let source = buildSyntheticProgram(session, "function replTypeProbe() effects [alloc, io, net, ffi, concurrent]", "let replProbeValue = " + expression)
+    let checked = checkSyntheticSource(source)
+    if listLength(checked.diagnostics) > 0
+      return Err(formatFirstDiagnostic(checked))
+    end
+    let tree = checked.index.tree
+    var nodeId = tree.nodeCount - 1
+    while nodeId > 0
+      let node = nodeAt(tree, nodeId)
+      if nodeTag(node) == tagLet() and symbolText(checked.index.types.names, leftOf(node)) == "replProbeValue"
+        let slot = nodeSlot(checked.bodies.firstNode, nodeId)
+        if slot >= 0 and slot < listLength(checked.bodies.nodeTypes)
+          let typeId = listGet(checked.bodies.nodeTypes, slot) as Int
+          if typeId > 0
+            return Ok(formatType(checked.index.types, typeId))
+          end
+        end
+      end
+      nodeId = nodeId - 1
+    end
+    return Ok("Unit")
+  end
+
+  private function inferExpressionEffects(session: ReplSession, expression: String) returns Result<String, String> effects [alloc]
+  do
+    let fullSource = buildSyntheticProgram(session, "function replEffectProbe() effects [alloc, io, net, ffi, concurrent]", "let replProbeValue = " + expression)
+    let fullChecked = checkSyntheticSource(fullSource)
+    if listLength(fullChecked.diagnostics) > 0
+      return Err(formatFirstDiagnostic(fullChecked))
+    end
+    let pureSource = buildSyntheticProgram(session, "function replEffectProbe()", "let replProbeValue = " + expression)
+    if listLength(checkSyntheticSource(pureSource).diagnostics) == 0
+      return Ok("none")
+    end
+    let allNames: List<String> = listNew()
+    listPush(allNames, "alloc")
+    listPush(allNames, "io")
+    listPush(allNames, "net")
+    listPush(allNames, "ffi")
+    listPush(allNames, "concurrent")
+    let required: List<String> = listNew()
+    for omitIndex in 0..listLength(allNames)
+      let subset: List<String> = listNew()
+      for keepIndex in 0..listLength(allNames)
+        if keepIndex != omitIndex
+          listPush(subset, listGet(allNames, keepIndex))
+        end
+      end
+      let candidate = buildSyntheticProgram(session, "function replEffectProbe() effects [" + joinText(subset, ", ") + "]", "let replProbeValue = " + expression)
+      if listLength(checkSyntheticSource(candidate).diagnostics) > 0
+        listPush(required, listGet(allNames, omitIndex))
+      end
+    end
+    if listLength(required) == 0
+      return Ok("none")
+    end
+    return Ok("[" + joinText(required, ", ") + "]")
+  end
+
+  private function runExpressionOnVm(session: ReplSession, expression: String, typeText: String) returns Result<VmValue, String>
+    effects [alloc]
+  do
+    let header = if typeText == "Unit"
+      "function replEvalEntry() effects [alloc, io]"
+    else
+      "function replEvalEntry() returns " + typeText + " effects [alloc, io]"
+    end
+    let tailLine = if typeText == "Unit"
+      expression
+    else
+      "return " + expression
+    end
+    let source = buildSyntheticProgram(session, header, tailLine)
+    var checked = checkSyntheticSource(source)
+    if listLength(checked.diagnostics) > 0
+      return Err(formatFirstDiagnostic(checked))
+    end
+    let entries: List<String> = listNew()
+    listPush(entries, "replEvalEntry")
+    let request = PipelineRequest(entries, capabilitiesFor(TargetVm), noProvedFacts())
+    match lowerFlatMir(edit checked, take request)
+      case MirFailed(_, _)
+        return Err("error: failed to lower REPL expression to MIR")
+      case MirReady(module)
+        let bytecode = compileMirToBytecode(module, "replEvalEntry")
+        match executeBytecode(bytecode, listNew())
+          case VmSuccess(value)
+            return Ok(value)
+          case VmTrapped(fault)
+            return Err("runtime trap: " + fault.message)
+        end
+    end
+  end
+
+  private function evaluateMetaCommand(edit session: ReplSession, trimmed: String) returns ReplStepOutcome effects [alloc]
+  do
+    if trimmed == ":quit" or trimmed == ":q" or trimmed == ":exit"
+      return ReplStepOutcome(ReplQuit, "")
+    end
+    if trimmed == ":help" or trimmed == ":h"
+      return ReplStepOutcome(ReplOutput, "Commands: :type <expr>, :effects <expr>, :proof <expr>, :reset, :help, :quit")
+    end
+    if trimmed == ":reset"
+      resetReplSession(edit session)
+      return ReplStepOutcome(ReplOutput, "Session reset.")
+    end
+    if startsWith(trimmed, ":type ") or startsWith(trimmed, ":t ")
+      let skip = if startsWith(trimmed, ":type ")
+        6
+      else
+        3
+      end
+      let expression = trimReplText(stringSlice(trimmed, skip, stringLength(trimmed)))
+      match inferExpressionType(session, expression)
+        case Err(problem)
+          return ReplStepOutcome(ReplError, problem)
+        case Ok(typeText)
+          return ReplStepOutcome(ReplOutput, typeText)
+      end
+    end
+    if startsWith(trimmed, ":effects ") or startsWith(trimmed, ":e ")
+      let skip = if startsWith(trimmed, ":effects ")
+        9
+      else
+        3
+      end
+      let expression = trimReplText(stringSlice(trimmed, skip, stringLength(trimmed)))
+      match inferExpressionEffects(session, expression)
+        case Err(problem)
+          return ReplStepOutcome(ReplError, problem)
+        case Ok(effectsLabel)
+          return ReplStepOutcome(ReplOutput, effectsLabel)
+      end
+    end
+    if startsWith(trimmed, ":proof ") or startsWith(trimmed, ":p ")
+      let skip = if startsWith(trimmed, ":proof ")
+        7
+      else
+        3
+      end
+      let expression = trimReplText(stringSlice(trimmed, skip, stringLength(trimmed)))
+      match inferExpressionType(session, expression)
+        case Err(problem)
+          return ReplStepOutcome(ReplError, problem)
+        case Ok(typeText)
+          if typeText != "Bool"
+            return ReplStepOutcome(ReplError, "error: :proof expects a Bool predicate, got " + typeText)
+          end
+          match runExpressionOnVm(session, expression, "Bool")
+            case Err(problem)
+              return ReplStepOutcome(ReplError, problem)
+            case Ok(value)
+              if formatReplValue(value) == "true"
+                return ReplStepOutcome(ReplOutput, "PROVED: " + expression)
+              end
+              return ReplStepOutcome(ReplOutput, "REFUTED: " + expression + " evaluated to false")
+          end
+      end
+    end
+    return ReplStepOutcome(ReplError, "error: unknown REPL command: " + trimmed)
+  end
+
+  private function commitValidatedEntry(edit session: ReplSession, kindTag: Int, entry: String) returns ReplStepOutcome
+    effects [alloc]
+  do
+    let candidate = ReplSession(listClone(session.imports), listClone(session.declarations), listClone(session.statements), "", session.evaluationCount)
+    if kindTag == 0
+      listPush(candidate.imports, entry)
+    else if kindTag == 1
+      listPush(candidate.declarations, entry)
+    else
+      listPush(candidate.statements, entry)
+    end
+    let checked = checkSyntheticSource(buildSyntheticProgram(candidate, "function replStateCheck() effects [alloc, io]", ""))
+    if listLength(checked.diagnostics) > 0
+      return ReplStepOutcome(ReplError, formatFirstDiagnostic(checked))
+    end
+    if kindTag == 0
+      listPush(session.imports, entry)
+      return ReplStepOutcome(ReplOutput, "imported")
+    end
+    if kindTag == 1
+      listPush(session.declarations, entry)
+      return ReplStepOutcome(ReplOutput, "defined")
+    end
+    listPush(session.statements, entry)
+    return ReplStepOutcome(ReplOutput, "bound")
+  end
+
+  function evaluateReplLine(edit session: ReplSession, rawLine: String) returns ReplStepOutcome effects [alloc]
+  do
+    let trimmedLine = trimReplText(rawLine)
+    if session.pendingBuffer == "" and trimmedLine == ""
+      return ReplStepOutcome(ReplOutput, "")
+    end
+    if session.pendingBuffer == "" and startsWith(trimmedLine, ":")
+      return evaluateMetaCommand(edit session, trimmedLine)
+    end
+    let combined = if session.pendingBuffer == ""
+      rawLine
+    else
+      session.pendingBuffer + "\n" + rawLine
+    end
+    if replBlockDepthDelta(combined) > 0
+      session.pendingBuffer = combined
+      return ReplStepOutcome(ReplContinue, "")
+    end
+    session.pendingBuffer = ""
+    let trimmed = trimReplText(combined)
+    if startsWith(trimmed, "use ")
+      return commitValidatedEntry(edit session, 0, trimmed)
+    end
+    if isDeclarationInput(trimmed)
+      return commitValidatedEntry(edit session, 1, trimmed)
+    end
+    if isStatementInput(trimmed)
+      return commitValidatedEntry(edit session, 2, trimmed)
+    end
+    let typeText = match inferExpressionType(session, trimmed)
+      case Err(problem)
+        return ReplStepOutcome(ReplError, problem)
+      case Ok(inferred)
+        inferred
+    end
+    match runExpressionOnVm(session, trimmed, typeText)
+      case Err(problem)
+        return ReplStepOutcome(ReplError, problem)
+      case Ok(value)
+        session.evaluationCount = session.evaluationCount + 1
+        return ReplStepOutcome(ReplOutput, formatReplValue(value) + ": " + typeText)
+    end
+  end
+end

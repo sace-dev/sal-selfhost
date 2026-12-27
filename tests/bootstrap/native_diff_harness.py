@@ -32,8 +32,8 @@ def stage_test(index, source, case):
     return "\n".join(lines)
 
 def stage_modules(options, directory, jobs):
-    folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
-    sources = sorted(p for f in folders for p in (ROOT / f).rglob("*.sal") if "runtime/sal" not in p.as_posix())
+    folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends", "stdlib/args", "stdlib/toml", "stdlib/compress", "stdlib/archive", "stdlib/path")
+    sources = sorted(p for f in folders for p in (ROOT / f).rglob("*.sal") if "runtime/sal" not in p.as_posix() and not (f.startswith("stdlib/") and p.name.endswith("_tests.sal")))
     driver = directory / "differential.sal"
     template = (ROOT / "tests/native/native_driver.sal.in").read_text(encoding="utf-8")
     tests = [stage_test(index, *job) for index, job in enumerate(jobs)]

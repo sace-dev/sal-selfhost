@@ -17,9 +17,11 @@ from oracle_parse import resolve_compiler
 
 
 def emit(directory):
-    folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
+    folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends",
+               "stdlib/args", "stdlib/toml", "stdlib/compress", "stdlib/archive", "stdlib/path")
     sources = sorted(path for folder in folders for path in (ROOT / folder).rglob("*.sal")
-                     if "runtime/sal" not in path.as_posix())
+                     if "runtime/sal" not in path.as_posix()
+                     and not (folder.startswith("stdlib/") and path.name.endswith("_tests.sal")))
     template = (HERE / "native_driver.sal.in").read_text().replace("TRIPLE", host_triple())
     source = json.dumps((HERE / "recursive_drop.sal.in").read_text())
     driver = directory / "emit.sal"

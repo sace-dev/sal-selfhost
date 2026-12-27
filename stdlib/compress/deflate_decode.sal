@@ -1,0 +1,188 @@
+namespace stdlib.compress
+  record DeflateDecodeResult
+    data: Bytes
+    bytesConsumed: Int
+  end
+
+  private record DeflateBlockInput
+    data: Bytes
+    tables: HuffmanPair
+  end
+
+  private function deflateOutputLimitBytes() returns Int
+  do
+    return 67108864
+  end
+
+  private function inflateStoredBlock(
+    data: Bytes,
+    edit reader: DeflateBitReader,
+    edit output: Bytes
+  ) returns Result<Unit, CompressError>
+    effects [alloc]
+  do
+    deflateAlignByte(edit reader)
+    let blockLength = try deflateReadBits(data, edit reader, 16)
+    let complementLength = try deflateReadBits(data, edit reader, 16)
+    if blockLength ^ complementLength != 65535
+      return Err(compressFail(InvalidLength, "stored block length complement mismatch"))
+    end
+    if bytesLength(output) + blockLength > deflateOutputLimitBytes()
+      return Err(compressFail(OutputTooLarge, "deflate output exceeds maximum limit"))
+    end
+    for step in 0..blockLength
+      let byteValue = try deflateReadBits(data, edit reader, 8)
+      bytesPush(output, byteValue as UInt8)
+    end
+    return Ok()
+  end
+
+  private function inflateDynamicTables(data: Bytes, edit reader: DeflateBitReader) returns Result<HuffmanPair, CompressError>
+    effects [alloc]
+  do
+    let literalCount = try deflateReadBits(data, edit reader, 5) + 257
+    let distanceCount = try deflateReadBits(data, edit reader, 5) + 1
+    let codeLengthCount = try deflateReadBits(data, edit reader, 4) + 4
+    if literalCount > 286 or distanceCount > 30
+      return Err(compressFail(InvalidHeader, "dynamic huffman symbol counts out of range"))
+    end
+    let codeLengths: List<Int> = listNew()
+    for slot in 0..19
+      listPush(codeLengths, 0)
+    end
+    for index in 0..codeLengthCount
+      let value = try deflateReadBits(data, edit reader, 3)
+      let _ = listSet(codeLengths, deflateCodeLengthOrder(index), value)
+    end
+    let codeLengthTable = try huffmanBuild(codeLengths, 19)
+    let totalCount = literalCount + distanceCount
+    let combined: List<Int> = listNew()
+    while listLength(combined) < totalCount
+      let symbol = try huffmanDecode(data, edit reader, codeLengthTable)
+      if symbol < 16
+        listPush(combined, symbol)
+      else if symbol == 16
+        if listLength(combined) == 0
+          return Err(compressFail(InvalidHuffmanCode, "repeat code with no previous length"))
+        end
+        let repeatValue = listGet(combined, listLength(combined) - 1)
+        let repeatCount = try deflateReadBits(data, edit reader, 2) + 3
+        for step in 0..repeatCount
+          listPush(combined, repeatValue)
+        end
+      else if symbol == 17
+        let zeroCount = try deflateReadBits(data, edit reader, 3) + 3
+        for step in 0..zeroCount
+          listPush(combined, 0)
+        end
+      else if symbol == 18
+        let zeroCount = try deflateReadBits(data, edit reader, 7) + 11
+        for step in 0..zeroCount
+          listPush(combined, 0)
+        end
+      else
+        return Err(compressFail(InvalidHuffmanCode, "unexpected code length symbol"))
+      end
+    end
+    if listLength(combined) != totalCount
+      return Err(compressFail(InvalidHuffmanCode, "dynamic code length overflow"))
+    end
+    let literalLengths: List<Int> = listNew()
+    for index in 0..literalCount
+      listPush(literalLengths, listGet(combined, index))
+    end
+    let distanceLengths: List<Int> = listNew()
+    for index in 0..distanceCount
+      listPush(distanceLengths, listGet(combined, literalCount + index))
+    end
+    let literalTable = try huffmanBuild(literalLengths, literalCount)
+    let distanceTable = try huffmanBuild(distanceLengths, distanceCount)
+    return Ok(HuffmanPair(literalTable: literalTable, distanceTable: distanceTable))
+  end
+
+  private function inflateHuffmanBlock(
+    input: DeflateBlockInput,
+    edit reader: DeflateBitReader,
+    edit output: Bytes
+  ) returns Result<Unit, CompressError>
+    effects [alloc]
+  do
+    while true
+      let symbol = try huffmanDecode(input.data, edit reader, input.tables.literalTable)
+      if symbol < 256
+        if bytesLength(output) >= deflateOutputLimitBytes()
+          return Err(compressFail(OutputTooLarge, "deflate output exceeds maximum limit"))
+        end
+        bytesPush(output, symbol as UInt8)
+      else if symbol == 256
+        return Ok()
+      else if symbol <= 285
+        let lengthEntry = deflateLengthEntry(symbol)
+        let extraLength = if lengthEntry.extraBits > 0
+          try deflateReadBits(input.data, edit reader, lengthEntry.extraBits)
+        else
+          0
+        end
+        let matchLength = lengthEntry.base + extraLength
+        let distanceCode = try huffmanDecode(input.data, edit reader, input.tables.distanceTable)
+        if distanceCode > 29
+          return Err(compressFail(InvalidDistance, "invalid deflate distance code"))
+        end
+        let distanceEntry = deflateDistanceEntry(distanceCode)
+        let extraDistance = if distanceEntry.extraBits > 0
+          try deflateReadBits(input.data, edit reader, distanceEntry.extraBits)
+        else
+          0
+        end
+        let distance = distanceEntry.base + extraDistance
+        let currentLength = bytesLength(output)
+        if distance <= 0 or distance > currentLength
+          return Err(compressFail(InvalidDistance, "deflate back-reference beyond output start"))
+        end
+        if currentLength + matchLength > deflateOutputLimitBytes()
+          return Err(compressFail(OutputTooLarge, "deflate output exceeds maximum limit"))
+        end
+        for step in 0..matchLength
+          let copiedByte = bytesGet(output, bytesLength(output) - distance)
+          bytesPush(output, copiedByte)
+        end
+      else
+        return Err(compressFail(InvalidHuffmanCode, "reserved literal length symbol"))
+      end
+    end
+    return Ok()
+  end
+
+  function deflateDecompressFromOffset(data: Bytes, startOffset: Int) returns Result<DeflateDecodeResult, CompressError>
+    effects [alloc]
+  do
+    var reader = deflateBitReaderNew(startOffset)
+    var output = bytesNew()
+    var finished = false
+    while not finished
+      let finalFlag = try deflateReadBits(data, edit reader, 1)
+      let blockType = try deflateReadBits(data, edit reader, 2)
+      finished = finalFlag == 1
+      if blockType == 0
+        try inflateStoredBlock(data, edit reader, edit output)
+      else if blockType == 1
+        let fixedTables = try deflateFixedTables()
+        try inflateHuffmanBlock(DeflateBlockInput(data: data, tables: fixedTables), edit reader, edit output)
+      else if blockType == 2
+        let dynamicTables = try inflateDynamicTables(data, edit reader)
+        try inflateHuffmanBlock(DeflateBlockInput(data: data, tables: dynamicTables), edit reader, edit output)
+      else
+        return Err(compressFail(InvalidBlockType, "reserved deflate block type 3"))
+      end
+    end
+    deflateAlignByte(edit reader)
+    let consumed = reader.byteOffset - deflateUnreadBytes(reader) - startOffset
+    return Ok(DeflateDecodeResult(data: output, bytesConsumed: consumed))
+  end
+
+  function deflateDecompress(data: Bytes) returns Result<Bytes, CompressError> effects [alloc]
+  do
+    let decoded = try deflateDecompressFromOffset(data, 0)
+    return Ok(decoded.data)
+  end
+end

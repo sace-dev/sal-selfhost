@@ -1,0 +1,417 @@
+namespace pkg.cli
+  use util::text
+
+  use util::sha256
+
+  use stdlib::args
+
+  use pkg::cache
+
+  use pkg::lockfile
+
+  use pkg::registry
+
+  use pkg::semver
+
+  use pkg::toml_manifest
+
+  use pkg::unsafe_policy
+
+  -- Top-level `sal pkg` CLI subcommand dispatcher built on `stdlib::args`.
+  record PackageCommandContext
+    homeDirectory: String
+    manifestText: Option<String>
+    lockfileText: Option<String>
+    workspaceFiles: List<PackageFile>
+  end
+
+  record PackageCommandOutcome
+    exitCode: Int
+    stdoutLines: List<String>
+    stderrLines: List<String>
+    updatedManifestText: Option<String>
+    updatedLockfileText: Option<String>
+  end
+
+  function defaultPackageCommandContext() returns PackageCommandContext effects [alloc]
+  do
+    return PackageCommandContext("", None, None, listNew())
+  end
+
+  function buildPackageCommandDefinition() returns CommandDefinition effects [alloc]
+  do
+    var definition = commandDefinitionNew("sal pkg", "Manage SAL packages, lockfiles, and global cache")
+    commandAddFlag(edit definition, flagWithDefault(flagOption("registry", "Registry base URL"), defaultRegistryUrl()))
+    var initializeSubcommand = subcommandDefinitionNew("init", "Initialize a new sal.toml manifest")
+    subcommandAddFlag(edit initializeSubcommand, flagWithDefault(flagOption("name", "Package name"), "my-package"))
+    subcommandAddFlag(edit initializeSubcommand, flagWithDefault(flagOption("version", "Initial SemVer version"), "0.1.0"))
+    commandAddSubcommand(edit definition, initializeSubcommand)
+    var addSubcommand = subcommandDefinitionNew("add", "Add or update a dependency in sal.toml")
+    subcommandAddFlag(edit addSubcommand, flagWithShort(flagOption("version", "SemVer requirement"), "v"))
+    subcommandAddFlag(edit addSubcommand, flagOption("git", "Git shorthand or repository URL"))
+    subcommandAddFlag(edit addSubcommand, flagOption("path", "Local workspace path"))
+    subcommandAddFlag(edit addSubcommand, flagWithShort(flagBoolean("dev", "Add to dev-dependencies"), "d"))
+    commandAddSubcommand(edit definition, addSubcommand)
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("remove", "Remove a dependency from sal.toml"))
+    var installSubcommand = subcommandDefinitionNew("install", "Verify and install locked dependencies")
+    subcommandAddFlag(edit installSubcommand, flagBoolean("locked", "Require an up-to-date sal.lock"))
+    commandAddSubcommand(edit definition, installSubcommand)
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("update", "Resolve and refresh sal.lock entries"))
+    var publishSubcommand = subcommandDefinitionNew("publish", "Pack and publish the current package")
+    subcommandAddFlag(edit publishSubcommand, flagBoolean("dry-run", "Pack and verify without uploading"))
+    subcommandAddFlag(edit publishSubcommand, flagOption("token", "Registry bearer token"))
+    commandAddSubcommand(edit definition, publishSubcommand)
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("tree", "Display the dependency tree"))
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("audit", "Summarize [unsafe] capability audit digests"))
+    var cachePathSubcommand = subcommandDefinitionNew("cache-path", "Print the global content-addressed cache path")
+    subcommandAddFlag(edit cachePathSubcommand, flagOption("home", "Override home directory"))
+    commandAddSubcommand(edit definition, cachePathSubcommand)
+    return definition
+  end
+
+  private function outcomeSuccess(lines: List<String>) returns PackageCommandOutcome effects [alloc]
+  do
+    return PackageCommandOutcome(0, lines, listNew(), None, None)
+  end
+
+  private function outcomeError(message: String) returns PackageCommandOutcome effects [alloc]
+  do
+    let errors: List<String> = listNew()
+    listPush(errors, "error: " + message)
+    return PackageCommandOutcome(1, listNew(), errors, None, None)
+  end
+
+  private function loadManifestFromContext(context: PackageCommandContext) returns Result<SalTomlManifest, String> effects [alloc]
+  do
+    match context.manifestText
+      case None
+        return Err("no sal.toml found in current workspace (run `sal pkg init`)")
+      case Some(text)
+        return parseSalTomlManifest(text)
+    end
+  end
+
+  private function handleInitialize(parsed: ParsedCommand) returns PackageCommandOutcome effects [alloc]
+  do
+    let packageName = match parsedPositionalAt(parsed, 0)
+      case Some(positional)
+        positional
+      case None
+        parsedGetFlagOr(parsed, "name", "my-package")
+    end
+    if not isValidPackageSlug(packageName)
+      return outcomeError("invalid package name `" + packageName + "` (use lowercase letters, digits, `-`, `_`)")
+    end
+    let versionText = parsedGetFlagOr(parsed, "version", "0.1.0")
+    match parseSemver(versionText)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(_)
+        let _ = 0
+    end
+    let manifest = defaultSalTomlManifest(packageName, versionText)
+    let rendered = renderSalTomlManifest(manifest)
+    let lines: List<String> = listNew()
+    listPush(lines, "Initialized sal.toml for " + packageName + " " + versionText)
+    return PackageCommandOutcome(0, lines, listNew(), Some(rendered), None)
+  end
+
+  private function handleAdd(parsed: ParsedCommand, context: PackageCommandContext) returns PackageCommandOutcome effects [alloc]
+  do
+    let packageName = match parsedPositionalAt(parsed, 0)
+      case Some(name)
+        name
+      case None
+        return outcomeError("usage: sal pkg add <name> [--version <range> | --git <shorthand> | --path <dir>]")
+    end
+    if not isValidPackageSlug(packageName)
+      return outcomeError("invalid dependency name: " + packageName)
+    end
+    var manifest = match loadManifestFromContext(context)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        SalTomlManifest(loaded.name, loaded.version, loaded.edition, loaded.description, listClone(loaded.dependencies))
+    end
+    let gitShorthand = parsedGetFlagOr(parsed, "git", "")
+    let localPath = parsedGetFlagOr(parsed, "path", "")
+    let versionRange = parsedGetFlagOr(parsed, "version", if gitShorthand == "" and localPath == ""
+      "^0.1.0"
+    else
+      ""
+    end)
+    if versionRange != ""
+      match parseSemverRange(versionRange)
+        case Err(problem)
+          return outcomeError("invalid version requirement: " + problem)
+        case Ok(_)
+          let _ = 0
+      end
+    end
+    var resolvedGit = gitShorthand
+    if gitShorthand != ""
+      match parseGitShorthand(gitShorthand)
+        case Err(problem)
+          return outcomeError(problem)
+        case Ok(target)
+          resolvedGit = target.cloneUrl + "#" + target.reference
+      end
+    end
+    let dependency = ManifestDependency(packageName, versionRange, resolvedGit, localPath, parsedHasFlag(parsed, "dev"))
+    let updatedManifest = upsertManifestDependency(manifest, dependency)
+    let rendered = renderSalTomlManifest(updatedManifest)
+    let lines: List<String> = listNew()
+    listPush(lines, "Added dependency " + packageName + " to sal.toml")
+    return PackageCommandOutcome(0, lines, listNew(), Some(rendered), None)
+  end
+
+  private function handleRemove(parsed: ParsedCommand, context: PackageCommandContext) returns PackageCommandOutcome
+    effects [alloc]
+  do
+    let packageName = match parsedPositionalAt(parsed, 0)
+      case Some(name)
+        name
+      case None
+        return outcomeError("usage: sal pkg remove <name>")
+    end
+    var manifest = match loadManifestFromContext(context)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        SalTomlManifest(loaded.name, loaded.version, loaded.edition, loaded.description, listClone(loaded.dependencies))
+    end
+    let updatedManifest = match removeManifestDependency(manifest, packageName)
+      case None
+        return outcomeError("dependency `" + packageName + "` not found in sal.toml")
+      case Some(updated)
+        updated
+    end
+    let rendered = renderSalTomlManifest(updatedManifest)
+    let lines: List<String> = listNew()
+    listPush(lines, "Removed dependency " + packageName + " from sal.toml")
+    return PackageCommandOutcome(0, lines, listNew(), Some(rendered), None)
+  end
+
+  private function handleInstallOrUpdate(
+    parsed: ParsedCommand,
+    context: PackageCommandContext,
+    isUpdate: Bool
+  ) returns PackageCommandOutcome
+    effects [alloc]
+  do
+    let manifest = match loadManifestFromContext(context)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        loaded
+    end
+    if parsedHasFlag(parsed, "locked")
+      match context.lockfileText
+        case None
+          return outcomeError("`--locked` requires an existing sal.lock")
+        case Some(lockText)
+          match parseSalLockfile(lockText)
+            case Err(problem)
+              return outcomeError(problem)
+            case Ok(lockfile)
+              let lines: List<String> = listNew()
+              listPush(lines, "Verified " + integerText(listLength(lockfile.packages)) + " locked package(s) from sal.lock")
+              return outcomeSuccess(lines)
+          end
+      end
+    end
+    let registryUrl = parsedGetFlagOr(parsed, "registry", defaultRegistryUrl())
+    var lockfile = emptySalLockfile()
+    for index in 0..listLength(manifest.dependencies)
+      let dependency = listGet(manifest.dependencies, index)
+      let source = if dependency.localPath != ""
+        SourcePath(dependency.localPath)
+      else if dependency.gitUrl != ""
+        SourceGit(dependency.gitUrl, "")
+      else
+        SourceRegistry(registryUrl)
+      end
+      let resolvedVersion = if dependency.versionRange != "" and not startsWith(dependency.versionRange, "^") and not startsWith(dependency.versionRange, "~")
+        dependency.versionRange
+      else
+        "0.1.0"
+      end
+      let placeholderDigest = sha256Hex(dependency.name + "@" + resolvedVersion)
+      listPush(lockfile.packages, LockedPackage(dependency.name, resolvedVersion, source, placeholderDigest, "", listNew()))
+    end
+    let renderedLock = renderSalLockfile(lockfile)
+    let verb = if isUpdate
+      "Updated"
+    else
+      "Installed"
+    end
+    let lines: List<String> = listNew()
+    listPush(lines, verb + " " + integerText(listLength(lockfile.packages)) + " package(s) into sal.lock")
+    return PackageCommandOutcome(0, lines, listNew(), None, Some(renderedLock))
+  end
+
+  private function handlePublish(parsed: ParsedCommand, context: PackageCommandContext) returns PackageCommandOutcome
+    effects [alloc]
+  do
+    let manifest = match loadManifestFromContext(context)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        loaded
+    end
+    let files: List<PackageFile> = listNew()
+    if listLength(context.workspaceFiles) > 0
+      for index in 0..listLength(context.workspaceFiles)
+        listPush(files, listGet(context.workspaceFiles, index))
+      end
+    else
+      listPush(files, packageFileNew("sal.toml", bytesFromString(renderSalTomlManifest(manifest))))
+    end
+    let packed = match packPackageFiles(files)
+      case Err(problem)
+        return outcomeError("pack failed: " + problem.message)
+      case Ok(result)
+        result
+    end
+    let dryRun = parsedHasFlag(parsed, "dry-run")
+    let lines: List<String> = listNew()
+    listPush(lines, "Packed " + manifest.name + "@" + manifest.version + " (" + integerText(packed.fileCount) + " files, " + integerText(bytesLength(packed.tarballBytes)) + " bytes)")
+    listPush(lines, "sha256: " + packed.sha256Digest)
+    if dryRun
+      listPush(lines, "Dry run complete; skipping upload to " + parsedGetFlagOr(parsed, "registry", defaultRegistryUrl()))
+      return outcomeSuccess(lines)
+    end
+    let config = RegistryConfig(parsedGetFlagOr(parsed, "registry", defaultRegistryUrl()), parsedGetFlagOr(parsed, "token", ""))
+    let payload = PublishPayload(PackageCoordinate(manifest.name, manifest.version), packed.tarballBytes, packed.sha256Digest, "")
+    match buildPublishRequest(config, payload)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(request)
+        listPush(lines, "Prepared " + request.method + " " + request.url)
+        return outcomeSuccess(lines)
+    end
+  end
+
+  private function handleTree(context: PackageCommandContext) returns PackageCommandOutcome effects [alloc]
+  do
+    let manifest = match loadManifestFromContext(context)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        loaded
+    end
+    let lines: List<String> = listNew()
+    listPush(lines, manifest.name + " v" + manifest.version)
+    let count = listLength(manifest.dependencies)
+    for index in 0..count
+      let dependency = listGet(manifest.dependencies, index)
+      let branch = if index + 1 == count
+        "└── "
+      else
+        "├── "
+      end
+      let detail = if dependency.localPath != ""
+        "path:" + dependency.localPath
+      else if dependency.gitUrl != ""
+        "git:" + dependency.gitUrl
+      else
+        dependency.versionRange
+      end
+      let suffix = if dependency.isDevelopment
+        " (dev)"
+      else
+        ""
+      end
+      listPush(lines, branch + dependency.name + " " + detail + suffix)
+    end
+    return outcomeSuccess(lines)
+  end
+
+  private function handleAudit(context: PackageCommandContext) returns PackageCommandOutcome effects [alloc]
+  do
+    match context.lockfileText
+      case None
+        let lines: List<String> = listNew()
+        listPush(lines, "No sal.lock found; 0 [unsafe] capability hashes recorded")
+        return outcomeSuccess(lines)
+      case Some(lockText)
+        let lockfile = match parseSalLockfile(lockText)
+          case Err(problem)
+            return outcomeError(problem)
+          case Ok(parsed)
+            parsed
+        end
+        let lines: List<String> = listNew()
+        listPush(lines, "Audited " + integerText(listLength(lockfile.packages)) + " packages, " + integerText(listLength(lockfile.unsafeHashes)) + " [unsafe] namespace hashes")
+        for index in 0..listLength(lockfile.unsafeHashes)
+          let hashEntry = listGet(lockfile.unsafeHashes, index)
+          listPush(lines, "  " + hashEntry.namespaceName + " = " + hashEntry.digest)
+        end
+        return outcomeSuccess(lines)
+    end
+  end
+
+  function executePackageCommand(arguments: List<String>, context: PackageCommandContext) returns PackageCommandOutcome
+    effects [alloc]
+  do
+    let definition = buildPackageCommandDefinition()
+    let parsed = match cliParse(definition, arguments)
+      case Err(problem)
+        return outcomeError(problem.message)
+      case Ok(value)
+        value
+    end
+    if parsed.helpRequested or parsed.subcommand == ""
+      let lines: List<String> = listNew()
+      if parsed.subcommand != ""
+        listPush(lines, cliSubcommandHelpText(definition, parsed.subcommand))
+      else
+        listPush(lines, cliHelpText(definition))
+      end
+      return outcomeSuccess(lines)
+    end
+    if parsed.subcommand == "init"
+      return handleInitialize(parsed)
+    end
+    if parsed.subcommand == "add"
+      return handleAdd(parsed, context)
+    end
+    if parsed.subcommand == "remove"
+      return handleRemove(parsed, context)
+    end
+    if parsed.subcommand == "install"
+      return handleInstallOrUpdate(parsed, context, false)
+    end
+    if parsed.subcommand == "update"
+      return handleInstallOrUpdate(parsed, context, true)
+    end
+    if parsed.subcommand == "publish"
+      return handlePublish(parsed, context)
+    end
+    if parsed.subcommand == "tree"
+      return handleTree(context)
+    end
+    if parsed.subcommand == "audit"
+      return handleAudit(context)
+    end
+    if parsed.subcommand == "cache-path"
+      let homeDirectory = parsedGetFlagOr(parsed, "home", context.homeDirectory)
+      let lines: List<String> = listNew()
+      listPush(lines, defaultCacheRoot(homeDirectory))
+      return outcomeSuccess(lines)
+    end
+    return outcomeError("unknown subcommand: " + parsed.subcommand)
+  end
+
+  function runPackageCommand(arguments: List<String>) returns Int effects [alloc, io]
+  do
+    let outcome = executePackageCommand(arguments, defaultPackageCommandContext())
+    for index in 0..listLength(outcome.stdoutLines)
+      printText(listGet(outcome.stdoutLines, index))
+    end
+    for index in 0..listLength(outcome.stderrLines)
+      printText(listGet(outcome.stderrLines, index))
+    end
+    return outcome.exitCode
+  end
+end

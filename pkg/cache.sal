@@ -1,0 +1,225 @@
+namespace pkg.cache
+  use util::text
+
+  use util::sha256
+
+  use stdlib::path
+
+  use stdlib::compress
+
+  use stdlib::archive
+
+  -- Global content-addressed package store (`~/.sal/cache/sha256/<digest>/`) with
+  -- deterministic `.tar.gz` packing, SHA-256 verification before extraction, and
+  -- path-traversal rejection.
+  record PackageFile
+    relativePath: String
+    content: List<UInt8>
+  end
+
+  record PackedPackage
+    tarballBytes: Bytes
+    sha256Digest: String
+    fileCount: Int
+  end
+
+  choice CacheErrorKind
+    CacheHashMismatch
+    CachePathTraversal
+    CacheArchiveFailure
+    CacheInvalidDigest
+    CacheInvalidPath
+  end
+
+  record CacheError
+    kind: CacheErrorKind
+    message: String
+  end
+
+  function packageFileNew(relativePath: String, content: Bytes) returns PackageFile effects [alloc]
+  do
+    return PackageFile(relativePath, archiveBytesToList(content))
+  end
+
+  function packageFileBytes(file: PackageFile) returns Bytes effects [alloc]
+  do
+    return archiveListToBytes(file.content)
+  end
+
+  private function cacheFailure(kind: CacheErrorKind, message: String) returns CacheError
+  do
+    return CacheError(kind, message)
+  end
+
+  private function isHexByte(byte: Int) returns Bool
+  do
+    let isDigit = byte >= 48 and byte <= 57
+    let isLower = byte >= 97 and byte <= 102
+    let isUpper = byte >= 65 and byte <= 70
+    return isDigit or isLower or isUpper
+  end
+
+  function isValidSha256Hex(digest: String) returns Bool
+  do
+    let total = stringLength(digest)
+    if total != 64
+      return false
+    end
+    for index in 0..total
+      if not isHexByte(byteAt(digest, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  function normalizeSha256Digest(rawDigest: String) returns Result<String, CacheError> effects [alloc]
+  do
+    let stripped = if startsWith(rawDigest, "sha256:")
+      stringSlice(rawDigest, 7, stringLength(rawDigest))
+    else
+      rawDigest
+    end
+    let lowered = asciiLower(stripped)
+    if not isValidSha256Hex(lowered)
+      return Err(cacheFailure(CacheInvalidDigest, "expected 64-character SHA-256 hex digest: " + rawDigest))
+    end
+    return Ok(lowered)
+  end
+
+  function defaultCacheRoot(homeDirectory: String) returns String effects [alloc]
+  do
+    if homeDirectory == ""
+      return ".sal/cache"
+    end
+    return pathJoin(homeDirectory, ".sal/cache")
+  end
+
+  function cacheEntryDirectory(cacheRoot: String, rawDigest: String) returns Result<String, CacheError> effects [alloc]
+  do
+    if cacheRoot == ""
+      return Err(cacheFailure(CacheInvalidPath, "cache root directory cannot be empty"))
+    end
+    let digest = try normalizeSha256Digest(rawDigest)
+    let storeRoot = pathJoin(cacheRoot, "sha256")
+    let entryDirectory = pathJoin(storeRoot, digest)
+    if not pathIsWithin(storeRoot, entryDirectory)
+      return Err(cacheFailure(CachePathTraversal, "cache entry escapes store root: " + entryDirectory))
+    end
+    return Ok(entryDirectory)
+  end
+
+  function cacheTarballPath(cacheRoot: String, rawDigest: String) returns Result<String, CacheError> effects [alloc]
+  do
+    let entryDirectory = try cacheEntryDirectory(cacheRoot, rawDigest)
+    return Ok(entryDirectory + ".tar.gz")
+  end
+
+  function resolveUnpackTargetPath(targetRoot: String, relativePath: String) returns Result<String, CacheError>
+    effects [alloc]
+  do
+    if targetRoot == ""
+      return Err(cacheFailure(CacheInvalidPath, "unpack target root cannot be empty"))
+    end
+    if not pathIsSafeRelative(relativePath)
+      return Err(cacheFailure(CachePathTraversal, "unsafe package entry path: " + relativePath))
+    end
+    let normalized = pathNormalize(relativePath)
+    let joined = pathJoin(targetRoot, normalized)
+    if not pathIsWithin(targetRoot, joined)
+      return Err(cacheFailure(CachePathTraversal, "package entry escapes target root: " + relativePath))
+    end
+    return Ok(joined)
+  end
+
+  function computeTarballSha256(tarballBytes: Bytes) returns String effects [alloc]
+  do
+    return sha256HexBytes(tarballBytes)
+  end
+
+  function verifyTarballDigest(tarballBytes: Bytes, expectedDigest: String) returns Result<String, CacheError>
+    effects [alloc]
+  do
+    let expected = try normalizeSha256Digest(expectedDigest)
+    let actual = computeTarballSha256(tarballBytes)
+    if actual != expected
+      return Err(cacheFailure(CacheHashMismatch, "SHA-256 mismatch: expected " + expected + ", got " + actual))
+    end
+    return Ok(actual)
+  end
+
+  private function sortPackageFiles(files: List<PackageFile>) returns List<PackageFile> effects [alloc]
+  do
+    let keys: List<String> = listNew()
+    for index in 0..listLength(files)
+      listPush(keys, listGet(files, index).relativePath)
+    end
+    let order = sortIndicesByText(keys)
+    let sorted: List<PackageFile> = listNew()
+    for index in 0..listLength(order)
+      listPush(sorted, listGet(files, listGet(order, index)))
+    end
+    return sorted
+  end
+
+  function packPackageFiles(files: List<PackageFile>) returns Result<PackedPackage, CacheError> effects [alloc]
+  do
+    let sorted = sortPackageFiles(files)
+    let entries: List<TarEntry> = listNew()
+    for index in 0..listLength(sorted)
+      let file = listGet(sorted, index)
+      if not pathIsSafeRelative(file.relativePath)
+        return Err(cacheFailure(CachePathTraversal, "unsafe package path rejected before packing: " + file.relativePath))
+      end
+      let normalized = pathNormalize(file.relativePath)
+      if not pathIsSafeRelative(normalized)
+        return Err(cacheFailure(CachePathTraversal, "normalized package path is unsafe: " + file.relativePath))
+      end
+      listPush(entries, tarFileEntry(normalized, packageFileBytes(file)))
+    end
+    match tarGzCreate(entries)
+      case Err(problem)
+        if problem.kind == PathTraversal
+          return Err(cacheFailure(CachePathTraversal, problem.message))
+        end
+        return Err(cacheFailure(CacheArchiveFailure, problem.message))
+      case Ok(archiveBytes)
+        let digest = computeTarballSha256(archiveBytes)
+        return Ok(PackedPackage(archiveBytes, digest, listLength(entries)))
+    end
+  end
+
+  function unpackVerifiedTarball(
+    tarballBytes: Bytes,
+    expectedDigest: String
+  ) returns Result<List<PackageFile>, CacheError>
+    effects [alloc]
+  do
+    let _ = try verifyTarballDigest(tarballBytes, expectedDigest)
+    match gzipDecompress(tarballBytes)
+      case Err(problem)
+        return Err(cacheFailure(CacheArchiveFailure, "invalid gzip stream: " + problem.message))
+      case Ok(decompressedBytes)
+        let _ = bytesLength(decompressedBytes)
+    end
+    match tarGzExtract(tarballBytes)
+      case Err(problem)
+        if problem.kind == PathTraversal
+          return Err(cacheFailure(CachePathTraversal, problem.message))
+        end
+        return Err(cacheFailure(CacheArchiveFailure, problem.message))
+      case Ok(entries)
+        let files: List<PackageFile> = listNew()
+        for index in 0..listLength(entries)
+          let entry = listGet(entries, index)
+          if not entry.isDirectory
+            if not pathIsSafeRelative(entry.path)
+              return Err(cacheFailure(CachePathTraversal, "extracted archive path rejected: " + entry.path))
+            end
+            listPush(files, packageFileNew(entry.path, tarEntryBytes(entry)))
+          end
+        end
+        return Ok(sortPackageFiles(files))
+    end
+  end
+end

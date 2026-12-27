@@ -1,0 +1,411 @@
+namespace docgen.extract
+  use util::text
+
+  use diag::render
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::effect_sets
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  -- Extracts structured API documentation (doc comments, public functions with effects
+  -- and requires/ensures contracts, records, choices, consts, aliases, and gpu shader stages).
+  choice DocItemKind
+    DocFunction
+    DocGpuStage
+    DocRecord
+    DocChoice
+    DocConst
+    DocTypeAlias
+    DocUnitType
+  end
+
+  record DocMember
+    name: String
+    typeText: String
+    detail: String
+  end
+
+  record DocItem
+    kind: DocItemKind
+    moduleName: String
+    shortName: String
+    qualifiedName: String
+    signature: String
+    docComment: String
+    effectsLabel: String
+    gpuStageLabel: String
+    contracts: List<String>
+    members: List<DocMember>
+    sourcePath: String
+    isPrivate: Bool
+  end
+
+  record DocModule
+    name: String
+    items: List<DocItem>
+  end
+
+  record DocSite
+    title: String
+    modules: List<DocModule>
+    diagnostics: List<String>
+  end
+
+  record DocExtractOptions
+    title: String
+    includePrivate: Bool
+  end
+
+  private record ItemIdentity
+    moduleName: String
+    shortName: String
+    qualifiedName: String
+    docComment: String
+    isPrivate: Bool
+  end
+
+  function defaultDocExtractOptions(title: String) returns DocExtractOptions
+  do
+    return DocExtractOptions(title, false)
+  end
+
+  function docKindLabel(kind: DocItemKind) returns String
+  do
+    match kind
+      case DocFunction
+        return "function"
+      case DocGpuStage
+        return "gpu"
+      case DocRecord
+        return "record"
+      case DocChoice
+        return "choice"
+      case DocConst
+        return "const"
+      case DocTypeAlias
+        return "type"
+      case DocUnitType
+        return "unit"
+    end
+  end
+
+  private function lineStartOffset(source: String, offset: Int) returns Int
+  do
+    var cursor = if offset > stringLength(source)
+      stringLength(source)
+    else
+      offset
+    end
+    while cursor > 0 and byteAt(source, cursor - 1) != 10
+      cursor = cursor - 1
+    end
+    return cursor
+  end
+
+  private function lineEndOffset(source: String, offset: Int) returns Int
+  do
+    let total = stringLength(source)
+    var cursor = if offset < 0
+      0
+    else
+      offset
+    end
+    while cursor < total and byteAt(source, cursor) != 10 and byteAt(source, cursor) != 13
+      cursor = cursor + 1
+    end
+    return cursor
+  end
+
+  private function trimLeadingSpaces(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var index = 0
+    while index < total and (byteAt(text, index) == 32 or byteAt(text, index) == 9)
+      index = index + 1
+    end
+    return stringSlice(text, index, total)
+  end
+
+  private function extractLeadingDocComment(source: String, offset: Int) returns String effects [alloc]
+  do
+    let reversedLines: List<String> = listNew()
+    var cursor = lineStartOffset(source, offset)
+    while cursor > 0
+      var previousEnd = cursor - 1
+      if previousEnd > 0 and byteAt(source, previousEnd - 1) == 13
+        previousEnd = previousEnd - 1
+      end
+      let previousStart = lineStartOffset(source, previousEnd)
+      let trimmed = trimLeadingSpaces(stringSlice(source, previousStart, previousEnd))
+      if startsWith(trimmed, "--")
+        listPush(reversedLines, trimLeadingSpaces(stringSlice(trimmed, 2, stringLength(trimmed))))
+        cursor = previousStart
+      else
+        break
+      end
+    end
+    let count = listLength(reversedLines)
+    if count == 0
+      return ""
+    end
+    let ordered: List<String> = listNew()
+    var index = count - 1
+    while index >= 0
+      listPush(ordered, listGet(reversedLines, index))
+      index = index - 1
+    end
+    return joinText(ordered, "\n")
+  end
+
+  private function fileIndexForNode(index: FlatIndex, nodeId: Int) returns Int
+  do
+    for file in 0..listLength(index.files)
+      let row = listGet(index.files, file)
+      if nodeId >= row.firstNode and nodeId < row.endNode
+        return file
+      end
+    end
+    return -1
+  end
+
+  private function resolveIdentity(index: FlatIndex, row: DeclarationRow, sourceText: String) returns ItemIdentity effects [alloc]
+  do
+    let qualifiedName = pathName(index.types, row.path, "::")
+    let nameParts = splitText(qualifiedName, "::")
+    let shortName = listGet(nameParts, listLength(nameParts) - 1)
+    let namespacePath = declarationNamespace(index, row)
+    let moduleName = if namespacePath != 0
+      pathName(index.types, namespacePath, ".")
+    else
+      "root"
+    end
+    let docComment = extractLeadingDocComment(sourceText, nodeOffset(nodeAt(index.tree, row.node)))
+    return ItemIdentity(moduleName, shortName, qualifiedName, docComment, declarationHas(row, declarationPrivate()))
+  end
+
+  private function gpuStageName(index: FlatIndex, node: AstNode) returns String
+  do
+    let stageNodeId = functionGpuStage(index.tree, node)
+    if stageNodeId == 0
+      return ""
+    end
+    let stageKind = nodeExtra(nodeAt(index.tree, stageNodeId))
+    if stageKind == gpuStageCompute()
+      return "compute"
+    end
+    if stageKind == gpuStageVertex()
+      return "vertex"
+    end
+    if stageKind == gpuStageFragment()
+      return "fragment"
+    end
+    return "gpu"
+  end
+
+  private function extractContracts(index: FlatIndex, node: AstNode, source: String) returns List<String> effects [alloc]
+  do
+    let contracts: List<String> = listNew()
+    let contractsList = partOf(index.tree, rightOf(node), 3)
+    if contractsList == 0 or source == ""
+      return contracts
+    end
+    for contractIndex in 0..childListLength(index.tree, contractsList)
+      let offset = nodeOffset(nodeAt(index.tree, childAt(index.tree, contractsList, contractIndex)))
+      let line = trimLeadingSpaces(stringSlice(source, lineStartOffset(source, offset), lineEndOffset(source, offset)))
+      if line != ""
+        listPush(contracts, line)
+      end
+    end
+    return contracts
+  end
+
+  private function buildFunctionItem(index: FlatIndex, row: DeclarationRow, sourceFile: SourceFile) returns DocItem
+    effects [alloc]
+  do
+    let identity = resolveIdentity(index, row, sourceFile.text)
+    let node = nodeAt(index.tree, row.node)
+    let parameterParts: List<String> = listNew()
+    let members: List<DocMember> = listNew()
+    for offset in 0..row.memberCount
+      let parameter = listGet(index.parameters, row.firstMember + offset)
+      let parameterName = symbolText(index.types.names, parameter.symbol)
+      let typeLabel = formatType(index.types, parameter.valueType)
+      let prefix = if parameter.mode == 1
+        "edit "
+      else if parameter.mode == 2
+        "take "
+      else
+        ""
+      end
+      listPush(parameterParts, prefix + parameterName + ": " + typeLabel)
+      listPush(members, DocMember(parameterName, prefix + typeLabel, "parameter"))
+    end
+    let stageLabel = gpuStageName(index, node)
+    let headKeyword = if stageLabel != ""
+      "gpu " + stageLabel + " function "
+    else
+      "function "
+    end
+    var signature = headKeyword + identity.shortName + "(" + joinText(parameterParts, ", ") + ")"
+    if row.valueType != 0
+      let returnText = formatType(index.types, row.valueType)
+      if returnText != "Unit"
+        signature = signature + " returns " + returnText
+      end
+    end
+    let effectBits = nodeExtra(node) & allEffectBits()
+    let effectsLabel = if effectBits != 0
+      effectsText(effectBits)
+    else
+      "none"
+    end
+    if effectBits != 0
+      signature = signature + " effects " + effectsLabel
+    end
+    let itemKind = if stageLabel != ""
+      DocGpuStage
+    else
+      DocFunction
+    end
+    return DocItem(itemKind, identity.moduleName, identity.shortName, identity.qualifiedName, signature, identity.docComment, effectsLabel, stageLabel, extractContracts(index, node, sourceFile.text), members, sourceFile.name, identity.isPrivate)
+  end
+
+  private function buildAggregateItem(index: FlatIndex, row: DeclarationRow, sourceFile: SourceFile) returns DocItem
+    effects [alloc]
+  do
+    let identity = resolveIdentity(index, row, sourceFile.text)
+    let node = nodeAt(index.tree, row.node)
+    let members: List<DocMember> = listNew()
+    let lines: List<String> = listNew()
+    if declarationKind(row) == declaredRecord()
+      let isGpuLayout = hasFlag(node, flagGpuLayout())
+      listPush(lines, (if isGpuLayout
+        "gpu_layout record "
+      else
+        "record "
+      end) + identity.shortName)
+      for offset in 0..row.memberCount
+        let field = listGet(index.fields, row.firstMember + offset)
+        let fieldName = symbolText(index.types.names, field.symbol)
+        let typeLabel = formatType(index.types, field.valueType)
+        listPush(lines, "  " + fieldName + ": " + typeLabel)
+        listPush(members, DocMember(fieldName, typeLabel, "field"))
+      end
+      listPush(lines, "end")
+      let stageLabel = if isGpuLayout
+        "gpu_layout"
+      else
+        ""
+      end
+      return DocItem(DocRecord, identity.moduleName, identity.shortName, identity.qualifiedName, joinText(lines, "\n"), identity.docComment, "", stageLabel, listNew(), members, sourceFile.name, identity.isPrivate)
+    end
+    listPush(lines, "choice " + identity.shortName)
+    for offset in 0..row.memberCount
+      let variant = listGet(index.variants, row.firstMember + offset)
+      let variantName = symbolText(index.types.names, variant.symbol)
+      var payloadText = ""
+      if variant.fieldCount > 0
+        let payloadParts: List<String> = listNew()
+        for fieldOffset in 0..variant.fieldCount
+          let field = listGet(index.fields, variant.firstField + fieldOffset)
+          listPush(payloadParts, symbolText(index.types.names, field.symbol) + ": " + formatType(index.types, field.valueType))
+        end
+        payloadText = "(" + joinText(payloadParts, ", ") + ")"
+      end
+      listPush(lines, "  " + variantName + payloadText)
+      listPush(members, DocMember(variantName, payloadText, "variant"))
+    end
+    listPush(lines, "end")
+    return DocItem(DocChoice, identity.moduleName, identity.shortName, identity.qualifiedName, joinText(lines, "\n"), identity.docComment, "", "", listNew(), members, sourceFile.name, identity.isPrivate)
+  end
+
+  private function buildScalarItem(index: FlatIndex, row: DeclarationRow, sourceFile: SourceFile) returns Option<DocItem>
+    effects [alloc]
+  do
+    let identity = resolveIdentity(index, row, sourceFile.text)
+    let kind = declarationKind(row)
+    let node = nodeAt(index.tree, row.node)
+    if kind == declaredGlobal() and nodeTag(node) == tagConst()
+      return Some(DocItem(DocConst, identity.moduleName, identity.shortName, identity.qualifiedName, "const " + identity.shortName + ": " + formatType(index.types, row.valueType), identity.docComment, "", "", listNew(), listNew(), sourceFile.name, identity.isPrivate))
+    end
+    if kind == declaredAlias()
+      return Some(DocItem(DocTypeAlias, identity.moduleName, identity.shortName, identity.qualifiedName, "type " + identity.shortName + " = " + formatType(index.types, row.valueType), identity.docComment, "", "", listNew(), listNew(), sourceFile.name, identity.isPrivate))
+    end
+    if kind == declaredUnit()
+      return Some(DocItem(DocUnitType, identity.moduleName, identity.shortName, identity.qualifiedName, "unit " + identity.shortName + ": " + formatType(index.types, row.valueType), identity.docComment, "", "", listNew(), listNew(), sourceFile.name, identity.isPrivate))
+    end
+    return None
+  end
+
+  private function groupDocItemsByModule(items: List<DocItem>) returns List<DocModule> effects [alloc]
+  do
+    var moduleNames: List<String> = listNew()
+    for index in 0..listLength(items)
+      insertSortedUnique(edit moduleNames, listGet(items, index).moduleName)
+    end
+    let modules: List<DocModule> = listNew()
+    for moduleIndex in 0..listLength(moduleNames)
+      let name = listGet(moduleNames, moduleIndex)
+      let grouped: List<DocItem> = listNew()
+      let keys: List<String> = listNew()
+      for itemIndex in 0..listLength(items)
+        let item = listGet(items, itemIndex)
+        if item.moduleName == name
+          listPush(grouped, item)
+          listPush(keys, docKindLabel(item.kind) + ":" + item.shortName)
+        end
+      end
+      let order = sortIndicesByText(keys)
+      let sortedItems: List<DocItem> = listNew()
+      for orderIndex in 0..listLength(order)
+        listPush(sortedItems, listGet(grouped, listGet(order, orderIndex)))
+      end
+      listPush(modules, DocModule(name, sortedItems))
+    end
+    return modules
+  end
+
+  function extractDocumentation(files: List<SourceFile>, options: DocExtractOptions) returns DocSite effects [alloc]
+  do
+    let checked = checkFlatSources(files, false)
+    let diagnostics: List<String> = listNew()
+    for diagnosticIndex in 0..listLength(checked.diagnostics)
+      listPush(diagnostics, listGet(checked.diagnostics, diagnosticIndex).message)
+    end
+    let index = checked.index
+    let items: List<DocItem> = listNew()
+    for rowIndex in 1..listLength(index.declarations)
+      let row = listGet(index.declarations, rowIndex)
+      if row.path != 0 and not declarationHas(row, declarationDuplicate()) and (options.includePrivate or not declarationHas(row, declarationPrivate()))
+        let fileNumber = fileIndexForNode(index, row.node)
+        if fileNumber >= 0 and fileNumber < listLength(files)
+          let sourceFile = listGet(files, fileNumber)
+          let kind = declarationKind(row)
+          if kind == declaredFunction()
+            listPush(items, buildFunctionItem(index, row, sourceFile))
+          else if kind == declaredRecord() or kind == declaredChoice()
+            listPush(items, buildAggregateItem(index, row, sourceFile))
+          else
+            match buildScalarItem(index, row, sourceFile)
+              case Some(item)
+                listPush(items, item)
+              case None
+                let _ = 0
+            end
+          end
+        end
+      end
+    end
+    return DocSite(options.title, groupDocItemsByModule(items), diagnostics)
+  end
+end

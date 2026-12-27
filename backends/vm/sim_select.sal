@@ -1,0 +1,310 @@
+namespace backends.vm.sim_select
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::sim
+
+  use backends::vm::sim_run
+
+  use backends::vm::value
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  -- Readiness classification for a single `select` arm in the VM.
+  choice SimSelectReadiness
+    ArmDataReady
+    ArmClosed
+    ArmPending
+    ArmTimedOut
+    ArmCancelled
+  end
+
+  record SimSelectProbe
+    readiness: List<SimSelectReadiness>
+    isCancelled: Bool
+    turn: Int
+  end
+
+  choice SimSelectDecision
+    SelectWinner(armIndex: Int, readiness: SimSelectReadiness)
+    SelectWait
+  end
+
+  -- Picks a ready `select` arm deterministically:
+  -- 1. Cancelled scope wins immediately when a `cancelled` arm is present.
+  -- 2. Ready data arms win fairly (seeded PRNG in simulation, round-robin otherwise)
+  --    before falling back to closed or immediate timeout arms.
+  -- 3. Closed arms surface next so the `select` loop can retire closed channels.
+  -- 4. Immediate `after(0)` timeout fires if no channel arm can make progress.
+  function simSelectPickReadyArm(edit simulation: VmSimulation, probe: SimSelectProbe) returns SimSelectDecision
+    effects [alloc]
+  do
+    let count = listLength(probe.readiness)
+    if count == 0
+      return SelectWait
+    end
+    if probe.isCancelled
+      for index in 0..count
+        if listGet(probe.readiness, index) == ArmCancelled
+          return SelectWinner(index, ArmCancelled)
+        end
+      end
+      return SelectWinner(-1, ArmCancelled)
+    end
+    let dataReady: List<Int> = listNew()
+    let closedReady: List<Int> = listNew()
+    var timedArm = -1
+    for index in 0..count
+      match listGet(probe.readiness, index)
+        case ArmDataReady
+          listPush(dataReady, index)
+        case ArmClosed
+          listPush(closedReady, index)
+        case ArmTimedOut
+          if timedArm < 0
+            timedArm = index
+          end
+        else
+      end
+    end
+    let readyTotal = listLength(dataReady)
+    if readyTotal > 0
+      let pick = if simulation.enabled
+        vmSimulationNextBelow(edit simulation, readyTotal)
+      else
+        probe.turn % readyTotal
+      end
+      return SelectWinner(listGet(dataReady, pick), ArmDataReady)
+    end
+    if listLength(closedReady) > 0
+      return SelectWinner(listGet(closedReady, 0), ArmClosed)
+    end
+    if timedArm >= 0
+      return SelectWinner(timedArm, ArmTimedOut)
+    end
+    return SelectWait
+  end
+
+  private function selectChannelPrelude() returns String effects [alloc]
+  do
+    var text = "choice ChannelError\n  ChannelClosed\n  ChannelCancelled\nend\n"
+    text = text + "must record ChannelSender<item>\n  handle: Int\nend\n"
+    text = text + "must record ChannelReceiver<item>\n  handle: Int\nend\n"
+    text = text + "must record ChannelPair<item>\n  sender: ChannelSender<item>\n  receiver: ChannelReceiver<item>\nend\n"
+    text = text + "extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]\n"
+    text = text + "extern function sal_rt_chan_new_plain(capacity: Int) returns Int effects [concurrent]\n"
+    text = text + "extern function sal_rt_chan_clone_sender(channel: Int) returns Int effects [concurrent]\n"
+    text = text + "extern function sal_rt_chan_close_sender(channel: Int) effects [concurrent]\n"
+    text = text + "extern function sal_rt_chan_close_receiver(channel: Int) effects [concurrent]\n"
+    text = text + "extern function sal_rt_scope_cancel(edit scopeHandle: Scope) effects [concurrent]\n"
+    text = text + "extern function sal_rt_fiber_yield() effects [concurrent]\n"
+    text = text + "function openIntChannel(capacity: Int) returns ChannelPair<Int> effects [concurrent] do\n"
+    text = text + "  let handle = sal_rt_chan_new_plain(capacity)\n"
+    text = text + "  return ChannelPair(ChannelSender(handle), ChannelReceiver(handle))\nend\n"
+    text = text + "function openTextChannel(capacity: Int) returns ChannelPair<String> effects [concurrent] do\n"
+    text = text + "  let handle = sal_rt_chan_new(capacity)\n"
+    text = text + "  return ChannelPair(ChannelSender(handle), ChannelReceiver(handle))\nend\n"
+    text = text + "function sendIntSelect(edit sender: ChannelSender<Int>, value: Int) returns Result<Unit, ChannelError> effects [concurrent] do\n"
+    text = text + "  select\n    case send(edit sender, value)\n      return Ok()\n    case closed\n      return Err(ChannelClosed)\n    case cancelled\n      return Err(ChannelCancelled)\n  end\nend\n"
+    text = text + "function receiveIntSelect(edit receiver: ChannelReceiver<Int>) returns Result<Int, ChannelError> effects [concurrent] do\n"
+    text = text + "  select\n    case recv(edit receiver) => value\n      return Ok(value)\n    case closed\n      return Err(ChannelClosed)\n    case cancelled\n      return Err(ChannelCancelled)\n  end\nend\n"
+    text = text + "function sendTextSelect(edit sender: ChannelSender<String>, payload: String) returns Result<Unit, ChannelError> effects [concurrent] do\n"
+    text = text + "  select\n    case send(edit sender, payload)\n      return Ok()\n    case closed\n      return Err(ChannelClosed)\n    case cancelled\n      return Err(ChannelCancelled)\n  end\nend\n"
+    text = text + "function receiveTextSelect(edit receiver: ChannelReceiver<String>) returns Result<String, ChannelError> effects [concurrent] do\n"
+    text = text + "  select\n    case recv(edit receiver) => payload\n      return Ok(payload)\n    case closed\n      return Err(ChannelClosed)\n    case cancelled\n      return Err(ChannelCancelled)\n  end\nend\n"
+    text = text + "function closeSender<item>(take sender: ChannelSender<item>) effects [concurrent] do\n"
+    text = text + "  let ChannelSender(handle) = take sender\n  sal_rt_chan_close_sender(handle)\nend\n"
+    text = text + "function closeReceiver<item>(take receiver: ChannelReceiver<item>) effects [concurrent] do\n"
+    text = text + "  let ChannelReceiver(handle) = take receiver\n  sal_rt_chan_close_receiver(handle)\nend\n"
+    return text
+  end
+
+  private function compileSelectProgram(source: String) returns Option<BytecodeModule> effects [alloc]
+  do
+    var program = checkFlatSource(selectChannelPrelude() + source)
+    if listLength(program.diagnostics) > 0
+      assertEq(listGet(program.diagnostics, 0).message, "")
+      return None
+    end
+    let entries: List<String> = listNew()
+    listPush(entries, "run")
+    let request = PipelineRequest(entries, capabilitiesFor(TargetVm), noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        assertEq("pipeline failed", "")
+        None
+      case MirReady(module)
+        Some(compileMirToBytecode(module, "run"))
+    end
+  end
+
+  private function runSelectNumber(source: String) returns Int effects [alloc]
+  do
+    return match compileSelectProgram(source)
+      case None
+        -1
+      case Some(module)
+        match executeBytecode(module, listNew())
+          case VmSuccess(value)
+            vmSignedWord(value)
+          case VmTrapped(trap)
+            assertEq(trapShortName(trap.code) + ": " + trap.message, "")
+            -1
+        end
+    end
+  end
+
+  test "vm select readiness prioritizes cancellation and ready data over closed and timeout arms" effects [alloc]
+  do
+    var simulation = vmSimulationSeeded(19)
+    let arms: List<SimSelectReadiness> = listNew()
+    listPush(arms, ArmClosed)
+    listPush(arms, ArmDataReady)
+    listPush(arms, ArmTimedOut)
+    listPush(arms, ArmCancelled)
+    match simSelectPickReadyArm(edit simulation, SimSelectProbe(arms, false, 0))
+      case SelectWinner(armIndex, readiness)
+        assertEq(armIndex, 1)
+        assert(readiness == ArmDataReady)
+      case SelectWait
+        assert(false)
+    end
+    match simSelectPickReadyArm(edit simulation, SimSelectProbe(arms, true, 0))
+      case SelectWinner(armIndex, readiness)
+        assertEq(armIndex, 3)
+        assert(readiness == ArmCancelled)
+      case SelectWait
+        assert(false)
+    end
+    let pendingOnly: List<SimSelectReadiness> = listNew()
+    listPush(pendingOnly, ArmPending)
+    listPush(pendingOnly, ArmTimedOut)
+    match simSelectPickReadyArm(edit simulation, SimSelectProbe(pendingOnly, false, 0))
+      case SelectWinner(armIndex, readiness)
+        assertEq(armIndex, 1)
+        assert(readiness == ArmTimedOut)
+      case SelectWait
+        assert(false)
+    end
+  end
+
+  test "vm D16 select-backed Int and String channels work across fibers without address traps" effects [alloc]
+  do
+    var program = "function run() returns Int effects [alloc, concurrent] do\n"
+    program = program + "  let intPair = openIntChannel(0)\n"
+    program = program + "  let ChannelPair(sender: intSender, receiver: intReceiver) = take intPair\n"
+    program = program + "  let textPair = openTextChannel(2)\n"
+    program = program + "  let ChannelPair(sender: textSender, receiver: textReceiver) = take textPair\n"
+    program = program + "  var total = 0\n"
+    program = program + "  scope group do\n"
+    program = program + "    spawn(edit group, take intSender, take textSender) do\n"
+    program = program + "      let _ = sendIntSelect(edit intSender, 17)\n"
+    program = program + "      let _ = sendIntSelect(edit intSender, 25)\n"
+    program = program + "      closeSender(take intSender)\n"
+    program = program + "      let _ = sendTextSelect(edit textSender, \"hello\")\n"
+    program = program + "      closeSender(take textSender)\n"
+    program = program + "    end\n"
+    program = program + "    while true\n"
+    program = program + "      match receiveIntSelect(edit intReceiver)\n"
+    program = program + "        case Ok(value)\n          total = total + value\n"
+    program = program + "        case Err(_)\n          break\n"
+    program = program + "      end\n    end\n"
+    program = program + "    match receiveTextSelect(edit textReceiver)\n"
+    program = program + "      case Ok(text)\n        total = total + stringLength(text) * 100\n"
+    program = program + "      case Err(_)\n        total = -1\n    end\n"
+    program = program + "    match receiveTextSelect(edit textReceiver)\n"
+    program = program + "      case Err(ChannelClosed)\n        total = total + 1\n"
+    program = program + "      else\n        total = -2\n    end\n  end\n"
+    program = program + "  closeReceiver(take intReceiver)\n"
+    program = program + "  closeReceiver(take textReceiver)\n"
+    program = program + "  return total\nend\n"
+    -- 17 + 25 + 5*100 + 1 = 543
+    assertEq(runSelectNumber(program), 543)
+  end
+
+  test "vm multi-arm select retires closed channel and delivers sibling ready channel under simulation" effects [alloc]
+  do
+    var program = "function run() returns Int effects [alloc, concurrent] do\n"
+    program = program + "  let firstPair = openIntChannel(1)\n"
+    program = program + "  let ChannelPair(sender: firstSender, receiver: firstReceiver) = take firstPair\n"
+    program = program + "  let secondPair = openIntChannel(1)\n"
+    program = program + "  let ChannelPair(sender: secondSender, receiver: secondReceiver) = take secondPair\n"
+    program = program + "  closeSender(take firstSender)\n"
+    program = program + "  var result = 0\n"
+    program = program + "  scope group do\n"
+    program = program + "    spawn(edit group, take secondSender) do\n"
+    program = program + "      sal_rt_fiber_yield()\n"
+    program = program + "      let _ = sendIntSelect(edit secondSender, 88)\n"
+    program = program + "      closeSender(take secondSender)\n"
+    program = program + "    end\n"
+    program = program + "    select\n"
+    program = program + "      case recv(edit firstReceiver) => value\n        result = value\n"
+    program = program + "      case recv(edit secondReceiver) => value\n        result = value\n"
+    program = program + "      case closed\n        result = -1\n"
+    program = program + "      case after(50)\n        result = -2\n    end\n  end\n"
+    program = program + "  closeReceiver(take firstReceiver)\n"
+    program = program + "  closeReceiver(take secondReceiver)\n"
+    program = program + "  return result\nend\n"
+    assertEq(runSelectNumber(program), 88)
+    match compileSelectProgram(program)
+      case Some(module)
+        for seed in 1..12
+          let execution = vmExecuteSimulated(module, listNew(), seed as UInt64)
+          match execution.outcome
+            case VmSuccess(value)
+              assertEq(vmSignedWord(value), 88)
+            case VmTrapped(trap)
+              assertEq(trap.message, "")
+          end
+        end
+      case None
+        assert(false)
+    end
+  end
+
+  test "vm select wakes blocked receiver with ChannelCancelled when scope cancels" effects [alloc]
+  do
+    var program = "function run() returns Int effects [alloc, concurrent] do\n"
+    program = program + "  let pair = openIntChannel(0)\n"
+    program = program + "  let ChannelPair(sender: mainSender, receiver: mainReceiver) = take pair\n"
+    program = program + "  let secondPair = openIntChannel(0)\n"
+    program = program + "  let ChannelPair(sender: secondSender, receiver: secondReceiver) = take secondPair\n"
+    program = program + "  var answer = 0\n"
+    program = program + "  scope group do\n"
+    program = program + "    spawn(edit group, take mainReceiver) do\n"
+    program = program + "      match receiveIntSelect(edit mainReceiver)\n"
+    program = program + "        case Err(ChannelCancelled)\n"
+    program = program + "        else\n          assert(false)\n      end\n"
+    program = program + "      closeReceiver(take mainReceiver)\n"
+    program = program + "    end\n"
+    program = program + "    sal_rt_fiber_yield()\n"
+    program = program + "    sal_rt_scope_cancel(edit group)\n"
+    program = program + "    answer = match receiveIntSelect(edit secondReceiver)\n"
+    program = program + "      case Err(ChannelCancelled)\n        99\n"
+    program = program + "      else\n        0\n    end\n  end\n"
+    program = program + "  closeSender(take mainSender)\n"
+    program = program + "  closeSender(take secondSender)\n"
+    program = program + "  closeReceiver(take secondReceiver)\n"
+    program = program + "  return answer\nend\n"
+    assertEq(runSelectNumber(program), 99)
+  end
+end
