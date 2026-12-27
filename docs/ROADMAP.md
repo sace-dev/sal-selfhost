@@ -2,6 +2,8 @@
 
 This roadmap defines every phase and wave required to take `sal-selfhost` from Phase 0 locked contracts to a deterministic, fixed-point self-hosted compiler (`sha256(sal2) == sha256(sal3)`) and full 10-backend + `stdlib/` parity.
 
+Every feature and wave is governed by [`docs/TENETS.md`](./TENETS.md) (core tenets, hard nos, and the 4-question proposal gate) and [`docs/RUST_BRAIN.md`](./RUST_BRAIN.md) (idiomatic SAL habits). For the post-bootstrap feature-complete and unified GPU roadmaps, see [`docs/FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md).
+
 **Tag legend:**
 - **`[Bootstrap]`** — On the critical path to `sal1 -> sal2 -> sal3` self-hosting.
 - **`[Parity]`** — Full feature/backend/stdlib parity beyond the minimal bootstrap fixed point.
