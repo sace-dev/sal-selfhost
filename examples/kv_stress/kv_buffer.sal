@@ -49,9 +49,9 @@ namespace examples.kv_stress
     end
     let devIndex = (pos % seed.keySpace as Int64) as Int
     let reading = pos % 100000 - 50000
-    let flags = ((seed.batchIndex + seed.frameIndex) % 256) as UInt16
-    let shard = (seed.workerId % 16) as UInt8
-    let severity = ((seed.frameIndex + seed.workerId) % 4) as UInt8
+    let flags = (seed.batchIndex + seed.frameIndex & 255) as UInt16
+    let shard = (seed.workerId & 15) as UInt8
+    let severity = (seed.frameIndex + seed.workerId & 3) as UInt8
     let ts = (seed.batchIndex * 10000 + seed.frameIndex) as Int64
     return TelemetryFrame(
       deviceId: devIndex as UInt32,
@@ -75,7 +75,12 @@ namespace examples.kv_stress
   function calibrateFrame(edit frame: TelemetryFrame, bias: Int64)
   do
     frame.reading = wrappingAdd(frame.reading, bias)
-    frame.flags = ((frame.flags as Int + 1) % 65535) as UInt16
+    let nextFlag = frame.flags as Int + 1
+    frame.flags = if nextFlag >= 65535
+      0 as UInt16
+    else
+      nextFlag as UInt16
+    end
   end
 
   function replaceFrame(edit slot: TelemetryFrame, nextFrame: TelemetryFrame)
@@ -124,9 +129,9 @@ namespace examples.kv_stress
     else
       let owned = frame
       memoryWrite(edit buffer.storage, index, take owned)
-      buffer.initialized = buffer.initialized + 1
+      buffer.initialized = wrappingAdd(buffer.initialized, 1)
     end
-    buffer.count = index + 1
+    buffer.count = wrappingAdd(index, 1)
     return true
   end
 
@@ -136,7 +141,7 @@ namespace examples.kv_stress
     while index < buffer.count
       invariant index >= 0 and index <= buffer.count
       calibrateFrame(edit buffer.storage.at(index), bias)
-      index = index + 1
+      index = wrappingAdd(index, 1)
     end
   end
 
@@ -156,7 +161,7 @@ namespace examples.kv_stress
           invariant index >= 0 and index <= buffer.count
           let item = memoryRead(snapshot, index)
           acc = frameDigest(item, acc)
-          index = index + 1
+          index = wrappingAdd(index, 1)
         end
         memoryFree(take snapshot)
         return acc
@@ -167,5 +172,119 @@ namespace examples.kv_stress
   do
     let FrameBuffer(storage: ownedStorage, count: _, initialized: _) = take buffer
     memoryFree(take ownedStorage)
+  end
+
+  must record WorkerKvCache
+    keyHashes: Memory<Int64>
+    slotValues: Memory<Int64>
+    slotStates: Memory<UInt8>
+    keySpace: Int64
+    invariant keySpace > 0
+    invariant keyHashes.capacity >= keySpace
+    invariant slotValues.capacity >= keySpace
+    invariant slotStates.capacity >= keySpace
+  end
+
+  function workerKvCacheNew(keys: List<String>, keySpace: Int) returns Option<WorkerKvCache> effects [alloc]
+  do
+    let size = keySpace as Int64
+    if size <= 0
+      return None
+    end
+    match memoryAllocate<Int64>(size)
+      case None
+        return None
+      case Some(hashes)
+        match memoryAllocate<Int64>(size)
+          case None
+            memoryFree(take hashes)
+            return None
+          case Some(values)
+            match memoryAllocate<UInt8>(size)
+              case None
+                memoryFree(take hashes)
+                memoryFree(take values)
+                return None
+              case Some(states)
+                var index: Int64 = 0
+                while index < size
+                  let hashed = hashDeviceKey(listGet(keys, index as Int))
+                  let zeroVal: Int64 = 0
+                  let zeroState: UInt8 = 0
+                  memoryWrite(edit hashes, index, take hashed)
+                  memoryWrite(edit values, index, take zeroVal)
+                  memoryWrite(edit states, index, take zeroState)
+                  index = wrappingAdd(index, 1)
+                end
+                return Some(WorkerKvCache(keyHashes: take hashes, slotValues: take values, slotStates: take states, keySpace: size))
+            end
+        end
+    end
+  end
+
+  function workerKvCacheFree(take cache: WorkerKvCache) effects [alloc]
+  do
+    let WorkerKvCache(keyHashes: hashes, slotValues: values, slotStates: states, keySpace: _) = take cache
+    memoryFree(take hashes)
+    memoryFree(take values)
+    memoryFree(take states)
+  end
+
+  private function writeInt64Slot(edit slot: Int64, value: Int64)
+  do
+    slot = value
+  end
+
+  private function writeStateSlot(edit slot: UInt8, value: UInt8)
+  do
+    slot = value
+  end
+
+  function updateKvCached(edit kv: Map<Int64, Int64>, edit buffer: FrameBuffer, edit cache: WorkerKvCache) effects [alloc]
+  do
+    var index: Int64 = 0
+    while index < buffer.count
+      invariant index >= 0 and index <= buffer.count
+      let frame = memoryRead(buffer.storage, index)
+      let slot = frame.deviceId as Int64
+      if slot >= 0 and slot < cache.keySpace
+        let prev = memoryRead(cache.slotValues, slot)
+        let nextVal = wrappingAdd(wrappingMul(prev, 3 as Int64), frame.reading)
+        writeInt64Slot(edit cache.slotValues.at(slot), nextVal)
+        writeStateSlot(edit cache.slotStates.at(slot), 2 as UInt8)
+      end
+      index = wrappingAdd(index, 1)
+    end
+  end
+
+  function computeCachedKvDigest(edit kv: Map<Int64, Int64>, edit cache: WorkerKvCache, salt: Int64) returns Int64
+    effects [alloc]
+  do
+    var acc = salt
+    var slotIndex: Int64 = 0
+    while slotIndex < cache.keySpace
+      if memoryRead(cache.slotStates, slotIndex) != 0 as UInt8
+        let key = memoryRead(cache.keyHashes, slotIndex)
+        let value = memoryRead(cache.slotValues, slotIndex)
+        mapSet(kv, key, value)
+        acc = mix64(acc, wrappingAdd(mapGet(kv, key), slotIndex))
+      end
+      slotIndex = wrappingAdd(slotIndex, 1)
+    end
+    return acc
+  end
+
+  function computeSampleSum(kv: Map<Int64, Int64>, edit cache: WorkerKvCache, sampleLimit: Int64) returns Int64
+  do
+    var total: Int64 = 0
+    var slotIndex: Int64 = 0
+    while slotIndex < sampleLimit and slotIndex < cache.keySpace
+      if memoryRead(cache.slotStates, slotIndex) != 0 as UInt8
+        let key = memoryRead(cache.keyHashes, slotIndex)
+        total = wrappingAdd(total, mapGet(kv, key))
+      end
+      slotIndex = wrappingAdd(slotIndex, 1)
+    end
+    return total
   end
 end

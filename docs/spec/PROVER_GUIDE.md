@@ -24,7 +24,7 @@ Choose the weakest/fastest engine that decisively discharges the obligation—ne
 |---|---|---|
 | **`kernels/`** (17 microkernels) | `effects none` | **100% proved by `sal prove --lean`** (zero `sorry`, zero custom axioms). Stateful lifecycles (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) **must also** pass Quint model checking + `sal test --replay` (preserving every planted negative bug). |
 | **`frontend/`, `ir/`, `diag/`, `prove/`, `backends/`, `pkg/`, `stdlib/`** | `effects none` or `effects [alloc]` | Delegate all soundness/safety rules to `kernels/`. Discharge bounds/overflow/contract checks with `sal prove` (Tier 0 / SMT) and verify behavior against `tests/oracle/` differential runs. |
-| **`shell/` & `runtime/c_shim/`** | `effects [alloc, io, ffi]` / C11 | **Tested only (`sal test` + ASan/UBSan), never proved.** Keep thin: parse args, read/write files, invoke `clang`/`z3`/`lean`/`quint`, format diagnostics. |
+| **`shell/` & `runtime/sal/`** | `effects [alloc, io, ffi]` | **Tested only (`sal test` + ASan/UBSan), never proved.** Keep thin: parse args, read/write files, invoke `clang`/`z3`/`lean`/`quint`, format diagnostics. |
 
 ---
 

@@ -140,4 +140,4 @@ Every symbol uses 4 ABI types (`RtTy`: `I64`, `Ptr`, `F64`, `Void`) across 11 gr
 ## 6. Tiered Execution Boundaries
 
 1. **Tier 0 — Pure-SAL Bytecode VM (`backends/vm/`):** Compiles pre-lowered `SAL-MIR` to compact stack/register bytecode in `<1ms`, zero external tools; traps return `Fault(TrapCode)` directly (`TrapReturnFault`).
-2. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/c_shim/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the C11 runtime shim (about 6,100 lines of `.c`, `.h` and `.inc` files, without its tests) to produce standalone `sal1`/`sal2`/`sal3` binaries.
+2. **Tier 2 — Pure-SAL LLVM IR `.ll` (`backends/llvm/` + `runtime/sal/`):** Emits deterministic textual LLVM IR compiled via `clang` and linked with the pure-SAL runtime (`runtime/sal/`) to produce standalone `sal1`/`sal2`/`sal3` binaries.

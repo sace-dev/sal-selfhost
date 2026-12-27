@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A sal3 compiles this tree to build/sal3, and that to an identical build/sal4.
-# The compilers emit LLVM; clang only assembles and links.
+# The compilers emit LLVM; clang only assembles and links. Zero C runtime files.
 set -euo pipefail
 export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0
 cd "$(dirname "$0")/../.."
@@ -65,14 +65,10 @@ $skip_rungs || python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
 # but modules target macosx, and -Werror rejects the mismatch.
 host_triple=$(clang -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
 host_triple=${host_triple:-$(clang -dumpmachine)}
-runtime=(runtime/c_shim/sal_rt_{core,collections,values,os}.c)
 abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor values process slots)
+rt_groups=(core collections values os)
 bridge=tests/bootstrap/sal1_main.c
 auditor=tests/bootstrap/verify_determinism.py
-
-abi_flag() {
-    printf '%s' "-DSAL_RT_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_SAL"
-}
 
 # Do not purge unrelated build products or reuse stale stages on a failed run.
 [[ ! -L build ]] || die "refusing symlinked build directory"
@@ -86,8 +82,82 @@ if [[ $seed -ef build/sal3 || $seed -ef build/sal4 ]]; then
     seed="$work/seed"
 fi
 
+list_rt_os_sources() {
+    local f
+    for f in runtime/sal/rt_os_*.sal; do
+        if [[ $host_triple == *apple* || $host_triple == *darwin* ]]; then
+            [[ $f == *poller_epoll.sal ]] && continue
+        else
+            [[ $f == *poller_kqueue.sal ]] && continue
+        fi
+        printf '%s\n' "$f"
+    done | sort
+}
+
+# Compatibility patch only when bootstrapping from an older seed that predates
+# native `@sal_rt_cell_mask` and weak `sal_literals` section bounds.
+patch_seed_rt_core() {
+    local ll=$1
+    if grep -q '@sal_glob_runtime_3a_3asal_3a_3art_5fcore_5fstate_3a_3asal_5frt_5fcell_5fmask' "$ll"; then
+        python3 - "$ll" "$host_triple" <<'PY'
+import sys
+path, triple = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+text = text.replace(
+    "@sal_glob_runtime_3a_3asal_3a_3art_5fcore_5fstate_3a_3asal_5frt_5fcell_5fmask",
+    "@sal_rt_cell_mask",
+)
+if "apple" in triple or "darwin" in triple:
+    text = text.replace(
+        "declare i64 @__start_sal_literals()",
+        'declare extern_weak i64 @"\\01section$start$__DATA_CONST$__sal_literals"()',
+    ).replace(
+        "declare i64 @__stop_sal_literals()",
+        'declare extern_weak i64 @"\\01section$end$__DATA_CONST$__sal_literals"()',
+    ).replace(
+        "@__start_sal_literals",
+        '@"\\01section$start$__DATA_CONST$__sal_literals"',
+    ).replace(
+        "@__stop_sal_literals",
+        '@"\\01section$end$__DATA_CONST$__sal_literals"',
+    )
+else:
+    text = text.replace(
+        "declare i64 @__start_sal_literals()",
+        "declare extern_weak i64 @__start_sal_literals()",
+    ).replace(
+        "declare i64 @__stop_sal_literals()",
+        "declare extern_weak i64 @__stop_sal_literals()",
+    )
+open(path, "w", encoding="utf-8").write(text)
+PY
+    fi
+}
+
+emit_pure_sal_runtime() {
+    local compiler=$1 outdir=$2 slab_switches abi os_files=()
+    slab_switches=$(read_slab_switches "$compiler")
+    for abi in "${abi_modules[@]}"; do
+        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+            "runtime/sal/${abi}_abi.sal" -o "$outdir/sal_rt_${abi}_sal.ll"
+        check_slab_ll "$outdir/sal_rt_${abi}_sal.ll"
+    done
+    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+        runtime/sal/rt_core_*.sal -o "$outdir/sal_rt_group_core.ll"
+    patch_seed_rt_core "$outdir/sal_rt_group_core.ll"
+    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+        runtime/sal/rt_collections_*.sal -o "$outdir/sal_rt_group_collections.ll"
+    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+        runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$outdir/sal_rt_group_values.ll"
+    while IFS= read -r f; do
+        os_files+=("$f")
+    done < <(list_rt_os_sources)
+    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+        "${os_files[@]}" -o "$outdir/sal_rt_group_os.ll"
+}
+
 clear_stage() {
-    local folder="build/${1}_shards" abi
+    local folder="build/${1}_shards" abi grp
     rm -f "build/$1"{,.o,.ll}
     [[ ! -L $folder ]] || die "refusing symlinked $folder"
     if [[ -d $folder ]]; then
@@ -95,25 +165,24 @@ clear_stage() {
         for abi in "${abi_modules[@]}"; do
             rm -f "$folder/sal_rt_${abi}_sal.ll"
         done
+        for grp in "${rt_groups[@]}"; do
+            rm -f "$folder/sal_rt_group_${grp}.ll"
+        done
+        rm -f "$folder/sal_rt_host_sal.ll"
         rmdir "$folder" || die "unexpected files in $folder"
     fi
 }
 
 link_stage() {
-    local folder=$1 use_abis=${2:-true} extra_flags="" abi
-    if $use_abis; then
-        for abi in "${abi_modules[@]}"; do
-            extra_flags="$extra_flags $(abi_flag "$abi")"
-        done
-    fi
+    local folder=$1
     # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
-    printf '%s\n' "$folder"/*.ll "$bridge" "${runtime[@]}" | xargs -P "$jobs" -n 1 bash -c '
-        case $4 in
-            *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -x ir -c - -o "${4%.ll}.o" < "$4" ;;
-            *.c)  name=${4##*/}
-                  clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -std=c11 -pthread -DSAL_SELFHOST $3 -c "$4" -o "$2/${name%.c}.o" ;;
+    printf '%s\n' "$folder"/*.ll "$bridge" | xargs -P "$jobs" -n 1 bash -c '
+        case $3 in
+            *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -x ir -c - -o "${3%.ll}.o" < "$3" ;;
+            *.c)  name=${3##*/}
+                  clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -std=c11 -pthread -DSAL_SELFHOST -c "$3" -o "$2/${name%.c}.o" ;;
         esac
-    ' _ "$lto" "$folder" "$extra_flags"
+    ' _ "$lto" "$folder"
     (cd "$folder" && clang ${lto:+"$lto"} ${linker:+"$linker"} -O2 -pthread ./*.o -lm -o compiler)
 }
 
@@ -163,7 +232,7 @@ read_slab_switches() {
 }
 
 build_stage() {
-    local compiler=$1 stage=$2 use_abis=${3:-true} folder="$work/$2" switches slab_switches abi
+    local compiler=$1 stage=$2 folder="$work/$2" switches slab_switches
     switches=$(read_switches "$1")
     local TIMEFORMAT="$2 clang + link: %3R seconds"
     rm -rf "$folder"
@@ -174,15 +243,12 @@ build_stage() {
     else
         "$compiler" emit llvm ${switches:+"$switches"} --shards "$shards" --triple "$host_triple" "${sources[@]}" | split_shards "$folder"
     fi
-    if $use_abis; then
-        slab_switches=$(read_slab_switches "$1")
-        for abi in "${abi_modules[@]}"; do
-            "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$folder/sal_rt_${abi}_sal.ll"
-            check_slab_ll "$folder/sal_rt_${abi}_sal.ll"
-        done
-    fi
+    emit_pure_sal_runtime "$compiler" "$folder"
+    slab_switches=$(read_slab_switches "$compiler")
+    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+        runtime/sal/rt_host_*.sal -o "$folder/sal_rt_host_sal.ll"
     printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 python3 "$auditor" --check-ll
-    time link_stage "$folder" "$use_abis"
+    time link_stage "$folder"
     mv "$folder/compiler" "build/$stage"
     if ((shards == 1)); then
         mv "$folder/shard_0000.ll" "build/$stage.ll"
@@ -239,20 +305,17 @@ do
   return listGet(selected, 0) - 42
 end
 SAL
-    "$1" emit llvm --triple "$host_triple" --entry listMatchProbe "$work/list_match.sal" -o "$work/list_match.ll"
-    local probe_elide abi
-    local probe_flags=() probe_objs=()
-    probe_elide=$(read_slab_switches "$1")
-    for abi in "${abi_modules[@]}"; do
-        "$1" emit llvm ${probe_elide:+"$probe_elide"} --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$work/probe_${abi}.ll"
-        check_slab_ll "$work/probe_${abi}.ll"
-        clang -O2 -x ir -c "$work/probe_${abi}.ll" -o "$work/probe_${abi}.o"
-        probe_flags+=("$(abi_flag "$abi")")
-        probe_objs+=("$work/probe_${abi}.o")
+    local probe_dir="$work/probe_rt"
+    mkdir -p "$probe_dir"
+    "$1" emit llvm --triple "$host_triple" --entry listMatchProbe "$work/list_match.sal" -o "$probe_dir/list_match.ll"
+    emit_pure_sal_runtime "$1" "$probe_dir"
+    local ll
+    for ll in "$probe_dir"/*.ll; do
+        clang -O2 -x ir -c "$ll" -o "${ll%.ll}.o"
     done
-    clang -std=c11 -Wall -Wextra -Werror -O2 "${probe_flags[@]}" "$work/list_match.ll" "${runtime[@]}" "${probe_objs[@]}" -lm -o "$work/list_match"
-    "$work/list_match" || die "LLVM match result lost its list or trapped"
-    echo "LLVM -O2 list match probe passed"
+    clang -O2 -pthread "$probe_dir"/*.o -lm -o "$probe_dir/list_match"
+    "$probe_dir/list_match" || die "LLVM match result lost its list or trapped"
+    echo "LLVM -O2 list match probe passed (100% pure-SAL runtime)"
 }
 
 clear_stage sal3
@@ -282,30 +345,11 @@ done
 echo "Bootstrap optimization: -O2 ${lto:-without LTO} $linker"
 
 compiler=$seed
-# A seed may accept --shards while still emitting module-wide register
-# numbers and the old literal table. Only compare current-format stages.
-printf 'function marker() returns String effects [alloc]\ndo\n  let inlineMarker = "format"\n  if stringLength(inlineMarker) == 0\n    return inlineMarker\n  end\n  return "bootstrap_format"\nend\n' > "$work/marker.sal"
-"$compiler" emit llvm --triple "$host_triple" "$work/marker.sal" > "$work/marker.ll"
-if ! grep -qF '@.sal_blk_' "$work/marker.ll" || grep -qF 'c"\66\6f\72\6d\61\74\00"' "$work/marker.ll"; then
-    echo "Building temporary compiler for the current LLVM format"
-    "$compiler" emit llvm --triple "$host_triple" "${sources[@]}" > "$work/upgrade.ll"
-    python3 "$auditor" --check-ll "$work/upgrade.ll"
-    clang -O0 -x ir -c "$work/upgrade.ll" -o "$work/upgrade.o"
-    compiler="$work/upgrade"
-    legacy=()
-    if grep -q '^@sal_literal_blocks =' "$work/upgrade.ll"; then legacy=(-DSAL_LEGACY_LITERALS); fi
-    clang ${legacy[@]+"${legacy[@]}"} ${linker:+"$linker"} -std=c11 -Wall -Wextra -Werror -O2 -pthread -DSAL_SELFHOST \
-        "$bridge" "$work/upgrade.o" "${runtime[@]}" -lm -o "$compiler"
-fi
 if ! can_emit_slab "$compiler"; then
-    echo "Seed cannot emit all pure-SAL runtime ABIs (${abi_modules[*]}): building Stage-1 (build/sal1) with C fallback"
-    clear_stage sal1
-    build_stage "$compiler" sal1 false
-    compiler=./build/sal1
-    can_emit_slab "$compiler" || die "Stage-1 compiler failed to emit pure-SAL runtime ABIs (${abi_modules[*]})"
+    die "Seed cannot emit all pure-SAL runtime ABIs (${abi_modules[*]}); C fallback was removed. Use a current sal3 binary."
 fi
-build_stage "$compiler" sal3 true
-build_stage ./build/sal3 sal4 true
+build_stage "$compiler" sal3
+build_stage ./build/sal3 sal4
 # The seed may be older than the code generator in this tree. Then only sal4 is
 # what this tree makes of itself, so it takes the place of sal3.
 if ! same_modules sal3 sal4; then

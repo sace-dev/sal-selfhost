@@ -15,13 +15,15 @@ HEADER = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 TARGET = re.compile(r"\s(?:call|j\w+|bl?|b\.\w+)\s+(?:0x)?[0-9a-f]+ <([^>+]+)")
 # The stack protector reads %fs:0x28 and is done with it at once.
 THREAD_LOCAL = re.compile(r"%fs:(?!0x28\b)|tpidr_el0| tlv$", re.IGNORECASE)
-SWITCH = "leave_fiber"
-STAYS_IN_ITS_THREAD = {"main"}
+SWITCH = "sal_fn_runtime_3a_3asal_3a_3art_5fos_5fworker_3a_3aleaveFiber"
+FIBER_MAIN = "sal_fn_runtime_3a_3asal_3a_3art_5fos_5fworker_3a_3afiberMain"
+STAYS_IN_ITS_THREAD = {"main", SWITCH, FIBER_MAIN}
 
 
 def plain_name(name):
-    """ThinLTO gives a private function that it shares between modules a suffix."""
-    return re.sub(r"\.llvm\.\d+$", "", name.removeprefix("_") if IS_MACOS else name)
+    """ThinLTO gives a private function that it shares between modules a suffix; macOS may split cold blocks."""
+    base = name.removeprefix("_") if IS_MACOS else name
+    return re.sub(r"(?:\.(?:llvm|cold)\.\d+)+$", "", base)
 
 
 def printed_by(*command):

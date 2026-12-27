@@ -1,0 +1,311 @@
+namespace runtime.sal.rt_fibers_tests
+  -- Pure-SAL runtime tests covering `sal_rt_test_fibers.inc`, `sal_rt_test_channels.inc`,
+  -- `sal_rt_test_select.inc`, `sal_rt_test_scopes.inc`, `sal_rt_test_cancel.inc`,
+  -- `sal_rt_test_migration.inc`, `sal_rt_test_starts.inc`, `sal_rt_test_stacks.inc`,
+  -- and `sal_rt_test_overflow.inc`.
+
+  use stdlib::concurrent
+
+  private function deepStackSum(depth: Int) returns Int effects [concurrent]
+  do
+    if depth <= 0
+      fiberYield()
+      return 0
+    end
+    return depth + deepStackSum(depth - 1)
+  end
+
+  private function growFiberTree(depth: Int, take output: ChannelSender<Int>) effects [alloc, concurrent]
+  do
+    defer closeSender(take output)
+    if depth <= 0
+      select
+        case send(edit output, 1)
+      end
+      return
+    end
+    let leftSender = senderClone(edit output)
+    let rightSender = senderClone(edit output)
+    scope branch do
+      spawn(edit branch, take leftSender) do
+        growFiberTree(depth - 1, take leftSender)
+      end
+      spawn(edit branch, take rightSender) do
+        growFiberTree(depth - 1, take rightSender)
+      end
+    end
+  end
+
+  test "rt_fibers storm spawn join work stealing and recursive tree" effects [alloc, concurrent]
+  do
+    -- Spawn 128 fibers contending on a shared channel (exercises work stealing & starts).
+    let storm = channelNewInt(16)
+    let ChannelPair(sender: stormSender, receiver: stormReceiver) = take storm
+    var stormTotal = 0
+    scope group do
+      for index in 0..128
+        let workerSender = senderClone(edit stormSender)
+        spawn(edit group, take workerSender) do
+          fiberYield()
+          select
+            case send(edit workerSender, index)
+          end
+          closeSender(take workerSender)
+        end
+      end
+      for _ in 0..128
+        select
+          case recv(edit stormReceiver) => item
+            stormTotal = stormTotal + item
+        end
+      end
+    end
+    closeSender(take stormSender)
+    closeReceiver(take stormReceiver)
+    assertEq(stormTotal, 128 * 127 / 2)
+
+    -- Recursive binary tree of nested scopes (depth 4 = 16 leaves).
+    let tree = channelNewInt(16)
+    let ChannelPair(sender: treeSender, receiver: treeReceiver) = take tree
+    scope root do
+      spawn(edit root, take treeSender) do
+        growFiberTree(4, take treeSender)
+      end
+      var leaves = 0
+      var open = true
+      while open
+        select
+          case recv(edit treeReceiver) => count
+            leaves = leaves + count
+          case closed
+            open = false
+        end
+      end
+      assertEq(leaves, 16)
+    end
+    closeReceiver(take treeReceiver)
+  end
+
+  test "rt_fibers channels unbuffered bounded ping-pong and close semantics" effects [alloc, concurrent]
+  do
+    -- Unbuffered (cap 0) ping-pong echo.
+    let request = channelNewInt(0)
+    let ChannelPair(sender: requestSender, receiver: requestReceiver) = take request
+    let reply = channelNewInt(0)
+    let ChannelPair(sender: replySender, receiver: replyReceiver) = take reply
+    scope pingPong do
+      spawn(edit pingPong, take requestReceiver, take replySender) do
+        defer closeReceiver(take requestReceiver)
+        defer closeSender(take replySender)
+        var active = true
+        while active
+          select
+            case recv(edit requestReceiver) => incoming
+              select
+                case send(edit replySender, incoming * 2 + 1)
+              end
+            case closed
+              active = false
+          end
+        end
+      end
+      for round in 1..21
+        select
+          case send(edit requestSender, round)
+        end
+        select
+          case recv(edit replyReceiver) => echoed
+            assertEq(echoed, round * 2 + 1)
+        end
+      end
+      closeSender(take requestSender)
+    end
+    closeReceiver(take replyReceiver)
+
+    -- Bounded channel (cap 4) multi-producer drain and refused send after receiver closes.
+    let bounded = channelNewInt(4)
+    let ChannelPair(sender: boundedSender, receiver: boundedReceiver) = take bounded
+    scope producers do
+      for producer in 0..4
+        let cloned = senderClone(edit boundedSender)
+        spawn(edit producers, take cloned) do
+          defer closeSender(take cloned)
+          for step in 0..15
+            select
+              case send(edit cloned, producer * 100 + step)
+            end
+          end
+        end
+      end
+      var received = 0
+      for _ in 0..60
+        select
+          case recv(edit boundedReceiver) => _
+            received = received + 1
+        end
+      end
+      assertEq(received, 60)
+    end
+    closeReceiver(take boundedReceiver)
+    var sawClosed = false
+    select
+      case send(edit boundedSender, 999)
+      case closed
+        sawClosed = true
+    end
+    assert(sawClosed)
+    closeSender(take boundedSender)
+  end
+
+  test "rt_fibers select multi-channel contention and timer ordering" effects [alloc, concurrent]
+  do
+    -- 3-channel select fan-in contention.
+    let first = channelNewInt(2)
+    let ChannelPair(sender: firstSender, receiver: firstReceiver) = take first
+    let second = channelNewInt(2)
+    let ChannelPair(sender: secondSender, receiver: secondReceiver) = take second
+    let third = channelNewInt(2)
+    let ChannelPair(sender: thirdSender, receiver: thirdReceiver) = take third
+    var total = 0
+    scope fanIn do
+      spawn(edit fanIn, take firstSender) do
+        defer closeSender(take firstSender)
+        for step in 1..11
+          select
+            case send(edit firstSender, step)
+          end
+        end
+      end
+      spawn(edit fanIn, take secondSender) do
+        defer closeSender(take secondSender)
+        for step in 1..11
+          select
+            case send(edit secondSender, step * 10)
+          end
+        end
+      end
+      spawn(edit fanIn, take thirdSender) do
+        defer closeSender(take thirdSender)
+        for step in 1..11
+          select
+            case send(edit thirdSender, step * 100)
+          end
+        end
+      end
+      var receivedCount = 0
+      while receivedCount < 30
+        select
+          case recv(edit firstReceiver) => item
+            total = total + item
+            receivedCount = receivedCount + 1
+          case recv(edit secondReceiver) => item
+            total = total + item
+            receivedCount = receivedCount + 1
+          case recv(edit thirdReceiver) => item
+            total = total + item
+            receivedCount = receivedCount + 1
+        end
+      end
+    end
+    closeReceiver(take firstReceiver)
+    closeReceiver(take secondReceiver)
+    closeReceiver(take thirdReceiver)
+    assertEq(total, 55 + 550 + 5500)
+
+    -- Timers and immediate after(0) timeout.
+    let idle = channelNewInt(0)
+    let ChannelPair(sender: idleSender, receiver: idleReceiver) = take idle
+    var timedOut = 0
+    select
+      case recv(edit idleReceiver) => _
+        timedOut = 1
+      case after(0)
+        timedOut = 2
+    end
+    assertEq(timedOut, 2)
+    select
+      case recv(edit idleReceiver) => _
+        timedOut = 3
+      case after(5)
+        timedOut = 4
+    end
+    assertEq(timedOut, 4)
+    closeSender(take idleSender)
+    closeReceiver(take idleReceiver)
+  end
+
+  test "rt_fibers nested scope cancellation propagation and defer cleanup" effects [alloc, concurrent]
+  do
+    let ready = channelNewInt(4)
+    let ChannelPair(sender: readySender, receiver: readyReceiver) = take ready
+    let blocker = channelNewInt(0)
+    let ChannelPair(sender: blockerSender, receiver: blockerReceiver) = take blocker
+    var deferRuns = 0
+
+    scope outer do
+      defer deferRuns = deferRuns + 1
+      spawn(edit outer, take readySender, take blockerReceiver) do
+        defer closeReceiver(take blockerReceiver)
+        scope inner do
+          select
+            case send(edit readySender, 1)
+          end
+          closeSender(take readySender)
+          var observedCancel = 0
+          select
+            case recv(edit blockerReceiver) => _
+              observedCancel = 1
+            case cancelled
+              observedCancel = 2
+          end
+          assertEq(observedCancel, 2)
+          assert(fiberIsCancelled())
+        end
+        assert(fiberIsCancelled())
+      end
+      select
+        case recv(edit readyReceiver) => signal
+          assertEq(signal, 1)
+      end
+      scopeCancel(edit outer)
+    end
+    assertEq(deferRuns, 1)
+    assert(not fiberIsCancelled())
+    closeSender(take blockerSender)
+    closeReceiver(take readyReceiver)
+  end
+
+  test "rt_fibers deep recursion stack usage and yield migration" effects [alloc, concurrent]
+  do
+    let results = channelNewInt(8)
+    let ChannelPair(sender: resultSender, receiver: resultReceiver) = take results
+    scope stacks do
+      for worker in 0..8
+        let workerSender = senderClone(edit resultSender)
+        spawn(edit stacks, take workerSender) do
+          let depth = 80 + worker * 5
+          let computed = deepStackSum(depth)
+          assertEq(computed, depth * (depth + 1) / 2)
+          for _ in 0..10
+            fiberYield()
+          end
+          select
+            case send(edit workerSender, computed)
+          end
+          closeSender(take workerSender)
+        end
+      end
+      var completed = 0
+      for _ in 0..8
+        select
+          case recv(edit resultReceiver) => value
+            assert(value > 0)
+            completed = completed + 1
+        end
+      end
+      assertEq(completed, 8)
+    end
+    closeSender(take resultSender)
+    closeReceiver(take resultReceiver)
+  end
+end

@@ -138,13 +138,13 @@ This wave added a Cranelift backend and its Rust shim. Both have since been dele
 
 ---
 
-## Wave 5 — Tier 2 LLVM IR `.ll` + Minimal C11 Runtime Shim + Fixed-Point Bootstrap `[Bootstrap]`
+## Wave 5 — Tier 2 LLVM IR `.ll` + Pure-SAL Runtime + Fixed-Point Bootstrap `[Bootstrap]`
 
-**Goal:** Emit deterministic LLVM IR `.ll` in pure SAL (`backends/llvm/`, `~3.5k` lines), link against the C11 runtime shim (`runtime/c_shim/`, `~6,000` lines plus tests), and prove fixed-point self-hosting.
+**Goal:** Emit deterministic LLVM IR `.ll` in pure SAL (`backends/llvm/`, `~3.5k` lines), link against the pure-SAL runtime (`runtime/sal/`), and prove fixed-point self-hosting.
 
 ### Parallelizable Agent Slices
 - **Slice 5A (`backends/llvm/`) `[Bootstrap]`:** `ir_emit.sal`, `abi.sal`, `runtime_decls.sal` consuming pre-lowered `SAL-MIR` + `TargetCaps`.
-- **Slice 5B (`runtime/c_shim/`) `[Bootstrap]`:** Minimal C11 implementation of `runtime/abi.sal` (`Core`, `Collections`, `Own`, `Bytes`, `DirectOwn`, `Secret`, `Ffi`, sticky trap flag) compiled cleanly with `-Wall -Wextra -Werror`.
+- **Slice 5B (`runtime/sal/`) `[Bootstrap]`:** Pure-SAL implementation of `runtime/abi.sal` (`Core`, `Collections`, `Own`, `Bytes`, `DirectOwn`, `Secret`, `Ffi`, sticky trap flag), superseding the retired C11 shim.
 - **Slice 5C (`tests/bootstrap/`) `[Bootstrap]`:** Reproducible 3-stage bootstrap driver (`sal0 -> sal1 -> sal2 -> sal3`) + determinism audit harness.
 
 ### Fixed-Point Bootstrap & Exit Gate Commands
@@ -153,7 +153,7 @@ This wave added a Cranelift backend and its Rust shim. Both have since been dele
 # then runs the oracle with build/sal3 in --mode run: check, error, value and trap expectations.
 bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3
 ```
-**Blind Red-Team Audit Gate:** Audit emitted `.ll` and binaries for determinism (canonical sorted map iteration, repo-relative paths, zero timestamps/PIDs/scratch paths) and verify `runtime/c_shim/` passes ASan/UBSan with zero leaks.
+**Blind Red-Team Audit Gate:** Audit emitted `.ll` and binaries for determinism (canonical sorted map iteration, repo-relative paths, zero timestamps/PIDs/scratch paths) and verify `runtime/sal/` passes ASan/UBSan with zero leaks.
 
 ---
 

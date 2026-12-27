@@ -8,7 +8,7 @@
 
 ### D1. Automatic O(1) CoW on `List` / `Map` / `Set` / `Queue` / `Bytes` `let` Copy — **Landed in native code and the VM**
 - **Now:** A plain `let snap = xs` is an O(1) snapshot with a value of its own. A write to either side detaches it first when the buffer is shared. `listClone`/`mapClone`/`setClone`/`queueClone` give the same value, and are needed to change a copy of a `read` parameter. The rules are in [`SEMANTICS.md`](./spec/SEMANTICS.md) §3.
-- **Where:** `runtime/c_shim/sal_rt_cow.inc` (detach), `backends/llvm/storage_cow.sal` (native writes), `backends/vm/` (VM values). `tests/parity/` checks both engines against a model, including `Bytes`, records that hold containers and lists of lists.
+- **Where:** `runtime/sal/rt_core_storage.sal` (detach), `backends/llvm/storage_cow.sal` (native writes), `backends/vm/` (VM values). `tests/parity/` checks both engines against a model, including `Bytes`, records that hold containers and lists of lists.
 - **Still open:** The C, Rust, Swift, Kotlin, JavaScript and WebAssembly targets let a plain copy share its container, so `let second = first` followed by `listPush(first, 3)` changes `second` there. Programs for those targets must call the clone functions.
 - **Stage 0 Behavior:** A bare `let snap = xs` copies the handle, and a write to `xs` shows in `snap`. A `sal3` built before this change does the same.
 - **Bootstrap Rule:** The compiler's own source must not depend on isolation until the installed `sal3` and the CI seed have it. It must no longer depend on sharing at all: write through the field, or store the copy back.
@@ -42,7 +42,7 @@
 - **Temptation:** Use `List<Expr>` or `List<Stmt>` directly inside recursive AST/MIR/FIR nodes (or box a `List` inside `Own<T>`).
 - **Stage 0 Behavior:** Stage 0 rejects `List<T>` whenever `T` transitively contains `Own<...>` ("Own boxes inside a container would escape scope-based drops"), and the native runtime rejects boxing any `List` inside `Own<...>` ("a container cannot be boxed by the native runtime yet").
 - **Why Deferred:** Requires unifying container ownership with `Own<T>` drop-tracking across all backends (paired with D1). During bootstrap, `types/{ty,ast_expr,ast_stmt,mir,fir}.sal` cleanly represent variable-arity tree children with `Own`-linked cons-lists (`*Seq`).
-- **Target `sal2` Seam:** `ir/cow_lower.sal` + `runtime/c_shim/` (paired with D1).
+- **Target `sal2` Seam:** `ir/cow_lower.sal` + `runtime/sal/` (paired with D1).
 
 ### D7. `target(glsl)` Language Override Keyword
 - **Temptation:** Add `"glsl"` to `VALID_TARGETS` so `target(glsl)` overrides parse alongside `target(wgsl)`.
@@ -60,13 +60,13 @@
 - **Temptation:** Add portable fixed-width vector types (`Simd<UInt8, 16>`, `Simd<Int64, 4>`, etc.) plus `bv_decide` bit-blasting in Lean `sal_ok` so bulk byte/math/hash kernels (`utf8`, `scan`, `intern` SwissTable probing, columnar `arith`/`decimal`, constant-time `Secret<T>` scrubbing) hit `15–40 GB/s` NEON/AVX2 speed while formally proving 100% equivalence to the Wave 1 scalar kernels—and also discharge mixed signed `Int64` bitwise + comparison tricks (`(a ^ s) & (b ^ s) >= 0`, `b | 32`) inside the Lean kernel instead of falling back to `smt1`.
 - **Stage 0 Behavior:** Stage 0 has no user-facing `Simd<T, N>` type; scalar Wave 1 kernels already reach `~1.0–1.2 ns/op` via LLVM `-O3` + Lean `--proofs` elision (and trap-free slice loops can still benefit from LLVM auto-vectorization), while `sal_ok` does not dispatch `bv_decide` on signed `Int64` bitwise+comparison goals.
 - **Why Deferred:** Introduces new host-language types/intrinsics and Lean tactic extensions that are unnecessary for Stage 1 bootstrap parity (`sal0 -> sal1`).
-- **Target `sal2` Seam:** `types/ty.sal`, `backends/llvm/` (LLVM `<N x T>` vector IR), `backends/formal/lean.sal` (`bv_decide` dispatch), `runtime/c_shim/`, and SIMD fast-paths proved equivalent to `kernels/{utf8,scan,intern,arith,decimal}.sal`.
+- **Target `sal2` Seam:** `types/ty.sal`, `backends/llvm/` (LLVM `<N x T>` vector IR), `backends/formal/lean.sal` (`bv_decide` dispatch), `runtime/sal/`, and SIMD fast-paths proved equivalent to `kernels/{utf8,scan,intern,arith,decimal}.sal`.
 
 ### D10. Conciseness & Language Ergonomics (String Match, Or-Patterns, `if let`, `Map<String, T>`, Tight `sal fmt`)
 - **Temptation:** Add string-literal match patterns (`case "foo"`), or-patterns (`case A | B`), `if let` / `Option::map`, `Map<String, T>` / `Set<String>`, list literals, an `Int -> String` builtin, polymorphic `unreachable()`, default arguments, and tighter `sal fmt` layout (grouping `use` lines without blank lines and keeping short record constructors on one line).
 - **Stage 0 Behavior:** Wave 2 Batch 1 conciseness audits measured that missing string-match/or-patterns/`if let`/`Map<String, T>` and `sal fmt`'s vertical constructor/signature wrapping account for ~7–12% of line count in pure SAL compiler code.
 - **Why Deferred:** Surface syntax, container key types, and formatter changes alter bootstrap parity before `sal1 -> sal2 -> sal3`.
-- **Target `sal2` Seam:** `frontend/parser/`, `frontend/check/`, `pkg/fmt.sal`, `runtime/c_shim/`.
+- **Target `sal2` Seam:** `frontend/parser/`, `frontend/check/`, `pkg/fmt.sal`, `runtime/sal/`.
 
 ### D11. First-Class `sal check` Arity Warning / Lint & Record-Field Punning
 - **Temptation:** Add a built-in compiler warning/lint in `sal check` for functions exceeding 3 parameters and optional record-field punning (`LitCursor(src, fileId, ...)`).
@@ -114,7 +114,7 @@
   4. **IR & execution polish (`ir/`, `backends/vm/`, `shell/`, `kernels/`):**
      - Generic static declaration-name sorting extractor to replace the 4 `sortMir*` adapters in `ir/lower_ast.sal`,
      - Optional folding of thin documented pass entry-point files (`ir/cow_lower.sal`, `ir/check_lower.sal`) and one-off projection records (`RoutineSet`, `ProofDeclarations`) once backend seams freeze,
-     - Integrating the remaining two unused Wave 1 proved kernels into production (`kernels/intern.sal` via `D12` `SymbolId` interning, `kernels/pool.sal` for generational runtime handles in `runtime/c_shim/` / `backends/vm/`),
+     - Integrating the remaining two unused Wave 1 proved kernels into production (`kernels/intern.sal` via `D12` `SymbolId` interning, `kernels/pool.sal` for generational runtime handles in `runtime/sal/` / `backends/vm/`),
      - Typed validated ITF envelope shared between `shell/replay_plan.sal` and `shell/itf_replay.sal`, and trimming `SourceArchive.ordered` once the real Wave 5/6 filesystem adapter lands.
 - **Why Deferred:** None of these are required for Wave 4/5 correctness or `sal1 -> sal2 -> sal3` fixed-point determinism; tackling them prematurely risks subtle Stage 0 diagnostic/ordering churn or depends on `D1`/`D12` post-bootstrap representation upgrades.
 - **Target `sal2` Seam:** `frontend/check/`, `frontend/lexer/`, `pkg/`, `diag/`, `util/`, `ir/`, `backends/vm/`, `shell/`, and `kernels/{intern,pool}.sal`.

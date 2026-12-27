@@ -82,7 +82,7 @@ Waves 1 to 5 of [`docs/ROADMAP.md`](./docs/ROADMAP.md) are in place and Wave 6 i
 - `backends/`: `llvm/`, `vm/` and the other emit targets
 - `shell/`: command line
 - `stdlib/`: standard library, described in [`docs/STDLIB.md`](./docs/STDLIB.md)
-- `runtime/`: the C11 runtime (`c_shim/`) and the hosted library (`stdlib_ffi/`)
+- `runtime/`: the pure-SAL runtime (`sal/`) and the hosted library (`stdlib_ffi/`)
 - `tests/`: bootstrap driver, oracle fixtures, parity and fuzz suite, Quint models
 - `benchmarks/`: 1M-line compiler benchmark and kernel benchmarks
 
@@ -166,7 +166,7 @@ Try the example. `sal3 test` runs its tests and laws as native code. The VM behi
 
 ```bash
 clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefined \
-  runtime/c_shim/sal_rt_test.c runtime/c_shim/sal_rt_{core,collections,values,os}.c -lm -o build/sal_rt_test
+  python3 tests/runtime/run_sanitizers.py
 ./build/sal_rt_test
 ```
 

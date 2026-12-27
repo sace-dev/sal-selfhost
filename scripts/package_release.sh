@@ -3,10 +3,10 @@
 #
 #   bin/sal                    starts libexec/sal by its real path
 #   libexec/sal                the compiler, byte for byte the --bin file
-#   lib/libsal_rt.a            the C11 runtime that programs link with
+#   lib/libsal_rt.a            the pure-SAL runtime that programs link with
 #   lib/libsal_stdlib_ffi.a    the Rust library behind the hosted standard library
 #   share/sal/stdlib/          the standard library, for --stdlib
-#   share/sal/runtime/c_shim/  runtime sources, which `sal test` compiles
+#   share/sal/runtime/sal/     pure-SAL runtime sources, which `sal test` compiles
 #   licenses/                  notices of what is inside libsal_stdlib_ffi.a
 #   LICENSE README.md VERSION
 #
@@ -98,7 +98,7 @@ name=sal-$version-$os-$arch
 work=$(mktemp -d "${TMPDIR:-/tmp}/sal-package.XXXXXX")
 trap 'rm -rf "${work:?}"' EXIT
 stage=$work/$name
-mkdir -p "$stage"/{bin,lib,libexec,share/sal/runtime/c_shim,share/sal/runtime/sal} "$work/objects"
+mkdir -p "$stage"/{bin,lib,libexec,share/sal/runtime/sal} "$work/objects"
 
 # Writes a launcher to bin/$1. Its last lines come from standard input and may
 # use $root, the folder of the release.
@@ -135,7 +135,6 @@ fi
 exec "$root/libexec/sal" "$@"
 EOF
 
-runtime=runtime/c_shim
 host_triple=$("$cc" -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
 host_triple=${host_triple:-$("$cc" -dumpmachine)}
 slab_elide=''
@@ -143,20 +142,35 @@ if "$bin" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.
     slab_elide=--elide-proved
 fi
 abi_modules=(slab glue fiber containers fiber_ctx os channel scope reactor values process slots)
-abi_flags=()
-abi_objs=()
+rt_objs=()
 for abi in "${abi_modules[@]}"; do
     "$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
         "runtime/sal/${abi}_abi.sal" -o "$work/objects/sal_rt_${abi}_sal.ll"
     "$cc" -O2 -x ir -c "$work/objects/sal_rt_${abi}_sal.ll" -o "$work/objects/sal_rt_${abi}_sal.o"
-    abi_flags+=("-DSAL_RT_$(printf '%s' "$abi" | tr '[:lower:]' '[:upper:]')_SAL")
-    abi_objs+=("sal_rt_${abi}_sal.o")
+    rt_objs+=("sal_rt_${abi}_sal.o")
 done
+"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+    runtime/sal/rt_core_*.sal -o "$work/objects/sal_rt_group_core.ll"
+"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+    runtime/sal/rt_collections_*.sal -o "$work/objects/sal_rt_group_collections.ll"
+"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+    runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$work/objects/sal_rt_group_values.ll"
+os_files=()
+for f in runtime/sal/rt_os_*.sal; do
+    if [[ $host_triple == *apple* || $host_triple == *darwin* ]]; then
+        [[ $f == *poller_epoll.sal ]] && continue
+    else
+        [[ $f == *poller_kqueue.sal ]] && continue
+    fi
+    os_files+=("$f")
+done
+"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+    "${os_files[@]}" -o "$work/objects/sal_rt_group_os.ll"
 for part in core collections values os; do
-    "$cc" -std=c11 -Wall -Wextra -Werror -O2 -pthread "${abi_flags[@]}" \
-        -c "$runtime/sal_rt_$part.c" -o "$work/objects/sal_rt_$part.o"
+    "$cc" -O2 -x ir -c "$work/objects/sal_rt_group_${part}.ll" -o "$work/objects/sal_rt_group_${part}.o"
+    rt_objs+=("sal_rt_group_${part}.o")
 done
-(cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" sal_rt_{core,collections,values,os}.o "${abi_objs[@]}")
+(cd "$work/objects" && ar rcs "$stage/lib/libsal_rt.a" "${rt_objs[@]}")
 
 if [[ -z $hosted ]]; then
     hosted=${CARGO_TARGET_DIR:-runtime/stdlib_ffi/target}/release/libsal_stdlib_ffi.a
@@ -166,15 +180,13 @@ cp "$hosted" "$stage/lib/libsal_stdlib_ffi.a"
 strip -S "$stage/lib/libsal_stdlib_ffi.a"
 python3 scripts/library_notices.py "$stage/licenses"
 
-for source in "$runtime"/*.c "$runtime"/*.h "$runtime"/*.inc; do
-    case ${source##*/} in
-        sal_rt_test*) ;; # the tests of the runtime itself
-        *) cp "$source" "$stage/share/sal/runtime/c_shim/" ;;
-    esac
-done
 for abi in "${abi_modules[@]}"; do
     cp "runtime/sal/${abi}_abi.sal" "$stage/share/sal/runtime/sal/"
 done
+cp runtime/sal/rt_core_*.sal runtime/sal/rt_collections_*.sal \
+   runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal \
+   runtime/sal/rt_os_*.sal runtime/sal/rt_test_runner.sal \
+   "$stage/share/sal/runtime/sal/"
 find stdlib -type f -name '*.sal' | sort > "$work/stdlib"
 [[ -s $work/stdlib ]] || die "no sources under stdlib/"
 while IFS= read -r source; do

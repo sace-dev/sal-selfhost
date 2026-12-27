@@ -6,12 +6,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
-SHIM, UNITS = ROOT / "runtime/c_shim", ("core", "collections", "values", "os")
-ABIS = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
+import sys; sys.path.insert(0, str(ROOT / "tests/bootstrap"))
+from incremental_units import pure_sal_runtime_groups
 TIMEOUT = 120
 VM_TRAP = re.compile(rb"^main: trap ([1-6]):", re.MULTILINE)
 DRIVER = r"""
-#include "sal_rt.h"
+#include <stdint.h>
+extern int64_t sal_rt_take_arith_error(void), sal_rt_str_len(int64_t), sal_rt_str_data(int64_t), sal_rt_live_allocations(void);
+extern void sal_rt_handle_release(int64_t, int64_t), sal_rt_reset_runtime(void);
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -72,25 +74,20 @@ def run_vm(compiler, source):
 
 def clang(sanitize):
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if sanitize else []
-    return ["clang", "-O2", "-Wno-override-module", *flags, "-I", SHIM]
+    return ["clang", "-O2", "-Wno-override-module", *flags]
 
 
 def build_runtime(directory, sanitize, compiler=None):
-    """Compile the C runtime, 9 pure-SAL ABIs, and driver once; every native case links these objects."""
-    driver = directory / "driver.c"
+    driver, driver_obj = directory / "driver.c", directory / "driver.o"
     driver.write_text(DRIVER, encoding="utf-8")
-    sources = [driver, *(SHIM / f"sal_rt_{unit}.c" for unit in UNITS)]
-    objects = [directory / f"{source.stem}.o" for source in sources]
-    for source, target in zip(sources, objects):
-        require(invoke([*clang(sanitize), "-std=c11", "-c", source, "-o", target]), "runtime build")
-    for abi in ABIS:
-        ll, obj = directory / f"sal_rt_{abi}_sal.ll", directory / f"sal_rt_{abi}_sal.o"
-        require(invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", host_triple(),
-                        ROOT / "runtime/sal" / f"{abi}_abi.sal", "-o", ll]), f"emit {abi}_abi")
+    require(invoke([*clang(sanitize), "-std=c11", "-c", driver, "-o", driver_obj]), "driver build")
+    objects, triple = [driver_obj], host_triple()
+    for name, unit_sources in pure_sal_runtime_groups(ROOT, triple):
+        ll, obj = directory / f"{name}.ll", directory / f"{name}.o"
+        require(invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", triple, *unit_sources, "-o", ll]), f"emit {name}")
         if sanitize:
-            ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address",
-                                 ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
-        require(invoke([*clang(sanitize), "-x", "ir", "-c", ll, "-o", obj]), f"compile {abi}_abi")
+            ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address", ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
+        require(invoke([*clang(sanitize), "-x", "ir", "-c", ll, "-o", obj]), f"compile {name}")
         objects.append(obj)
     return objects
 

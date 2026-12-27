@@ -1,6 +1,16 @@
 // Calls the helpers of generated code and the runtime with the same bad and
 // good arguments. Both must give the same answer and leave the same trap.
-#include "sal_rt.h"
+#include <stdint.h>
+#include <stddef.h>
+extern int64_t sal_rt_set_trap(int64_t), sal_rt_take_arith_error(void), sal_rt_list_new(void), sal_rt_list_len(int64_t);
+extern int64_t sal_rt_list_get(int64_t, int64_t), sal_rt_list_push(int64_t, int64_t), sal_rt_list_slot(int64_t, int64_t, int64_t);
+extern int64_t sal_rt_list_append_slot(int64_t, int64_t), sal_rt_own_new(int64_t), sal_rt_own_data(int64_t);
+extern int64_t sal_rt_str_from_utf8(intptr_t, int64_t), sal_rt_str_from_utf8_owned(intptr_t, int64_t);
+extern int64_t sal_rt_map_new(void), sal_rt_bytes_new(void), sal_rt_live_allocations(void);
+extern int64_t sal_rt_list_clone(int64_t), sal_rt_list_retain(int64_t), sal_rt_list_cow(int64_t);
+extern int64_t sal_rt_list_drop(int64_t), sal_rt_list_set(int64_t, int64_t, int64_t);
+extern int64_t sal_rt_share_promote(int64_t), sal_rt_handle_retain(int64_t);
+extern void sal_rt_handle_release(int64_t, int64_t), sal_rt_reset_runtime(void);
 #include <assert.h>
 #include <stdio.h>
 

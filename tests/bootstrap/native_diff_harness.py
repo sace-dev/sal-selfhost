@@ -14,7 +14,7 @@ from incremental_units import host_triple
 from native_oracle import baseline, cases, compare, emit, invoke, self_test
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "runtime/c_shim"), str(ROOT / "tests/oracle")]
+sys.path[:0] = [str(ROOT / "tests/native"), str(ROOT / "tests/oracle")]
 from native_runner import native, build_runtime, report
 from oracle_parse import resolve_compiler
 
@@ -35,7 +35,7 @@ def stage_modules(options, directory, jobs):
     folders = ("types", "kernels", "util", "diag", "frontend", "pkg", "runtime", "ir", "backends")
     sources = sorted(p for f in folders for p in (ROOT / f).rglob("*.sal") if "runtime/sal" not in p.as_posix())
     driver = directory / "differential.sal"
-    template = (ROOT / "runtime/c_shim/native_driver.sal.in").read_text(encoding="utf-8")
+    template = (ROOT / "tests/native/native_driver.sal.in").read_text(encoding="utf-8")
     tests = [stage_test(index, *job) for index, job in enumerate(jobs)]
     driver.write_text("\n".join([template.replace("TRIPLE", host_triple()), *tests, "end\n"]), encoding="utf-8")
     command = [options.sal, "test", "--native", "--filter", "differential::", *sources, driver]
@@ -72,7 +72,7 @@ def main():
     mode.add_argument("--compiler", help="sal3-compatible compiler binary")
     mode.add_argument("--emitter", help="LLVM stdout command with {source} and {entry}")
     mode.add_argument("--self-test", action="store_true")
-    parser.add_argument("--runtime", type=Path, default=ROOT / "runtime/c_shim")
+    parser.add_argument("--runtime", type=Path, default=ROOT / "runtime/sal")
     parser.add_argument("--features", action="store_true")
     parser.add_argument("--asan", action="store_true")
     parser.add_argument("fixtures", nargs="*", type=Path)

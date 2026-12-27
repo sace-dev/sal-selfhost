@@ -67,25 +67,24 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sal_bench_") as tmp:
         module, exe = pathlib.Path(tmp) / "bench.ll", pathlib.Path(tmp) / "bench"
-        shim = root / "runtime/c_shim"
-        runtime = [str(shim / f"sal_rt_{unit}.c") for unit in ("core", "collections", "values", "os")]
-        abi_modules = ("slab", "glue", "fiber", "containers", "fiber_ctx", "os", "channel", "scope", "reactor", "values", "process", "slots")
-        triple = run_cmd(["clang", "-dumpmachine"], root, env).stdout.strip()
+        sys.path.insert(0, str(root / "tests/bootstrap"))
+        from incremental_units import host_triple, pure_sal_runtime_groups
+        triple = host_triple()
         # sal3 exports `name` as `sal_fn_name`; the harness calls it `name`.
         names = [f"-D{entry}=sal_fn_{entry}" for entry in ENTRIES]
         # As in sal3's own build, only LTO can inline the kernels and runtime calls here.
         lto = ["-flto"] + (["-fuse-ld=lld"] if shutil.which("ld.lld") else [])
         t0 = time.perf_counter()
         run_cmd([sal, "emit", "llvm", "-o", str(module), *kfiles, str(bench_dir / "bench_kernels.sal")], root, env)
-        abi_objs = []
-        for abi in abi_modules:
-            abi_ll, abi_obj = pathlib.Path(tmp) / f"sal_rt_{abi}_sal.ll", pathlib.Path(tmp) / f"sal_rt_{abi}_sal.o"
+        rt_objs = []
+        for name, unit_sources in pure_sal_runtime_groups(root, triple):
+            unit_ll, unit_obj = pathlib.Path(tmp) / f"{name}.ll", pathlib.Path(tmp) / f"{name}.o"
             run_cmd([sal, "emit", "llvm", "--elide-proved", "--triple", triple,
-                     str(root / f"runtime/sal/{abi}_abi.sal"), "-o", str(abi_ll)], root, env)
-            run_cmd(["clang", "-O3", *lto, "-Wno-override-module", "-x", "ir", "-c", str(abi_ll), "-o", str(abi_obj)], root, env)
-            abi_objs.append(str(abi_obj))
+                     *(str(p) for p in unit_sources), "-o", str(unit_ll)], root, env)
+            run_cmd(["clang", "-O3", *lto, "-Wno-override-module", "-x", "ir", "-c", str(unit_ll), "-o", str(unit_obj)], root, env)
+            rt_objs.append(str(unit_obj))
         run_cmd(["clang", "-O3", *lto, "-Wno-override-module", *names, str(module), str(bench_dir / "harness.c"),
-                 *runtime, *abi_objs, "-lm", "-o", str(exe)], root, env)
+                 *rt_objs, "-pthread", "-lm", "-o", str(exe)], root, env)
         build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         out = run_cmd([str(exe), str(args.iters), str(args.rounds)], root, env).stdout
         kernels = [json.loads(l) for l in out.splitlines() if l.strip()]

@@ -12,10 +12,10 @@ Grounded 100% in Stage 0 `crates/sal-core/src/{lexer.rs,lexer/scan.rs,parser.rs,
 - **Forbidden C/Rust/JS Punctuation (hard lex errors with hints):**
   - `{` `}` (use `do ... end`), `;` outside `[val; count]`, `->` (use `returns Type` / `case Pattern`), `&&` (use `and`), `||` (use `or`), `!` (use `not`), `===` / `!==` (use `==` / `!=`), unary `&` (use `read`/`edit`/`take` modes).
 
-### Reserved Keywords (36)
+### Reserved Keywords (35)
 | Category | Keywords |
 |---|---|
-| Declarations | `unit`, `record`, `must`, `choice`, `interface`, `function`, `returns`, `extern` |
+| Declarations | `unit`, `record`, `must`, `choice`, `function`, `returns`, `extern` |
 | Effects & Contracts | `effects`, `none`, `requires`, `ensures`, `old` |
 | Control & Bindings | `do`, `end`, `let`, `mut` *(rejected in `let mut`; use `var`)*, `if`, `else`, `match`, `case`, `while`, `for`, `break`, `continue`, `return`, `try` |
 | Modes & Operators | `read`, `edit`, `take`, `true`, `false`, `and`, `or`, `not`, `as` |
@@ -79,10 +79,6 @@ end
 choice Name[<t, e>]
   UnitVariant
   PayloadVariant(field: Type, ...)
-end
-
-interface Name
-  function method(params...) returns Type [effects ...]
 end
 
 extern function name[<t>](params...) [returns Type] [effects ...]
