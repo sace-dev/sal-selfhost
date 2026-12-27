@@ -8,12 +8,12 @@ This installs the latest release in `~/.sal` and links `sal` and `sal3`, two nam
 
 ## Requirements
 
-| Platform | To run SAL | For `sal test` and native programs |
+| Platform | To run SAL | For `sal build`, `sal test`, and `sal bindgen` |
 |---|---|---|
 | Linux x86_64 | glibc 2.34 or later | `clang` and `lld` (`apt install clang lld`) |
 | macOS 14+ (Apple Silicon) | nothing | Xcode command line tools (`xcode-select --install`) |
 
-`check`, `fmt`, `run`, `prove` and `test --vm` work without Clang. There are no releases for other platforms yet, so [build from source](../README.md#quickstart) there.
+`check`, `fmt`, `run`, `prove` and `test --vm` work without Clang; `build`, native `test`, and `bindgen` (which reads Clang's JSON AST) require Clang. There are no releases for other platforms yet, so [build from source](../README.md#quickstart) there.
 
 ## Options
 
@@ -92,7 +92,7 @@ sal build -o hello hello.sal
 ./hello                         # hello from SAL
 ```
 
-Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. An output that ends in `.ll` gets the LLVM IR instead of a program:
+Pass every source file of the program: `sal build -o app FILE...`. `sal build` starts at `main` unless `--entry` names another function, and it needs Clang and, on Linux, `lld`. Add `--release` for a faster program that takes longer to build, because the linker also optimizes across functions and the runtime. Pass `--no-runtime` to build a freestanding target without linking the SAL runtime. An output that ends in `.ll` gets the LLVM IR instead of a program:
 
 ```bash
 sal build -o hello.ll hello.sal

@@ -1,10 +1,10 @@
 # SAL Standard Library (`stdlib/`)
 
-The `stdlib/` tree contains **106 `.sal` modules** across **20 subsystems** plus the shared
+The `stdlib/` tree contains **108 `.sal` files** across **21 subsystems** plus the shared
 FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into three tiers:
 
-- **Pure SAL (9 subsystems, 59 files):** Implemented entirely in SAL with zero `sal_std_*`
-  host externs; runs across every backend (JIT, native AOT, LLVM, WASM, and source emitters)
+- **Pure SAL (10 subsystems, 61 files):** Implemented entirely in SAL with zero `sal_std_*`
+  host externs; runs across every backend (VM, native AOT, LLVM, WASM, and source emitters)
   and carries `test` + `law` suites. (`bytes/leak.sal` and `utf8/leak.sal` use the runtime
   `sal_rt_live_allocations` counter only for allocation-leak regression tests.)
 - **Hosted FFI-backed (9 subsystems, 35 files):** Wraps audited `sal_std_*` C-ABI exports
@@ -15,7 +15,7 @@ FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into three ti
 - **Shared FFI status codes (1 file):** `stdlib/ffi_codes.sal` defines `errOk()` through
   `errLimit()` and domain-specific status constants in `namespace stdlib`.
 
-## Pure SAL Subsystems (59 files)
+## Pure SAL Subsystems (61 files)
 
 | Subsystem | Namespace | Files | Public Fns | Tests + Laws | Summary |
 | :--- | :--- | ---: | ---: | ---: | :--- |
@@ -26,6 +26,7 @@ FFI error-code table (`stdlib/ffi_codes.sal`). It is split cleanly into three ti
 | `hash` | `stdlib.hash` | 6 | 29 | 10 + 8 | Non-cryptographic hashes: xxHash64, SipHash-2-4, CRC32, FNV-1a |
 | `json` | `stdlib.json` | 10 | 53 | 35 + 6 | Strict RFC 8259 parser, `JsonDoc` builder, key sorting/deduplication, canonical and pretty stringifier |
 | `math` | `stdlib.math` | 4 | 25 | 11 + 8 | Integer/fixed-point arithmetic helpers and deterministic trigonometric approximations |
+| `plc` | `stdlib.plc` | 2 | 14 | 1 + 0 | PLC/embedded hardware `Board` register manifest (`board.sal`, `tests.sal`), IEC 61131-3 located addresses, and `board:manifest` audit report |
 | `text` | `stdlib.text` | 12 | 44 | 36 + 12 | Integer/hex/`Bool`/`Decimal` formatting and parsing, split/trim/pad/replace, ASCII case transforms |
 | `utf8` | `stdlib.utf8` | 5 | 22 | 12 + 15 | UTF-8 validation, `decodeAt`, fallible `fromBytes`, code-point encoding and counting |
 
@@ -70,7 +71,7 @@ stdlib::net::tcpCloseListener(take listener)
 Here `acceptStream` unwraps the result of `tcpAccept`, as [`net/tests.sal`](../stdlib/net/tests.sal)
 does.
 
-Totals: **106 files**, **631 public functions**, **189 `sal_std_*` externs**, **33 `sal_rt_*` externs**, **256 `test`s**, **99 `law`s**.
+Totals: **108 files**, **645 public functions**, **189 `sal_std_*` externs**, **33 `sal_rt_*` externs**, **257 `test`s**, **99 `law`s**.
 
 ## HTTPS Without Post-Quantum Key Exchange
 
@@ -119,7 +120,7 @@ TLS 1.3, fails with `HttpError::TlsHandshakeFailed` under both policies, as does
 
 ## `--stdlib` Discovery and Usage
 
-Every `sal` subcommand except `fmt` accepts `--stdlib` or `--stdlib=<dir>`:
+Every `sal` subcommand except `fmt` and `bindgen` accepts `--stdlib` or `--stdlib=<dir>`:
 
 1. Explicit path: `--stdlib=path/to/stdlib` loads all `.sal` files recursively in sorted order
    (without following symlinks).
@@ -130,7 +131,7 @@ Every `sal` subcommand except `fmt` accepts `--stdlib` or `--stdlib=<dir>`:
    4. `<exe_dir>/../share/sal/stdlib`
 3. Files passed both on the command line and via `--stdlib` are deduplicated. Qualified
    references such as `stdlib::bytes::bytesEquals` resolve automatically without an explicit
-   `use` when `--stdlib` is active; `pkg/resolve` also supports transitive reachability pruning
+   `use` when `--stdlib` is active; `pkg/resolve` (`pkg/resolve_roots.sal`) also supports transitive reachability pruning
    (`selectReachableStdlib`) for minimal module graphs.
 
 ```sh
@@ -158,6 +159,6 @@ A program of pure modules, `concurrent` and `net` builds without it. The compile
 3. `<exe_dir>/../lib/`, where a release has it
 
 In a source checkout, `bash runtime/stdlib_ffi/build_archive.sh` builds it, with the versions in
-`Cargo.lock`. After `cargo update` there, run `python3 pack_lock.py`. The linker drops what the program
+`Cargo.lock` (updated directly with `cargo update`). The linker drops what the program
 does not reach. A release has the notices of all crates and of SQLite in `licenses/`. On macOS the program is also
 linked with the `Security` and `CoreFoundation` frameworks, which hold the trusted certificates.

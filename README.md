@@ -74,39 +74,45 @@ end
 
 | Area | State |
 |---|---|
-| Self-hosting | Fixed point on Linux x86_64 and macOS ARM64. `sal3` and every later generation are byte-identical on the same host and toolchain. |
-| Commands | `check`, `run`, `test`, `fmt`, `prove` and `emit` work. `prove` exits with 0 only when every obligation is proved. `build -o NAME` compiles and links a native program with Clang, and `-o NAME.ll` writes its LLVM IR instead. `build --target wasm` writes a module and a JavaScript loader. `check`, `fmt` and `test` take files and folders. `test` runs both `test` and `law` blocks as native code, or in the VM with `--vm`. |
+| Self-hosting | Fixed point on Linux x86_64 and macOS ARM64 (`seed-v3` in CI). `sal3` and every later generation are byte-identical on the same host and toolchain. |
+| Commands | `check`, `test`, `run`, `build`, `prove`, `emit`, `fmt`/`format`, `bindgen`, `help`, and `version` work. `prove` exits with 0 only when every obligation is proved, with `--solver rust\|auto\|z3\|lean`, `--write-proofs`, and `--proofs PATH` backed by the 7-rule trusted proof kernel. `build -o NAME` compiles and links a native program with Clang (or freestanding with `--no-runtime`), `--elide-proved` (default on `--release`) strips proved traps, `-o NAME.ll` writes LLVM IR, and `build --target wasm` writes a module and a JavaScript loader. `check`, `fmt`, and `test` take files and folders; `check` also supports `--audit` and `--write-lock`. |
+| Runtime | 100% pure-SAL runtime in `runtime/sal/` (zero C or assembly; stackful fibers via compiler `switchStack`), plus the hosted Rust FFI crate (`runtime/stdlib_ffi/`). |
+| Language & verification | Linear `Memory<item>` (soundness and erasure proved in `proofs/`), portable SIMD (`Vec4f`/`Vec4i`/`Vec8i`/`Vec16u8`), freestanding `--no-runtime`, `sal bindgen` C header binding generation, deterministic `--simulate --seed N`, `--fuzz`, `--coverage`, `--discarded`, and `--elide-proved`. |
 | LLVM backend | Emits textual IR, in 64 parallel shards for compiler builds. Clang optimizes and links it. |
 | Other targets | `emit` also writes `wasm`, `c`, `rust`, `swift`, `kotlin`, `js`, `st`, `wgsl`, `glsl`, `smt`, `lean` and `quint`. A target that cannot express a program refuses it. The formal targets warn about each declaration they leave out. `wasm` writes a binary file with `-o` and hex to stdout. |
-| Tests | `sal3 test` compiles the tests with Clang and runs them on all cores. `--filter` picks tests and laws by name. |
+| Tests | `sal3 test` compiles `test` and `law` blocks with Clang and runs them on all cores (or in the VM with `--vm`). Supports `--filter`, `--simulate --seed N`, `--fuzz`, `--coverage`, and `--discarded`. |
 | Bytecode VM | Runs `sal3 run` and `sal3 test --vm`, and needs no Clang. It cannot call the host, so code that performs I/O traps there. |
-| Standard library | 106 modules. The 9 pure subsystems pass natively and in the VM. The 9 hosted ones call a Rust library that comes with every release, so they only pass natively, as do `concurrent` and `net`, which need the fibers of the runtime. |
+| Standard library | 108 files across 21 subsystems (plus `ffi_codes.sal`). The 10 pure SAL subsystems (`audio`, `bytes`, `encoding`, `gfx`, `hash`, `json`, `math`, `plc`, `text`, `utf8`) pass natively and in the VM. The 9 hosted subsystems (`crypto`, `fs`, `http`, `ipc`, `log`, `os`, `proc`, `sqlite`, `time`) call a Rust library that comes with every release, so they only pass natively, as do `concurrent` and `net`, which need the fibers and sockets of the runtime. |
 | Language coverage | Programs that pass `check` but run differently in the VM and as native code are listed in [`known_gaps.py`](./tests/parity/known_gaps.py). No gap is known at the moment. |
 | Incremental builds | `check`, `emit` and `build` accept `--cache-dir`. See [`docs/INCREMENTAL.md`](./docs/INCREMENTAL.md). |
 
-Waves 1 to 5 of [`docs/ROADMAP.md`](./docs/ROADMAP.md) are in place and Wave 6 is under way. Its backends and its prover run from the command line.
+Waves 1 to 6 of [`docs/ROADMAP.md`](./docs/ROADMAP.md) and the 100% pure-SAL runtime cutover are complete. See [`docs/FEATURE_COMPLETE_PLAN.md`](./docs/FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](./docs/GPU_ARCHITECTURE_PLAN.md) for what comes next.
 
 ## Layout
 
-- `types/`: shared data types for tokens, AST, IR and bytecode
-- `kernels/`: 14 pure microkernels with Lean 4 proofs
+- `types/`: shared data types for spans, diagnostics, refined types, IR and bytecode
+- `kernels/`: 17 pure microkernels with Lean 4 proofs (1,815 obligations) and 6 Quint models
+- `proofs/`: 44-theorem Lean 4 heap memory model proving soundness and erasure of linear `Memory<item>` (0 `sorry`, 0 axioms)
+- `bindgen/`: `sal bindgen` Clang JSON AST C header binding generator
 - `frontend/`, `diag/`, `pkg/`, `util/`: lexer, parser, checker, formatter, diagnostics and module loading
-- `prove/`: prover, proof cache and solver protocol
+- `prove/`: prover, 7-rule trusted proof kernel, proof cache and solver protocol
 - `ir/`: lowering, ownership, check insertion, optimization and MIR verification
 - `backends/`: `llvm/`, `vm/` and the other emit targets
 - `shell/`: command line
-- `stdlib/`: standard library, described in [`docs/STDLIB.md`](./docs/STDLIB.md)
-- `runtime/`: the pure-SAL runtime (`sal/`) and the hosted library (`stdlib_ffi/`)
+- `stdlib/`: standard library (108 files across 21 subsystems), described in [`docs/STDLIB.md`](./docs/STDLIB.md)
+- `runtime/`: 100% pure-SAL runtime (`sal/`, zero C/assembly), ABI declarations (`abi.sal`), and hosted Rust FFI library (`stdlib_ffi/`)
 - `tests/`: bootstrap driver, oracle fixtures, parity and fuzz suite, Quint models
 - `benchmarks/`: 1M-line compiler benchmark and kernel benchmarks
 
 ## What Is Proved vs. What Is Tested
 
-**The compiler as a whole is not verified.** The proofs cover 14 small pure kernels. Everything around them is tested.
+**The compiler as a whole is not verified.** The proofs cover 17 small pure kernels and the 44-theorem Lean 4 heap memory model in `proofs/`. Everything around them is tested.
 
 ### Formally proved in Lean 4
 
-All 1,348 proof obligations in `kernels/*.sal` are checked by the Lean 4 kernel, with zero `sorry` and only Lean's standard axioms. They cover integer and decimal arithmetic, UTF-8, scanning, layout, copy-on-write, sequences, pools, interning, value-semantics aliasing, effects, types, check elision and MIR decision rules.
+All 1,815 proof obligations in `kernels/*.sal` are checked by the Lean 4 kernel, with zero `sorry` and only Lean's standard axioms. They cover integer and decimal arithmetic, UTF-8, scanning, layout, copy-on-write, sequences, pools, interning, value-semantics aliasing, effects, types, check elision, MIR decision rules, fiber memory, concurrency and scheduling.
+
+Separately, `proofs/MemoryModel/` contains 44 Lean 4 theorems (0 `sorry`, 0 axioms) proving soundness and erasure of linear `Memory<item>`.
 
 Read these limits before relying on them:
 
@@ -123,12 +129,12 @@ Read these limits before relying on them:
   - `scan`: line and column numbers below 2^32 - 1.
 - **The proofs are about SAL source.** They trust the translation to Lean and the compiler that builds the kernels.
 
-Quint models of `cow`, `pool` and `mvs` are also explored by simulation, and the traces are replayed against the compiled kernels. That is model-based testing, not proof.
+Quint models of `cow`, `pool`, `mvs`, `fiber_mem`, `conc` and `sched` are also explored by simulation, and the traces are replayed against the compiled kernels. That is model-based testing, not proof.
 
 ### Tested, not proved
 
 - **Frontend, lowering, MIR verification and backends:** unit tests, spec fixtures with expected results, and a seeded generator that compares a Python model, the VM and native code. Every run also replays the known gaps.
-- **C11 runtime:** its test program runs under ASan, UBSan, LSan and TSan, in both direct and checked-slot modes.
+- **Pure-SAL runtime:** `runtime/sal/` (zero C/assembly) runs its test suites under ASan, UBSan, LSan and TSan via `tests/runtime/run_sanitizers.py`.
 - **Standard library:** SAL `test`s and `law`s, plus Rust integration tests for the hosted half.
 - **Self-hosting:** consecutive generations are compared byte for byte. This shows the build is deterministic and stable. It does not show that the compiler is correct.
 
@@ -176,15 +182,13 @@ Try the example. `sal3 test` runs its tests and laws as native code. The VM behi
 
 [`ci.yml`](./.github/workflows/ci.yml) runs the style gates, runtime sanitizers, Rust shim, bootstrap, oracle, parity suite and example from a fresh clone. The Lean proofs, Quint models and SAL unit test suites are not in CI. They run as the suites in `sace.toml`.
 
-**C11 runtime under sanitizers.** Repeat with `-fsanitize=thread`, and with `-DSAL_RT_CHECKED_SLOTS=1` added:
+**Pure-SAL runtime under sanitizers.** Runs the pure-SAL runtime test suites (`runtime/sal/`) under ASan+UBSan+LSan and TSan:
 
 ```bash
-clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefined \
-  python3 tests/runtime/run_sanitizers.py
-./build/sal_rt_test
+python3 tests/runtime/run_sanitizers.py ./build/sal3
 ```
 
-**Rust shim:**
+**Rust hosted stdlib FFI:**
 
 ```bash
 (cd runtime/stdlib_ffi && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
@@ -196,7 +200,7 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefine
 python3 tests/parity/run_parity.py
 ```
 
-**List reads.** Generated code reads lists itself, except with `--release`. This compares each kind of read with the runtime call it replaces, with direct and with checked slots, and the layout that the compiler takes for granted with the structs of the runtime. `--layout` does only the last part, without a compiler:
+**List reads.** Generated code reads lists itself, except with `--release`. This compares each kind of read with the runtime call it replaces, and checks the layout that the compiler takes for granted against the runtime structs. `--layout` does only the last part, without a compiler:
 
 ```bash
 python3 tests/native/list_reads.py --sanitize
