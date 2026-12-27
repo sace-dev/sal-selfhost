@@ -7,6 +7,7 @@ const TMP_ATTEMPTS: u32 = 64;
 /// Most entries one walk may list.
 pub const MAX_WALK_ENTRIES: usize = 1 << 20;
 /// Sets `file`'s permission bits to `mode`, removing temp file `tmp` on failure.
+#[cfg(unix)]
 fn widen_temp(tmp: &Path, file: &File, mode: u32) -> io::Result<()> {
     file.set_permissions(Permissions::from_mode(mode)).inspect_err(|_| {
         let _ = fs::remove_file(tmp);
@@ -15,17 +16,23 @@ fn widen_temp(tmp: &Path, file: &File, mode: u32) -> io::Result<()> {
 // @sace-calls widen_temp
 /// Creates a fresh temp file in `dir` with `O_CREAT | O_EXCL` (never reuses an existing file).
 ///
-/// With `keep = Some(mode)` (replacing a regular file) the temp file is created `0o600` and only
-/// then set to `mode`, so it is never readable by anyone the replaced file did not admit. With
-/// `None` (a new file) it is created `0o666` minus the umask, the default of any new file.
+/// With `keep = Some(mode)` (replacing a regular file) on Unix the temp file is created `0o600`
+/// and only then set to `mode`.
 pub(crate) fn create_temp(dir: &Path, keep: Option<u32>) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
+    #[cfg(not(unix))]
+    let _ = keep;
     for _ in 0..TMP_ATTEMPTS {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".sal_tmp_{pid}_{seq}"));
-        match OpenOptions::new().write(true).create_new(true).mode(if keep.is_some() { 0o600 } else { 0o666 }).open(&tmp) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(if keep.is_some() { 0o600 } else { 0o666 });
+        match opts.open(&tmp) {
             Ok(file) => {
+                #[cfg(unix)]
                 if let Some(mode) = keep {
                     widen_temp(&tmp, &file, mode)?;
                 }
@@ -38,9 +45,7 @@ pub(crate) fn create_temp(dir: &Path, keep: Option<u32>) -> io::Result<(PathBuf,
     Err(last)
 }
 // @sace-calls write_atomic_durable
-/// Atomically replaces (or creates) `dest` with `data`, synced as `SyncStrength::PowerLoss`:
-/// readers see either the old file or the complete new one, a failure before the rename leaves
-/// neither a partial destination nor a temp file, and directory sync errors are returned.
+/// Atomically replaces (or creates) `dest` with `data`, synced as `SyncStrength::PowerLoss`.
 ///
 /// # Errors
 ///
@@ -51,8 +56,7 @@ pub fn write_atomic(dest: &Path, data: &[u8]) -> io::Result<()> {
 }
 // @sace-calls io_status
 /// Every entry under directory `root` down to `max_depth` levels (`1` = its direct children),
-/// as `/`-joined paths relative to `root`, sorted bytewise. Symbolic links are listed but never
-/// followed, and `root` itself must be a real directory (not a link).
+/// as `/`-joined paths relative to `root`, sorted bytewise.
 ///
 /// # Errors
 ///

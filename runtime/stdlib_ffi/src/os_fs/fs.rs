@@ -20,10 +20,13 @@ use crate::handles::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, ERR_LIMIT, ERR_OK, Han
 
 use crate::rt_bridge::{read_sal_bytes, read_sal_str};
 
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::Permissions;
 
 use std::io;
 
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use std::path::{Path, PathBuf};

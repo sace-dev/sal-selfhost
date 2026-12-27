@@ -8,6 +8,7 @@ use crate::rt_bridge::read_sal_str;
 
 use std::io::{self, ErrorKind};
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};

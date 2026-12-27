@@ -2,16 +2,18 @@
 # Standalone web installer for https://sal-lang.org/install.sh
 # Supports macOS (arm64) and Linux (x86_64, arm64).
 #   curl -fsSL https://sal-lang.org/install.sh | sh
-#   curl -fsSL https://sal-lang.org/install.sh | sh -s -- --version 0.1.0
+#   curl -fsSL https://sal-lang.org/install.sh | sh -s -- --version 0.1.0 --auto-install-clang
 set -eu
 
 sal_web_usage() {
     cat <<'USAGE'
-usage: install.sh [--version VERSION | --tarball PATH] [--force]
-  --version V     install a specific release version instead of the latest
-  --tarball PATH  install a local release archive (PATH.sha256 beside it)
-  --force         overwrite existing sal / sal3 commands in SAL_BIN_DIR
-Environment: SAL_HOME (~/.sal), SAL_BIN_DIR (~/.local/bin), SAL_RELEASE_BASE_URL
+usage: install.sh [--version VERSION | --tarball PATH] [--force] [--auto-install-clang | --skip-clang]
+  --version V           install a specific release version instead of the latest
+  --tarball PATH        install a local release archive (PATH.sha256 beside it)
+  --force               overwrite existing sal / sal3 / sal-lsp commands in SAL_BIN_DIR
+  --auto-install-clang  install clang automatically if missing
+  --skip-clang          do not prompt or install clang if missing
+Environment: SAL_HOME (~/.sal), SAL_BIN_DIR (~/.local/bin), SAL_RELEASE_BASE_URL, SAL_AUTO_INSTALL_CLANG
 USAGE
 }
 
@@ -69,13 +71,79 @@ sal_web_smoke() {
     "$1" check "$stage/smoke.sal" >/dev/null 2>&1 || sal_web_fail "smoke check failed for $1"
 }
 
+sal_web_clang_cmd() {
+    if [ "$target_os" = macos ]; then
+        if command -v xcode-select >/dev/null 2>&1; then
+            printf '%s' 'xcode-select --install'
+        elif command -v brew >/dev/null 2>&1; then
+            printf '%s' 'brew install llvm'
+        fi
+        return 0
+    fi
+    elevate=''
+    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+        elevate='sudo '
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+        printf '%s' "${elevate}apt-get update && ${elevate}apt-get install -y clang lld"
+    elif command -v dnf >/dev/null 2>&1; then
+        printf '%s' "${elevate}dnf install -y clang lld"
+    elif command -v pacman >/dev/null 2>&1; then
+        printf '%s' "${elevate}pacman -S --noconfirm clang lld"
+    elif command -v brew >/dev/null 2>&1; then
+        printf '%s' 'brew install llvm'
+    fi
+}
+
+sal_web_ensure_clang() {
+    if command -v clang >/dev/null 2>&1; then
+        return 0
+    fi
+    clang_cmd=$(sal_web_clang_cmd)
+    if [ "$skip_clang" = 1 ]; then
+        if [ -n "$clang_cmd" ]; then
+            sal_web_log "note: clang not found (needed for native builds). Install with: $clang_cmd"
+        else
+            sal_web_log "note: clang not found (needed for native builds). Install LLVM/Clang from https://releases.llvm.org/"
+        fi
+        return 0
+    fi
+    if [ "$auto_clang" = 1 ]; then
+        if [ -n "$clang_cmd" ]; then
+            sal_web_log "clang not found; installing with: $clang_cmd"
+            sh -c "$clang_cmd" || sal_web_log "warning: clang installation did not complete; run manually: $clang_cmd"
+        else
+            sal_web_log "warning: clang not found and no supported package manager detected; install LLVM/Clang from https://releases.llvm.org/"
+        fi
+        return 0
+    fi
+    if [ -t 0 ] && [ -n "$clang_cmd" ]; then
+        printf 'sal: clang is needed for native builds/tests. Install now (%s)? [y/N] ' "$clang_cmd"
+        read -r reply || reply=''
+        case $reply in
+            y | Y | yes | YES)
+                sh -c "$clang_cmd" || sal_web_log "warning: clang installation did not complete; run manually: $clang_cmd"
+                return 0 ;;
+        esac
+    fi
+    sal_web_log "note: clang was not found (needed for \`sal build\` and \`sal test --native\`)."
+    if [ -n "$clang_cmd" ]; then
+        sal_web_log "install it with: $clang_cmd"
+        sal_web_log "or re-run this installer with --auto-install-clang"
+    else
+        sal_web_log "install LLVM/Clang via your system package manager or https://releases.llvm.org/"
+    fi
+}
+
 sal_web_install() {
-    ver='' archive='' force=0
+    ver='' archive='' force=0 auto_clang=${SAL_AUTO_INSTALL_CLANG:-0} skip_clang=0
     while [ $# -gt 0 ]; do
         case $1 in
             --version) [ $# -ge 2 ] || sal_web_fail "--version requires a value"; ver=$2; shift ;;
             --tarball) [ $# -ge 2 ] || sal_web_fail "--tarball requires a path"; archive=$2; shift ;;
             --force) force=1 ;;
+            --auto-install-clang) auto_clang=1; skip_clang=0 ;;
+            --skip-clang) skip_clang=1; auto_clang=0 ;;
             -h | --help) sal_web_usage; exit 0 ;;
             *) sal_web_usage >&2; exit 2 ;;
         esac
@@ -131,6 +199,14 @@ sal_web_install() {
         rm -f "$target_link"
         ln -s "$dest_home/bin/sal" "$target_link"
     done
+    if [ -x "$dest_home/bin/sal-lsp" ]; then
+        target_link="$dest_bin/sal-lsp"
+        if [ -e "$target_link" ] && [ ! -h "$target_link" ] && [ "$force" != 1 ]; then
+            sal_web_fail "$target_link exists (pass --force to replace)"
+        fi
+        rm -f "$target_link"
+        ln -s "$dest_home/bin/sal-lsp" "$target_link"
+    fi
 
     sal_web_smoke "$dest_bin/sal"
     sal_web_log "installed SAL $(cat "$dest_home/VERSION") into $dest_home"
@@ -138,6 +214,7 @@ sal_web_install() {
         *:"$dest_bin":*) ;;
         *) sal_web_log "add to PATH: export PATH=\"$dest_bin:\$PATH\"" ;;
     esac
+    sal_web_ensure_clang
 }
 
 sal_web_install "$@"

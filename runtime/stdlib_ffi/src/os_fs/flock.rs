@@ -1,22 +1,21 @@
-//! `stdlib::fs` advisory file locks: POSIX `flock(2)` on a descriptor owned by a
-//! [`HandleTable`] entry, wrapped in SAL by the linear `must record FileLock` so the checker
-//! forces every lock to be released through `unlock(take lock)`.
-//!
-//! `flock` locks belong to the open file description, so two locks taken through separate
-//! [`sal_std_fs_lock`] calls conflict even inside one process (and across processes). Closing
-//! the descriptor (unlock, or process exit) always releases the lock.
+//! `stdlib::fs` advisory file locks: POSIX `flock(2)` on Unix and `LockFileEx` on Windows,
+//! owned by a [`HandleTable`] entry and wrapped in SAL by the linear `must record FileLock`.
 
 use crate::ffi_helpers;
-use crate::handles::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, ERR_LIMIT, ERR_OK, ERR_TIMEOUT, HandleTable};
+use crate::handles::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, ERR_LIMIT, ERR_OK, HandleTable};
+#[cfg(unix)]
+use crate::handles::ERR_TIMEOUT;
 use std::fs::{File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-/// Every held lock: the open lock file whose descriptor carries the `flock`.
+/// Every held lock: the open lock file whose descriptor/handle carries the OS lock.
 static LOCKS: HandleTable<File> = HandleTable::new();
 
 /// `flock(file, op)`, retrying on `EINTR`.
+#[cfg(unix)]
 fn flock_fd(file: &File, op: libc::c_int) -> io::Result<()> {
     loop {
         // SAFETY: `file` owns a live descriptor for the whole call; `flock` only reads its two
@@ -31,8 +30,7 @@ fn flock_fd(file: &File, op: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Opens (creating if needed, never truncating) the lock file `path`; falls back to read-only
-/// for an existing file the caller may not write (`flock` works on any descriptor).
+/// Opens (creating if needed, never truncating) the lock file `path`; falls back to read-only.
 fn open_lock_file(path: &Path) -> io::Result<File> {
     match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => File::open(path),
@@ -44,25 +42,27 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 // @sace-calls flock_fd
 // @sace-calls io_status
 // @sace-calls insert
-/// Locks `path` (shared or exclusive) and returns the lock's handle. Blocking unless
-/// `non_blocking`, in which case a lock held elsewhere is `ERR_TIMEOUT` (`EWOULDBLOCK`).
+/// Locks `path` (shared or exclusive) and returns the lock's handle.
 ///
 /// # Errors
 ///
-/// A [`crate::handles`] status: `ERR_TIMEOUT` when a non-blocking lock is busy, the open or
-/// `flock` error otherwise, `ERR_LIMIT` if the handle table is exhausted.
+/// `ERR_TIMEOUT` when a non-blocking lock is busy, the OS error otherwise, or `ERR_LIMIT`.
 pub fn lock_path(path: &Path, exclusive: bool, non_blocking: bool) -> Result<i64, i32> {
     let file = open_lock_file(path).map_err(|e| ffi_helpers::io_status(&e))?;
-    let mut op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
-    if non_blocking {
-        op |= libc::LOCK_NB;
+    #[cfg(unix)]
+    {
+        let mut op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        if non_blocking {
+            op |= libc::LOCK_NB;
+        }
+        match flock_fd(&file, op) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(ERR_TIMEOUT),
+            Err(e) => return Err(ffi_helpers::io_status(&e)),
+        }
     }
-    match flock_fd(&file, op) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(ERR_TIMEOUT),
-        Err(e) => return Err(ffi_helpers::io_status(&e)),
-    }
-    // Handle exhaustion drops `file`, which closes the descriptor and releases the lock.
+    #[cfg(windows)]
+    super::win_os::lock_file(&file, exclusive, non_blocking)?;
     match LOCKS.insert(file) {
         0 => Err(ERR_LIMIT),
         handle => Ok(handle),
@@ -72,15 +72,18 @@ pub fn lock_path(path: &Path, exclusive: bool, non_blocking: bool) -> Result<i64
 // @sace-calls remove
 // @sace-calls flock_fd
 // @sace-calls io_status
-/// Releases lock `h` and closes its file; `h` is dead afterwards even if `LOCK_UN` failed (the
-/// close releases the lock anyway).
+/// Releases lock `h` and closes its file; `h` is dead afterwards even if unlock failed.
 ///
 /// # Errors
 ///
-/// `ERR_INVALID_HANDLE` for an unknown, stale or already released handle; the `LOCK_UN` error.
+/// `ERR_INVALID_HANDLE` for an unknown, stale or already released handle; the unlock error.
 pub fn unlock_handle(h: i64) -> Result<(), i32> {
     let file = LOCKS.remove(h).ok_or(ERR_INVALID_HANDLE)?;
-    flock_fd(&file, libc::LOCK_UN).map_err(|e| ffi_helpers::io_status(&e))
+    #[cfg(unix)]
+    let res = flock_fd(&file, libc::LOCK_UN);
+    #[cfg(windows)]
+    let res = file.unlock();
+    res.map_err(|e| ffi_helpers::io_status(&e))
 }
 
 // @sace-calls sal_path

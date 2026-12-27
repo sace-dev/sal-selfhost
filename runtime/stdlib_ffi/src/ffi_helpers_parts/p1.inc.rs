@@ -5,11 +5,25 @@ const POLL_MAX: Duration = Duration::from_millis(10);
 /// The stable [`crate::handles`] status of an operating-system error.
 #[must_use]
 pub fn io_status(err: &io::Error) -> i32 {
+    #[cfg(unix)]
     match err.raw_os_error() {
         Some(libc::EACCES | libc::EPERM | libc::EROFS) => return ERR_PERMISSION,
         Some(libc::ENAMETOOLONG | libc::EFBIG | libc::EMFILE | libc::ENFILE | libc::ELOOP) => return ERR_LIMIT,
         Some(libc::ENOTDIR) => return ERR_NOT_FOUND,
         Some(libc::EISDIR | libc::EINVAL) => return ERR_INVALID_ARG,
+        _ => {}
+    }
+    #[cfg(windows)]
+    match err.raw_os_error() {
+        // ERROR_ACCESS_DENIED (5), ERROR_WRITE_PROTECT (19)
+        Some(5 | 19) => return ERR_PERMISSION,
+        // ERROR_TOO_MANY_OPEN_FILES (4), ERROR_FILENAME_EXCED_RANGE (206),
+        // ERROR_FILE_TOO_LARGE (223), ERROR_CANT_RESOLVE_FILENAME (1921)
+        Some(4 | 206 | 223 | 1921) => return ERR_LIMIT,
+        // ERROR_PATH_NOT_FOUND (3), ERROR_DIRECTORY (267)
+        Some(3 | 267) => return ERR_NOT_FOUND,
+        // ERROR_INVALID_PARAMETER (87)
+        Some(87) => return ERR_INVALID_ARG,
         _ => {}
     }
     match err.kind() {
