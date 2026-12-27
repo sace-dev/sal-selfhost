@@ -1,5 +1,7 @@
 # From checked source to shared MIR
 
+> **Historical Wave 3 Handoff Record:** Captured the Wave 3 frontend-to-MIR seam; `ir/elide_apply.sal`, `prove/cert_rules.sal`, and `--elide-proved` have since shipped on top of this pipeline.
+
 ## Entry points
 
 - `frontend::flat_check::driver::checkFlatSources(files, strictImports)` checks
@@ -34,11 +36,12 @@ as proof inputs; do not translate runtime contract traps into assumptions.
 Emit pure FIR with canonical alpha-normal printing and hashing. This branch
 does not depend on executable elision or target-specific trap expansion.
 
-Executable MIR continues through `elide_apply` (certificates via
-`kernels::elide`), `secret_lower` (scrubs), `cow_lower` (retain, detach and
-drop via `kernels::cow`), `opt` (trap-preserving arithmetic) and `check_lower`
-(checked intrinsics or explicit traps). Only verified final MIR goes to
-`backends/vm/compile_bc.sal`; the interpreter executes bytecode, not AST.
+Executable MIR continues through `ir/elide_apply.sal` (certificates via
+`kernels::elide` and `prove/cert_rules.sal`), `ir/secret_lower.sal` (scrubs),
+`ir/cow_lower.sal` (retain, detach and drop via `kernels::cow`), `ir/opt.sal`
+(trap-preserving arithmetic) and `ir/check_lower.sal` (checked intrinsics or
+explicit traps). Only verified final MIR goes to `backends/vm/compile_bc.sal`;
+the interpreter executes bytecode, not AST.
 
 After **each** MIR stage the IR driver must walk the output and derive
 path-sensitive facts. `kernels/mir_verify.sal` checks individual queries,

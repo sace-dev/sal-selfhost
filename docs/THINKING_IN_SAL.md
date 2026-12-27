@@ -1,6 +1,6 @@
 # Thinking in SAL
 
-This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact rules in [`SEMANTICS.md`](./spec/SEMANTICS.md), complete programs in [`patterns/`](./patterns/).
+This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact rules in [`SEMANTICS.md`](./spec/SEMANTICS.md), design principles in [`TENETS.md`](./TENETS.md), and habit guides in [`RUST_BRAIN.md`](./RUST_BRAIN.md).
 
 ## Four Questions Before You Write
 
@@ -16,7 +16,7 @@ This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact
 
 **3. What is already guaranteed?** Do not test again what the signature or the loop promises.
 - A function without `effects` allocates nothing and does no I/O, and neither does anything it calls.
-- `requires` and refined parameters are checked on entry, so the body relies on them. A cast to a refined type and a refined record field are not checked yet; use `requires` there.
+- `requires` and refined parameters are checked on entry, so the body relies on them. Refined record fields are wired into Tier 0 proving and release check elision via `prove/refined_fields.sal`; for casts to a refined type, pair them with `requires` or an explicit guard.
 - Integer arithmetic and `listGet` trap instead of going wrong. Only `listSet` is quiet: beyond the end it changes nothing and returns `false`.
 - `for index in 0..listLength(items)` fixes its range at the start, and `for item in items` does not let the body change `items`.
 
@@ -66,7 +66,7 @@ end
 ```
 
 - **Rows** fit data that is large, walked often or changed by position. Items of numbers, `Bool`s and records of these lie side by side in the list (`7050b4409496`). A `Bool` of its own takes one byte there, a number of up to 64 bits takes eight, and a record takes the size of its fields. A `String` or `List` field puts each item in a box, so store a number that stands for the name.
-- **`Own`** fits a recursive value that you build and fold by its shape, as in [pattern 04](./patterns/04_mvs_edit_and_cow_own_tree.sal). The compiler's MIR and FIR still use it. No prover handles recursive functions yet, so cover such a fold with tests.
+- **`Own`** fits a recursive value (such as a tree or AST node) that you build and fold by its shape, using `edit` for in-place updates while sharing unchanged subtrees via copy-on-write. The compiler's MIR and FIR still use it. No prover handles recursive functions yet, so cover such a fold with tests.
 - **Gain:** `check` went from 1,850 to 127 ms while the whole frontend moved to rows. Other changes are in that number too.
 
 ### One owner while you write
@@ -100,7 +100,7 @@ A few `+` outside a loop are fine. The same goes for a table: `listIndexOf(words
 
 ## Loops and SIMD
 
-A list that a loop only reads cannot change under it: no other name can write to it. So the compiler may find the buffer once, check a whole block at a time and leave the rest to LLVM. Write the plain loop:
+A list that a loop only reads cannot change under it: no other name can write to it. Write the plain `for` loop when traversing a list:
 ```sal
 function sumOf(values: List<Int>) returns Int
 do
@@ -113,6 +113,6 @@ end
 ```
 
 - Keep such a loop to reads at its own index, comparisons and sums. Put pushes and other writes in another loop.
-- Do not unroll it or split it into lanes by hand. That hides the shape that the compiler looks for.
-- **Not on main yet:** a prototype on the branch `spike/simd-loops-r1` (`d5f3740ff522`) took this sum from 1.47 to about 0.10 ns per element. Today each element is still checked by itself.
+- **`--elide-proved` bounds-check elision (shipped on `main`, default on `--release`):** Proved loop bounds and arithmetic checks are elided automatically in release builds (pass `--no-elide-proved` to keep every runtime check).
+- **Portable SIMD (shipped on `main`):** For explicit data-parallel vector math, SAL provides portable SIMD types (`Vec4f`, `Vec4i`, `Vec8i`, `Vec16u8`) directly on `main`—no manual scalar unrolling needed.
 - Use `while` when the end moves, as in a worklist that grows while you work through it. A `for` would stop at the old end.

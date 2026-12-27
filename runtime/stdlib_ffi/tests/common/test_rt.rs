@@ -9,6 +9,7 @@ thread_local! {
     static STRINGS: RefCell<BTreeMap<i64, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
     static BYTES: RefCell<BTreeMap<i64, (Vec<u8>, bool)>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT: Cell<i64> = const { Cell::new(1) };
+    static REFUSE_NEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 static EMPTY: [u8; 1] = [0];
@@ -68,6 +69,9 @@ pub extern "C" fn sal_rt_bytes_len(handle: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sal_rt_bytes_from_slice(ptr: *const u8, len: i64) -> i64 {
+    if REFUSE_NEXT.replace(false) {
+        return 0;
+    }
     // SAFETY: forwarded caller contract.
     let Some(slice) = (unsafe { copy_slice(ptr, len) }) else { return 0 };
     let id = next_id();
@@ -95,4 +99,12 @@ pub fn retain_symbols() -> usize {
         sal_rt_secret_scrub_bytes as *const u8,
     ];
     std::hint::black_box(syms).len()
+}
+
+pub fn is_secret(handle: i64) -> bool {
+    BYTES.with_borrow(|s| s.get(&handle).is_some_and(|(_, secret)| *secret))
+}
+
+pub fn refuse_next() {
+    REFUSE_NEXT.set(true);
 }

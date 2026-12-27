@@ -62,18 +62,3 @@ pub extern "C" fn sal_std_log_captured_byte(index: i64) -> i64 {
 pub extern "C" fn sal_std_log_clear_captured() -> i64 {
     i64::try_from(take_captured_text().len()).unwrap_or(i64::MAX)
 }
-/// `sal_std_time_*` and `sal_std_log_*` JIT exports.
-#[must_use]
-pub(crate) fn time_log_jit_symbols() -> &'static [JitSymbol] {
-    const SYMBOLS: &[JitSymbol] = jit_symbols![
-        sal_std_time_monotonic_ns,
-        sal_std_time_unix_ms,
-        sal_std_time_sleep_ms,
-        sal_std_log_write,
-        sal_std_log_set_capture,
-        sal_std_log_captured_len,
-        sal_std_log_captured_byte,
-        sal_std_log_clear_captured,
-    ];
-    SYMBOLS
-}

@@ -3,7 +3,7 @@ mod tests {
     use super::{
         clamp_non_negative, log_write_text, sal_std_log_captured_byte, sal_std_log_captured_len, sal_std_log_clear_captured,
         sal_std_log_set_capture, sal_std_log_write, sal_std_time_monotonic_ns, sal_std_time_sleep_ms, sal_std_time_unix_ms,
-        saturate_i64, take_captured_text, terminated, time_log_jit_symbols, view_text,
+        saturate_i64, take_captured_text, terminated, view_text,
     };
     use crate::handles::{ERR_INVALID_ARG, ERR_OK};
 
@@ -70,13 +70,4 @@ mod tests {
         assert_eq!(take_captured_text(), "", "capture off yields empty text");
     }
 
-    #[test]
-    fn symbol_table_names_are_unique_and_prefixed() {
-        let names: Vec<&str> = time_log_jit_symbols().iter().map(|(n, _)| *n).collect();
-        let mut sorted = names.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), 8);
-        assert!(names.iter().all(|n| n.starts_with("sal_std_time_") || n.starts_with("sal_std_log_")));
-    }
 }

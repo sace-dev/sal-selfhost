@@ -69,8 +69,9 @@ sal3 build --release --incremental -o build/app lib.sal app.sal
 ```
 
 `--release` makes the linker optimize the program across symbols and into the
-C runtime. The build model stays: each symbol, and each file of the runtime,
-becomes an object of its own, but one of LLVM bitcode. ThinLTO then optimizes
+pure-SAL runtime (`runtime/sal/`). The build model stays: each symbol, and each
+runtime ABI unit staged by `shell/symbol_release.sal`, becomes an object of its
+own in LLVM bitcode. ThinLTO then optimizes
 each of them together with the small functions it inlines from others. With a
 cache the results stay in `<cache>/thinlto`, so an edit costs the symbol
 itself and those that inlined it.
@@ -78,8 +79,9 @@ itself and those that inlined it.
 - List reads stay calls of the runtime, which ThinLTO then inlines. A plain
   build reads lists in generated code instead. The keys of objects tell the
   two apart, so both modes can share a cache.
-- The runtime is compiled from the sources that come with SAL, by the Clang
-  that also links. `libsal_rt.a` holds machine code and plays no part in it.
+- The pure-SAL runtime (`runtime/sal/`) is emitted to LLVM IR and compiled to
+  ThinLTO bitcode via `shell/symbol_release.sal` by the Clang that also links.
+  `libsal_rt.a` holds machine code and plays no part in it.
 - Each mode has a manifest of its own, `symbols.manifest` and
   `symbols.manifest.release`.
 - It needs the native target and `-o PROGRAM`.
@@ -179,7 +181,7 @@ file locking.
 
 ## Native objects
 
-| Mode | Cache under the supplied directory | LLVM shards | C runtime | Link |
+| Mode | Cache under the supplied directory | LLVM shards | Pure-SAL runtime (`runtime/sal/`) | Link |
 | --- | --- | --- | --- | --- |
 | `--dev` | `dev/` | `-O0` | `-O2` | lld, pthreads |
 | `--release` | `release/` | `-O2 -flto=thin` | `-O2 -flto=thin` | lld, pthreads, cached ThinLTO |
@@ -187,8 +189,9 @@ file locking.
 `--release` passes `--runtime-calls` to `sal emit llvm` if the compiler knows it. List reads then stay calls of the runtime, which ThinLTO inlines, as with `sal build --release`. The bootstrap does the same.
 
 Each mode locks its cache and seals a manifest with SHA-256. The keys cover
-ordered SAL paths and content, compiler and tool binaries, driver, flags,
-C sources, headers and included fragments. Stable file stamps can reuse a
+ordered SAL paths and content (including the pure-SAL runtime sources in
+`runtime/sal/`), compiler and tool binaries, driver, flags, and the compiler's
+own `tests/bootstrap/sal1_main.c` entry stub. Stable file stamps can reuse a
 digest. A stamp observed within two seconds of modification or inode change
 requires another read even if the next build runs much later. The driver
 verifies IR, object and executable identities before reusing a linked output.

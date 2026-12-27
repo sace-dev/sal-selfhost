@@ -49,19 +49,3 @@ fn random_bytes_and_constant_time_compare() {
     assert_eq!(sal_std_crypto_secret_eq(cr_secret(b"k"), cr_secret(b"k")), 1);
     assert_eq!(sal_std_crypto_secret_eq(cr_secret(b"k"), cr_secret(b"j")), 0);
 }
-// @sace-calls stdlib_jit_symbols
-#[test]
-fn every_crypto_export_is_registered_once() {
-    let names: Vec<&str> = stdlib_jit_symbols().iter().map(|(name, _)| *name).collect();
-    let unique: BTreeSet<&str> = names.iter().copied().collect();
-    assert_eq!(unique.len(), names.len(), "duplicate JIT symbol");
-    let ours: Vec<&str> = names.iter().copied().filter(|n| n.starts_with("sal_std_crypto_")).collect();
-    assert_eq!(ours.len(), 46, "{ours:?}");
-    let mut sorted = ours.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, ours, "crypto exports are registered in name order");
-    for want in ["sal_std_crypto_keyring_seal", "sal_std_crypto_kem_decapsulate", "sal_std_crypto_compat_rsa_pss_verify", "sal_std_crypto_open_count"] {
-        assert!(ours.contains(&want), "{want} missing");
-    }
-    assert!(stdlib_jit_symbols().iter().all(|(_, addr)| !addr.is_null()));
-}

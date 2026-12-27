@@ -18,8 +18,6 @@ pub mod prim;
 
 pub mod provider;
 
-use crate::JitSymbol;
-
 use crate::handles::{ERR_INVALID_ARG, ERR_LIMIT, ERR_NOT_FOUND, ERR_PERMISSION};
 
 use crate::rt_bridge::read_sal_bytes;
@@ -30,4 +28,3 @@ pub use crate::handles::{ERR_CRYPTO, ERR_POLICY};
 
 include!("crypto_parts/p1.inc.rs");
 include!("crypto_parts/p2.inc.rs");
-include!("crypto_parts/p3.inc.rs");

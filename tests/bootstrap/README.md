@@ -48,7 +48,7 @@ and runtime sources, plus the link. They exclude emission and auditing.
 
 ## The seed in CI
 
-`ci.yml` downloads a Linux x86_64 `sal3` from the `seed` release and accepts
+`ci.yml` downloads a Linux x86_64 `sal3` from the `seed-v3` release (100% pure-SAL, zero-C runtime) and accepts
 it only with the SHA-256 written there. The repository variables
 `SAL3_SEED_URL` and `SAL3_SEED_SHA256` override both. `release.yml` starts from
 the same seed. For macOS the seed emits its own LLVM IR on Linux, and the macOS
@@ -57,7 +57,7 @@ that passed a full bootstrap, then change the SHA-256 in both workflows:
 
 ```sh
 cp build/sal3 sal3-linux-x86_64
-gh release upload seed sal3-linux-x86_64 --clobber
+gh release upload seed-v3 sal3-linux-x86_64 --clobber
 sha256sum sal3-linux-x86_64
 ```
 
@@ -65,7 +65,7 @@ The first time, create the release instead. It must be a prerelease, because
 the installer takes the latest full release:
 
 ```sh
-gh release create seed sal3-linux-x86_64 --prerelease --title "Bootstrap seed" \
+gh release create seed-v3 sal3-linux-x86_64 --prerelease --title "Bootstrap seed" \
   --notes "The sal3 that CI starts from. To use SAL, install a release."
 ```
 
@@ -117,7 +117,7 @@ backend of this tree with the installed `sal3`, or `SAL3_BIN`. An emitter is
 split into arguments without a shell and writes IR to stdout; without a
 source placeholder it receives `--entry NAME FILE`. For each integer run/trap
 directive the harness links an Int64 C caller with the exported function and
-`sal_rt_*.c`, then compares status, stdout bytes and MIR trap number. A native
+the pure-SAL runtime (`runtime/sal/`), then compares status, stdout bytes and MIR trap number. A native
 trap must exit 1 and report `trap N` on stderr. The C caller checks the sticky
 error via `sal_rt_take_arith_error` when linked. A bare crash is never
 accepted as a trap. Sanitizer reports fail the run.

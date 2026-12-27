@@ -69,28 +69,6 @@ fn captured_lines_are_exact_and_per_thread() {
     assert_eq!(write_view(4, b"after capture: stderr"), 0);
     assert_eq!(take_captured_text(), "");
 }
-// @sace-calls stdlib_jit_symbols
-// @sace-calls link_runtime
-#[test]
-fn time_and_log_exports_are_registered_for_the_jit() {
-    common::link_runtime();
-    let want = [
-        "sal_std_time_monotonic_ns",
-        "sal_std_time_unix_ms",
-        "sal_std_time_sleep_ms",
-        "sal_std_log_write",
-        "sal_std_log_set_capture",
-        "sal_std_log_captured_len",
-        "sal_std_log_captured_byte",
-        "sal_std_log_clear_captured",
-    ];
-    let symbols = stdlib_jit_symbols();
-    for name in want {
-        assert_eq!(symbols.iter().filter(|(n, a)| *n == name && !a.is_null()).count(), 1, "{name}");
-    }
-    let addr = symbols.iter().find(|(n, _)| *n == "sal_std_time_unix_ms").map(|(_, a)| *a);
-    assert_eq!(addr, Some(sal_std_time_unix_ms as *const u8));
-}
 const SECRET_STRING_USER: &str = "function leak(s: Secret<String>) returns Unit effects [log, alloc]\ndo\n  let fs: List<stdlib::log::LogField> = listNew()\n  stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Info, false), s, fs)\nend\n";
 const SECRET_INT_USER: &str = "function leakInt(k: Secret<Int>) returns Unit effects [log, alloc]\ndo\n  let fs: List<stdlib::log::LogField> = listNew()\n  stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Warn, true), k, fs)\nend\n";
 const SECRET_FIELD_USER: &str = "function leakField(s: Secret<String>) returns Unit effects [log, alloc]\ndo\n  var fs: List<stdlib::log::LogField> = listNew()\n  listPush(fs, stdlib::log::field(\"token\", s))\n  stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Info, false), \"login\", fs)\nend\n";
