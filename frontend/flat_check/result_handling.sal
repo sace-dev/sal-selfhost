@@ -1,0 +1,406 @@
+namespace frontend.flat_check.result_handling
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_targets
+
+  -- Dedicated must-handle obligation tracking for non-linear `Result<T, E>` values.
+  -- Independent of `must` resource linearity: copyable `Result<T, E>` stays copyable,
+  -- inspectable via `isOk`/`isErr`, storable in containers, and usable in contracts,
+  -- while forbidding silent discards, unhandled overwrites, and scope exits.
+  function resultBits(walk: SafetyWalk, id: Int) returns Int
+  do
+    if needsResultHandling(walk, id)
+      return bitMustHandle()
+    end
+    return 0
+  end
+
+  function resultSlotOf(walk: SafetyWalk, node: Int) returns Int
+  do
+    var current = node
+    while current != 0 and nodeTag(nodeOf(walk, current)) == tagGroup()
+      current = leftOf(nodeOf(walk, current))
+    end
+    if current == 0
+      return 0
+    end
+    let row = nodeOf(walk, current)
+    if nodeTag(row) != tagName()
+      return 0
+    end
+    return localOf(walk, row)
+  end
+
+  function markResultHandled(edit walk: SafetyWalk, slot: Int) effects [alloc]
+  do
+    if slot == 0 or walk.flow.inContract
+      return
+    end
+    if slotHas(walk, slot, bitMustHandle()) and not slotHas(walk, slot, bitResultHandled())
+      addSlotBits(edit walk, slot, bitResultHandled())
+      pushTrail(edit walk.handled, slot << 1)
+    end
+  end
+
+  function rearmResultSlot(edit walk: SafetyWalk, slot: Int) effects [alloc]
+  do
+    if slot == 0 or walk.flow.inContract
+      return
+    end
+    if slotHas(walk, slot, bitMustHandle()) and slotHas(walk, slot, bitResultHandled())
+      clearSlotBits(edit walk, slot, bitResultHandled())
+      pushTrail(edit walk.handled, slot << 1 | 1)
+    end
+  end
+
+  function dischargeResultExpression(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let slot = resultSlotOf(walk, node)
+    if slot != 0
+      markResultHandled(edit walk, slot)
+    end
+  end
+
+  function undoHandled(edit walk: SafetyWalk, mark: Int) effects [alloc]
+  do
+    while walk.handled.count > mark
+      walk.handled.count = walk.handled.count - 1
+      let entry = listGet(walk.handled.items, walk.handled.count)
+      let slot = entry >> 1
+      if slot <= walk.slotCount
+        if entry & 1 == 0
+          clearSlotBits(edit walk, slot, bitResultHandled())
+        else
+          addSlotBits(edit walk, slot, bitResultHandled())
+        end
+      end
+    end
+  end
+
+  -- Records the final handled/re-armed state of every slot touched on a live branch path.
+  function recordHandledPath(edit walk: SafetyWalk, start: Int) effects [alloc]
+  do
+    for position in start..walk.handled.count
+      let slot = listGet(walk.handled.items, position) >> 1
+      if slot > walk.slotCount
+        continue
+      end
+      var seenLater = false
+      for later in position + 1..walk.handled.count
+        if listGet(walk.handled.items, later) >> 1 == slot
+          seenLater = true
+          break
+        end
+      end
+      if not seenLater
+        if slotHas(walk, slot, bitResultHandled())
+          pushTrail(edit walk.pendingHandled, slot << 1)
+        else
+          pushTrail(edit walk.pendingHandled, slot << 1 | 1)
+        end
+      end
+    end
+  end
+
+  function joinHandledPaths(edit walk: SafetyWalk, pendingStart: Int, livePaths: Int) effects [alloc]
+  do
+    var bound = walk.slotCount + 1
+    while walk.pendingHandled.count > pendingStart
+      var slot = 0
+      var handledCount = 0
+      var rearmedCount = 0
+      for position in pendingStart..walk.pendingHandled.count
+        let entry = listGet(walk.pendingHandled.items, position)
+        let candidate = entry >> 1
+        if candidate == slot
+          if entry & 1 == 0
+            handledCount = handledCount + 1
+          else
+            rearmedCount = rearmedCount + 1
+          end
+        else if candidate < bound and candidate > slot
+          slot = candidate
+          if entry & 1 == 0
+            handledCount = 1
+            rearmedCount = 0
+          else
+            handledCount = 0
+            rearmedCount = 1
+          end
+        end
+      end
+      if slot == 0
+        break
+      end
+      bound = slot
+      if rearmedCount > 0
+        rearmResultSlot(edit walk, slot)
+      else if livePaths > 0 and handledCount == livePaths
+        markResultHandled(edit walk, slot)
+      end
+    end
+    walk.pendingHandled.count = pendingStart
+  end
+
+  -- Snapshots outer `Result` slots handled at loop entry (bit 20) and saves any enclosing
+  -- loop tracking bits (bits 20..21) so nested loops restore cleanly.
+  function beginLoopResultTracking(edit walk: SafetyWalk) returns List<Int> effects [alloc]
+  do
+    var saved: List<Int> = listNew()
+    if walk.mustHandleSlots == 0 or walk.flow.inContract
+      return saved
+    end
+    for slot in walk.flow.firstSlot + 1..walk.slotCount + 1
+      let bits = listGet(walk.states, slot)
+      if bits & bitMustHandle() == 0 or bits & bitHidden() != 0
+        continue
+      end
+      let previous = bits >> 20 & 3
+      if previous != 0
+        listPush(saved, slot << 2 | previous)
+        clearSlotBits(edit walk, slot, 3145728)
+      end
+      if bits & bitResultHandled() != 0
+        addSlotBits(edit walk, slot, 1048576)
+      end
+    end
+    return saved
+  end
+
+  -- Checks or records outer `Result` slots that were handled at loop entry (bit 20) and
+  -- are unhandled at `break`, `continue`, or normal end of loop body (`keyword == ""`).
+  function checkLoopResultExit(edit walk: SafetyWalk, node: Int, keyword: String) effects [alloc]
+  do
+    if walk.mustHandleSlots == 0 or walk.flow.inContract
+      return
+    end
+    let settled = bitResultHandled() | bitMoved() | bitHidden() | bitDeferTake()
+    for slot in walk.flow.firstSlot + 1..walk.flow.loopSlots + 1
+      let bits = listGet(walk.states, slot)
+      if bits & bitMustHandle() != 0 and bits & 1048576 != 0 and bits & settled == 0
+        if keyword == "break"
+          addSlotBits(edit walk, slot, 2097152)
+        else
+          let origin = slotAt(walk, slot).node
+          let line = lineOf(edit walk, origin)
+          let name = slotName(walk, slot)
+          let suffix = if stringLength(keyword) == 0
+            "before loop iteration ends"
+          else
+            "before `" + keyword + "`"
+          end
+          let message = "unhandled `Result` value `" + slotText(walk, slot) + "` (bound at line " + integerText(line) + ") must be handled " + suffix
+          let hint = "handle `" + name + "` with `match`, `try`, `return`, `unwrapOr`, or `ignoreResult(" + name + ")` before the next iteration"
+          reportSafety(edit walk, Note(node, message, hint))
+          if stringLength(keyword) == 0
+            addSlotBits(edit walk, slot, 2097152)
+          end
+        end
+      end
+    end
+  end
+
+  -- Clears this loop tracking bits, keeps outer `Result` slots re-armed on a reachable
+  -- loop exit (bit 21) unhandled after `undoHandled`, and restores enclosing loop bits.
+  function endLoopResultTracking(edit walk: SafetyWalk, saved: List<Int>) effects [alloc]
+  do
+    if walk.mustHandleSlots > 0 and not walk.flow.inContract
+      for slot in walk.flow.firstSlot + 1..walk.slotCount + 1
+        let wasBreakUnhandled = slotHas(walk, slot, 2097152)
+        clearSlotBits(edit walk, slot, 3145728)
+        if wasBreakUnhandled
+          rearmResultSlot(edit walk, slot)
+        end
+      end
+    end
+    for position in 0..listLength(saved)
+      let entry = listGet(saved, position)
+      let slot = entry >> 2
+      if slot <= walk.slotCount
+        addSlotBits(edit walk, slot, (entry & 3) << 20)
+      end
+    end
+  end
+
+  function checkResultDiscard(edit walk: SafetyWalk, id: Int, node: Int) effects [alloc]
+  do
+    if needsResultHandling(walk, id)
+      let message = "unhandled `Result` value of type `" + typeText(walk, id) + "` cannot be discarded"
+      let hint = "handle the `Result` with `match`, `try`, `unwrapOr`, or `ignoreResult(...)`"
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  function checkUnhandledResults(edit walk: SafetyWalk, first: Int, node: Int) effects [alloc]
+  do
+    if walk.mustHandleSlots == 0 or walk.flow.inContract
+      return
+    end
+    let settled = bitResultHandled() | bitMoved() | bitHidden() | bitDeferTake()
+    var slot = walk.slotCount
+    while slot > first
+      if listGet(walk.states, slot) & (bitMustHandle() | settled) == bitMustHandle()
+        let origin = slotAt(walk, slot).node
+        let line = lineOf(edit walk, origin)
+        let name = slotName(walk, slot)
+        let message = "unhandled `Result` value `" + slotText(walk, slot) + "` (bound at line " + integerText(line) + ") must be handled before scope exit"
+        let hint = "handle `" + name + "` with `match`, `try`, `return`, `unwrapOr`, or `ignoreResult(" + name + ")`"
+        reportSafety(edit walk, Note(node, message, hint))
+      end
+      slot = slot - 1
+    end
+  end
+
+  function checkShadowedResult(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    if slotHas(walk, slot, bitMustHandle()) and not slotHas(walk, slot, bitResultHandled()) and not slotHas(walk, slot, bitMoved())
+      let origin = slotAt(walk, slot).node
+      let line = lineOf(edit walk, origin)
+      let name = slotName(walk, slot)
+      let message = "cannot shadow unhandled `Result` value `" + slotText(walk, slot) + "` (bound at line " + integerText(line) + ")"
+      let hint = "handle `" + name + "` before rebinding it"
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  function checkOverwriteResult(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    if slotHas(walk, slot, bitMustHandle()) and not slotHas(walk, slot, bitResultHandled()) and not slotHas(walk, slot, bitMoved())
+      let origin = slotAt(walk, slot).node
+      let line = lineOf(edit walk, origin)
+      let name = slotName(walk, slot)
+      let message = "cannot overwrite unhandled `Result` value `" + slotText(walk, slot) + "` (bound at line " + integerText(line) + ")"
+      let hint = "handle `" + name + "` before assigning a new `Result`"
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  function checkDiscardedResultInspection(edit walk: SafetyWalk, value: Int, node: Int) effects [alloc]
+  do
+    if walk.flow.inContract or value == 0
+      return
+    end
+    var current = value
+    while current != 0
+      let row = nodeOf(walk, current)
+      let tag = nodeTag(row)
+      if tag == tagGroup() or tag == tagUnary()
+        current = leftOf(row)
+      else
+        break
+      end
+    end
+    if current == 0 or nodeTag(nodeOf(walk, current)) != tagCall()
+      return
+    end
+    let target = callTarget(edit walk, current)
+    if target.builtin != builtinIsSuccess() and target.builtin != builtinIsFailure()
+      return
+    end
+    let operand = firstOperand(walk, CallSite(current, target))
+    if operand != 0 and resultSlotOf(walk, operand) == 0 and needsResultHandling(walk, typeOf(walk, operand))
+      let inspectName = if target.builtin == builtinIsSuccess()
+        "isOk"
+      else
+        "isErr"
+      end
+      let message = "discarding `" + inspectName + "(...)` drops a `Result` value without handling it"
+      let hint = "bind or `match` on the `Result` instead of discarding `" + inspectName + "(...)`"
+      reportSafety(edit walk, Note(node, message, hint))
+    end
+  end
+
+  function checkIgnoreResultCall(edit walk: SafetyWalk, site: CallSite) returns Bool effects [alloc]
+  do
+    if not isPhaseOneBuiltinCall(walk, site.node, "ignoreResult")
+      return false
+    end
+    if argumentCount(walk, site.node) > 0
+      let operand = firstOperand(walk, site)
+      let valueType = typeOf(walk, operand)
+      if isLinear(walk, valueType)
+        let message = "`ignoreResult` cannot discard a `Result` containing linear `must` value of type `" + typeText(walk, valueType) + "`"
+        let hint = "`match` on the `Result` and consume every linear `must` payload explicitly"
+        reportSafety(edit walk, Note(site.node, message, hint))
+        return true
+      end
+      dischargeResultExpression(edit walk, operand)
+    end
+    return false
+  end
+
+  record ResultCallArgument
+    value: Int
+    detail: Int
+  end
+
+  function dischargeCallArgument(edit walk: SafetyWalk, site: CallSite, argument: ResultCallArgument) effects [alloc]
+  do
+    let builtin = site.target.builtin
+    if builtin == builtinIsSuccess() or builtin == builtinIsFailure()
+      return
+    end
+    let isResultBuiltin = builtin == builtinUnwrapOr() or builtin == builtinUnwrapOrResult() or builtin == builtinWithContext() or builtin == builtinAssertEq()
+    let isStoringBuiltin = builtin != 0 and (builtinHas(walk.index.builtins, builtin, traitStoresArguments()) or builtinHas(walk.index.builtins, builtin, traitKeepsTemporary()))
+    if isResultType(walk, argument.detail) or isResultBuiltin or isStoringBuiltin
+      dischargeResultExpression(edit walk, argument.value)
+    end
+  end
+
+  function checkReadResultTemporary(edit walk: SafetyWalk, site: CallSite, argument: ResultCallArgument) returns Bool
+    effects [alloc]
+  do
+    let valueType = typeOf(walk, argument.value)
+    if not needsResultHandling(walk, valueType)
+      return false
+    end
+    let builtin = site.target.builtin
+    let isResultBuiltin = builtin == builtinIsSuccess() or builtin == builtinIsFailure() or builtin == builtinUnwrapOr() or builtin == builtinUnwrapOrResult() or builtin == builtinWithContext()
+    let isStoringBuiltin = builtin != 0 and (builtinHas(walk.index.builtins, builtin, traitStoresArguments()) or builtinHas(walk.index.builtins, builtin, traitKeepsTemporary()))
+    if isResultBuiltin or isStoringBuiltin
+      return true
+    end
+    let parameter = if site.target.kind == targetClosure()
+      closureParameter(walk, typeOf(walk, leftOf(nodeOf(walk, site.node))), argument.detail)
+    else
+      targetParameter(walk, site.target, argument.detail)
+    end
+    if not isResultType(walk, parameter.valueType)
+      checkResultDiscard(edit walk, valueType, argument.value)
+    end
+    return true
+  end
+
+  function dischargeMethodReceiver(edit walk: SafetyWalk, site: CallSite, receiver: Int) effects [alloc]
+  do
+    let builtin = site.target.builtin
+    if builtin == builtinIsSuccess() or builtin == builtinIsFailure()
+      return
+    end
+    let row = listGet(walk.index.declarations, site.target.row)
+    let receiverParameterType = if row.memberCount == 0
+      0
+    else
+      listGet(walk.index.parameters, row.firstMember).valueType
+    end
+    if builtin == builtinUnwrapOrResult() or builtin == builtinWithContext() or isResultType(walk, receiverParameterType)
+      dischargeResultExpression(edit walk, receiver)
+    end
+  end
+end

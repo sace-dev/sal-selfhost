@@ -36,10 +36,10 @@ def probes():
     yield "append", 'let data = bytesFromString("abc")\nbytesAppend(data, data)\nreturn bytesLength(data)', 6
     items = "let items: List<Int> = listNew()\nlistPush(items, 9)\n"
     yield "alias", items + "let other = items\nlistSet(other, 0, 5)\nreturn listGet(items, 0)", 5
-    yield "clone", items + "let other = listClone(items)\nlistSet(other, 0, 5)\nreturn listGet(items, 0) + listRefCount(other)", 10
-    yield "references", items + "let other = listClone(items)\nreturn listRefCount(items) + listLength(other)", 3
+    yield "clone", items + "let other = listClone(items)\nlistSet(other, 0, 5)\nreturn listGet(items, 0) + listGet(other, 0)", 14
+    yield "references", items + "let other = listClone(items)\nreturn listLength(items) + listLength(other)", 2
     table = "let table: Map<Int, Int> = mapNew()\nmapSet(table, 1, 9)\n"
-    yield "mapReferences", table + "let copy = mapClone(table)\nreturn mapRefCount(table) + mapGet(copy, 1)", 11
+    yield "mapReferences", table + "let copy = mapClone(table)\nreturn mapGet(table, 1) + mapGet(copy, 1)", 18
     yield "mapAlias", table + "let other = table\nmapSet(other, 1, 5)\nreturn mapGet(table, 1)", 5
     yield "mapCopy", table + "let other = mapClone(table)\nmapSet(other, 1, 5)\nreturn mapGet(table, 1)", 9
     yield "absent", table + "return mapGet(table, 2)", TRAPS[0]

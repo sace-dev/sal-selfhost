@@ -11,13 +11,13 @@ SAL exists to be **fast, small, provable, and joyful** for both humans and AI ag
 ## Core Tenets
 
 1. **Explicit over magical.**
-   No hidden dispatch, no implicit lookups, no ambient globals, and no hidden allocations. If code allocates, performs I/O, mutates, or calls a function value, it is visible at the call site and in the signature.
+   No hidden dispatch, no implicit lookups, no silent ambient globals, and no hidden allocations. If code allocates, performs I/O, mutates, touches ambient state (`global var`/`thread_local var`/MMIO via orthogonal `unsafe` + `effects [hw]`), or calls a function value, it is visible at the call site and in the signature.
 
 2. **One obvious way.**
-   `record` for data, `choice` + `match` for variants, top-level functions for behavior, and explicit `Fn` values for callbacks. Aim for Gleam + Zig clarity: two humans—or two AI agents—solving the same problem should write nearly the same code.
+   `record` for data, `choice` + `match` for variants, top-level functions for behavior, and explicit `Fn` values for callbacks (closures capture outer bindings as immutable by-value snapshots, move via `take`, or take explicit `edit` parameters—never hidden mutable capture environments). Aim for Gleam + Zig clarity: two humans—or two AI agents—solving the same problem should write nearly the same code.
 
-3. **Value semantics + O(1) CoW.**
-   Parameter modes are `read`, `edit`, and `take`. Values are logically independent and O(1) to copy until written; unique owners mutate in place without a garbage collector and without lifetime-annotation soup (`'a`).
+3. **Uniform value semantics + CoW (O(1) snapshots, in-place unique mutation).**
+   `let` is immutable and `var` is mutable uniformly across scalars, records, and containers; parameter modes are `read`, `edit`, and `take`. Every copy is an independent owned value: snapshot creation is O(1) (a refcount bump), mutating a uniquely owned container (`rc == 1`) is O(1) in place, and an O(n) copy-on-write detach copy happens only when mutating a shared container (`rc > 1`)—no read-only copy taint, no public physical refcount inspection, no garbage collector, and no lifetime-annotation soup (`'a`).
 
 4. **Verification that pays rent.**
    Contracts (`requires`, `ensures`, `law`) and formal proofs are not ceremony. They catch real bugs before code runs, document boundaries cleanly, and let `--elide-proved` delete runtime bounds and overflow traps.
@@ -38,15 +38,15 @@ These are hard nos. Adding any of them requires an **explicit founder override**
 - **No Rust-style trait solvers, implicit coherence, or hidden `Box<dyn>` vtables.**
   Use `choice`/`match` for closed sets, and plain `record`s of `Fn` fields with `Fn`-type contracts for pluggable behavior.
 - **No borrow-checker lifetime annotations (`'a`).**
-  Ownership and in-place mutation stay in `read`/`edit`/`take` plus automatic O(1) CoW.
+  Ownership and in-place mutation stay in `read`/`edit`/`take` plus automatic CoW (O(1) snapshots, O(1) unique in-place mutation, O(n) shared detach).
 - **No proc-macros, C preprocessor `#ifdef`s, or general `comptime` metaprogramming interpreters inside the typechecker.**
   Use narrow built-in structural intrinsics (`hash`, `equals`, layout reflection) or offline codegen (`sal bindgen`).
 - **No user-defined algebraic effect handlers or effect row polymorphism (`effects [e]`).**
   Keep SAL's fixed built-in capability lattice; pass explicit context records when behavior needs to vary.
 - **No `async`/`await` function coloring.**
   Concurrency uses stackful fibers on native targets, and compiler-handled lowering where native stacks are unavailable.
-- **No null pointers, unguarded exceptions, or silent integer overflow.**
-  Model absence with `Option`, errors with linear `Result`, and make arithmetic overflow trap (or prove it impossible).
+- **No null pointers, unguarded exceptions, silently dropped errors, or silent integer overflow.**
+  Model absence with `Option`, errors with mandatory-handle `Result<T, E>` (independent of `must` resource linearity, so copyable `Result` stays copyable while forbidding silent drops; linear `must` resources stay outside heap containers and v1 buffered channels), and make arithmetic overflow trap (or prove it impossible).
 - **No special-case syntax or arity hacks for things a 3-line `record` or `must record` already expresses cleanly.**
   Things like `Secret<T, Scope>` or `must choice` compose from existing primitives rather than bespoke syntax.
 - **No `postinstall` scripts or arbitrary code execution during package installs.**

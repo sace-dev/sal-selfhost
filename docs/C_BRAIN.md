@@ -60,7 +60,7 @@ end
 
 - **The Symptom:** Returning `-1`, `0`, or `NULL` to signal "not found," followed by defensive `if (res < 0)` checks three callers up—and silently forgetting one, turning `-1` into `18446744073709551615` as an array index.
 - **Why C trained you to do this:** C can only return one scalar cleanly without out-parameter pointers (`int foo(int *out)`), so error codes and valid values share the same integer slot.
-- **The SAL Cure:** There is **no null pointer** in SAL. Use **`Option<T>`** (`Some(v)` / `None`) for absence and **linear `Result<T, E>`** (`Ok(v)` / `Err(e)`) for errors. You literally cannot ignore a `Result` or accidentally treat an error code as a valid value.
+- **The SAL Cure:** There is **no null pointer** in SAL. Use **`Option<T>`** (`Some(v)` / `None`) for absence and **mandatory-handle `Result<T, E>`** (`Ok(v)` / `Err(e)`) for errors. You cannot silently ignore, bare-drop, discard with `let _ =`, or overwrite an unhandled `Result` (handle via `match`, `if let`, `try`, `return`, `unwrapOr`, or explicit `ignoreResult`). That must-handle obligation is independent of `must` structural linearity: copyable `Result<Int, Err>` stays copyable and storable in `List<Result<...>>`, while `Result<MustT, E>` inherits `must` linearity from its linear payload and `ignoreResult` rejects linear payloads.
 
 ### 4. "I Need a Custom Linked List / Raw Pointer Graph for Speed"
 
@@ -137,7 +137,7 @@ end
 | C / C++ Reflex | SAL Equivalent | Why It's Better |
 |---|---|---|
 | `char *buf, size_t len` | `Bytes` / `String` / `Slice<T>` | Length travels with data; zero buffer overflows |
-| `NULL` / `-1` error sentinel | `Option<T>` / linear `Result<T, E>` | Compiler forces handling; zero null derefs |
+| `NULL` / `-1` error sentinel | `Option<T>` / must-handle `Result<T, E>` | Mandatory handling (independent of `must` linearity); zero null derefs |
 | `goto cleanup;` | `must record` + `defer` | Runs on every exit path, including `try` |
 | `struct Foo` with C ABI | `c_layout record Foo` + `align(N)` | Exact C layout when needed, safe records everywhere else |
 | Manual C headers for FFI | `sal bindgen` | Auto-generates `c_layout` + `extern function` from Clang AST |

@@ -75,16 +75,16 @@ def block_list_cow(rng: random.Random, tag: int, extended: bool) -> Tuple[List[s
 def block_map_bytes_text(rng: random.Random, tag: int, extended: bool) -> Tuple[List[str], List[str]]:
     k1, k2 = rng.randint(1, 9), rng.randint(10, 19)
     lines = [
-        f"  let map{tag}: Map<Int, Int> = mapNew()\n  mapSet(map{tag}, {k1}, {rng.randint(1, 40)})\n  mapSet(map{tag}, {k2}, {rng.randint(1, 40)})",
-        f"  let mapCopy{tag} = map{tag}\n  mapSet(mapCopy{tag}, {k1}, {rng.randint(50, 99)})\n  let _ = mapRemove(mapCopy{tag}, {k2})",
+        f"  var map{tag}: Map<Int, Int> = mapNew()\n  mapSet(map{tag}, {k1}, {rng.randint(1, 40)})\n  mapSet(map{tag}, {k2}, {rng.randint(1, 40)})",
+        f"  var mapCopy{tag} = map{tag}\n  mapSet(mapCopy{tag}, {k1}, {rng.randint(50, 99)})\n  let _ = mapRemove(mapCopy{tag}, {k2})",
         f"  accumulator = accumulator + mapGet(map{tag}, {k1}) + mapGet(mapCopy{tag}, {k1}) + mapLength(map{tag}) + mapLength(mapCopy{tag})",
-        f"  let raw{tag} = bytesFromString(\"sal{tag}\")\n  let rawCopy{tag} = raw{tag}\n  bytesPush(rawCopy{tag}, {rng.randint(65, 90)})",
+        f"  let raw{tag} = bytesFromString(\"sal{tag}\")\n  var rawCopy{tag} = raw{tag}\n  bytesPush(rawCopy{tag}, {rng.randint(65, 90)})",
         f"  bytesSet(rawCopy{tag}, 0, {rng.randint(48, 57)})",
         f"  accumulator = accumulator + (bytesGet(raw{tag}, 0) as Int) + (bytesGet(rawCopy{tag}, 0) as Int) + bytesLength(rawCopy{tag})",
     ]
     if extended:
         lines.extend([
-            f"  let textMap{tag}: Map<String, Int> = mapNew()\n  mapSet(textMap{tag}, \"alpha\", {k1})\n  let textMapCopy{tag} = textMap{tag}",
+            f"  var textMap{tag}: Map<String, Int> = mapNew()\n  mapSet(textMap{tag}, \"alpha\", {k1})\n  var textMapCopy{tag} = textMap{tag}",
             f"  mapSet(textMapCopy{tag}, \"alpha\", {k2})\n  let rendered{tag} = $\"k={{mapGet(textMap{tag}, \"alpha\")}},c={{mapGet(textMapCopy{tag}, \"alpha\")}}\"",
             f"  accumulator = accumulator + stringLength(rendered{tag})",
         ])

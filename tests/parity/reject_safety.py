@@ -49,7 +49,7 @@ def edit_mode(rng):
 def mutated_read(rng):
     kind, call = rng.choice((("List<Int>", "listPush(items, 4)"), ("Map<Int, Int>", "mapSet(items, 1, 4)"),
                              ("List<Int>", "listSet(items, 0, 4)")))
-    return "cannot mutate read-only", function("Int", f"let _ = {call}", "return 1",
+    return "cannot mutate immutable `read` parameter", function("Int", f"let _ = {call}", "return 1",
                                                parameters=f"items: {kind}", effects=" effects [alloc]")
 
 

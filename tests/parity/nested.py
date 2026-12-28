@@ -50,14 +50,14 @@ def elements(program):
     """A row read from a List of lists changes the list only when it is stored back."""
     rng, grid, saved = program.rng, program.fresh("grid"), program.fresh("grid")
     model = [[] for _ in range(rng.randrange(1, 4))]
-    program.add(f"let {grid}: List<List<Int>> = listNew()")
+    program.add(f"var {grid}: List<List<Int>> = listNew()")
     for _ in model:
         row = program.fresh("row")
         program.add(f"let {row}: List<Int> = listNew()", f"listPush({grid}, {row})")
     program.add(f"let {saved} = {grid}")
     for _ in range(rng.randrange(2, 7)):
         index, value, row = rng.randrange(len(model)), rng.randrange(100), program.fresh("row")
-        program.add(f"let {row} = listGet({grid}, {index})", f"listPush({row}, {value})")
+        program.add(f"var {row} = listGet({grid}, {index})", f"listPush({row}, {value})")
         if rng.random() < 0.6:
             program.add(f"listSet({grid}, {index}, {row})")
             model[index].append(value)

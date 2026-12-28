@@ -25,15 +25,16 @@ def takes(program):
     rng, consume = program.rng, program.fresh("consume")
     program.declare(f"""function {consume}(take items: List<String>, extra: String) returns String effects [alloc]
 do
-  listPush(items, extra)
+  var owned = take items
+  listPush(owned, extra)
   var result = ""
-  for index in 0..listLength(items)
-    result = listGet(items, index) + result
+  for index in 0..listLength(owned)
+    result = listGet(owned, index) + result
   end
   return result
 end""")
     items, kept, model = program.fresh("items"), program.fresh("kept"), []
-    program.add(f"let {items}: List<String> = listNew()")
+    program.add(f"var {items}: List<String> = listNew()")
     for _ in range(rng.randrange(5)):
         model.append(words(rng, 12))
         program.add(f"listPush({items}, {quote(model[-1])})")
@@ -93,7 +94,7 @@ do
   return None
 end""")
     items, model = program.fresh("items"), [rng.randrange(6) for _ in range(rng.randrange(8))]
-    program.add(f"let {items}: List<Int> = listNew()", *(f"listPush({items}, {value})" for value in model))
+    program.add(f"var {items}: List<Int> = listNew()", *(f"listPush({items}, {value})" for value in model))
     for wanted in range(3):
         found = model.index(wanted) if wanted in model else None
         program.number(f"unwrapOr({find}({items}, {wanted}), -1)", -1 if found is None else found)

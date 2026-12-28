@@ -1,30 +1,51 @@
 namespace backends.llvm.storage
   use types::mir
 
+  use util::text
+
   use backends::llvm::builder
 
   use backends::llvm::emit_expr
 
   use backends::llvm::calls
 
-  -- Runtime calls that change the container in their first argument. A `_unique` call has proved
-  -- that nobody shares it.
+  -- Runtime calls that change the container in their first argument and require CoW detachment.
+  -- A `_unique` call has already proved that nobody shares the container.
   function changesContainer(symbol: String) returns Bool
   do
-    if symbol == "sal_rt_list_push" or symbol == "sal_rt_list_set" or symbol == "sal_rt_map_set" or symbol == "sal_rt_map_remove"
+    if symbol == "sal_rt_list_push" or symbol == "sal_rt_list_set" or symbol == ir::mir_operations::listPopSymbol() or symbol == ir::mir_operations::listTruncateSymbol()
       return true
     end
-    if symbol == "sal_rt_set_insert" or symbol == "sal_rt_set_remove" or symbol == "sal_rt_queue_push" or symbol == "sal_rt_queue_pop"
+    if symbol == "sal_rt_map_set" or symbol == "sal_rt_map_remove" or symbol == "sal_rt_set_insert" or symbol == "sal_rt_set_remove"
       return true
     end
-    return symbol == "sal_rt_bytes_push" or symbol == "sal_rt_bytes_set" or symbol == "sal_rt_bytes_append"
+    if symbol == "sal_rt_queue_push" or symbol == "sal_rt_queue_pop" or symbol == "sal_rt_bytes_push" or symbol == "sal_rt_bytes_set" or symbol == "sal_rt_bytes_append"
+      return true
+    end
+    return symbol == "sal_rt_pool_alloc" or symbol == "sal_rt_pool_set" or symbol == "sal_rt_pool_free"
+  end
+
+  -- Authoritative LLVM predicate for any runtime call that mutates or invalidates the container
+  -- or handle in its first argument (used by read-window loan analysis).
+  function mutatesContainer(symbol: String) returns Bool
+  do
+    if changesContainer(symbol) or symbol == "sal_rt_list_push_unique" or symbol == "sal_rt_list_set_unique"
+      return true
+    end
+    if endsWith(symbol, "_drop") or endsWith(symbol, "_drop_direct")
+      return true
+    end
+    if symbol == ir::shared_operations::sharedSwapSymbol() or symbol == ir::shared_operations::sharedDetachSymbol() or symbol == ir::shared_operations::sharedReleaseSymbol()
+      return true
+    end
+    return startsWith(symbol, "sal_rt_bytes_") and not backends::llvm::emit_expr::readsHandles(symbol)
   end
 
   function copiesOnWrite(valueType: MirType) returns Bool
   do
     return match valueType
       case MirTypeContainer(name, _)
-        name == "List" or name == "Map" or name == "Set" or name == "Queue"
+        name == "List" or name == "Map" or name == "Set" or name == "Queue" or name == "Pool"
       case MirTypeBytes
         true
       else
@@ -57,6 +78,85 @@ namespace backends.llvm.storage
     return ChangedContainer(slot, slot.operand)
   end
 
+  -- Pool handles (`kind == 6`) point directly to their block without an indirection cell.
+  -- Detach by copying the 24-byte slot buffer when another owner or cross-thread flag shares it.
+  private function detachedPool(edit builder: LlvmBuilder, container: ChangedContainer) returns LlvmValue effects [alloc]
+  do
+    let valueType = container.value.valueType
+    requestDeclaration(edit builder, "i64 @rt_core_require_block(i64, i64)")
+    requestDeclaration(edit builder, "i64 @rt_core_allocate_block(i64, i64, i64)")
+    requestDeclaration(edit builder, "i64 @rt_core_reserve(i64, i64)")
+    requestDeclaration(edit builder, "i64 @rt_core_bind_new(i64)")
+    requestDeclaration(edit builder, "void @rt_core_recycle(i64)")
+    requestDeclaration(edit builder, "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+    let shared = loadValue(edit builder, container.value)
+    let outputSlot = allocateSlot(edit builder, "i64")
+    instruction(edit builder, "store i64 0, ptr " + outputSlot)
+    let block = emitInvocation(edit builder, "i64", "rt_core_require_block(i64 " + shared + ", i64 6)")
+    let validBlock = registerValue(edit builder, "icmp ne i64 " + block + ", 0")
+    let checkLabel = freshName(edit builder)
+    let uniqueLabel = freshName(edit builder)
+    let cloneLabel = freshName(edit builder)
+    let reserveLabel = freshName(edit builder)
+    let recycleLabel = freshName(edit builder)
+    let copyLabel = freshName(edit builder)
+    let commitLabel = freshName(edit builder)
+    let finishLabel = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + validBlock + ", label %" + checkLabel + ", label %" + finishLabel)
+    openBlock(edit builder, checkLabel)
+    let blockAddress = registerValue(edit builder, "inttoptr i64 " + block + " to ptr")
+    let flagsAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + blockAddress + ", i64 46")
+    let flagsByte = registerValue(edit builder, "load atomic i8, ptr " + flagsAddress + " monotonic, align 1")
+    let sharedMask = registerValue(edit builder, "and i8 " + flagsByte + ", 4")
+    let privateBlock = registerValue(edit builder, "icmp eq i8 " + sharedMask + ", 0")
+    let countAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + blockAddress + ", i64 40")
+    let ownerCount = registerValue(edit builder, "load i32, ptr " + countAddress + ", align 4")
+    let singleOwner = registerValue(edit builder, "icmp eq i32 " + ownerCount + ", 1")
+    let uniqueOwner = registerValue(edit builder, "and i1 " + privateBlock + ", " + singleOwner)
+    finishBlock(edit builder, "br i1 " + uniqueOwner + ", label %" + uniqueLabel + ", label %" + cloneLabel)
+    openBlock(edit builder, uniqueLabel)
+    instruction(edit builder, "store i64 " + shared + ", ptr " + outputSlot)
+    jumpTo(edit builder, finishLabel)
+    openBlock(edit builder, cloneLabel)
+    let clonedBlock = emitInvocation(edit builder, "i64", "rt_core_allocate_block(i64 6, i64 24, i64 0)")
+    let hasClone = registerValue(edit builder, "icmp ne i64 " + clonedBlock + ", 0")
+    finishBlock(edit builder, "br i1 " + hasClone + ", label %" + reserveLabel + ", label %" + finishLabel)
+    openBlock(edit builder, reserveLabel)
+    let lengthAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + blockAddress + ", i64 24")
+    let slotCount = registerValue(edit builder, "load i64, ptr " + lengthAddress + ", align 8")
+    let reserved = emitInvocation(edit builder, "i64", "rt_core_reserve(i64 " + clonedBlock + ", i64 " + slotCount + ")")
+    let reserveSuccess = registerValue(edit builder, "icmp ne i64 " + reserved + ", 0")
+    finishBlock(edit builder, "br i1 " + reserveSuccess + ", label %" + copyLabel + ", label %" + recycleLabel)
+    openBlock(edit builder, recycleLabel)
+    instruction(edit builder, "call void @rt_core_recycle(i64 " + clonedBlock + ")")
+    jumpTo(edit builder, finishLabel)
+    openBlock(edit builder, copyLabel)
+    let clonedAddress = registerValue(edit builder, "inttoptr i64 " + clonedBlock + " to ptr")
+    let clonedLengthAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + clonedAddress + ", i64 24")
+    instruction(edit builder, "store i64 " + slotCount + ", ptr " + clonedLengthAddress + ", align 8")
+    let sourceDataAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + blockAddress + ", i64 16")
+    let sourceDataWord = registerValue(edit builder, "load i64, ptr " + sourceDataAddress + ", align 8")
+    let targetDataAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + clonedAddress + ", i64 16")
+    let targetDataWord = registerValue(edit builder, "load i64, ptr " + targetDataAddress + ", align 8")
+    let sourceBuffer = registerValue(edit builder, "inttoptr i64 " + sourceDataWord + " to ptr")
+    let targetBuffer = registerValue(edit builder, "inttoptr i64 " + targetDataWord + " to ptr")
+    let byteCount = registerValue(edit builder, "mul i64 " + slotCount + ", 24")
+    instruction(edit builder, "call void @llvm.memcpy.p0.p0.i64(ptr " + targetBuffer + ", ptr " + sourceBuffer + ", i64 " + byteCount + ", i1 false)")
+    let boundHandle = emitInvocation(edit builder, "i64", "rt_core_bind_new(i64 " + clonedBlock + ")")
+    let bindSuccess = registerValue(edit builder, "icmp ne i64 " + boundHandle + ", 0")
+    finishBlock(edit builder, "br i1 " + bindSuccess + ", label %" + commitLabel + ", label %" + finishLabel)
+    openBlock(edit builder, commitLabel)
+    instruction(edit builder, "call i64 @sal_rt_handle_release(i64 " + shared + ", i64 0)")
+    instruction(edit builder, "store i64 " + boundHandle + ", ptr " + outputSlot)
+    jumpTo(edit builder, finishLabel)
+    openBlock(edit builder, finishLabel)
+    let detached = loadValue(edit builder, LlvmValue(valueType, outputSlot))
+    let failed = registerValue(edit builder, "icmp eq i64 " + detached + ", 0")
+    let kept = registerValue(edit builder, "select i1 " + failed + ", i64 " + shared + ", i64 " + detached)
+    storeValue(edit builder, container.address, LlvmValue(valueType, kept))
+    return LlvmValue(valueType, detached)
+  end
+
   -- Detaches the container from its other owners and puts the handle to write through back into its
   -- slot. Call this last: an argument may share the container, or change what the slot holds. A
   -- failed call leaves the slot as it was, and the write then reports the trap.
@@ -66,7 +166,11 @@ namespace backends.llvm.storage
       return container.value
     end
     let valueType = container.value.valueType
-    let symbol = "sal_rt_" + handleGroup(valueType) + "_cow"
+    let group = handleGroup(valueType)
+    if group == "pool"
+      return detachedPool(edit builder, container)
+    end
+    let symbol = "sal_rt_" + group + "_cow"
     requestDeclaration(edit builder, "i64 @" + symbol + "(i64)")
     let shared = loadValue(edit builder, container.value)
     let detached = emitInvocation(edit builder, "i64", symbol + "(i64 " + shared + ")")

@@ -25,17 +25,17 @@ def buffers(program):
     rng, name = program.rng, program.fresh("data")
     value = "".join(rng.choice("abcdefgh") for _ in range(rng.choice((0, 1, 7, 8, rng.randrange(40)))))
     model = bytearray(value.encode())
-    program.add(f"let {name} = bytesFromString({quote(value)})")
+    program.add(f"var {name} = bytesFromString({quote(value)})")
     copy, saved, writes = program.fresh("kept"), bytearray(), rng.randrange(1, 5)
     for step in range(writes):
         if step == writes // 2:
-            program.add(f"let {copy} = {name}")
+            program.add(f"var {copy} = {name}")
             saved = bytearray(model)
         mutate(program, *rng.choice(((name, model), (copy, saved))) if step > writes // 2 else (name, model))
     program.text(f"bytesToString({copy})", saved.decode())
     start = rng.randrange(len(model) + 1)
     stop, part = rng.randrange(start, len(model) + 1), program.fresh("part")
-    program.add(f"let {part} = bytesSlice({name}, {start}, {stop})")
+    program.add(f"var {part} = bytesSlice({name}, {start}, {stop})")
     piece = bytearray(model[start:stop])
     mutate(program, part, piece)   # a slice is an independent buffer
     program.text(f"bytesToString({part})", piece.decode())

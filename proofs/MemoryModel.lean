@@ -1,4 +1,4 @@
--- Root module for the SAL Phase 2A Lean 4 Heap Soundness Model.
+-- Root module for the SAL Phase 2A Lean 4 Heap Soundness & Semantic Uniformity Model.
 import MemoryModel.Types
 import MemoryModel.RangeOps
 import MemoryModel.Step
@@ -11,3 +11,22 @@ import MemoryModel.SoundnessFree
 import MemoryModel.SafetyLinearity
 import MemoryModel.Erasure
 import MemoryModel.ErasureRuntime
+import MemoryModel.UniformTypes
+import MemoryModel.UniformAccess
+import MemoryModel.UniformCalls
+import MemoryModel.UniformStore
+import MemoryModel.UniformEager
+import MemoryModel.UniformEffects
+import MemoryModel.UniformCowWrite
+import MemoryModel.UniformCowWF
+import MemoryModel.UniformCowFrame
+import MemoryModel.UniformCowLet
+import MemoryModel.UniformCowRefines
+import MemoryModel.UniformOblig
+import MemoryModel.UniformObligProofs
+import MemoryModel.UniformObligTrace
+import MemoryModel.UniformLedger
+import MemoryModel.UniformLedgerProofs
+import MemoryModel.UniformPathCommute
+import MemoryModel.UniformSemanticsAux
+import MemoryModel.UniformSemantics
