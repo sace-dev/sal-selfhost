@@ -83,9 +83,9 @@ def fixture_test(path: Path) -> str:
         for index, (entry, arguments, expected) in enumerate(runs + traps):
             if index >= len(runs):
                 expected = "trap: " + expected
-            lines.append(f"    let inputs{index}: List<VmValue> = listNew()")
+            lines.append(f"    var inputs{index}: List<VmValue> = listNew()")
             for argument in arguments:
-                lines.append(f"    listPush(inputs{index}, vmNumber(({int(argument)}) as Int128, BytecodeInt64))")
+                lines.append(f"    listPush(edit inputs{index}, vmNumber(({int(argument)}) as Int128, BytecodeInt64))")
             lines.append(f'    assertEq(observed(runSourceOnVm(source, "{entry}", inputs{index})), {json.dumps(expected)})')
     return "\n".join([*lines, "  end", ""])
 

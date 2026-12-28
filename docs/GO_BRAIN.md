@@ -91,7 +91,7 @@ end
 function appendItem(edit xs: List<Int>, item: Int) effects [alloc]
 do
   -- Visible at both definition and call site; mutates in place when uniquely owned.
-  listPush(xs, item)
+  listPush(edit xs, item)
 end
 ```
 

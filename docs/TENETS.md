@@ -11,7 +11,7 @@ SAL exists to be **fast, small, provable, and joyful** for both humans and AI ag
 ## Core Tenets
 
 1. **Explicit over magical.**
-   No hidden dispatch, no implicit lookups, no silent ambient globals, and no hidden allocations. If code allocates, performs I/O, mutates, touches ambient state (`global var`/`thread_local var`/MMIO via orthogonal `unsafe` + `effects [hw]`), or calls a function value, it is visible at the call site and in the signature.
+   No hidden dispatch, no implicit lookups, no silent ambient globals, and no hidden allocations. If code allocates, performs I/O, mutates (`edit`, including collection builtins like `listPush(edit items, value)`), consumes (`take`, including explicit drops like `listDrop(take items)`), touches ambient state (`global var`/`thread_local var`/MMIO via orthogonal `unsafe` + `effects [hw]`), or calls a function value, it is visible at the call site and in the signature. Method syntax (`x.method(...)`) is strictly read-only.
 
 2. **One obvious way.**
    `record` for data, `choice` + `match` for variants, top-level functions for behavior, and explicit `Fn` values for callbacks (closures capture outer bindings as immutable by-value snapshots, move via `take`, or take explicit `edit` parameters—never hidden mutable capture environments). Aim for Gleam + Zig clarity: two humans—or two AI agents—solving the same problem should write nearly the same code.

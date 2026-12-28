@@ -1,6 +1,6 @@
 # Deferred to SAL 2 (`sal2`) — Post-Bootstrap Ledger
 
-> **Bootstrap & Seed Compatibility Rule:** Stage 0 (`sal0`) is retired; `sal3` self-hosts from the pure-SAL, zero-C `seed-v4` CI seed. Compiler source files stay `seed-v4`-compatible until the CI seed rolls forward.
+> **Bootstrap & Seed Compatibility Rule:** Stage 0 (`sal0`) is retired; `sal3` self-hosts from the pure-SAL, zero-C `seed-v5` CI seed. Compiler source files stay `seed-v5`-compatible until the CI seed rolls forward.
 >
 > **Status Audit:** Phases 2–7 shipped nearly the entire original `D1`–`D16` backlog. This ledger records what is **SHIPPED** in live `sal-selfhost` versus the narrow residual items that remain open for `sal2`. For per-backend runtime support details, see [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md).
 

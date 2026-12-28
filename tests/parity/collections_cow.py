@@ -38,10 +38,10 @@ def lists(program):
             new_copy(program, copies, "listClone")
         elif model and rng.random() < 0.4:
             index = rng.randrange(len(model))
-            program.add(f"listSet({name}, {index}, {literal})")
+            program.add(f"listSet(edit {name}, {index}, {literal})")
             model[index] = value
         else:
-            program.add(f"listPush({name}, {literal})")
+            program.add(f"listPush(edit {name}, {literal})")
             model.append(value)
     for name, model in copies:
         program.number(f"listLength({name})", len(model))
@@ -66,11 +66,11 @@ def maps(program):
         if len(copies) < 4 and rng.random() < 0.2:
             new_copy(program, copies, "mapClone")
         elif rng.random() < 0.2:
-            program.flag(f"mapRemove({name}, {spelling})", value in model)
+            program.flag(f"mapRemove(edit {name}, {spelling})", value in model)
             model.pop(value, None)
         else:
             literal, entry = element(rng, stored)
-            program.add(f"mapSet({name}, {spelling}, {literal})")
+            program.add(f"mapSet(edit {name}, {spelling}, {literal})")
             model[value] = entry
     for name, model in copies:
         program.number(f"mapLength({name})", len(model))
