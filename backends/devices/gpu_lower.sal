@@ -1,0 +1,418 @@
+namespace backends.devices.gpu_lower
+  use types::mir
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::gpu_math
+
+  use backends::devices::gpu_reach
+
+  use backends::devices::gpu_stages
+
+  use util::text
+
+  -- Backend-neutral GPU lowering IR shared by WGSL, MSL, SPIR-V, HLSL, and CUDA.
+
+  record GpuChoiceLayout
+    name: String
+    hasPayload: Bool
+    tagBits: UInt32
+    declaration: MirChoiceDeclaration
+  end
+
+  record GpuNormalizedBinding
+    parameterName: String
+    shortName: String
+    bindingKind: GpuBindingKind
+    bindingIndex: Int
+    elementType: MirType
+    strideBytes: UInt32
+    workgroupSlots: UInt32
+  end
+
+  record GpuEntryUnit
+    definition: MirFunction
+    shader: GpuShaderDescriptor
+    bindings: MirSeq<GpuNormalizedBinding>
+    stageInputs: MirSeq<GpuValueParameter>
+    workgroupSlots: UInt32
+    hasStageReturn: Bool
+    isVertexPositionReturn: Bool
+    usesFault: Bool
+    usesStorageBounds: Bool
+    usesWorkgroupBounds: Bool
+  end
+
+  record GpuLowerOptions
+    targetId: TargetId
+    filterUnreachableHelpers: Bool
+    defaultWorkgroupSlots: Int
+    validateHelperResources: Bool
+  end
+
+  record GpuLoweredModule
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<GpuChoiceLayout>
+    helpers: MirSeq<MirFunction>
+    entries: MirSeq<GpuEntryUnit>
+    usesAnyFault: Bool
+  end
+
+  choice GpuAccessPlan
+    GpuAccessNone
+    GpuAccessUniformRead
+    GpuAccessStorageRead(unchecked: Bool)
+    GpuAccessStorageWrite(unchecked: Bool)
+    GpuAccessWorkgroupRead(unchecked: Bool)
+    GpuAccessWorkgroupWrite(unchecked: Bool)
+  end
+
+  record GpuMatchArmPlan
+    pattern: MirPattern
+    payloadBindings: MirSeq<MirBinding>
+    body: MirSeq<MirStatement>
+  end
+
+  record GpuMatchPlan
+    choiceName: String
+    hasPayload: Bool
+    arms: MirSeq<GpuMatchArmPlan>
+  end
+
+  function gpuWorkgroupInvocationCount(shader: GpuShaderDescriptor, defaultSlots: Int) returns UInt32
+  do
+    if shader.workgroup.isValid and shader.workgroup.totalInvocations > 0
+      return shader.workgroup.totalInvocations as UInt32
+    end
+    match shader.stage
+      case GpuCompute(width, height, depth)
+        if width > 0 and height > 0 and depth > 0
+          return (width * height * depth) as UInt32
+        end
+      else
+    end
+    if defaultSlots > 0
+      return defaultSlots as UInt32
+    end
+    return 256
+  end
+
+  function gpuResourceTypeKind(valueType: MirType) returns String
+  do
+    let name = match valueType
+      case MirTypeContainer(containerName, _)
+        containerName
+      case MirTypeRecord(recordName)
+        recordName
+      else
+        ""
+    end
+    let kinds = ["Uniform", "StorageRead", "StorageReadWrite", "Workgroup"]
+    let prefixes = ["__sal_m_Uniform_", "__sal_m_StorageRead_", "__sal_m_StorageReadWrite_", "__sal_m_Workgroup_"]
+    for index in 0..4
+      let kind = arrayGet(kinds, index)
+      if name == kind or startsWith(name, arrayGet(prefixes, index))
+        return kind
+      end
+    end
+    return ""
+  end
+
+  function gpuValidateHelperResources(targetId: TargetId, definition: MirFunction) returns String effects [alloc]
+  do
+    var detail = ""
+    var cursor = definition.parameters
+    while detail == ""
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let kind = gpuResourceTypeKind(unbox(head).valueType)
+          if kind != ""
+            detail = "helper function `" + definition.name + "` taking GPU resource parameter `" + listGet(splitText(unbox(head).name, "$"), 0) + "` (`" + kind + "`)"
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if detail == "" and gpuResourceTypeKind(definition.returnType) != ""
+      detail = "helper function `" + definition.name + "` returning GPU resource type `" + gpuResourceTypeKind(definition.returnType) + "`"
+    end
+    if detail == ""
+      return ""
+    end
+    if targetId == TargetSpirv
+      return "unsupported SPIR-V feature: " + detail
+    end
+    return unsupportedFeatureDiagnostic(targetId, detail)
+  end
+
+  function gpuChoiceLayoutHasPayload(layouts: MirSeq<GpuChoiceLayout>, choiceName: String) returns Bool
+  do
+    return match layouts
+      case MirNil
+        false
+      case MirCons(head, tail)
+        if unbox(head).name == choiceName
+          unbox(head).hasPayload
+        else
+          gpuChoiceLayoutHasPayload(unbox(tail), choiceName)
+        end
+    end
+  end
+
+  function gpuClassifyAccessSymbol(symbol: String) returns GpuAccessPlan effects [alloc]
+  do
+    let unchecked = endsWith(symbol, "$unchecked")
+    var baseSymbol = symbol
+    if unchecked
+      baseSymbol = stringSlice(symbol, 0, stringLength(symbol) - 10)
+    end
+    let symbols = ["$gpu.uniform_read", "$gpu.storage_read_at", "$gpu.storage_write_at", "$gpu.workgroup_read_at", "$gpu.workgroup_write_at"]
+    let plans = [GpuAccessUniformRead, GpuAccessStorageRead(unchecked), GpuAccessStorageWrite(unchecked), GpuAccessWorkgroupRead(unchecked), GpuAccessWorkgroupWrite(unchecked)]
+    for index in 0..5
+      if baseSymbol == arrayGet(symbols, index)
+        return arrayGet(plans, index)
+      end
+    end
+    return GpuAccessNone
+  end
+
+  private function nonUnitBindings(bindings: MirSeq<MirBinding>) returns MirSeq<MirBinding> effects [alloc]
+  do
+    return match bindings
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        if unbox(head).valueType != MirTypeUnit
+          MirCons(head, own(nonUnitBindings(unbox(tail))))
+        else
+          nonUnitBindings(unbox(tail))
+        end
+    end
+  end
+
+  function gpuBuildMatchPlan(
+    choices: MirSeq<GpuChoiceLayout>,
+    valueType: MirType,
+    arms: MirSeq<MirArm>
+  ) returns GpuMatchPlan
+    effects [alloc]
+  do
+    let choiceName = match valueType
+      case MirTypeChoice(name)
+        name
+      else
+        ""
+    end
+    var reverseArms: MirSeq<GpuMatchArmPlan> = MirNil
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let payload = match arm.pattern
+            case MirPatternVariant(_, _, bindings)
+              nonUnitBindings(bindings)
+            else
+              MirNil
+          end
+          reverseArms = MirCons(own(GpuMatchArmPlan(arm.pattern, payload, arm.body)), own(reverseArms))
+          cursor = unbox(tail)
+      end
+    end
+    return GpuMatchPlan(choiceName, choiceName != "" and gpuChoiceLayoutHasPayload(choices, choiceName), orderedMir(reverseArms))
+  end
+
+  private function orderRecords(
+    records: MirSeq<MirRecordDeclaration>,
+    allowed: List<String>
+  ) returns Result<MirSeq<MirRecordDeclaration>, String>
+    effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var consumers: List<String> = listNew()
+    var providers: List<String> = listNew()
+    var cursor = records
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if not isGpuBuiltinRecord(item.name) and (listHas(allowed, "*") or listHas(allowed, item.name))
+            listPush(edit names, item.name)
+            var reached = GpuReachableTypes(listNew(), listNew())
+            gpuCollectFieldTypes(item.fields, edit reached)
+            for index in 0..listLength(reached.recordNames)
+              listPush(edit consumers, item.name)
+              listPush(edit providers, listGet(reached.recordNames, index))
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let order = gpuTopoSortNames(names, consumers, providers)
+    if listLength(order) != listLength(names)
+      return Err("recursive GPU record type")
+    end
+    var reverse: MirSeq<MirRecordDeclaration> = MirNil
+    for index in 0..listLength(order)
+      match findRecordDeclaration(records, listGet(order, index))
+        case Some(item)
+          reverse = MirCons(own(item), own(reverse))
+        case None
+      end
+    end
+    return Ok(orderedMir(reverse))
+  end
+
+  private function reorderHelpers(helpers: MirSeq<MirFunction>, order: List<String>) returns MirSeq<MirFunction> effects [alloc]
+  do
+    var reverse: MirSeq<MirFunction> = MirNil
+    for index in 0..listLength(order)
+      var scan = helpers
+      while true
+        match scan
+          case MirNil
+            break
+          case MirCons(head, tail)
+            if unbox(head).name == listGet(order, index)
+              reverse = MirCons(head, own(reverse))
+              break
+            end
+            scan = unbox(tail)
+        end
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function normalizeBindings(bindings: MirSeq<GpuBindingDescriptor>, slots: UInt32) returns MirSeq<GpuNormalizedBinding>
+    effects [alloc]
+  do
+    return match bindings
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let item = unbox(head)
+        var stride: UInt32 = 4
+        if item.metrics.std430Size > 0
+          stride = item.metrics.std430Size as UInt32
+        end
+        var count: UInt32 = 0
+        if item.bindingKind == GpuWorkgroup
+          count = slots
+        end
+        MirCons(own(GpuNormalizedBinding(item.parameterName, listGet(splitText(item.parameterName, "$"), 0), item.bindingKind, item.bindingIndex, item.elementType, stride, count)), own(normalizeBindings(unbox(tail), slots)))
+    end
+  end
+
+  private function buildChoiceLayouts(
+    choices: MirSeq<MirChoiceDeclaration>,
+    allowed: List<String>
+  ) returns MirSeq<GpuChoiceLayout>
+    effects [alloc]
+  do
+    let emptyFields: MirSeq<MirField> = MirNil
+    return match choices
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let item = unbox(head)
+        if not listHas(allowed, "*") and not listHas(allowed, item.name)
+          buildChoiceLayouts(unbox(tail), allowed)
+        else
+          var hasPayload = false
+          var variants = item.variants
+          while not hasPayload
+            match variants
+              case MirNil
+                break
+              case MirCons(variantHead, variantTail)
+                hasPayload = unbox(variantHead).fields != emptyFields
+                variants = unbox(variantTail)
+            end
+          end
+          MirCons(own(GpuChoiceLayout(item.name, hasPayload, 32, item)), own(buildChoiceLayouts(unbox(tail), allowed)))
+        end
+    end
+  end
+
+  function lowerGpuModule(
+    program: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    options: GpuLowerOptions
+  ) returns Result<GpuLoweredModule, String>
+    effects [alloc]
+  do
+    let noShaders: MirSeq<GpuShaderDescriptor> = MirNil
+    let filterReached = options.filterUnreachableHelpers and shaders != noShaders
+    var reachableNames: List<String> = listNew()
+    var allowedRecords = words("*")
+    var allowedChoices = words("*")
+    if filterReached
+      reachableNames = gpuCollectReachableFunctions(program.functions, shaders)
+      let reachedTypes = gpuCollectReachableTypes(program, reachableNames, shaders)
+      allowedRecords = reachedTypes.recordNames
+      allowedChoices = reachedTypes.choiceNames
+    end
+    let sortedRecords = match orderRecords(program.records, allowedRecords)
+      case Err(reason)
+        return Err(reason)
+      case Ok(ordered)
+        ordered
+    end
+    var rawHelpers: MirSeq<MirFunction> = MirNil
+    var helperNames: List<String> = listNew()
+    var helperConsumers: List<String> = listNew()
+    var helperProviders: List<String> = listNew()
+    var rawEntries: MirSeq<GpuEntryUnit> = MirNil
+    var usesAnyFault = false
+    var cursor = program.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          if not filterReached or listHas(reachableNames, definition.name)
+            let usage = gpuScanFunctionUsage(definition)
+            let hasFault = usage.usesTrap or usage.usesStorageBounds or usage.usesWorkgroupBounds
+            usesAnyFault = usesAnyFault or hasFault
+            match findExactGpuShader(shaders, definition.name)
+              case Some(shader)
+                let slots = gpuWorkgroupInvocationCount(shader, options.defaultWorkgroupSlots)
+                rawEntries = MirCons(own(GpuEntryUnit(definition, shader, normalizeBindings(shader.bindings, slots), shader.inputs, slots, definition.returnType != MirTypeUnit, shader.stage == GpuVertex and definition.returnType != MirTypeUnit, hasFault, usage.usesStorageBounds, usage.usesWorkgroupBounds)), own(rawEntries))
+              case None
+                if not gpuIsHostMain(definition.name)
+                  if options.validateHelperResources
+                    let problem = gpuValidateHelperResources(options.targetId, definition)
+                    if problem != ""
+                      return Err(problem)
+                    end
+                  end
+                  listPush(edit helperNames, definition.name)
+                  for index in 0..listLength(usage.calledNames)
+                    listPush(edit helperConsumers, definition.name)
+                    listPush(edit helperProviders, listGet(usage.calledNames, index))
+                  end
+                  rawHelpers = MirCons(own(definition), own(rawHelpers))
+                end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let order = gpuTopoSortNames(helperNames, helperConsumers, helperProviders)
+    if listLength(order) != listLength(helperNames)
+      return Err("recursive GPU helper call")
+    end
+    return Ok(GpuLoweredModule(sortedRecords, buildChoiceLayouts(program.choices, allowedChoices), reorderHelpers(orderedMir(rawHelpers), order), orderedMir(rawEntries), usesAnyFault))
+  end
+end

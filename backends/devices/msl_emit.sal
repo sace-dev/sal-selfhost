@@ -3,13 +3,13 @@ namespace backends.devices.msl_emit
 
   use ir::gpu_mir
 
-  use backends::devices::gpu_stages
+  use backends::caps
+
+  use backends::devices::gpu_lower
 
   use backends::devices::msl_types
 
   use backends::devices::msl_expr
-
-  use backends::devices::msl_reach
 
   use util::text
 
@@ -48,18 +48,13 @@ namespace backends.devices.msl_emit
     let scrutineeType = mslTypeText(edit writer, scrutinee.valueType)
     let scrutineeText = mslEmitExpression(edit writer, scrutinee)
     mslLine(edit writer, scrutineeType + " " + scrutineeName + " = " + scrutineeText + ";")
-    let choiceName = match scrutinee.valueType
-      case MirTypeChoice(name)
-        name
-      else
-        ""
-    end
+    let plan = gpuBuildMatchPlan(writer.choiceLayouts, scrutinee.valueType, arms)
     var tagTarget = scrutineeName
-    if choiceName != "" and mslChoiceHasPayload(writer.choices, choiceName)
+    if plan.hasPayload
       tagTarget = scrutineeName + ".tag"
     end
     var opened = false
-    var cursor = arms
+    var cursor = plan.arms
     while true
       match cursor
         case MirNil
@@ -67,7 +62,6 @@ namespace backends.devices.msl_emit
         case MirCons(head, tail)
           let arm = unbox(head)
           var variantTag: Int64 = 0
-          var bindings: MirSeq<MirBinding> = MirNil
           let condition = match arm.pattern
             case MirPatternWildcard
               ""
@@ -75,10 +69,9 @@ namespace backends.devices.msl_emit
               scrutineeName + " == " + mslEmitExpression(edit writer, mirExpressionOf(MirExpressionBool(truth), MirTypeBool))
             case MirPatternInteger(number)
               scrutineeName + " == " + mslEmitExpression(edit writer, mirExpressionOf(MirExpressionInteger(number), scrutinee.valueType))
-            case MirPatternVariant(_, tag, armBindings)
+            case MirPatternVariant(_, tag, _)
               variantTag = tag
-              bindings = armBindings
-              tagTarget + " == " + mslVariantTagText(writer, choiceName, tag)
+              tagTarget + " == " + mslVariantTagText(writer, plan.choiceName, tag)
           end
           var branchHeader = "if (" + condition + ") {"
           if condition == ""
@@ -90,16 +83,15 @@ namespace backends.devices.msl_emit
           mslLine(edit writer, branchHeader)
           opened = true
           writer.depth = writer.depth + 1
+          var bindings = arm.payloadBindings
           while true
             match bindings
               case MirNil
                 break
               case MirCons(bindingHead, bindingTail)
                 let binding = unbox(bindingHead)
-                if binding.valueType != MirTypeUnit
-                  let bindingType = mslTypeText(edit writer, binding.valueType)
-                  mslLine(edit writer, bindingType + " " + mslLocalName(binding.local) + " = " + scrutineeName + ".variant_" + integerText(variantTag as Int) + "_" + mslIdentifier(binding.field) + ";")
-                end
+                let bindingType = mslTypeText(edit writer, binding.valueType)
+                mslLine(edit writer, bindingType + " " + mslLocalName(binding.local) + " = " + scrutineeName + ".variant_" + integerText(variantTag as Int) + "_" + mslIdentifier(binding.field) + ";")
                 bindings = unbox(bindingTail)
             end
           end
@@ -200,7 +192,7 @@ namespace backends.devices.msl_emit
     end
   end
 
-  private function emitPayloadChoiceStructs(edit writer: MslWriter, choices: MirSeq<MirChoiceDeclaration>) returns String
+  private function emitPayloadChoiceStructs(edit writer: MslWriter, choices: MirSeq<GpuChoiceLayout>) returns String
     effects [alloc]
   do
     var sections: List<String> = listNew()
@@ -210,31 +202,34 @@ namespace backends.devices.msl_emit
         case MirNil
           break
         case MirCons(head, tail)
-          var fields: List<String> = listNew()
-          var variants = unbox(head).variants
-          while true
-            match variants
-              case MirNil
-                break
-              case MirCons(variantHead, variantTail)
-                let variant = unbox(variantHead)
-                var fieldCursor = variant.fields
-                while true
-                  match fieldCursor
-                    case MirNil
-                      break
-                    case MirCons(fieldHead, fieldTail)
-                      if unbox(fieldHead).valueType != MirTypeUnit
-                        listPush(edit fields, "  " + mslTypeText(edit writer, unbox(fieldHead).valueType) + " variant_" + integerText(variant.tag as Int) + "_" + mslIdentifier(unbox(fieldHead).name) + ";\n")
-                      end
-                      fieldCursor = unbox(fieldTail)
+          let layout = unbox(head)
+          if layout.hasPayload
+            var fields: List<String> = listNew()
+            var variants = layout.declaration.variants
+            while true
+              match variants
+                case MirNil
+                  break
+                case MirCons(variantHead, variantTail)
+                  let variant = unbox(variantHead)
+                  var fieldCursor = variant.fields
+                  while true
+                    match fieldCursor
+                      case MirNil
+                        break
+                      case MirCons(fieldHead, fieldTail)
+                        if unbox(fieldHead).valueType != MirTypeUnit
+                          listPush(edit fields, "  " + mslTypeText(edit writer, unbox(fieldHead).valueType) + " variant_" + integerText(variant.tag as Int) + "_" + mslIdentifier(unbox(fieldHead).name) + ";\n")
+                        end
+                        fieldCursor = unbox(fieldTail)
+                    end
                   end
-                end
-                variants = unbox(variantTail)
+                  variants = unbox(variantTail)
+              end
             end
-          end
-          if listLength(fields) > 0
-            listPush(edit sections, "struct " + mslIdentifier(unbox(head).name) + " {\n  uint tag;\n" + joinText(fields, "") + "};\n\n")
+            if listLength(fields) > 0
+              listPush(edit sections, "struct " + mslIdentifier(layout.name) + " {\n  uint tag;\n" + joinText(fields, "") + "};\n\n")
+            end
           end
           cursor = unbox(tail)
       end
@@ -242,20 +237,23 @@ namespace backends.devices.msl_emit
     return joinText(sections, "")
   end
 
-  private function emitShaderEntry(edit writer: MslWriter, definition: MirFunction, shader: GpuShaderDescriptor) returns String
-    effects [alloc]
+  private function emitShaderEntry(edit writer: MslWriter, entry: GpuEntryUnit) returns String effects [alloc]
   do
+    let definition = entry.definition
+    let shader = entry.shader
     writer.bodyLines = listNew()
     writer.bindings = listNew()
     writer.builtins = listNew()
     writer.depth = 1
-    writer.usesFault = false
-    writer.usesStorageBounds = false
+    writer.workgroupSlotCount = entry.workgroupSlots as Int
+    writer.usesFault = entry.usesFault
+    writer.usesStorageBounds = entry.usesStorageBounds
+    writer.usesWorkgroupBounds = entry.usesWorkgroupBounds
     let functionName = mslIdentifier(definition.name)
-    writer.isVertexReturn = shader.stage == GpuVertex and definition.returnType != MirTypeUnit
+    writer.isVertexReturn = entry.isVertexPositionReturn
     writer.vertexReturnStruct = functionName + "_out"
     var parameters: List<String> = listNew()
-    var bindingCursor = shader.bindings
+    var bindingCursor = entry.bindings
     while true
       match bindingCursor
         case MirNil
@@ -269,7 +267,7 @@ namespace backends.devices.msl_emit
       end
     end
     var inputFields: List<String> = listNew()
-    var inputCursor = shader.inputs
+    var inputCursor = entry.stageInputs
     while true
       match inputCursor
         case MirNil
@@ -371,48 +369,51 @@ namespace backends.devices.msl_emit
   function emitMslShaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
     effects [alloc]
   do
+    let lowered = match lowerGpuModule(program, shaders, GpuLowerOptions(TargetMsl, true, 0, true))
+      case Err(reason)
+        return Err(reason)
+      case Ok(module)
+        module
+    end
     var writer = mslCreateWriter()
-    writer.records = program.records
-    writer.choices = program.choices
+    writer.choiceLayouts = lowered.choices
     var sections: List<String> = listNew()
     listPush(edit sections, "#include <metal_stdlib>\nusing namespace metal;\n\n// Generated by SAL Milestone G3: Apple Metal Shading Language (MSL 3.1)\n\n")
-    listPush(edit sections, mslChoiceDeclarations(program.choices))
-    var recordCursor = program.records
+    listPush(edit sections, mslChoiceDeclarations(lowered.choices))
+    var recordCursor = lowered.records
     while true
       match recordCursor
         case MirNil
           break
         case MirCons(head, tail)
-          let declaration = unbox(head)
-          if not mslIsBuiltinRecord(declaration.name)
-            listPush(edit sections, mslStructDeclaration(edit writer, declaration))
-          end
+          listPush(edit sections, mslStructDeclaration(edit writer, unbox(head)))
           recordCursor = unbox(tail)
       end
     end
-    listPush(edit sections, emitPayloadChoiceStructs(edit writer, program.choices))
-    let noShaders: MirSeq<GpuShaderDescriptor> = MirNil
-    let reachableNames = mslCollectReachableFunctions(program.functions, shaders)
+    listPush(edit sections, emitPayloadChoiceStructs(edit writer, lowered.choices))
     var prototypeSections: List<String> = listNew()
     var helperSections: List<String> = listNew()
-    var entrySections: List<String> = listNew()
-    var functionCursor = program.functions
+    var helperCursor = lowered.helpers
     while true
-      match functionCursor
+      match helperCursor
         case MirNil
           break
         case MirCons(head, tail)
           let definition = unbox(head)
-          match findExactGpuShader(shaders, definition.name)
-            case Some(shader)
-              listPush(edit entrySections, emitShaderEntry(edit writer, definition, shader))
-            case None
-              if not mslIsHostMain(definition.name) and (shaders == noShaders or listHas(reachableNames, definition.name))
-                listPush(edit prototypeSections, helperSignatureText(edit writer, definition) + ";\n")
-                listPush(edit helperSections, emitHelperFunction(edit writer, definition))
-              end
-          end
-          functionCursor = unbox(tail)
+          listPush(edit prototypeSections, helperSignatureText(edit writer, definition) + ";\n")
+          listPush(edit helperSections, emitHelperFunction(edit writer, definition))
+          helperCursor = unbox(tail)
+      end
+    end
+    var entrySections: List<String> = listNew()
+    var entryCursor = lowered.entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit entrySections, emitShaderEntry(edit writer, unbox(head)))
+          entryCursor = unbox(tail)
       end
     end
     if listLength(prototypeSections) > 0

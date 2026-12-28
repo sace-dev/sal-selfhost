@@ -1,0 +1,183 @@
+namespace ir.verify_ownership_tests
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use kernels::effect
+
+  use kernels::mir_verify
+
+  use ir::check_lower_guards
+
+  use ir::cow_lower
+
+  use ir::mir_util
+
+  use ir::pipeline
+
+  use ir::safety_tests
+
+  use ir::verify
+
+  use ir::verify_ownership
+
+  use ir::verify_state
+
+  private function choiceModule(routine: MirFunction) returns MirModule effects [alloc]
+  do
+    let listType = MirTypeContainer("List", singletonSequence(MirTypeString))
+    let leafFields = singletonSequence(MirField("entries", listType, 0))
+    let emptyVariant = MirVariantDeclaration("Empty", 0, MirNil)
+    let leafVariant = MirVariantDeclaration("Leaf", 1, leafFields)
+    let variants = MirCons(own(emptyVariant), own(singletonSequence(leafVariant)))
+    let nodeChoice = MirChoiceDeclaration("Node", variants, 16, 8, 2)
+    return MirModule(MirNil, singletonSequence(nodeChoice), MirNil, singletonSequence(routine), listNew())
+  end
+
+  private function runtimeStatement(symbol: String, arguments: MirSeq<MirExpression>, resultType: MirType) returns MirStatement
+    effects [alloc]
+  do
+    return MirExpressionStatement(mirExpressionOf(MirExpressionRuntime(symbol, arguments, false), resultType))
+  end
+
+  private function zeroAssign(name: String, choiceType: MirType) returns MirStatement effects [alloc]
+  do
+    return MirAssign(PlaceLocal(name, choiceType), mirExpressionOf(MirExpressionZero, choiceType))
+  end
+
+  private function emptyNode(choiceType: MirType) returns MirExpression effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionVariant("Node", 0, MirNil), choiceType)
+  end
+
+  test "kernel structural verdicts and VerifyMode parser cover all modes and error codes" effects [alloc]
+  do
+    assert(verifyStructuralError(MirValid).isValid)
+    assertEq(verifyStructuralError(MirValid).error, MirValid)
+    for code in [ErrorDeadAfterTerminator, ErrorMissingReturnOnFallthrough, ErrorLoopExitOutsideLoop, ErrorDanglingDestroyedScrutinee, ErrorMissingContainerHooks, ErrorInvalidDetachPlace]
+      let verdict = verifyStructuralError(code)
+      assert(not verdict.isValid)
+      assertEq(verdict.error, code)
+    end
+    assertEq(parseVerifyMode("off", VerifyStrict), VerifyDisabled)
+    assertEq(parseVerifyMode("none", VerifyStrict), VerifyDisabled)
+    assertEq(parseVerifyMode("standard", VerifyStrict), VerifyStandard)
+    assertEq(parseVerifyMode("strict", VerifyDisabled), VerifyStrict)
+    assertEq(parseVerifyMode("unknown", VerifyStandard), VerifyStandard)
+  end
+
+  test "MIR enforces post-CoW dead-tail freedom, fallthrough returns, and loop exit bounds" effects [alloc]
+  do
+    let target = capabilitiesFor(TargetVm)
+    let truth = mirExpressionOf(MirExpressionBool(true), MirTypeBool)
+    let deadAfterReturn = beforeStep(MirReturn(None), singletonSequence(MirExpressionStatement(truth)))
+    let deadProgram = safetyModule(deadAfterReturn)
+    assertEq(listLength(verifyMirModule(deadProgram, StageLowered, target).errors), 0)
+    assert(rejectedWith(verifyMirModule(deadProgram, StageCowLowered, target), ErrorDeadAfterTerminator))
+    assert(rejectedWith(verifyMirModule(deadProgram, StageChecked, target), ErrorDeadAfterTerminator))
+    let deadAfterTrap = beforeStep(MirTrapIf(truth, Assert, ""), singletonSequence(MirExpressionStatement(truth)))
+    assert(rejectedWith(verifyMirModule(safetyModule(deadAfterTrap), StageCowLowered, target), ErrorDeadAfterTerminator))
+    let missingReturn = MirFunction("nonUnit", MirNil, MirTypeBool, effectNone(), MirNil, None)
+    var fallthroughModule = safetyModule(MirNil)
+    fallthroughModule.functions = singletonSequence(missingReturn)
+    assert(rejectedWith(verifyMirModule(fallthroughModule, StageLowered, target), ErrorMissingReturnOnFallthrough))
+    assert(blockCanFallthrough(MirNil) == blockExitSet(MirNil).canFallthrough)
+    assert(blockCanFallthrough(deadAfterReturn) == blockExitSet(deadAfterReturn).canFallthrough)
+    assert(rejectedWith(verifyMirModule(safetyModule(singletonSequence(MirBreak)), StageLowered, target), ErrorLoopExitOutsideLoop))
+    assert(rejectedWith(verifyMirModule(safetyModule(singletonSequence(MirContinue)), StageLowered, target), ErrorLoopExitOutsideLoop))
+  end
+
+  test "MIR catches dangling destroyed match scrutinees across reads, loops, and edit returns" effects [alloc]
+  do
+    let target = capabilitiesFor(TargetLlvm)
+    let nodeType = MirTypeChoice("Node")
+    let nodeLocal = mirExpressionOf(MirExpressionLocal("node"), nodeType)
+    let emptyValue = emptyNode(nodeType)
+    let zeroNode = zeroAssign("node", nodeType)
+    let readNode = MirExpressionStatement(nodeLocal)
+    let bindNode = MirLet("node", nodeType, emptyValue)
+    let armZero = MirArm(MirPatternVariant("Empty", 0, MirNil), singletonSequence(zeroNode))
+    let armKeep = MirArm(MirPatternWildcard, MirNil)
+    let arms = MirCons(own(armZero), own(singletonSequence(armKeep)))
+    let readAfterMatch = beforeStep(bindNode, beforeStep(MirMatch(nodeLocal, arms), singletonSequence(readNode)))
+    let readRoutine = MirFunction("readAfter", MirNil, MirTypeUnit, effectSingle(EffectAllocate), readAfterMatch, None)
+    assert(rejectedWith(verifyMirModule(choiceModule(readRoutine), StageCowLowered, target), ErrorDanglingDestroyedScrutinee))
+    let deadAfterMatch = beforeStep(bindNode, singletonSequence(MirMatch(nodeLocal, arms)))
+    let deadRoutine = MirFunction("deadAfter", MirNil, MirTypeUnit, effectSingle(EffectAllocate), deadAfterMatch, None)
+    assertEq(listLength(verifyMirModule(choiceModule(deadRoutine), StageCowLowered, target).errors), 0)
+    let restoredArm = MirArm(MirPatternVariant("Empty", 0, MirNil), beforeStep(zeroNode, singletonSequence(MirAssign(PlaceLocal("node", nodeType), emptyValue))))
+    let restoredArms = MirCons(own(restoredArm), own(singletonSequence(armKeep)))
+    let restoredBody = beforeStep(bindNode, beforeStep(MirMatch(nodeLocal, restoredArms), singletonSequence(readNode)))
+    let restoredRoutine = MirFunction("restored", MirNil, MirTypeUnit, effectSingle(EffectAllocate), restoredBody, None)
+    assertEq(listLength(verifyMirModule(choiceModule(restoredRoutine), StageCowLowered, target).errors), 0)
+    let breakArm = MirArm(MirPatternVariant("Empty", 0, MirNil), beforeStep(zeroNode, singletonSequence(MirBreak)))
+    let breakLoop = MirWhile(mirExpressionOf(MirExpressionBool(true), MirTypeBool), singletonSequence(MirMatch(nodeLocal, MirCons(own(breakArm), own(singletonSequence(armKeep))))))
+    let breakRoutine = MirFunction("breakLoop", MirNil, MirTypeUnit, effectSingle(EffectAllocate), beforeStep(bindNode, singletonSequence(breakLoop)), None)
+    assert(rejectedWith(verifyMirModule(choiceModule(breakRoutine), StageCowLowered, target), ErrorDanglingDestroyedScrutinee))
+    let editParameter = MirParameter("node", nodeType, MirModeEdit)
+    let badEditReturn = MirFunction("editReturn", singletonSequence(editParameter), MirTypeUnit, effectSingle(EffectAllocate), beforeStep(zeroNode, singletonSequence(MirReturn(None))), None)
+    assert(rejectedWith(verifyMirModule(choiceModule(badEditReturn), StageCowLowered, target), ErrorDanglingDestroyedScrutinee))
+    let destroyCall = runtimeStatement("$own.destroy_scrutinee", singletonSequence(nodeLocal), MirTypeUnit)
+    let intrinsicRoutine = MirFunction("intrinsicDestroy", MirNil, MirTypeUnit, effectSingle(EffectAllocate), beforeStep(bindNode, beforeStep(destroyCall, singletonSequence(readNode))), None)
+    assert(rejectedWith(verifyMirModule(choiceModule(intrinsicRoutine), StageCowLowered, target), ErrorDanglingDestroyedScrutinee))
+  end
+
+  test "MIR enforces mandatory container hooks on fresh managed containers and valid detach places" effects [alloc]
+  do
+    let target = capabilitiesFor(TargetLlvm)
+    let stringList = MirTypeContainer("List", singletonSequence(MirTypeString))
+    let numberList = MirTypeContainer("List", singletonSequence(MirTypeInteger(MirInt64)))
+    let listLocal = mirExpressionOf(MirExpressionLocal("items"), stringList)
+    let createStrings = MirLet("items", stringList, mirExpressionOf(MirExpressionRuntime("sal_rt_list_new", MirNil, false), stringList))
+    let dropStrings = MirDrop(PlaceLocal("items", stringList))
+    let installRight = runtimeStatement("$own.install_hooks", singletonSequence(listLocal), MirTypeString)
+    let installWrong = runtimeStatement("$own.install_hooks", singletonSequence(listLocal), MirTypeInteger(MirInt64))
+    let missingHooks = safetyModule(beforeStep(createStrings, singletonSequence(dropStrings)))
+    assert(rejectedWith(verifyMirModule(missingHooks, StageCowLowered, target), ErrorMissingContainerHooks))
+    assert(rejectedWith(verifyMirModule(missingHooks, StageChecked, target), ErrorMissingContainerHooks))
+    assert(rejectedWith(verifyMirModuleWithHooks(missingHooks, StageCowLowered, target), ErrorMissingContainerHooks))
+    let wrongHooks = safetyModule(beforeStep(createStrings, beforeStep(installWrong, singletonSequence(dropStrings))))
+    assert(rejectedWith(verifyMirModule(wrongHooks, StageCowLowered, target), ErrorMissingContainerHooks))
+    let validHooks = safetyModule(beforeStep(createStrings, beforeStep(installRight, singletonSequence(dropStrings))))
+    assertEq(listLength(verifyMirModule(validHooks, StageCowLowered, target).errors), 0)
+    let createNumbers = MirLet("numbers", numberList, mirExpressionOf(MirExpressionRuntime("sal_rt_list_new", MirNil, false), numberList))
+    let plainNumbers = safetyModule(beforeStep(createNumbers, singletonSequence(MirDrop(PlaceLocal("numbers", numberList)))))
+    assertEq(listLength(verifyMirModule(plainNumbers, StageCowLowered, target).errors), 0)
+    let numberLocal = mirExpressionOf(MirExpressionLocal("numbers"), numberList)
+    let validDetach = safetyModule(beforeStep(createNumbers, beforeStep(runtimeStatement("$own.detach", singletonSequence(numberLocal), numberList), singletonSequence(MirDrop(PlaceLocal("numbers", numberList))))))
+    assertEq(listLength(verifyMirModule(validDetach, StageCowLowered, target).errors), 0)
+    let readList = MirParameter("items", numberList, MirModeRead)
+    let detachRead = MirFunction("detachRead", singletonSequence(readList), MirTypeUnit, effectSingle(EffectAllocate), singletonSequence(runtimeStatement("$own.detach", singletonSequence(mirExpressionOf(MirExpressionLocal("items"), numberList)), numberList)), None)
+    var detachModule = safetyModule(MirNil)
+    detachModule.functions = singletonSequence(detachRead)
+    assert(rejectedWith(verifyMirModule(detachModule, StageCowLowered, target), ErrorInvalidDetachPlace))
+    let scalarType = MirTypeInteger(MirInt64)
+    let bindScalar = MirLet("count", scalarType, mirExpressionOf(MirExpressionInteger(1), scalarType))
+    let detachScalar = safetyModule(beforeStep(bindScalar, singletonSequence(runtimeStatement("$own.detach", singletonSequence(mirExpressionOf(MirExpressionLocal("count"), scalarType)), scalarType))))
+    assert(rejectedWith(verifyMirModule(detachScalar, StageCowLowered, target), ErrorInvalidDetachPlace))
+  end
+
+  test "MIR rejects read-mode container mutations, unsupported range widths, and honors VerifyMode" effects [alloc]
+  do
+    let numberList = MirTypeContainer("List", singletonSequence(MirTypeInteger(MirInt64)))
+    let readParameter = MirParameter("items", numberList, MirModeRead)
+    let pushArguments = MirCons(own(mirExpressionOf(MirExpressionLocal("items"), numberList)), own(singletonSequence(mirExpressionOf(MirExpressionInteger(3), MirTypeInteger(MirInt64)))))
+    let badPush = MirFunction("mutateRead", singletonSequence(readParameter), MirTypeUnit, effectSingle(EffectAllocate), singletonSequence(runtimeStatement("sal_rt_list_push", pushArguments, MirTypeUnit)), None)
+    var mutationModule = safetyModule(MirNil)
+    mutationModule.functions = singletonSequence(badPush)
+    assert(rejectedWith(verifyMirModule(mutationModule, StageLowered, capabilitiesFor(TargetLlvm)), ErrorWriteReadOnly))
+    let wideType = MirTypeInteger(MirInt128)
+    let wideZero = mirExpressionOf(MirExpressionInteger(0), wideType)
+    let wideRange = safetyModule(singletonSequence(MirForRange("step", wideType, wideZero, wideZero, MirNil)))
+    assert(rejectedWith(verifyMirModule(wideRange, StageLowered, capabilitiesFor(TargetWgsl)), ErrorMissingInt128))
+    let declarations = NativeDeclarations(MirNameEmpty, MirNameEmpty, MirNameEmpty)
+    let validInert = MirFunction("inertValid", MirNil, MirTypeUnit, effectNone(), MirNil, None)
+    let invalidInert = MirFunction("inertBad", MirNil, MirTypeBool, effectNone(), MirNil, None)
+    assert(isSome(verifyNativeRoutineWithMode(NativeRoutineRequest(declarations, false, VerifyStrict), own(validInert))))
+    assert(not isSome(verifyNativeRoutineWithMode(NativeRoutineRequest(declarations, false, VerifyStrict), own(invalidInert))))
+    assert(not isSome(verifyNativeRoutineWithMode(NativeRoutineRequest(declarations, false, VerifyStandard), own(invalidInert))))
+    assert(isSome(verifyNativeRoutineWithMode(NativeRoutineRequest(declarations, false, VerifyDisabled), own(invalidInert))))
+  end
+end
