@@ -7,6 +7,9 @@ export function createSalGpuRenderHost(state) {
     sal_gpu_begin_render_pass(deviceId, surfaceId, clearR, clearG, clearB, clearA) {
       const devKey = BigInt(deviceId), surfKey = BigInt(surfaceId), entry = devices.get(devKey), surf = surfaces.get(surfKey);
       if (!entry || !surf) return -1n;
+      const sized = surf.surface.syncSize?.();
+      const backingWidth = Math.max(1, Number(sized?.width ?? surf.surface.canvas?.width ?? surf.surface.width ?? 1));
+      const backingHeight = Math.max(1, Number(sized?.height ?? surf.surface.canvas?.height ?? surf.surface.height ?? 1));
       const clearValue = { r: Number(clearR), g: Number(clearG), b: Number(clearB), a: Number(clearA) }, id = allocHandle();
       try {
         if (entry.device) {
@@ -22,10 +25,10 @@ export function createSalGpuRenderHost(state) {
           if (!view) return -2n;
           const encoder = entry.device.createCommandEncoder();
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue }] });
-          renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, encoder, pass, webgl2Pass: null });
+          renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth, backingHeight, encoder, pass, webgl2Pass: null });
           return id;
         }
-        renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, encoder: null, pass: null, webgl2Pass: createWebGl2RenderPass(surf.surface.canvas, clearValue) });
+        renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth, backingHeight, encoder: null, pass: null, webgl2Pass: createWebGl2RenderPass(surf.surface.canvas, clearValue) });
         return id;
       } catch { return -3n; }
     },
@@ -53,7 +56,10 @@ export function createSalGpuRenderHost(state) {
     sal_gpu_pass_set_scissor(passId, x, y, width, height) {
       const p = renderPasses.get(BigInt(passId)), sx = Number(x), sy = Number(y), sw = Number(width), sh = Number(height);
       if (!p) return -1n; if (sx < 0 || sy < 0 || sw < 0 || sh < 0) return -2n;
-      try { if (p.pass) p.pass.setScissorRect(sx, sy, sw, sh); else p.webgl2Pass?.setScissor(sx, sy, sw, sh); return 0n; } catch { return -3n; }
+      const maxW = p.backingWidth ?? sw, maxH = p.backingHeight ?? sh;
+      const cx = Math.min(sx, maxW), cy = Math.min(sy, maxH);
+      const cw = Math.min(sw, Math.max(0, maxW - cx)), ch = Math.min(sh, Math.max(0, maxH - cy));
+      try { if (p.pass) p.pass.setScissorRect(cx, cy, cw, ch); else p.webgl2Pass?.setScissor(cx, cy, cw, ch); return 0n; } catch { return -3n; }
     },
     sal_gpu_pass_draw(passId, vertexCount, instanceCount, firstVertex, firstInstance) {
       const p = renderPasses.get(BigInt(passId)), vc = Number(vertexCount), ic = Number(instanceCount), fv = Number(firstVertex), fi = Number(firstInstance);

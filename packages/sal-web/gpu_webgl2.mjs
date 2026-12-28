@@ -1,5 +1,5 @@
 // WebGPU capability detection, automatic WebGL2 fragment/render-pass fallback, and HiDPI canvas sizing.
-export { createWebGl2RenderPass } from "./gpu_webgl2_pass.mjs";
+export { compileWebGl2Pipeline, createWebGl2RenderPass } from "./gpu_webgl2_pass.mjs";
 
 const DEFAULT_WEBGL2_VERTEX = `#version 300 es
 precision highp float;
@@ -67,6 +67,7 @@ export function createWebGl2FragmentRenderer(canvas, fragmentSource) {
 
 export function attachCanvasSurface(canvas, width, height, options = {}) {
   const windowLike = options.window ?? globalThis.window;
+  const surface = { canvas, width: 1, height: 1, dpr: 1, syncSize: null, dispose: null };
   const syncSize = () => {
     const dpr = Math.max(1, Number(windowLike?.devicePixelRatio ?? 1));
     const cssWidth = options.fullscreen ? Number(windowLike?.innerWidth ?? width) : width;
@@ -79,9 +80,12 @@ export function attachCanvasSurface(canvas, width, height, options = {}) {
       canvas.style.width = `${cssWidth}px`;
       canvas.style.height = `${cssHeight}px`;
     }
+    surface.width = pixelWidth;
+    surface.height = pixelHeight;
+    surface.dpr = dpr;
     return { width: pixelWidth, height: pixelHeight, dpr };
   };
-  const initial = syncSize();
+  syncSize();
   let observer = null;
   if (typeof globalThis.ResizeObserver === "function" && typeof globalThis.Element === "function" && canvas instanceof globalThis.Element) {
     observer = new globalThis.ResizeObserver(() => syncSize());
@@ -89,14 +93,10 @@ export function attachCanvasSurface(canvas, width, height, options = {}) {
   }
   const onResize = () => syncSize();
   windowLike?.addEventListener?.("resize", onResize);
-  return {
-    canvas,
-    width: initial.width,
-    height: initial.height,
-    syncSize,
-    dispose() {
-      observer?.disconnect?.();
-      windowLike?.removeEventListener?.("resize", onResize);
-    },
+  surface.syncSize = syncSize;
+  surface.dispose = () => {
+    observer?.disconnect?.();
+    windowLike?.removeEventListener?.("resize", onResize);
   };
+  return surface;
 }

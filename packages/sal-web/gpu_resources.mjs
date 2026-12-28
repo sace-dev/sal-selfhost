@@ -1,11 +1,15 @@
-// Browser WebGPU render pipeline, RGBA8 texture+sampler, and bind-group host imports (`sal_gpu_*`).
+// Browser WebGPU render pipeline (with WGSL vertex layout inference + WebGL2 compilation), RGBA8 texture, and bind-group host imports.
+import { findStageEntryMatch, hasBalancedDelims, parseWgslVertexLayout, stripWgslComments } from "./gpu_wgsl_parse.mjs";
+import { compileWebGl2Pipeline } from "./gpu_wgsl_glsl.mjs";
+export { parseWgslVertexLayout };
+
 const ALPHA_BLEND = {
   color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
   alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
 };
 
 export function createSalGpuResourcesHost(state) {
-  const { getMemory, nav, allocHandle, readSlice, devices, buffers, pipelines, renderPipelines, textures, bindGroups } = state;
+  const { getMemory, nav, allocHandle, readSlice, getWebGl2Context, devices, buffers, pipelines, renderPipelines, textures, bindGroups } = state;
   const resolveFormat = (code) => {
     const n = Number(code);
     if (n === 18) return "rgba8unorm";
@@ -17,26 +21,39 @@ export function createSalGpuResourcesHost(state) {
   return {
     sal_gpu_create_render_pipeline(deviceId, wgslPtr, wgslLen, vsPtr, vsLen, fsPtr, fsLen, formatCode) {
       const key = BigInt(deviceId), entry = devices.get(key), code = readSlice(wgslPtr, wgslLen);
-      if (!entry || !code) return entry ? -2n : 0n;
+      if (!entry || !code) return 0n;
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen) || "fs_main";
-      const format = resolveFormat(formatCode), id = allocHandle();
+      const format = resolveFormat(formatCode), vertexBuffers = parseWgslVertexLayout(code, vsEntry);
       try {
-        let pipeline = null;
+        let pipeline = null, program = null, gl = null, vertexGlsl = null, fragmentGlsl = null;
         if (entry.device) {
+          const clean = stripWgslComments(code);
+          if (!hasBalancedDelims(clean) || (!clean.includes("#version 300 es") && (!findStageEntryMatch(clean, "vertex", vsEntry) || !findStageEntryMatch(clean, "fragment", fsEntry)))) return 0n;
           const module = entry.device.createShaderModule({ code });
           pipeline = entry.device.createRenderPipeline({
-            layout: "auto", vertex: { module, entryPoint: vsEntry },
+            layout: "auto",
+            vertex: { module, entryPoint: vsEntry, buffers: vertexBuffers },
             fragment: { module, entryPoint: fsEntry, targets: [{ format, blend: ALPHA_BLEND }] },
             primitive: { topology: "triangle-list" },
           });
+          if (!pipeline) return 0n;
+        } else {
+          gl = getWebGl2Context?.(entry) ?? null;
+          if (gl) {
+            const compiled = compileWebGl2Pipeline(gl, code, vsEntry, fsEntry);
+            if (!compiled?.program) return 0n;
+            program = compiled.program; vertexGlsl = compiled.vertexGlsl; fragmentGlsl = compiled.fragmentGlsl;
+          }
         }
-        renderPipelines.set(id, { deviceId: key, pipeline, code, vsEntry, fsEntry, format });
+        const id = allocHandle();
+        renderPipelines.set(id, { deviceId: key, pipeline, program, glProgram: program, gl, vertexGlsl, fragmentGlsl, wgslSource: code, code, vsEntry, fsEntry, format, vertexBuffers });
         return id;
-      } catch { return -1n; }
+      } catch { return 0n; }
     },
     sal_gpu_release_render_pipeline(deviceId, pipelineId) {
       const key = BigInt(pipelineId), rec = renderPipelines.get(key);
       if (!devices.has(BigInt(deviceId)) || !rec || rec.deviceId !== BigInt(deviceId)) return -1n;
+      if (rec.gl && rec.program) rec.gl.deleteProgram?.(rec.program);
       renderPipelines.delete(key);
       return 0n;
     },
