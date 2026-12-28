@@ -91,14 +91,14 @@ function buildVertexBuffers(vs, structs) {
 }
 export function parseWgslVertexLayout(code, vsEntry = "vs_main") {
   const clean = stripWgslComments(code), vs = extractWgslEntry(clean, "vertex", vsEntry);
-  return vs ? buildVertexBuffers(vs, parseWgslStructs(clean)).buffers : [];
-}
+  return vs ? buildVertexBuffers(vs, parseWgslStructs(clean)).buffers : []; }
 function collectStageOutputs(entry, structs, label, requirePos) {
   const fields = !entry.retType ? [] : structs.has(entry.retType) ? structs.get(entry.retType) : [{ location: entry.retLocation, builtin: entry.retBuiltin, wgslType: entry.retType, name: label }];
   const locs = new Map(); let hasPos = false;
   for (const f of fields) {
     if (f.builtin && f.location !== null) return { error: `${label} '${f.name}' has both @builtin and @location` };
     if (requirePos && f.builtin === "position") { if (hasPos || normalizeWgslType(f.wgslType) !== "vec4<f32>") return { error: "Invalid @builtin(position) vertex output" }; hasPos = true; }
+    else if (!requirePos && f.builtin === "frag_depth") return { error: "Fragment @builtin(frag_depth) requires a depth-stencil pipeline" };
     else if (f.location !== null) { if (locs.has(f.location)) return { error: `Duplicate ${label} @location(${f.location})` }; locs.set(f.location, normalizeWgslType(f.wgslType)); }
     else if (!f.builtin) return { error: `${label} '${f.name}' missing @location or @builtin` };
   }
