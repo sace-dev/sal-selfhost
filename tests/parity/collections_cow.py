@@ -23,14 +23,14 @@ def new_copy(program, copies, clone):
     origin, model = program.rng.choice(copies)
     name = program.fresh("other")
     source = f"{clone}({origin})" if program.rng.random() < 0.4 else origin
-    program.add(f"let {name} = {source}")
+    program.add(f"var {name} = {source}")
     copies.append((name, model.copy()))
 
 
 def lists(program):
     rng, kind = program.rng, program.rng.choice(("Int", "String"))
     copies = [(program.fresh("items"), [])]
-    program.add(f"let {copies[0][0]}: List<{kind}> = listNew()")
+    program.add(f"var {copies[0][0]}: List<{kind}> = listNew()")
     for _ in range(rng.randrange(4, 12)):
         name, model = rng.choice(copies)
         literal, value = element(rng, kind)
@@ -57,7 +57,7 @@ def maps(program):
     rng, stored = program.rng, program.rng.choice(("Int", "String"))
     kind, draw = key_kind(program)
     copies = [(program.fresh("table"), {})]
-    program.add(f"let {copies[0][0]}: Map<{kind}, {stored}> = mapNew()")
+    program.add(f"var {copies[0][0]}: Map<{kind}, {stored}> = mapNew()")
     seen = {}
     for _ in range(rng.randrange(4, 14)):
         name, model = rng.choice(copies)

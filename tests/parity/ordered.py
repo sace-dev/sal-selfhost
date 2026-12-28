@@ -8,7 +8,7 @@ def sets(program):
     rng = program.rng
     kind, draw = key_kind(program)
     copies = [(program.fresh("members"), {})]   # a dict keeps insertion order
-    program.add(f"let {copies[0][0]}: Set<{kind}> = setNew()")
+    program.add(f"var {copies[0][0]}: Set<{kind}> = setNew()")
     seen = {}
     for _ in range(rng.randrange(4, 14)):
         name, model = rng.choice(copies)
@@ -39,7 +39,7 @@ def sets(program):
 def queues(program):
     rng, kind = program.rng, program.rng.choice(("Int", "String"))
     copies = [(program.fresh("waiting"), [])]
-    program.add(f"let {copies[0][0]}: Queue<{kind}> = queueNew()")
+    program.add(f"var {copies[0][0]}: Queue<{kind}> = queueNew()")
     for _ in range(rng.randrange(4, 24)):
         name, model = rng.choice(copies)
         literal, value = element(rng, kind)
@@ -66,7 +66,7 @@ def list_loops(program):
     """`for` over a List, with an early exit, a skipped item and a nested scan."""
     rng, name = program.rng, program.fresh("lines")
     model = [element(rng, "String")[1] for _ in range(rng.randrange(6))]
-    program.add(f"let {name}: List<String> = listNew()", *(f"listPush({name}, {quote(text)})" for text in model))
+    program.add(f"var {name}: List<String> = listNew()", *(f"listPush({name}, {quote(text)})" for text in model))
     skipped, stopped = (rng.choice(model + [""]) for _ in range(2))
     inner = program.fresh("inner")
     program.add(f"for line in {name}",

@@ -12,7 +12,7 @@ do
     return 100 / (stringLength(text) - stringLength(text))
   end
   let boxed = own(text + "x")
-  let items: List<String> = listNew()
+  var items: List<String> = listNew()
   listPush(items, text)
   return {name}(depth - 1, unbox(boxed) + listGet(items, 0)) + 1
 end""")
