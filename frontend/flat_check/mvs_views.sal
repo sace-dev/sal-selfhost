@@ -29,17 +29,28 @@ namespace frontend.flat_check.mvs_views
 
   use frontend::flat_check::types
 
-  -- Which local borrows from which. A row of `borrows` says that the local `view` reaches into the
-  -- storage of the local `origin`:
-  --   view << 33 | origin << 1 | 1 when a closure changes the origin
-  -- Rows live as long as their view does, and nothing may change an origin before that.
+  -- Which local borrows from which. A row of `borrows` packs:
+  --   view << 33 | placeOffset << 15 | origin << 1 | isEdit
+  -- `placeOffset` is 0 for whole-root or `placeNode - fileFirstNode + 1` for a field path.
   function borrowRow(view: Int, origin: Int, isEdit: Bool) returns Int
   do
-    let row = view << 33 | origin << 1
+    let row = view << 33 | (origin & 16383) << 1
     if isEdit
       return row | 1
     end
     return row
+  end
+
+  function borrowPlaceRow(walk: SafetyWalk, view: Int, origin: ViewOrigin) returns Int
+  do
+    var offset = 0
+    if origin.place != 0 and rootOf(walk, origin.place) != origin.place
+      let candidate = origin.place - listGet(walk.index.files, walk.index.site.file).firstNode + 1
+      if candidate > 0 and candidate <= 262143
+        offset = candidate
+      end
+    end
+    return view << 33 | offset << 15 | (origin.slot & 16383) << 1
   end
 
   function rowView(row: Int) returns Int
@@ -49,7 +60,16 @@ namespace frontend.flat_check.mvs_views
 
   function rowOrigin(row: Int) returns Int
   do
-    return row >> 1 & 4294967295
+    return row >> 1 & 16383
+  end
+
+  function rowPlace(walk: SafetyWalk, row: Int) returns Int
+  do
+    let offset = row >> 15 & 262143
+    if offset == 0
+      return 0
+    end
+    return listGet(walk.index.files, walk.index.site.file).firstNode + offset - 1
   end
 
   function rowIsEdit(row: Int) returns Bool
@@ -112,9 +132,19 @@ namespace frontend.flat_check.mvs_views
 
   function checkStorage(edit walk: SafetyWalk, change: StorageChange) effects [alloc]
   do
+    var targetPlace = change.node
+    if targetPlace != 0 and nodeTag(nodeOf(walk, targetPlace)) == tagArgument()
+      targetPlace = argumentValue(walk, targetPlace)
+      if isMemoryAtCall(walk, targetPlace)
+        targetPlace = memoryAtReceiver(walk, targetPlace)
+      end
+    end
+    if targetPlace != 0 and nodeTag(nodeOf(walk, targetPlace)) != tagFieldAccess()
+      targetPlace = 0
+    end
     for position in 0..walk.borrows.count
       let row = listGet(walk.borrows.items, position)
-      if rowOrigin(row) == change.slot and not rowIsEdit(row)
+      if rowOrigin(row) == change.slot and not rowIsEdit(row) and placePathsOverlap(walk, PlacePair(change.slot, targetPlace, rowPlace(walk, row)))
         reportBorrowed(edit walk, change, rowView(row))
         return
       end
@@ -134,13 +164,30 @@ namespace frontend.flat_check.mvs_views
     end
   end
 
-  -- The locals that a view expression points into; 0 stands for a value without a name.
-  function viewOrigins(edit walk: SafetyWalk, node: Int, edit origins: List<Int>) effects [alloc]
+  -- A local slot and optional field-path AST node (`0` = whole root) that a view borrows.
+  record ViewOrigin
+    slot: Int
+    place: Int
+  end
+
+  function addOriginOnce(edit origins: List<ViewOrigin>, candidate: ViewOrigin) effects [alloc]
+  do
+    for position in 0..listLength(origins)
+      let existing = listGet(origins, position)
+      if existing.slot == candidate.slot and existing.place == candidate.place
+        return
+      end
+    end
+    listPush(edit origins, candidate)
+  end
+
+  -- The locals and field paths that a view expression points into; slot 0 stands for a temporary.
+  function viewOrigins(edit walk: SafetyWalk, node: Int, edit origins: List<ViewOrigin>) effects [alloc]
   do
     let row = nodeOf(walk, node)
     let tag = nodeTag(row)
     if tag == tagName() and not hasFlag(row, flagQualified())
-      placeOrigins(walk, listGet(walk.innermost, rightOf(row)), edit origins)
+      placeOrigins(walk, ViewOrigin(listGet(walk.innermost, rightOf(row)), 0), edit origins)
     else if tag == tagIf() or tag == tagMatch()
       for position in 0..branchCount(walk, node)
         let tail = tailOf(walk, branchBody(walk, node, position))
@@ -156,19 +203,24 @@ namespace frontend.flat_check.mvs_views
         return
       end
       if builtin == builtinAsSlice() or builtin == builtinAsEditSlice() or builtin == builtinAsStringSlice()
-        placeOrigins(walk, rootSlot(walk, source), edit origins)
+        placeOrigins(walk, ViewOrigin(rootSlot(walk, source), source), edit origins)
       else if builtin == builtinPartOfSlice() or builtin == builtinPartOfEditSlice() or builtin == builtinPartOfStringSlice()
         viewOrigins(edit walk, source, edit origins)
       end
     end
   end
 
-  function placeOrigins(walk: SafetyWalk, slot: Int, edit origins: List<Int>) effects [alloc]
+  function placeOrigins(walk: SafetyWalk, origin: ViewOrigin, edit origins: List<ViewOrigin>) effects [alloc]
   do
-    if slot == 0 or not slotHas(walk, slot, bitView())
-      addOnce(edit origins, slot)
-    else
-      let _ = addOrigins(walk, BorrowQuery(slot, false), edit origins)
+    if origin.slot == 0 or not slotHas(walk, origin.slot, bitView())
+      addOriginOnce(edit origins, origin)
+      return
+    end
+    for position in 0..walk.borrows.count
+      let row = listGet(walk.borrows.items, position)
+      if rowView(row) == origin.slot and not rowIsEdit(row)
+        addOriginOnce(edit origins, ViewOrigin(rowOrigin(row), rowPlace(walk, row)))
+      end
     end
   end
 
@@ -187,19 +239,19 @@ namespace frontend.flat_check.mvs_views
       reportPlain(edit walk, bound.node, "cannot rebind a slice parameter; use sliceSet to write elements")
       return
     end
-    var origins: List<Int> = listNew()
+    var origins: List<ViewOrigin> = listNew()
     viewOrigins(edit walk, bound.value, edit origins)
     addSlotBits(edit walk, bound.slot, bitView())
     for position in 0..listLength(origins)
       let origin = listGet(origins, position)
-      if origin == 0
+      if origin.slot == 0
         reportPlain(edit walk, bound.node, "a slice binding needs a variable or field, not a temporary value")
         return
       end
-      if slotAt(walk, origin).depth > slotAt(walk, bound.slot).depth
-        reportShortLife(edit walk, bound, origin)
+      if slotAt(walk, origin.slot).depth > slotAt(walk, bound.slot).depth
+        reportShortLife(edit walk, bound, origin.slot)
       else
-        let row = borrowRow(bound.slot, origin, false)
+        let row = borrowPlaceRow(walk, bound.slot, origin)
         addBorrow(edit walk, row)
       end
     end
@@ -220,10 +272,10 @@ namespace frontend.flat_check.mvs_views
     if not isViewType(walk, id)
       return
     end
-    var origins: List<Int> = listNew()
+    var origins: List<ViewOrigin> = listNew()
     viewOrigins(edit walk, tail, edit origins)
     for position in 0..listLength(origins)
-      let origin = listGet(origins, position)
+      let origin = listGet(origins, position).slot
       if origin == 0 or slotAt(walk, origin).depth >= walk.depth - 1
         let name = if origin == 0
           "temporary array"
