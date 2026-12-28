@@ -31,7 +31,7 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
       const key = BigInt(deviceId), entry = devices.get(key), code = readSlice(wgslPtr, wgslLen);
       if (!entry || !code) return 0n;
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen);
-      const format = resolveFormat(formatCode), clean = stripWgslComments(code), f = Number(flags);
+      const format = resolveFormat(formatCode, entry), clean = stripWgslComments(code), f = Number(flags);
       if (!hasBalancedDelims(clean)) return 0n;
       const depthWriteEnabled = (f & 1) !== 0, reversedDepth = (f & 2) !== 0, cullBack = (f & 4) !== 0;
       const depthOnly = (f & 8) !== 0 || !fsEntry, alphaEnabled = (f & 16) !== 0;

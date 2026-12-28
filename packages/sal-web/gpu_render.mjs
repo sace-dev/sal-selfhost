@@ -2,21 +2,22 @@
 import { createWebGl2RenderPass } from "./gpu_webgl2.mjs";
 
 export function createSalGpuRenderHost(state) {
-  const { nav, allocHandle, devices, buffers, surfaces, renderPipelines, textures, bindGroups, renderPasses } = state;
+  const { nav, allocHandle, getPreferredFormat, devices, buffers, surfaces, renderPipelines, textures, bindGroups, renderPasses } = state;
+  const preferredFor = (entry) => (getPreferredFormat ? getPreferredFormat(entry) : (entry?.preferredFormat ?? nav?.gpu?.getPreferredCanvasFormat?.() ?? "bgra8unorm"));
   const resolveColorView = (entry, surfKey) => {
     const surf = surfaces.get(surfKey);
     if (surf) {
       if (!surf.gpuContext && typeof surf.surface.canvas?.getContext === "function") {
         const ctx = surf.surface.canvas.getContext("webgpu");
-        if (ctx) { const format = nav?.gpu?.getPreferredCanvasFormat?.() ?? "bgra8unorm"; ctx.configure?.({ device: entry.device, format, alphaMode: "premultiplied" }); surf.gpuContext = ctx; surf.gpuFormat = format; }
+        if (ctx) { const format = surf.gpuFormat ?? preferredFor(entry); ctx.configure?.({ device: entry.device, format, alphaMode: "premultiplied" }); surf.gpuContext = ctx; surf.gpuFormat = format; }
       }
       const sized = surf.surface.syncSize?.();
       const w = Math.max(1, Number(sized?.width ?? surf.surface.canvas?.width ?? surf.surface.width ?? 1));
       const h = Math.max(1, Number(sized?.height ?? surf.surface.canvas?.height ?? surf.surface.height ?? 1));
-      return { view: surf.gpuContext?.getCurrentTexture?.()?.createView?.() ?? null, canvas: surf.surface.canvas, w, h };
+      return { view: surf.gpuContext?.getCurrentTexture?.()?.createView?.() ?? null, canvas: surf.surface.canvas, w, h, format: surf.gpuFormat ?? preferredFor(entry) };
     }
     const tex = textures?.get(surfKey);
-    if (tex && !tex.isDepth) return { view: tex.view ?? tex.texture?.createView?.() ?? null, canvas: null, w: tex.width, h: tex.height };
+    if (tex && !tex.isDepth) return { view: tex.view ?? tex.texture?.createView?.() ?? null, canvas: null, w: tex.width, h: tex.height, format: tex.format ?? "rgba8unorm" };
     return null;
   };
   return {
@@ -30,7 +31,7 @@ export function createSalGpuRenderHost(state) {
           if (!target?.view) return -2n;
           const encoder = entry.device.createCommandEncoder();
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.view, loadOp: "clear", storeOp: "store", clearValue }] });
-          renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth: target.w, backingHeight: target.h, encoder, pass, webgl2Pass: null });
+          renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth: target.w, backingHeight: target.h, colorFormat: target.format, depthOnly: false, encoder, pass, webgl2Pass: null });
           return id;
         }
         renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth: target?.w ?? 1, backingHeight: target?.h ?? 1, encoder: null, pass: null, webgl2Pass: createWebGl2RenderPass(surf.surface.canvas, clearValue) });
@@ -58,7 +59,7 @@ export function createSalGpuRenderHost(state) {
             desc.depthStencilAttachment = { view: dView, depthClearValue: dClear, depthLoadOp: "clear", depthStoreOp: storeDepth ? "store" : "discard" };
           }
           const encoder = entry.device.createCommandEncoder(), pass = encoder.beginRenderPass(desc);
-          renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth: w, backingHeight: h, encoder, pass, webgl2Pass: null });
+          renderPasses.set(id, { deviceId: devKey, surfaceId: surfKey, backingWidth: w, backingHeight: h, colorFormat: depthOnly ? null : target.format, depthOnly, encoder, pass, webgl2Pass: null });
           return id;
         }
         const depthOpts = { depthEnabled: depthKey > 0n, depthClear: dClear, reversedDepth, loadColor, depthOnly };
@@ -69,6 +70,10 @@ export function createSalGpuRenderHost(state) {
     sal_gpu_pass_set_pipeline(passId, pipelineId) {
       const p = renderPasses.get(BigInt(passId)), r = renderPipelines.get(BigInt(pipelineId));
       if (!p || !r) return -1n;
+      if (p.pass) {
+        if (Boolean(p.depthOnly) !== Boolean(r.depthOnly)) return -3n;
+        if (!p.depthOnly && p.colorFormat && r.format && p.colorFormat !== r.format) return -3n;
+      }
       try { if (p.pass && r.pipeline) p.pass.setPipeline(r.pipeline); else p.webgl2Pass?.setPipeline(r); return 0n; } catch { return -3n; }
     },
     sal_gpu_pass_set_bind_group(passId, groupIndex, bindGroupId) {

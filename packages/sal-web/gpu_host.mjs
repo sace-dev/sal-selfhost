@@ -34,18 +34,19 @@ export function createSalGpuHost(getMemory, options = {}) {
     }
     return null;
   };
-  const shared = { getMemory, nav, allocHandle, readSlice, getWebGl2Context, devices, buffers, pipelines, surfaces, renderPipelines, textures, bindGroups, renderPasses };
+  const getPreferredFormat = (entry) => (entry?.preferredFormat ?? (entry ? (entry.preferredFormat = nav?.gpu?.getPreferredCanvasFormat?.() || "bgra8unorm") : (nav?.gpu?.getPreferredCanvasFormat?.() || "bgra8unorm")));
+  const shared = { getMemory, nav, allocHandle, readSlice, getWebGl2Context, getPreferredFormat, devices, buffers, pipelines, surfaces, renderPipelines, textures, bindGroups, renderPasses };
   return {
     async sal_gpu_request_device(preferWebGpu) {
-      const id = allocHandle();
+      const id = allocHandle(), preferredFormat = nav?.gpu?.getPreferredCanvasFormat?.() || "bgra8unorm";
       if (Number(preferWebGpu) !== 0 && nav?.gpu?.requestAdapter) {
         try {
           const adapter = await nav.gpu.requestAdapter(), device = adapter ? await adapter.requestDevice() : null;
-          if (device) { devices.set(id, { kind: "webgpu", device, gl: null }); return id; }
+          if (device) { devices.set(id, { kind: "webgpu", device, gl: null, preferredFormat }); return id; }
         } catch { /* fallback */ }
       }
       const kind = detectGpuBackend(nav, options.canvas ?? null);
-      devices.set(id, { kind, device: null, gl: kind === "webgl2" ? options.canvas?.getContext?.("webgl2", GL_OPTS) ?? null : null });
+      devices.set(id, { kind, device: null, gl: kind === "webgl2" ? options.canvas?.getContext?.("webgl2", GL_OPTS) ?? null : null, preferredFormat });
       return id;
     },
     sal_gpu_release_device(deviceId) {

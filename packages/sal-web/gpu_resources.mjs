@@ -8,8 +8,9 @@ const ALPHA_BLEND = { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src
 const SAMPLER_DESC = { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" };
 
 export function createSalGpuResourcesHost(state) {
-  const { getMemory, nav, allocHandle, readSlice, getWebGl2Context, devices, buffers, pipelines, renderPipelines, textures, bindGroups } = state;
-  const resolveFormat = (c) => { const n = Number(c); return n === 18 ? "rgba8unorm" : n === 23 ? "bgra8unorm" : n === 34 ? "rgba16float" : n === 37 ? "rgba32float" : (nav?.gpu?.getPreferredCanvasFormat?.() ?? "bgra8unorm"); };
+  const { getMemory, nav, allocHandle, readSlice, getWebGl2Context, getPreferredFormat, devices, buffers, pipelines, renderPipelines, textures, bindGroups } = state;
+  const preferredFor = (entry) => (getPreferredFormat ? getPreferredFormat(entry) : (entry?.preferredFormat ?? nav?.gpu?.getPreferredCanvasFormat?.() ?? "bgra8unorm"));
+  const resolveFormat = (c, entry) => { const n = Number(c); return n === 0 ? preferredFor(entry) : n === 18 ? "rgba8unorm" : n === 23 ? "bgra8unorm" : n === 34 ? "rgba16float" : n === 37 ? "rgba32float" : preferredFor(entry); };
   const uploadTexture = (entry, key, w, h, pixels) => {
     const id = allocHandle(); let texture = null, view = null, sampler = null;
     if (entry.device) {
@@ -18,14 +19,14 @@ export function createSalGpuResourcesHost(state) {
       entry.device.queue.writeTexture({ texture }, pixels, { bytesPerRow: w * 4, rowsPerImage: h }, { width: w, height: h, depthOrArrayLayers: 1 });
       view = texture.createView?.() ?? null; sampler = entry.device.createSampler(SAMPLER_DESC);
     }
-    textures.set(id, { deviceId: key, width: w, height: h, texture, view, sampler, shadow: pixels }); return id;
+    textures.set(id, { deviceId: key, width: w, height: h, format: "rgba8unorm", texture, view, sampler, shadow: pixels }); return id;
   };
   return {
     sal_gpu_create_render_pipeline(deviceId, wgslPtr, wgslLen, vsPtr, vsLen, fsPtr, fsLen, formatCode) {
       const key = BigInt(deviceId), entry = devices.get(key), code = readSlice(wgslPtr, wgslLen);
       if (!entry || !code) return 0n;
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen) || "fs_main";
-      const format = resolveFormat(formatCode), clean = stripWgslComments(code), isGlsl = clean.includes("#version 300 es");
+      const format = resolveFormat(formatCode, entry), clean = stripWgslComments(code), isGlsl = clean.includes("#version 300 es");
       if (!hasBalancedDelims(clean)) return 0n;
       let vertexBuffers = [], hasColorOutput = true;
       if (!isGlsl) { const checked = validateWgslRenderStages(code, vsEntry, fsEntry); if (!checked.ok) return 0n; vertexBuffers = checked.buffers; hasColorOutput = checked.hasColorOutput; }
