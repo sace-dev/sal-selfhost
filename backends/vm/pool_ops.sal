@@ -22,23 +22,23 @@ namespace backends.vm.lists
     isBounded: Bool
     capacity: Int
     liveCount: Int
-    entries: List<VmPoolEntryState>
   end
 
-  function vmEmptyPoolStore() returns VmPoolStore effects [alloc]
+  function vmPoolMaximumGeneration() returns Int
   do
-    return VmPoolStore(false, 0, 0, listNew())
+    return 2147483647
   end
 
-  function vmClonePoolStore(store: VmPoolStore) returns VmPoolStore effects [alloc]
+  function vmEmptyPoolStore() returns VmPoolStore
   do
-    return VmPoolStore(store.isBounded, store.capacity, store.liveCount, listClone(store.entries))
+    return VmPoolStore(false, 0, 0)
   end
 
-  function vmReleasePoolEntries(edit heap: VmHeap, edit sharedTable: VmSharedTable, store: VmPoolStore) effects [alloc]
+  function vmReleasePoolEntries(edit heap: VmHeap, edit sharedTable: VmSharedTable, entries: List<VmPoolEntryState>)
+    effects [alloc]
   do
-    for index in 0..listLength(store.entries)
-      let entry = listGet(store.entries, index)
+    for index in 0..listLength(entries)
+      let entry = listGet(entries, index)
       if entry.isLive
         vmReleaseValue(edit heap, edit sharedTable, entry.value)
       end
@@ -53,10 +53,12 @@ namespace backends.vm.lists
     let handle = listLength(heap.slots)
     let storage = listLength(heap.references)
     listPush(edit heap.references, 1)
-    listPush(edit heap.slots, VmHeapSlot(storage, VmHeapPool, VmUnit))
+    listPush(edit heap.slots, VmHeapSlot(storage, VmHeapPool, VmUnit, 0))
     listPush(edit heap.listBuffers, heap.emptyItems)
     listPush(edit heap.byteBuffers, heap.emptyBytes)
-    listPush(edit heap.poolStores, VmPoolStore(isBounded, capacity, 0, listNew()))
+    listPush(edit heap.poolStores, VmPoolStore(isBounded, capacity, 0))
+    listPush(edit heap.poolEntries, listNew())
+    listPush(edit heap.poolFreeSlots, listNew())
     return VmSuccess(VmHandle(handle))
   end
 
@@ -75,17 +77,17 @@ namespace backends.vm.lists
     return packed >> 32
   end
 
-  private function vmPoolEntryMatches(store: VmPoolStore, packed: Int) returns Bool
+  private function vmPoolEntryMatches(entries: List<VmPoolEntryState>, packed: Int) returns Bool
   do
     if packed < 0
       return false
     end
     let slotIndex = vmPoolSlotOf(packed)
     let generation = vmPoolGenerationOf(packed)
-    if generation <= 0 or not indexInBounds(listLength(store.entries), slotIndex)
+    if generation <= 0 or not indexInBounds(listLength(entries), slotIndex)
       return false
     end
-    let entry = listGet(store.entries, slotIndex)
+    let entry = listGet(entries, slotIndex)
     return entry.isLive and not entry.isTombstoned and entry.generation == generation
   end
 
@@ -109,45 +111,93 @@ namespace backends.vm.lists
     return copied
   end
 
+  private record VmPoolReplacement
+    entries: List<VmPoolEntryState>
+    slotIndex: Int
+    replacement: VmPoolEntryState
+  end
+
+  private function vmSnapshotPoolReplacing(
+    edit heap: VmHeap,
+    edit sharedTable: VmSharedTable,
+    update: VmPoolReplacement
+  ) returns List<VmPoolEntryState>
+    effects [alloc]
+  do
+    var copied: List<VmPoolEntryState> = listNew()
+    for index in 0..listLength(update.entries)
+      let entry = listGet(update.entries, index)
+      if index == update.slotIndex
+        listPush(edit copied, update.replacement)
+      else if entry.isLive
+        let snapshot = vmSnapshot(edit heap, edit sharedTable, entry.value)
+        listPush(edit copied, VmPoolEntryState(true, false, entry.generation, snapshot))
+      else
+        listPush(edit copied, entry)
+      end
+    end
+    return copied
+  end
+
   private function vmPoolAllocateEntry(edit heap: VmHeap, edit sharedTable: VmSharedTable, items: List<VmValue>) returns VmResult
     effects [alloc]
   do
     match listGet(items, 0)
       case VmHandle(handle)
         let slot = listGet(heap.slots, handle)
-        let added = listGet(items, 1)
         let store = listGet(heap.poolStores, handle)
-        var freeIndex = -1
-        for index in 0..listLength(store.entries)
-          let entry = listGet(store.entries, index)
-          if not entry.isLive and not entry.isTombstoned
-            freeIndex = index
-            break
+        let added = listGet(items, 1)
+        if listGet(heap.references, slot.storage) > 1
+          let currentEntries = listGet(heap.poolEntries, handle)
+          let currentFree = listGet(heap.poolFreeSlots, handle)
+          if listLength(currentFree) == 0 and store.isBounded and listLength(currentEntries) >= store.capacity
+            vmReleaseValue(edit heap, edit sharedTable, added)
+            return vmFault(Overflow)
           end
+          var entries = vmSnapshotPoolEntries(edit heap, edit sharedTable, currentEntries)
+          var freeSlots = listClone(currentFree)
+          var slotIndex = -1
+          var generation = 1
+          match listPop(edit freeSlots)
+            case Some(reusedIndex)
+              slotIndex = reusedIndex
+              generation = listGet(entries, slotIndex).generation
+              listSet(edit entries, slotIndex, VmPoolEntryState(true, false, generation, added))
+            case None
+              slotIndex = listLength(entries)
+              listPush(edit entries, VmPoolEntryState(true, false, generation, added))
+          end
+          let _ = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount + 1))
+          listSet(edit heap.poolEntries, handle, entries)
+          listSet(edit heap.poolFreeSlots, handle, freeSlots)
+          return VmSuccess(vmNumber(vmPoolPackId(slotIndex, generation) as Int128, BytecodeInt64))
         end
-        if freeIndex < 0 and store.isBounded and listLength(store.entries) >= store.capacity
+        var entries = listGet(heap.poolEntries, handle)
+        listSet(edit heap.poolEntries, handle, heap.emptyPoolEntries)
+        var freeSlots = listGet(heap.poolFreeSlots, handle)
+        listSet(edit heap.poolFreeSlots, handle, heap.emptyFreeSlots)
+        if listLength(freeSlots) == 0 and store.isBounded and listLength(entries) >= store.capacity
+          listSet(edit heap.poolEntries, handle, entries)
+          listSet(edit heap.poolFreeSlots, handle, freeSlots)
           vmReleaseValue(edit heap, edit sharedTable, added)
           return vmFault(Overflow)
         end
-        let isShared = listGet(heap.references, slot.storage) > 1
-        var entries = if isShared
-          vmSnapshotPoolEntries(edit heap, edit sharedTable, store.entries)
-        else
-          listClone(store.entries)
-        end
-        var slotIndex = freeIndex
+        var slotIndex = -1
         var generation = 1
-        if slotIndex >= 0
-          generation = listGet(entries, slotIndex).generation
-          listSet(edit entries, slotIndex, VmPoolEntryState(true, false, generation, added))
-        else
-          slotIndex = listLength(entries)
-          listPush(edit entries, VmPoolEntryState(true, false, generation, added))
+        match listPop(edit freeSlots)
+          case Some(reusedIndex)
+            slotIndex = reusedIndex
+            generation = listGet(entries, slotIndex).generation
+            listSet(edit entries, slotIndex, VmPoolEntryState(true, false, generation, added))
+          case None
+            slotIndex = listLength(entries)
+            listPush(edit entries, VmPoolEntryState(true, false, generation, added))
         end
-        let _ = vmDetachStorage(edit heap, handle)
-        listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount + 1, entries))
-        let packed = vmPoolPackId(slotIndex, generation)
-        return VmSuccess(vmNumber(packed as Int128, BytecodeInt64))
+        listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount + 1))
+        listSet(edit heap.poolEntries, handle, entries)
+        listSet(edit heap.poolFreeSlots, handle, freeSlots)
+        return VmSuccess(vmNumber(vmPoolPackId(slotIndex, generation) as Int128, BytecodeInt64))
       else
         return vmFault(Contract)
     end
@@ -161,31 +211,43 @@ namespace backends.vm.lists
         let slot = listGet(heap.slots, handle)
         let packed = vmIndex(listGet(items, 1))
         let replacement = listGet(items, 2)
-        let store = listGet(heap.poolStores, handle)
-        if not vmPoolEntryMatches(store, packed)
+        if listGet(heap.references, slot.storage) > 1
+          let currentEntries = listGet(heap.poolEntries, handle)
+          if not vmPoolEntryMatches(currentEntries, packed)
+            vmReleaseValue(edit heap, edit sharedTable, replacement)
+            return VmSuccess(VmBool(false))
+          end
+          let slotIndex = vmPoolSlotOf(packed)
+          let current = listGet(currentEntries, slotIndex)
+          let updated = VmPoolEntryState(true, false, current.generation, replacement)
+          let entries = vmSnapshotPoolReplacing(edit heap, edit sharedTable, VmPoolReplacement(currentEntries, slotIndex, updated))
+          let _ = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.poolEntries, handle, entries)
+          return VmSuccess(VmBool(true))
+        end
+        let slotIndex = vmPoolSlotOf(packed)
+        let generation = vmPoolGenerationOf(packed)
+        if packed < 0 or generation <= 0
           vmReleaseValue(edit heap, edit sharedTable, replacement)
           return VmSuccess(VmBool(false))
         end
-        let slotIndex = vmPoolSlotOf(packed)
-        let previous = listGet(store.entries, slotIndex).value
-        let isShared = listGet(heap.references, slot.storage) > 1
-        var entries: List<VmPoolEntryState> = listNew()
-        for index in 0..listLength(store.entries)
-          let entry = listGet(store.entries, index)
-          if index == slotIndex
-            listPush(edit entries, VmPoolEntryState(true, false, entry.generation, replacement))
-          else if isShared and entry.isLive
-            let snapshot = vmSnapshot(edit heap, edit sharedTable, entry.value)
-            listPush(edit entries, VmPoolEntryState(true, false, entry.generation, snapshot))
-          else
-            listPush(edit entries, entry)
-          end
+        var entries = listGet(heap.poolEntries, handle)
+        listSet(edit heap.poolEntries, handle, heap.emptyPoolEntries)
+        if not indexInBounds(listLength(entries), slotIndex)
+          listSet(edit heap.poolEntries, handle, entries)
+          vmReleaseValue(edit heap, edit sharedTable, replacement)
+          return VmSuccess(VmBool(false))
         end
-        let _ = vmDetachStorage(edit heap, handle)
-        listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount, entries))
-        if not isShared
-          vmReleaseValue(edit heap, edit sharedTable, previous)
+        let current = listGet(entries, slotIndex)
+        if not current.isLive or current.isTombstoned or current.generation != generation
+          listSet(edit heap.poolEntries, handle, entries)
+          vmReleaseValue(edit heap, edit sharedTable, replacement)
+          return VmSuccess(VmBool(false))
         end
+        let previous = current.value
+        listSet(edit entries, slotIndex, VmPoolEntryState(true, false, current.generation, replacement))
+        listSet(edit heap.poolEntries, handle, entries)
+        vmReleaseValue(edit heap, edit sharedTable, previous)
         return VmSuccess(VmBool(true))
       else
         return vmFault(Contract)
@@ -198,36 +260,65 @@ namespace backends.vm.lists
     match listGet(items, 0)
       case VmHandle(handle)
         let slot = listGet(heap.slots, handle)
-        let packed = vmIndex(listGet(items, 1))
         let store = listGet(heap.poolStores, handle)
-        if not vmPoolEntryMatches(store, packed)
-          return VmSuccess(VmBool(false))
+        let packed = vmIndex(listGet(items, 1))
+        if listGet(heap.references, slot.storage) > 1
+          let currentEntries = listGet(heap.poolEntries, handle)
+          if not vmPoolEntryMatches(currentEntries, packed)
+            return VmSuccess(VmBool(false))
+          end
+          let slotIndex = vmPoolSlotOf(packed)
+          let target = listGet(currentEntries, slotIndex)
+          let isSaturated = target.generation >= vmPoolMaximumGeneration()
+          let freedEntry = if isSaturated
+            VmPoolEntryState(false, true, target.generation, VmUnit)
+          else
+            VmPoolEntryState(false, false, target.generation + 1, VmUnit)
+          end
+          let entries = vmSnapshotPoolReplacing(edit heap, edit sharedTable, VmPoolReplacement(currentEntries, slotIndex, freedEntry))
+          var nextFree = listClone(listGet(heap.poolFreeSlots, handle))
+          if not isSaturated
+            listPush(edit nextFree, slotIndex)
+          end
+          let _ = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount - 1))
+          listSet(edit heap.poolEntries, handle, entries)
+          listSet(edit heap.poolFreeSlots, handle, nextFree)
+          return VmSuccess(VmBool(true))
         end
         let slotIndex = vmPoolSlotOf(packed)
-        let target = listGet(store.entries, slotIndex)
-        let isShared = listGet(heap.references, slot.storage) > 1
-        let freedEntry = if target.generation >= 2147483647
+        let generation = vmPoolGenerationOf(packed)
+        if packed < 0 or generation <= 0
+          return VmSuccess(VmBool(false))
+        end
+        var entries = listGet(heap.poolEntries, handle)
+        listSet(edit heap.poolEntries, handle, heap.emptyPoolEntries)
+        if not indexInBounds(listLength(entries), slotIndex)
+          listSet(edit heap.poolEntries, handle, entries)
+          return VmSuccess(VmBool(false))
+        end
+        let target = listGet(entries, slotIndex)
+        if not target.isLive or target.isTombstoned or target.generation != generation
+          listSet(edit heap.poolEntries, handle, entries)
+          return VmSuccess(VmBool(false))
+        end
+        let previous = target.value
+        let isSaturated = target.generation >= vmPoolMaximumGeneration()
+        let freedEntry = if isSaturated
           VmPoolEntryState(false, true, target.generation, VmUnit)
         else
           VmPoolEntryState(false, false, target.generation + 1, VmUnit)
         end
-        var entries: List<VmPoolEntryState> = listNew()
-        for index in 0..listLength(store.entries)
-          let entry = listGet(store.entries, index)
-          if index == slotIndex
-            listPush(edit entries, freedEntry)
-          else if isShared and entry.isLive
-            let snapshot = vmSnapshot(edit heap, edit sharedTable, entry.value)
-            listPush(edit entries, VmPoolEntryState(true, false, entry.generation, snapshot))
-          else
-            listPush(edit entries, entry)
-          end
+        listSet(edit entries, slotIndex, freedEntry)
+        listSet(edit heap.poolEntries, handle, entries)
+        if not isSaturated
+          var freeSlots = listGet(heap.poolFreeSlots, handle)
+          listSet(edit heap.poolFreeSlots, handle, heap.emptyFreeSlots)
+          listPush(edit freeSlots, slotIndex)
+          listSet(edit heap.poolFreeSlots, handle, freeSlots)
         end
-        let _ = vmDetachStorage(edit heap, handle)
-        listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount - 1, entries))
-        if not isShared
-          vmReleaseValue(edit heap, edit sharedTable, target.value)
-        end
+        listSet(edit heap.poolStores, handle, VmPoolStore(store.isBounded, store.capacity, store.liveCount - 1))
+        vmReleaseValue(edit heap, edit sharedTable, previous)
         return VmSuccess(VmBool(true))
       else
         return vmFault(Contract)
@@ -246,31 +337,9 @@ namespace backends.vm.lists
         if slot.kind != VmHeapPool
           return vmFault(Contract)
         end
-        let store = listGet(heap.poolStores, handle)
         if symbol == "sal_rt_pool_drop" and count == 1
           vmDropHandle(edit heap, edit sharedTable, handle)
           return VmSuccess(VmBool(true))
-        end
-        if symbol == "sal_rt_pool_len" and count == 1
-          return VmSuccess(vmNumber(store.liveCount as Int128, BytecodeInt64))
-        end
-        if symbol == "sal_rt_pool_capacity" and count == 1
-          let total = if store.isBounded
-            store.capacity
-          else
-            listLength(store.entries)
-          end
-          return VmSuccess(vmNumber(total as Int128, BytecodeInt64))
-        end
-        if symbol == "sal_rt_pool_is_live" and count == 2
-          return VmSuccess(VmBool(vmPoolEntryMatches(store, vmIndex(listGet(items, 1)))))
-        end
-        if symbol == "sal_rt_pool_get" and count == 2
-          let packed = vmIndex(listGet(items, 1))
-          if not vmPoolEntryMatches(store, packed)
-            return vmFault(Overflow)
-          end
-          return VmSuccess(listGet(store.entries, vmPoolSlotOf(packed)).value)
         end
         if symbol == "sal_rt_pool_alloc" and count == 2
           return vmPoolAllocateEntry(edit heap, edit sharedTable, items)
@@ -280,6 +349,29 @@ namespace backends.vm.lists
         end
         if symbol == "sal_rt_pool_free" and count == 2
           return vmPoolFreeEntry(edit heap, edit sharedTable, items)
+        end
+        let store = listGet(heap.poolStores, handle)
+        if symbol == "sal_rt_pool_len" and count == 1
+          return VmSuccess(vmNumber(store.liveCount as Int128, BytecodeInt64))
+        end
+        if symbol == "sal_rt_pool_capacity" and count == 1
+          let total = if store.isBounded
+            store.capacity
+          else
+            listLength(listGet(heap.poolEntries, handle))
+          end
+          return VmSuccess(vmNumber(total as Int128, BytecodeInt64))
+        end
+        let entries = listGet(heap.poolEntries, handle)
+        if symbol == "sal_rt_pool_is_live" and count == 2
+          return VmSuccess(VmBool(vmPoolEntryMatches(entries, vmIndex(listGet(items, 1)))))
+        end
+        if symbol == "sal_rt_pool_get" and count == 2
+          let packed = vmIndex(listGet(items, 1))
+          if not vmPoolEntryMatches(entries, packed)
+            return vmFault(Overflow)
+          end
+          return VmSuccess(listGet(entries, vmPoolSlotOf(packed)).value)
         end
         return vmFault(Contract)
       else
