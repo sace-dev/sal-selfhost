@@ -1,0 +1,212 @@
+namespace backends.devices.spirv_access_tests
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use backends::caps
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_emit
+
+  use util::text
+
+  private function lowerCheckedShader(source: String) returns Result<Bytes, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("unchecked: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower-error: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitSpirvShaders(lowered.module, shaders)
+  end
+
+  private function listHasWord(items: List<UInt32>, target: UInt32) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function verifyCheckedAccessesInsideInBoundsBranch(binary: Bytes) returns Bool effects [alloc]
+  do
+    let totalWords = bytesLength(binary) / 4
+    var cursor = 5
+    var inBoundsLabels: List<UInt32> = listNew()
+    var accessChainPointers: List<UInt32> = listNew()
+    var currentLabel: UInt32 = 0
+    var pendingMerge: UInt32 = 0
+    var guardedLoads = 0
+    var guardedStores = 0
+    while cursor < totalWords
+      let header = spirvReadWord(binary, cursor)
+      let opcode = header & 65535
+      let width = (header >> 16) as Int
+      if opcode == 247 and width >= 3
+        pendingMerge = spirvReadWord(binary, cursor + 1)
+      else if opcode == 250 and width >= 4
+        let trueLabel = spirvReadWord(binary, cursor + 2)
+        let falseLabel = spirvReadWord(binary, cursor + 3)
+        if pendingMerge != 0 and trueLabel != pendingMerge and falseLabel != pendingMerge
+          listPush(edit inBoundsLabels, trueLabel)
+        end
+        pendingMerge = 0
+      else if opcode == 248 and width >= 2
+        currentLabel = spirvReadWord(binary, cursor + 1)
+      else if opcode == 65 and width >= 4
+        listPush(edit accessChainPointers, spirvReadWord(binary, cursor + 2))
+        if not listHasWord(inBoundsLabels, currentLabel)
+          return false
+        end
+      else if (opcode == 61 or opcode == 62) and width >= 3
+        let pointerId = if opcode == 61
+          spirvReadWord(binary, cursor + 3)
+        else
+          spirvReadWord(binary, cursor + 1)
+        end
+        if listHasWord(accessChainPointers, pointerId)
+          if not listHasWord(inBoundsLabels, currentLabel)
+            return false
+          end
+          if opcode == 61
+            guardedLoads = guardedLoads + 1
+          else
+            guardedStores = guardedStores + 1
+          end
+        end
+      end
+      cursor = cursor + width
+    end
+    return guardedLoads >= 2 and guardedStores >= 2
+  end
+
+  test "SPIR-V 1.6 guards checked storage and workgroup loads/stores strictly inside the in-bounds branch" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (64, 1, 1)) function checkedCopy(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  let sample = storageReadAt(input, lane)\n" + "  workgroupWriteAt(edit shared, lane, sample)\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageWriteAt(edit output, lane, cached)\n" + "end\n"
+    match lowerCheckedShader(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(spirvContainsOpcode(binary, 46))
+        assert(spirvContainsOpcode(binary, 245))
+        assert(verifyCheckedAccessesInsideInBoundsBranch(binary))
+    end
+  end
+
+  test "SPIR-V 1.6 handles checked storage load inside a while loop condition cleanly" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (64, 1, 1)) function whileChecked(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  var slot: UInt32 = 0\n" + "  while storageReadAt(input, slot) > 0.0\n" + "    storageWriteAt(edit output, slot, 1.0)\n" + "    slot = slot + 1\n" + "  end\n" + "end\n"
+    match lowerCheckedShader(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(spirvContainsOpcode(binary, 246))
+        assert(spirvContainsOpcode(binary, 245))
+    end
+  end
+
+  private function lookupWord(keys: List<UInt32>, values: List<UInt32>, target: UInt32) returns UInt32
+  do
+    for index in 0..listLength(keys)
+      if listGet(keys, index) == target
+        return listGet(values, index)
+      end
+    end
+    return 0
+  end
+
+  private function findWorkgroupArrayLength(binary: Bytes) returns UInt32 effects [alloc]
+  do
+    let totalWords = bytesLength(binary) / 4
+    var cursor = 5
+    var constantIds: List<UInt32> = listNew()
+    var constantValues: List<UInt32> = listNew()
+    var arrayTypeIds: List<UInt32> = listNew()
+    var arrayLengths: List<UInt32> = listNew()
+    var workgroupPointerIds: List<UInt32> = listNew()
+    var workgroupPointees: List<UInt32> = listNew()
+    while cursor < totalWords
+      let header = spirvReadWord(binary, cursor)
+      let opcode = header & 65535
+      let width = (header >> 16) as Int
+      if opcode == 43 and width == 4
+        listPush(edit constantIds, spirvReadWord(binary, cursor + 2))
+        listPush(edit constantValues, spirvReadWord(binary, cursor + 3))
+      else if opcode == 28 and width == 4
+        let arrayId = spirvReadWord(binary, cursor + 1)
+        let lengthId = spirvReadWord(binary, cursor + 3)
+        listPush(edit arrayTypeIds, arrayId)
+        listPush(edit arrayLengths, lookupWord(constantIds, constantValues, lengthId))
+      else if opcode == 32 and width == 4 and spirvReadWord(binary, cursor + 2) == 4
+        listPush(edit workgroupPointerIds, spirvReadWord(binary, cursor + 1))
+        listPush(edit workgroupPointees, spirvReadWord(binary, cursor + 3))
+      else if opcode == 59 and width >= 4 and spirvReadWord(binary, cursor + 3) == 4
+        let pointeeId = lookupWord(workgroupPointerIds, workgroupPointees, spirvReadWord(binary, cursor + 1))
+        let foundLength = lookupWord(arrayTypeIds, arrayLengths, pointeeId)
+        if foundLength > 0
+          return foundLength
+        end
+      end
+      cursor = cursor + width
+    end
+    return 0
+  end
+
+  test "P0 #70A-2: SPIR-V 1.6 sizes Workgroup<T> array to match @compute(512, 1, 1) invocation capacity" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (512, 1, 1)) function wideShared(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  let sample = storageReadAt(input, lane)\n" + "  workgroupWriteAt(edit shared, lane, sample)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageWriteAt(edit output, lane, cached)\n" + "end\n"
+    match lowerCheckedShader(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        match spirvValidateBinary(binary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assertEq(findWorkgroupArrayLength(binary) as Int, 512)
+        assert(verifyCheckedAccessesInsideInBoundsBranch(binary))
+    end
+  end
+
+  test "P0 #70A-3: SPIR-V 1.6 cleanly rejects helper functions taking StorageRead or StorageReadWrite parameters" effects [alloc]
+  do
+    let readHelperSource = "function helperLen(source: StorageRead<Float32>) returns UInt32\n" + "do\n" + "  return 4096\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function callReadHelper(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if lane < helperLen(input)\n" + "    let sample = storageReadAt(input, lane)\n" + "    storageWriteAt(edit output, lane, sample)\n" + "  end\n" + "end\n"
+    match lowerCheckedShader(readHelperSource)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "unsupported SPIR-V feature"))
+    end
+
+    let writeHelperSource = "function writeOne(edit target: StorageReadWrite<Float32>, index: UInt32)\n" + "do\n" + "  storageWriteAt(edit target, index, 1.0 as Float32)\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function callWriteHelper(edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  writeOne(edit output, lane)\n" + "end\n"
+    match lowerCheckedShader(writeHelperSource)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "unsupported SPIR-V feature"))
+    end
+  end
+end

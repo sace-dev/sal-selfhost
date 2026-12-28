@@ -1,0 +1,422 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use kernels::layout
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  choice CAbiPassKind
+    CAbiDirect(llvmTypes: List<String>)
+    CAbiByValue(structSpelling: String, alignment: Int)
+    CAbiIndirect(structSpelling: String, alignment: Int)
+  end
+
+  choice CAbiReturnKind
+    CAbiDirectReturn(llvmSpelling: String, pieceTypes: List<String>)
+    CAbiIndirectReturn(structSpelling: String, alignment: Int)
+  end
+
+  record CAbiLeaf
+    offsetBytes: Int
+    sizeBytes: Int
+    isFloat: Bool
+    isDouble: Bool
+  end
+
+  record LeafCursor
+    baseOffset: Int
+    pointerBits: Int
+    leaves: List<CAbiLeaf>
+  end
+
+  record AggregateLayout
+    sizeBytes: Int
+    alignment: Int
+    structSpelling: String
+    leaves: List<CAbiLeaf>
+  end
+
+  record EightbyteQuery
+    leaves: List<CAbiLeaf>
+    slotIndex: Int
+    totalSize: Int
+  end
+
+  private function singleTextList(entry: String) returns List<String> effects [alloc]
+  do
+    var items: List<String> = listNew()
+    listPush(edit items, entry)
+    return items
+  end
+
+  private function largerInteger(left: Int, right: Int) returns Int
+  do
+    if left >= right
+      return left
+    end
+    return right
+  end
+
+  private function unwrapForeignType(valueType: MirType) returns MirType effects [alloc]
+  do
+    return match valueType
+      case MirTypeSecret(inner)
+        unwrapForeignType(unbox(inner))
+      else
+        valueType
+    end
+  end
+
+  function isForeignAggregate(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeSecret(inner)
+        isForeignAggregate(unbox(inner))
+      case MirTypeRecord(_)
+        true
+      case MirTypeArray(_, _)
+        true
+      case MirTypeChoice(_)
+        true
+      else
+        false
+    end
+  end
+
+  private function coercedByteSize(spelling: String) returns Int
+  do
+    if spelling == "[4 x double]"
+      return 32
+    else if spelling == "[3 x double]"
+      return 24
+    else if spelling == "i128" or spelling == "[2 x i64]" or spelling == "[4 x float]" or spelling == "[2 x double]"
+      return 16
+    else if spelling == "[3 x float]"
+      return 12
+    end
+    return 8
+  end
+
+  private function collectAggregateLeaves(edit layouts: LlvmLayouts, valueType: MirType, edit cursor: LeafCursor) effects [alloc]
+  do
+    let unwrapped = unwrapForeignType(valueType)
+    let savedBase = cursor.baseOffset
+    match unwrapped
+      case MirTypeRecord(name)
+        match indexedName(layouts.records, name)
+          case Some(item)
+            var fields = orderedRecordFieldsForBits(edit layouts, item, cursor.pointerBits)
+            var byteOffset: UInt64 = 0
+            while true
+              match fields
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  let field = unbox(head)
+                  let fieldLayout = llvmMemoryForBits(edit layouts, field.valueType, cursor.pointerBits)
+                  let alignedOffset = alignUp(byteOffset, fieldLayout.align)
+                  cursor.baseOffset = savedBase + alignedOffset as Int
+                  collectAggregateLeaves(edit layouts, field.valueType, edit cursor)
+                  byteOffset = alignedOffset + fieldLayout.size
+                  fields = unbox(tail)
+              end
+            end
+          case None
+        end
+      case MirTypeArray(element, count)
+        let elementType = unbox(element)
+        let elementLayout = llvmMemoryForBits(edit layouts, elementType, cursor.pointerBits)
+        for index in 0..count as Int
+          cursor.baseOffset = savedBase + index * elementLayout.size as Int
+          collectAggregateLeaves(edit layouts, elementType, edit cursor)
+        end
+      case MirTypeChoice(_)
+        let choiceSize = llvmMemoryForBits(edit layouts, unwrapped, cursor.pointerBits).size as Int
+        var offset = 0
+        while offset < choiceSize
+          var chunk = choiceSize - offset
+          if chunk > 8
+            chunk = 8
+          end
+          listPush(edit cursor.leaves, CAbiLeaf(savedBase + offset, chunk, false, false))
+          offset = offset + chunk
+        end
+      case MirTypeFloat32
+        listPush(edit cursor.leaves, CAbiLeaf(savedBase, 4, true, false))
+      case MirTypeFloat64
+        listPush(edit cursor.leaves, CAbiLeaf(savedBase, 8, true, true))
+      else
+        let leafLayout = llvmMemoryForBits(edit layouts, unwrapped, cursor.pointerBits)
+        if leafLayout.size > 0
+          listPush(edit cursor.leaves, CAbiLeaf(savedBase, leafLayout.size as Int, false, false))
+        end
+    end
+    cursor.baseOffset = savedBase
+  end
+
+  private function aggregateLayout(module: LlvmIndex, valueType: MirType) returns AggregateLayout effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    let memory = llvmMemoryForBits(edit layouts, valueType, module.pointerBits)
+    var cursor = LeafCursor(0, module.pointerBits, listNew())
+    collectAggregateLeaves(edit layouts, valueType, edit cursor)
+    return AggregateLayout(memory.size as Int, largerInteger(1, memory.align as Int), passedType(module, valueType), cursor.leaves)
+  end
+
+  private function aapcsHfaType(layout: AggregateLayout) returns String effects [alloc]
+  do
+    let count = listLength(layout.leaves)
+    if count < 1 or count > 4
+      return ""
+    end
+    let first = listGet(layout.leaves, 0)
+    var unitSize = 4
+    if first.isDouble
+      unitSize = 8
+    end
+    if not first.isFloat or layout.sizeBytes != count * unitSize
+      return ""
+    end
+    for index in 0..count
+      let leaf = listGet(layout.leaves, index)
+      if not leaf.isFloat or leaf.isDouble != first.isDouble or leaf.offsetBytes != index * unitSize
+        return ""
+      end
+    end
+    if first.isDouble
+      return "[" + integerText(count) + " x double]"
+    end
+    return "[" + integerText(count) + " x float]"
+  end
+
+  private function classifyEightbyte(query: EightbyteQuery) returns String effects [alloc]
+  do
+    let slotStart = query.slotIndex * 8
+    let slotLimit = slotStart + 8
+    var hasInteger = false
+    var hasFloat64 = false
+    var highestEnd = slotStart
+    for index in 0..listLength(query.leaves)
+      let leaf = listGet(query.leaves, index)
+      let leafEnd = leaf.offsetBytes + leaf.sizeBytes
+      if leafEnd <= slotStart or leaf.offsetBytes >= slotLimit
+        continue
+      end
+      if not leaf.isFloat
+        hasInteger = true
+      else if leaf.isDouble
+        hasFloat64 = true
+      end
+      var clampedEnd = leafEnd
+      if clampedEnd > slotLimit
+        clampedEnd = slotLimit
+      end
+      highestEnd = largerInteger(highestEnd, clampedEnd)
+    end
+    if highestEnd <= slotStart
+      return ""
+    end
+    let usedBytes = highestEnd - slotStart
+    if hasInteger
+      if query.totalSize <= 8
+        return "i" + integerText(query.totalSize * 8)
+      else if query.slotIndex == 0
+        return "i64"
+      else if usedBytes == 1 or usedBytes == 2 or usedBytes == 4
+        return "i" + integerText(usedBytes * 8)
+      end
+      return "i64"
+    else if hasFloat64
+      return "double"
+    else if usedBytes <= 4
+      return "float"
+    end
+    return "<2 x float>"
+  end
+
+  private function directTargetTypes(triple: String, layout: AggregateLayout, isReturn: Bool) returns List<String> effects [alloc]
+  do
+    if layout.sizeBytes == 0
+      return singleTextList(layout.structSpelling)
+    else if startsWith(triple, "x86_64") and isWindowsTriple(triple)
+      if layout.sizeBytes == 1 or layout.sizeBytes == 2 or layout.sizeBytes == 4 or layout.sizeBytes == 8
+        return singleTextList("i" + integerText(layout.sizeBytes * 8))
+      end
+      return listNew()
+    else if startsWith(triple, "arm64") or startsWith(triple, "aarch64")
+      let hfa = aapcsHfaType(layout)
+      if hfa != ""
+        return singleTextList(hfa)
+      else if layout.sizeBytes <= 8
+        if isReturn
+          return singleTextList("i" + integerText(layout.sizeBytes * 8))
+        end
+        return singleTextList("i64")
+      else if layout.sizeBytes <= 16
+        if layout.alignment >= 16
+          return singleTextList("i128")
+        end
+        return singleTextList("[2 x i64]")
+      end
+      return listNew()
+    else if triple == "" or startsWith(triple, "x86_64") and not isWindowsTriple(triple)
+      if layout.sizeBytes > 16
+        return listNew()
+      end
+      var pieces: List<String> = listNew()
+      let first = classifyEightbyte(EightbyteQuery(layout.leaves, 0, layout.sizeBytes))
+      if first != ""
+        listPush(edit pieces, first)
+      end
+      if layout.sizeBytes > 8
+        let second = classifyEightbyte(EightbyteQuery(layout.leaves, 1, layout.sizeBytes))
+        if second != ""
+          listPush(edit pieces, second)
+        end
+      end
+      if listLength(pieces) == 0
+        listPush(edit pieces, "i" + integerText(layout.sizeBytes * 8))
+      end
+      return pieces
+    end
+    return singleTextList(layout.structSpelling)
+  end
+
+  function classifyForeignParameter(module: LlvmIndex, valueType: MirType) returns CAbiPassKind effects [alloc]
+  do
+    let layout = aggregateLayout(module, valueType)
+    let pieces = directTargetTypes(module.triple, layout, false)
+    if listLength(pieces) > 0
+      return CAbiDirect(pieces)
+    else if module.triple == "" or startsWith(module.triple, "x86_64") and not isWindowsTriple(module.triple)
+      return CAbiByValue(layout.structSpelling, largerInteger(layout.alignment, 8))
+    end
+    return CAbiIndirect(layout.structSpelling, layout.alignment)
+  end
+
+  function classifyForeignReturn(module: LlvmIndex, valueType: MirType) returns CAbiReturnKind effects [alloc]
+  do
+    let layout = aggregateLayout(module, valueType)
+    let pieces = directTargetTypes(module.triple, layout, true)
+    if listLength(pieces) == 0
+      return CAbiIndirectReturn(layout.structSpelling, layout.alignment)
+    else if listLength(pieces) == 1
+      return CAbiDirectReturn(listGet(pieces, 0), pieces)
+    end
+    return CAbiDirectReturn("{ " + listGet(pieces, 0) + ", " + listGet(pieces, 1) + " }", pieces)
+  end
+
+  function appendForeignParameterTypes(edit parts: List<String>, module: LlvmIndex, valueType: MirType) effects [alloc]
+  do
+    match classifyForeignParameter(module, valueType)
+      case CAbiDirect(llvmTypes)
+        for index in 0..listLength(llvmTypes)
+          listPush(edit parts, listGet(llvmTypes, index))
+        end
+      case CAbiByValue(structSpelling, alignment)
+        listPush(edit parts, "ptr byval(" + structSpelling + ") align " + integerText(alignment))
+      case CAbiIndirect(_, _)
+        listPush(edit parts, "ptr")
+    end
+  end
+
+  private function allocateCoercedSlot(
+    edit builder: LlvmBuilder,
+    layout: AggregateLayout,
+    pieceTypes: List<String>
+  ) returns String
+    effects [alloc]
+  do
+    let firstType = listGet(pieceTypes, 0)
+    var coercedSize = coercedByteSize(firstType)
+    if listLength(pieceTypes) == 2
+      coercedSize = 8 + coercedByteSize(listGet(pieceTypes, 1))
+    end
+    var minimumAlign = 8
+    if firstType == "i128"
+      minimumAlign = 16
+    end
+    let byteCount = largerInteger(layout.sizeBytes, coercedSize)
+    let alignment = largerInteger(layout.alignment, minimumAlign)
+    let arraySpelling = "[" + integerText(byteCount) + " x i8]"
+    let slot = allocateAlignedSlot(edit builder, arraySpelling, alignment)
+    instruction(edit builder, "store " + arraySpelling + " zeroinitializer, ptr " + slot + ", align " + integerText(alignment))
+    return slot
+  end
+
+  function emitForeignAggregateArgument(edit builder: LlvmBuilder, value: LlvmValue, edit parts: List<String>)
+    effects [alloc]
+  do
+    let layout = aggregateLayout(builder.module, value.valueType)
+    if layout.sizeBytes == 0
+      listPush(edit parts, passedValue(edit builder, value))
+      return
+    end
+    match classifyForeignParameter(builder.module, value.valueType)
+      case CAbiByValue(structSpelling, alignment)
+        let slot = allocateAlignedSlot(edit builder, structSpelling, alignment)
+        storeValue(edit builder, slot, value)
+        listPush(edit parts, "ptr byval(" + structSpelling + ") align " + integerText(alignment) + " " + slot)
+      case CAbiIndirect(structSpelling, alignment)
+        let slot = allocateAlignedSlot(edit builder, structSpelling, alignment)
+        storeValue(edit builder, slot, value)
+        listPush(edit parts, "ptr " + slot)
+      case CAbiDirect(llvmTypes)
+        let slot = allocateCoercedSlot(edit builder, layout, llvmTypes)
+        storeValue(edit builder, slot, value)
+        let firstType = listGet(llvmTypes, 0)
+        listPush(edit parts, firstType + " " + registerValue(edit builder, "load " + firstType + ", ptr " + slot + ", align 1"))
+        if listLength(llvmTypes) == 2
+          let secondType = listGet(llvmTypes, 1)
+          let secondPointer = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
+          listPush(edit parts, secondType + " " + registerValue(edit builder, "load " + secondType + ", ptr " + secondPointer + ", align 1"))
+        end
+    end
+  end
+
+  function emitForeignAggregateCall(
+    edit builder: LlvmBuilder,
+    call: ForeignInvocation,
+    returnType: MirType
+  ) returns String
+    effects [alloc]
+  do
+    let layout = aggregateLayout(builder.module, returnType)
+    if layout.sizeBytes == 0
+      return passingCall(edit builder, returnType, call.symbol + "(" + joinText(call.arguments, ", ") + ")")
+    end
+    match classifyForeignReturn(builder.module, returnType)
+      case CAbiIndirectReturn(structSpelling, alignment)
+        let resultSlot = allocateAlignedSlot(edit builder, structSpelling, alignment)
+        instruction(edit builder, "store " + structSpelling + " zeroinitializer, ptr " + resultSlot + ", align " + integerText(alignment))
+        var callParts: List<String> = listNew()
+        listPush(edit callParts, "ptr sret(" + structSpelling + ") align " + integerText(alignment) + " " + resultSlot)
+        for index in 0..listLength(call.arguments)
+          listPush(edit callParts, listGet(call.arguments, index))
+        end
+        let _ = emitInvocation(edit builder, "void", call.symbol + "(" + joinText(callParts, ", ") + ")")
+        return loadValue(edit builder, LlvmValue(returnType, resultSlot))
+      case CAbiDirectReturn(llvmSpelling, pieceTypes)
+        let rawResult = emitInvocation(edit builder, llvmSpelling, call.symbol + "(" + joinText(call.arguments, ", ") + ")")
+        let slot = allocateCoercedSlot(edit builder, layout, pieceTypes)
+        let firstType = listGet(pieceTypes, 0)
+        if listLength(pieceTypes) == 2
+          let secondType = listGet(pieceTypes, 1)
+          let firstPiece = registerValue(edit builder, "extractvalue " + llvmSpelling + " " + rawResult + ", 0")
+          instruction(edit builder, "store " + firstType + " " + firstPiece + ", ptr " + slot + ", align 1")
+          let secondPiece = registerValue(edit builder, "extractvalue " + llvmSpelling + " " + rawResult + ", 1")
+          let secondPointer = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
+          instruction(edit builder, "store " + secondType + " " + secondPiece + ", ptr " + secondPointer + ", align 1")
+        else
+          instruction(edit builder, "store " + firstType + " " + rawResult + ", ptr " + slot + ", align 1")
+        end
+        return loadValue(edit builder, LlvmValue(returnType, slot))
+    end
+  end
+end

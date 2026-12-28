@@ -1,0 +1,387 @@
+namespace shell.native_entry
+  use backends::llvm::symbol_digest
+
+  use diag::render
+
+  use prove::release_elision
+
+  use shell::symbol_cache
+
+  use types::span
+
+  use util::text
+
+  private c_layout record LinkPathBuffer
+    bytes: Array<UInt8, 4096>
+  end
+
+  private extern function access(edit path: LinkPathBuffer, mode: Int32) returns Int32 effects [ffi]
+
+  private extern function mkdir(edit path: LinkPathBuffer, mode: Int32) returns Int32 effects [ffi]
+
+  private extern function link(edit existing: LinkPathBuffer, edit created: LinkPathBuffer) returns Int32 effects [ffi]
+
+  private extern function rename(edit source: LinkPathBuffer, edit target: LinkPathBuffer) returns Int32 effects [ffi]
+
+  private extern function unlink(edit path: LinkPathBuffer) returns Int32 effects [ffi]
+
+  private extern function rmdir(edit path: LinkPathBuffer) returns Int32 effects [ffi]
+
+  private extern function setenv(edit name: LinkPathBuffer, edit value: LinkPathBuffer, overwrite: Int32) returns Int32
+    effects [ffi]
+
+  private function fillPathBuffer(path: String, edit buffer: LinkPathBuffer) returns Bool
+  do
+    let length = stringLength(path)
+    if length <= 0 or length >= 4096
+      return false
+    end
+    for index in 0..length
+      let byteValue = stringByteAt(path, index)
+      if byteValue == 0
+        return false
+      end
+      arraySet(edit buffer.bytes, index, byteValue as UInt8)
+    end
+    arraySet(edit buffer.bytes, length, 0 as UInt8)
+    return true
+  end
+
+  private function posixSetEnvironment(name: String, value: String, overwrite: Bool) returns Bool effects [ffi]
+  do
+    var nameBuffer = LinkPathBuffer([0 as UInt8; 4096])
+    var valueBuffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(name, edit nameBuffer) or not fillPathBuffer(value, edit valueBuffer)
+      return false
+    end
+    let flag = if overwrite
+      1 as Int32
+    else
+      0 as Int32
+    end
+    return setenv(edit nameBuffer, edit valueBuffer, flag) == 0 as Int32
+  end
+
+  private function posixPathExists(path: String) returns Bool effects [ffi]
+  do
+    var buffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(path, edit buffer)
+      return false
+    end
+    return access(edit buffer, 0 as Int32) == 0 as Int32
+  end
+
+  private function posixMakeFolder(path: String) returns Bool effects [ffi]
+  do
+    var buffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(path, edit buffer)
+      return false
+    end
+    return mkdir(edit buffer, 493 as Int32) == 0 as Int32
+  end
+
+  private function posixHardLink(existing: String, created: String) returns Bool effects [ffi]
+  do
+    var leftBuffer = LinkPathBuffer([0 as UInt8; 4096])
+    var rightBuffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(existing, edit leftBuffer) or not fillPathBuffer(created, edit rightBuffer)
+      return false
+    end
+    return link(edit leftBuffer, edit rightBuffer) == 0 as Int32
+  end
+
+  private function posixRenameFile(source: String, target: String) returns Bool effects [ffi]
+  do
+    var leftBuffer = LinkPathBuffer([0 as UInt8; 4096])
+    var rightBuffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(source, edit leftBuffer) or not fillPathBuffer(target, edit rightBuffer)
+      return false
+    end
+    return rename(edit leftBuffer, edit rightBuffer) == 0 as Int32
+  end
+
+  private function posixRemoveFile(path: String) returns Bool effects [ffi]
+  do
+    var buffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(path, edit buffer)
+      return false
+    end
+    return unlink(edit buffer) == 0 as Int32
+  end
+
+  private function posixRemoveFolder(path: String) returns Bool effects [ffi]
+  do
+    var buffer = LinkPathBuffer([0 as UInt8; 4096])
+    if not fillPathBuffer(path, edit buffer)
+      return false
+    end
+    return rmdir(edit buffer) == 0 as Int32
+  end
+
+  private function prepareLinkFolder(folder: String, staged: String) returns Bool effects [alloc, ffi]
+  do
+    if posixMakeFolder(folder)
+      return true
+    end
+    let _ = posixRemoveFile(staged)
+    let _ = posixRemoveFile(folder + "/.inode-check")
+    let _ = posixRemoveFolder(folder)
+    return posixMakeFolder(folder)
+  end
+
+  private function finishLinkReplace(session: SymbolSession, folder: String, staged: String) returns String
+    effects [alloc, ffi]
+  do
+    let output = session.build.outputPath
+    let marker = folder + "/.inode-check"
+    let linkedMarker = posixHardLink(staged, marker)
+    if not posixRenameFile(staged, output)
+      let _ = posixRemoveFile(marker)
+      let _ = posixRemoveFile(staged)
+      let _ = posixRemoveFolder(folder)
+      return ""
+    end
+    let afterRename = stampOf(output)
+    emitDebugBundle(session, output)
+    let kept = if linkedMarker
+      let outputStamp = stampOf(output)
+      let markerStamp = stampOf(marker)
+      let _ = posixRemoveFile(marker)
+      let _ = posixRemoveFolder(folder)
+      outputStamp != "0" and outputStamp == markerStamp
+    else
+      let _ = posixRemoveFolder(folder)
+      let outputStamp = stampOf(output)
+      outputStamp != "0" and outputStamp == afterRename
+    end
+    if not kept
+      return "0"
+    end
+    return stampOf(output)
+  end
+
+  private function fastSourcesDigest(files: List<SourceFile>) returns String effects [alloc]
+  do
+    var digest = newDigest()
+    absorbWord(edit digest, listLength(files))
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      absorbText(edit digest, file.name)
+      absorbText(edit digest, file.text)
+    end
+    return digestText(digest)
+  end
+
+  private function debugFileDigests(files: List<SourceFile>) returns List<String> effects [alloc]
+  do
+    var digests: List<String> = listNew()
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      var digest = newDigest()
+      absorbText(edit digest, file.name)
+      absorbText(edit digest, file.text)
+      listPush(edit digests, digestText(digest))
+    end
+    return digests
+  end
+
+  private function debugUnitKey(baseKey: String, location: Option<Span>, fileDigests: List<String>) returns String
+    effects [alloc]
+  do
+    var digest = newDigest()
+    absorbText(edit digest, "SAL-DEBUG-UNIT-1")
+    absorbText(edit digest, baseKey)
+    match location
+      case Some(span)
+        let fileIndex = span.file as Int
+        absorbWord(edit digest, fileIndex)
+        absorbWord(edit digest, span.line as Int)
+        absorbWord(edit digest, span.column as Int)
+        absorbWord(edit digest, span.startOffset as Int)
+        absorbWord(edit digest, span.endOffset as Int)
+        if fileIndex >= 0 and fileIndex < listLength(fileDigests)
+          absorbText(edit digest, listGet(fileDigests, fileIndex))
+        else
+          absorbWord(edit digest, -1)
+        end
+      case None
+        absorbWord(edit digest, listLength(fileDigests))
+        for index in 0..listLength(fileDigests)
+          absorbText(edit digest, listGet(fileDigests, index))
+        end
+    end
+    return digestText(digest)
+  end
+
+  private function fastManifestPath(build: SymbolBuild) returns String effects [alloc]
+  do
+    return buildManifestPath(build) + ".fast"
+  end
+
+  private function fastBaseSetup(session: SymbolSession) returns String effects [alloc, ffi]
+  do
+    var parts: List<String> = listNew()
+    listPush(edit parts, session.target.triple)
+    listPush(edit parts, integerText(session.target.optimization))
+    listPush(edit parts, session.target.compiler)
+    listPush(edit parts, if session.target.emitNoalias
+      "noalias"
+    else
+      "default"
+    end)
+    listPush(edit parts, if session.target.elideProved
+      "elide:" + elisionProverVersion()
+    else
+      "elide:none"
+    end)
+    listPush(edit parts, if session.target.noRuntime
+      "no-runtime"
+    else
+      "hosted-runtime"
+    end)
+    listPush(edit parts, if session.build.emitDebug
+      "debug"
+    else
+      "nodebug"
+    end)
+    listPush(edit parts, if session.build.strictImports
+      "strict"
+    else
+      "ambient"
+    end)
+    listPush(edit parts, session.build.entryName)
+    listPush(edit parts, session.build.outputPath)
+    if not session.build.noRuntime
+      let runtimeFolder = runtimeSalFolder(session.build.executablePath)
+      listPush(edit parts, runtimeFolder)
+      if runtimeFolder != ""
+        listPush(edit parts, integerText(nativeSourceHash(asStrSlice(runtimeFolder))))
+      end
+    end
+    return joinText(parts, "\n")
+  end
+
+  private function parseFrameInteger(text: String) returns Int
+  do
+    if stringLength(text) == 0
+      return -1
+    end
+    var value = 0
+    for index in 0..stringLength(text)
+      let byteValue = stringByteAt(text, index)
+      if byteValue < 48 or byteValue > 57
+        return -1
+      end
+      value = value * 10 + (byteValue - 48)
+    end
+    return value
+  end
+
+  -- Skips full parsing/checking on warm no-op builds when setup, output, libraries, and every
+  -- input file stamp/length (plus digest for sub-second young or virtual inputs) match.
+  private function tryFastSymbolBuild(edit session: SymbolSession) returns Bool effects [alloc, ffi]
+  do
+    if session.target.triple == ""
+      return false
+    end
+    let saved = cacheText(fastManifestPath(session.build))
+    let header = "SAL-FAST-2\n"
+    if not startsWith(saved, header)
+      return false
+    end
+    var cursor = stringLength(header)
+    let seal = readCacheFrame(saved, edit cursor)
+    if cursor < 0 or seal != cacheDigest(stringSlice(saved, cursor, stringLength(saved)))
+      return false
+    end
+    let savedSetup = readCacheFrame(saved, edit cursor)
+    let savedOutputStamp = readCacheFrame(saved, edit cursor)
+    let symbolCount = parseFrameInteger(readCacheFrame(saved, edit cursor))
+    let objectCount = parseFrameInteger(readCacheFrame(saved, edit cursor))
+    let libraryCount = parseFrameInteger(readCacheFrame(saved, edit cursor))
+    let fileCount = parseFrameInteger(readCacheFrame(saved, edit cursor))
+    if cursor < 0 or symbolCount < 0 or objectCount < 0 or libraryCount < 0 or fileCount != listLength(session.build.files)
+      return false
+    end
+    if savedOutputStamp == "" or savedOutputStamp == "0" or stampOf(session.build.outputPath) != savedOutputStamp
+      return false
+    end
+    if savedSetup != fastBaseSetup(session)
+      return false
+    end
+    for _ in 0..libraryCount
+      let libraryPath = readCacheFrame(saved, edit cursor)
+      let libraryStamp = readCacheFrame(saved, edit cursor)
+      if cursor < 0 or libraryStamp == "" or libraryStamp == "0" or stampOf(libraryPath) != libraryStamp
+        return false
+      end
+    end
+    let hostedPath = readCacheFrame(saved, edit cursor)
+    let hostedStamp = readCacheFrame(saved, edit cursor)
+    if cursor < 0
+      return false
+    end
+    if hostedPath != "" and (hostedStamp == "" or hostedStamp == "0" or stampOf(hostedPath) != hostedStamp)
+      return false
+    end
+    for fileIndex in 0..fileCount
+      let file = listGet(session.build.files, fileIndex)
+      let savedName = readCacheFrame(saved, edit cursor)
+      let savedStamp = readCacheFrame(saved, edit cursor)
+      let savedLength = parseFrameInteger(readCacheFrame(saved, edit cursor))
+      let savedDigest = readCacheFrame(saved, edit cursor)
+      if cursor < 0 or savedName != file.name or savedLength != stringLength(file.text)
+        return false
+      end
+      let currentStamp = stampOf(file.name)
+      let trustedStamp = currentStamp != "0" and not startsWith(currentStamp, "-") and currentStamp == savedStamp
+      if not trustedStamp
+        if savedDigest == "" or cacheDigest(file.text) != savedDigest
+          return false
+        end
+      end
+    end
+    if cursor != stringLength(saved)
+      return false
+    end
+    session.report.symbolCount = symbolCount
+    session.report.objectCount = objectCount
+    session.report.isLinked = false
+    return true
+  end
+
+  -- Records setup, output/library stamps, and per-file stamps/lengths for warm no-op fast path.
+  private function saveFastSymbolManifest(session: SymbolSession, outputStamp: String) effects [alloc, ffi]
+  do
+    if outputStamp == "" or outputStamp == "0" or session.target.triple == ""
+      return
+    end
+    var buffer = bytesNew()
+    let meta = cacheFrame(fastBaseSetup(session)) + cacheFrame(outputStamp) + cacheFrame(integerText(session.report.symbolCount)) + cacheFrame(integerText(session.report.objectCount)) + cacheFrame(integerText(listLength(session.libraries))) + cacheFrame(integerText(listLength(session.build.files)))
+    bytesAppend(edit buffer, bytesFromString(meta))
+    for index in 0..listLength(session.libraries)
+      let libraryPath = listGet(session.libraries, index)
+      bytesAppend(edit buffer, bytesFromString(cacheFrame(libraryPath) + cacheFrame(stampOf(libraryPath))))
+    end
+    let hostedStamp = if session.hosted != ""
+      stampOf(session.hosted)
+    else
+      ""
+    end
+    bytesAppend(edit buffer, bytesFromString(cacheFrame(session.hosted) + cacheFrame(hostedStamp)))
+    for index in 0..listLength(session.build.files)
+      let file = listGet(session.build.files, index)
+      let currentStamp = stampOf(file.name)
+      let digest = if currentStamp == "0" or startsWith(currentStamp, "-")
+        cacheDigest(file.text)
+      else
+        ""
+      end
+      bytesAppend(edit buffer, bytesFromString(cacheFrame(file.name) + cacheFrame(currentStamp) + cacheFrame(integerText(stringLength(file.text))) + cacheFrame(digest)))
+    end
+    let payload = bytesToString(buffer)
+    let content = "SAL-FAST-2\n" + cacheFrame(cacheDigest(payload)) + payload
+    let destination = fastManifestPath(session.build)
+    let _ = nativeCachePublish(asStrSlice(destination), asStrSlice(content))
+  end
+end

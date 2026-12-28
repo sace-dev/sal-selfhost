@@ -2,7 +2,8 @@ namespace stdlib.gpu.metal
   use stdlib::gpu
 
   -- Live Apple Silicon Metal 3 hardware driver wiring over `metal_bridge.m`.
-  -- Keeps the simulated driver in `driver.sal` untouched for non-macOS and VM runs.
+  -- Enforces strict simulated-vs-live handle isolation in both SAL tags and the
+  -- native ObjC handle table so simulated integer IDs can never reach Metal FFI.
 
   record MetalLiveDispatch1D
     pipelineHandle: Int
@@ -18,13 +19,45 @@ namespace stdlib.gpu.metal
     threadsHeight: Int32
   end
 
-  function metalIsLiveDevice(device: MetalDevice) returns Bool
+  function metalIsLiveDevice(edit device: MetalDevice) returns Bool
   do
-    return not device.isSimulated and device.deviceHandle != 0
+    return not device.isSimulated and metalHandleHasLiveTag(device.deviceHandle, MetalHandleDevice) and metalHandleHasLiveTag(device.commandQueueHandle, MetalHandleCommandQueue)
+  end
+
+  function metalLiveBufferToken(edit buffer: MetalBuffer) returns Result<MetalLiveBufferToken, GpuError>
+    effects [alloc, ffi]
+  do
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live Metal API"))
+    end
+    return Ok(MetalLiveBufferToken(nativeHandle: buffer.handle))
+  end
+
+  function metalLivePipelineToken(edit pipeline: MetalPipeline) returns Result<MetalLivePipelineToken, GpuError>
+    effects [alloc]
+  do
+    if pipeline.isSimulated or not metalHandleHasLiveTag(pipeline.handle, MetalHandleComputePipeline)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal compute pipeline handle to live Metal API"))
+    end
+    return Ok(MetalLivePipelineToken(nativeHandle: pipeline.handle))
+  end
+
+  private function validateLiveBufferHandles(bufferHandles: Slice<Int>) returns Bool
+  do
+    for index in 0..sliceLength(bufferHandles)
+      let rawHandle = sliceGet(bufferHandles, index)
+      if rawHandle != 0 and not metalHandleHasLiveTag(rawHandle, MetalHandleBuffer)
+        return false
+      end
+    end
+    return true
   end
 
   function metalLiveDeviceName(deviceHandle: Int) returns String effects [alloc, ffi]
   do
+    if not metalHandleHasLiveTag(deviceHandle, MetalHandleDevice)
+      return "metal-3-invalid-handle"
+    end
     let nameLength = sal_mtl_device_name_length(deviceHandle)
     if nameLength <= 0
       return "metal-3-unknown"
@@ -39,11 +72,11 @@ namespace stdlib.gpu.metal
   function metalCreateLiveDevice() returns Result<MetalDevice, GpuError> effects [alloc, ffi]
   do
     let deviceHandle = sal_mtl_create_default_device()
-    if deviceHandle == 0
+    if not metalHandleHasLiveTag(deviceHandle, MetalHandleDevice)
       return Err(GpuNoAdapter)
     end
     let commandQueueHandle = sal_mtl_create_command_queue(deviceHandle)
-    if commandQueueHandle == 0
+    if not metalHandleHasLiveTag(commandQueueHandle, MetalHandleCommandQueue)
       sal_mtl_release_device(deviceHandle)
       return Err(GpuNoAdapter)
     end
@@ -75,10 +108,10 @@ namespace stdlib.gpu.metal
   do
     let MetalDevice(deviceHandle, commandQueueHandle, profile: _, nextResourceId: _, commitCounter: _, isSimulated: simulated, backendName: _) = take device
     if not simulated
-      if commandQueueHandle != 0
+      if metalHandleHasLiveTag(commandQueueHandle, MetalHandleCommandQueue)
         sal_mtl_release_command_queue(commandQueueHandle)
       end
-      if deviceHandle != 0
+      if metalHandleHasLiveTag(deviceHandle, MetalHandleDevice)
         sal_mtl_release_device(deviceHandle)
       end
     end
@@ -88,15 +121,15 @@ namespace stdlib.gpu.metal
   function metalLiveCreateSharedBuffer(edit device: MetalDevice, byteLength: Int) returns Result<MetalBuffer, GpuError>
     effects [alloc, ffi]
   do
-    if device.isSimulated
-      return metalCreateSharedBuffer(edit device, byteLength)
+    if not metalIsLiveDevice(edit device)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal device handle to live metalLiveCreateSharedBuffer"))
     end
     if byteLength <= 0
       return Err(GpuInvalidLayout(reason: "Metal shared buffer byte length must be positive"))
     end
     let aligned = gpuAlignUp(byteLength, 16)
     let bufferHandle = sal_mtl_create_buffer_shared(device.deviceHandle, aligned)
-    if bufferHandle == 0
+    if not metalHandleHasLiveTag(bufferHandle, MetalHandleBuffer)
       return Err(GpuDeviceLost(reason: "Metal failed to allocate shared unified buffer"))
     end
     let contentsAddress = sal_mtl_buffer_contents(bufferHandle)
@@ -116,7 +149,7 @@ namespace stdlib.gpu.metal
   function metalLiveBufferClose(take buffer: MetalBuffer) effects [ffi]
   do
     let MetalBuffer(handle: bufferHandle, byteLength: _, storageMode: _, resourceOptions: _, isUnifiedZeroCopy: _, contentsAddress: _, isSimulated: simulated, hostData: _) = take buffer
-    if not simulated and bufferHandle != 0
+    if not simulated and metalHandleHasLiveTag(bufferHandle, MetalHandleBuffer)
       sal_mtl_release_buffer(bufferHandle)
     end
     return
@@ -129,10 +162,8 @@ namespace stdlib.gpu.metal
   ) returns Result<Unit, GpuError>
     effects [alloc, ffi]
   do
-    if buffer.isSimulated
-      var packed = bytesNew()
-      gpuPackFloat32LittleEndian(edit packed, scalarValue)
-      return metalBufferWriteUnified(edit buffer, elementIndex * 4, packed)
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveBufferWriteFloat32"))
     end
     let status = sal_mtl_buffer_write_f32(buffer.handle, elementIndex, scalarValue)
     if status != 0
@@ -141,16 +172,65 @@ namespace stdlib.gpu.metal
     return Ok()
   end
 
+  private function verifyLiveReadableElement(
+    edit buffer: MetalBuffer,
+    elementIndex: Int,
+    elementBytes: Int
+  ) returns Result<Unit, GpuError>
+    effects [alloc, ffi]
+  do
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid (or released) Metal buffer handle to live Metal read"))
+    end
+    let nativeLength = sal_mtl_buffer_length(buffer.handle)
+    if nativeLength <= 0 or sal_mtl_buffer_contents(buffer.handle) == 0
+      return Err(GpuInvalidLayout(reason: "Metal live buffer is released or not host-accessible"))
+    end
+    if elementIndex < 0 or elementBytes <= 0 or (elementIndex + 1) * elementBytes > buffer.byteLength or (elementIndex + 1) * elementBytes > nativeLength
+      return Err(GpuOutOfBounds(reason: "Metal live typed buffer read out of bounds"))
+    end
+    return Ok()
+  end
+
   function metalLiveBufferReadFloat32(edit buffer: MetalBuffer, elementIndex: Int) returns Result<Float32, GpuError>
     effects [alloc, ffi]
   do
-    if elementIndex < 0 or (elementIndex + 1) * 4 > buffer.byteLength
-      return Err(GpuOutOfBounds(reason: "Metal live float32 buffer read out of bounds"))
+    match verifyLiveReadableElement(edit buffer, elementIndex, 4)
+      case Err(error)
+        return Err(error)
+      case Ok(_)
     end
-    if buffer.isSimulated
-      return Err(GpuInvalidLayout(reason: "use metalBufferReadUnified for simulated buffers"))
+    let scalarValue = sal_mtl_buffer_read_f32(buffer.handle, elementIndex)
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "Metal live float32 buffer was released during read"))
     end
-    return Ok(sal_mtl_buffer_read_f32(buffer.handle, elementIndex))
+    return Ok(scalarValue)
+  end
+
+  function metalLiveBufferReadUInt32(edit buffer: MetalBuffer, elementIndex: Int) returns Result<UInt32, GpuError>
+    effects [alloc, ffi]
+  do
+    match verifyLiveReadableElement(edit buffer, elementIndex, 4)
+      case Err(error)
+        return Err(error)
+      case Ok(_)
+    end
+    let scalarValue = sal_mtl_buffer_read_u32(buffer.handle, elementIndex)
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "Metal live uint32 buffer was released during read"))
+    end
+    return Ok(scalarValue)
+  end
+
+  function metalLiveBufferReadInt32(edit buffer: MetalBuffer, elementIndex: Int) returns Result<Int32, GpuError>
+    effects [alloc, ffi]
+  do
+    match metalLiveBufferReadUInt32(edit buffer, elementIndex)
+      case Err(error)
+        return Err(error)
+      case Ok(rawBits)
+        return Ok(rawBits as Int32)
+    end
   end
 
   function metalLiveBufferWriteUInt32(
@@ -160,10 +240,8 @@ namespace stdlib.gpu.metal
   ) returns Result<Unit, GpuError>
     effects [alloc, ffi]
   do
-    if buffer.isSimulated
-      var packed = bytesNew()
-      gpuPackUInt32LittleEndian(edit packed, scalarValue)
-      return metalBufferWriteUnified(edit buffer, elementIndex * 4, packed)
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveBufferWriteUInt32"))
     end
     let status = sal_mtl_buffer_write_u32(buffer.handle, elementIndex, scalarValue)
     if status != 0
@@ -179,8 +257,8 @@ namespace stdlib.gpu.metal
   ) returns Result<Unit, GpuError>
     effects [alloc, ffi]
   do
-    if buffer.isSimulated
-      return Err(GpuInvalidLayout(reason: "float16 unified write requires live Metal device"))
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveBufferWriteFloat16"))
     end
     let status = sal_mtl_buffer_write_f16_from_f32(buffer.handle, elementIndex, scalarValue)
     if status != 0
@@ -192,8 +270,8 @@ namespace stdlib.gpu.metal
   function metalLiveBufferWriteBytes(edit buffer: MetalBuffer, offset: Int, payload: Bytes) returns Result<Unit, GpuError>
     effects [alloc, ffi]
   do
-    if buffer.isSimulated
-      return metalBufferWriteUnified(edit buffer, offset, payload)
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveBufferWriteBytes"))
     end
     let count = bytesLength(payload)
     if offset < 0 or offset + count > buffer.byteLength
@@ -212,8 +290,8 @@ namespace stdlib.gpu.metal
   function metalLiveBufferReadBytes(edit buffer: MetalBuffer, offset: Int, byteCount: Int) returns Result<Bytes, GpuError>
     effects [alloc, ffi]
   do
-    if buffer.isSimulated
-      return metalBufferReadUnified(edit buffer, offset, byteCount)
+    if not metalBufferIsLive(edit buffer)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveBufferReadBytes"))
     end
     if offset < 0 or byteCount < 0 or offset + byteCount > buffer.byteLength
       return Err(GpuOutOfBounds(reason: "Metal live byte read exceeds buffer length"))
@@ -235,14 +313,14 @@ namespace stdlib.gpu.metal
   ) returns Result<MetalPipeline, GpuError>
     effects [alloc, ffi]
   do
-    if device.isSimulated
-      return metalCreatePipeline(edit device, descriptor)
+    if not metalIsLiveDevice(edit device)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal device handle to live metalLiveCreateComputePipeline"))
     end
     if not descriptor.isCompute
       return Err(GpuShaderCompileFailed(reason: "metalLiveCreateComputePipeline requires a compute descriptor"))
     end
     let pipelineHandle = sal_mtl_compile_compute_pipeline(device.deviceHandle, asStrSlice(descriptor.mslSource), asStrSlice(descriptor.entryPoint))
-    if pipelineHandle == 0
+    if not metalHandleHasLiveTag(pipelineHandle, MetalHandleComputePipeline)
       return Err(GpuShaderCompileFailed(reason: "Apple Metal compiler rejected MSL shader `" + descriptor.shaderName + "`"))
     end
     return Ok(MetalPipeline(
@@ -261,10 +339,10 @@ namespace stdlib.gpu.metal
   do
     let MetalPipeline(handle: pipelineHandle, libraryHandle, shaderName: _, entryPoint: _, isCompute: _, expectedBufferSlots: _, threadgroupMemoryBytes: _, isSimulated: simulated) = take pipeline
     if not simulated
-      if pipelineHandle != 0
+      if metalHandleHasLiveTag(pipelineHandle, MetalHandleComputePipeline) or metalHandleHasLiveTag(pipelineHandle, MetalHandleRenderPipeline)
         sal_mtl_release_pipeline(pipelineHandle)
       end
-      if libraryHandle != 0
+      if metalHandleHasLiveTag(libraryHandle, MetalHandleLibrary)
         sal_mtl_release_library(libraryHandle)
       end
     end
@@ -278,9 +356,14 @@ namespace stdlib.gpu.metal
   ) returns Result<Unit, GpuError>
     effects [alloc, ffi]
   do
-    if device.isSimulated
-      device.commitCounter = device.commitCounter + 1
-      return Ok()
+    if not metalIsLiveDevice(edit device)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal device handle to live metalLiveDispatch1D"))
+    end
+    if not metalHandleHasLiveTag(dispatch.pipelineHandle, MetalHandleComputePipeline)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal pipeline handle to live metalLiveDispatch1D"))
+    end
+    if not validateLiveBufferHandles(bufferHandles)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveDispatch1D"))
     end
     let status = sal_mtl_dispatch_compute_1d(device.commandQueueHandle, dispatch.pipelineHandle, bufferHandles, dispatch.gridThreads, dispatch.threadgroupSize)
     if status != 0
@@ -297,9 +380,14 @@ namespace stdlib.gpu.metal
   ) returns Result<Unit, GpuError>
     effects [alloc, ffi]
   do
-    if device.isSimulated
-      device.commitCounter = device.commitCounter + 1
-      return Ok()
+    if not metalIsLiveDevice(edit device)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal device handle to live metalLiveDispatch2D"))
+    end
+    if not metalHandleHasLiveTag(dispatch.pipelineHandle, MetalHandleComputePipeline)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal pipeline handle to live metalLiveDispatch2D"))
+    end
+    if not validateLiveBufferHandles(bufferHandles)
+      return Err(GpuInvalidLayout(reason: "cannot pass simulated or invalid Metal buffer handle to live metalLiveDispatch2D"))
     end
     let status = sal_mtl_dispatch_threadgroups_2d(device.commandQueueHandle, dispatch.pipelineHandle, bufferHandles, dispatch.groupsWidth, dispatch.groupsHeight, dispatch.threadsWidth, dispatch.threadsHeight)
     if status != 0

@@ -3,11 +3,27 @@ namespace stdlib.sync
   must record Semaphore
     permits: stdlib::concurrent::ChannelPair<Int>
     permitLimit: Int
+    unseededPermits: Int
   end
 
   -- Cloneable release handle allowing spawned fibers to return a semaphore permit.
   must record SemaphoreReleaser
     sender: stdlib::concurrent::ChannelSender<Int>
+  end
+
+  private function seedSemaphorePermits(edit semaphore: Semaphore) effects [concurrent]
+  do
+    var halted = false
+    while semaphore.unseededPermits > 0 and not halted
+      select
+        case send(edit semaphore.permits.sender, 1)
+          semaphore.unseededPermits = semaphore.unseededPermits - 1
+        case closed
+          halted = true
+        case cancelled
+          halted = true
+      end
+    end
   end
 
   -- Creates a counting semaphore initialized with `permitLimit` available permits.
@@ -16,19 +32,25 @@ namespace stdlib.sync
     requires permitLimit >= 1
   do
     var pair = stdlib::concurrent::channelNewInt(permitLimit)
-    for _ in 0..permitLimit
+    var seeded = 0
+    var halted = false
+    while seeded < permitLimit and not halted
       select
         case send(edit pair.sender, 1)
+          seeded = seeded + 1
         case closed
+          halted = true
         case cancelled
+          halted = true
       end
     end
-    return Semaphore(permits: take pair, permitLimit: permitLimit)
+    return Semaphore(permits: take pair, permitLimit: permitLimit, unseededPermits: permitLimit - seeded)
   end
 
   -- Acquires one permit, suspending until a permit is available.
   function semaphoreAcquire(edit semaphore: Semaphore) returns Result<Unit, SyncError> effects [concurrent]
   do
+    seedSemaphorePermits(edit semaphore)
     select
       case recv(edit semaphore.permits.receiver)
         return Ok()
@@ -42,6 +64,7 @@ namespace stdlib.sync
   -- Attempts to acquire one permit without blocking; returns `Ok(false)` when exhausted.
   function semaphoreTryAcquire(edit semaphore: Semaphore) returns Result<Bool, SyncError> effects [concurrent]
   do
+    seedSemaphorePermits(edit semaphore)
     select
       case recv(edit semaphore.permits.receiver)
         return Ok(true)
@@ -70,6 +93,7 @@ namespace stdlib.sync
   -- Produces a movable releaser handle that a spawned fiber can invoke to return a permit.
   function semaphoreReleaser(edit semaphore: Semaphore) returns SemaphoreReleaser effects [concurrent]
   do
+    seedSemaphorePermits(edit semaphore)
     return SemaphoreReleaser(sender: stdlib::concurrent::senderClone(edit semaphore.permits.sender))
   end
 
@@ -98,13 +122,13 @@ namespace stdlib.sync
   -- Closes the semaphore channel.
   function semaphoreClose(take semaphore: Semaphore) effects [concurrent]
   do
-    let Semaphore(permits: pair, permitLimit: _) = take semaphore
+    let Semaphore(permits: pair, permitLimit: _, unseededPermits: _) = take semaphore
     stdlib::concurrent::closeChannel(take pair)
   end
 
-  -- Multi-fiber completion tracker backed by a buffered completion channel.
+  -- Multi-fiber completion tracker backed by per-worker completion channels.
   must record WaitGroup
-    doneChannel: stdlib::concurrent::ChannelPair<Int>
+    workerReceivers: List<Int>
     pendingCount: Int
   end
 
@@ -118,59 +142,79 @@ namespace stdlib.sync
     effects [alloc, concurrent]
     requires capacity >= 1
   do
-    return WaitGroup(doneChannel: stdlib::concurrent::channelNewInt(capacity), pendingCount: 0)
+    let _ = capacity
+    return WaitGroup(workerReceivers: listNew(), pendingCount: 0)
   end
 
   -- Registers a new worker task and returns its completion token.
-  function waitGroupWorker(edit group: WaitGroup) returns WaitGroupToken effects [concurrent]
+  function waitGroupWorker(edit group: WaitGroup) returns WaitGroupToken effects [alloc, concurrent]
   do
+    let pair = stdlib::concurrent::channelNewInt(1)
+    let stdlib::concurrent::ChannelPair(sender: workerSender, receiver: workerReceiver) = take pair
+    let stdlib::concurrent::ChannelReceiver(handle: receiverHandle) = take workerReceiver
+    listPush(edit group.workerReceivers, receiverHandle)
     group.pendingCount = group.pendingCount + 1
-    return WaitGroupToken(sender: stdlib::concurrent::senderClone(edit group.doneChannel.sender))
+    return WaitGroupToken(sender: take workerSender)
   end
 
-  -- Signals that the worker owning `token` has completed and closes its sender clone.
+  -- Signals that the worker owning `token` has completed and closes its dedicated sender.
+  -- Closing the sole sender wakes `waitGroupWait` even when called from a cancelled scope.
   function waitGroupDone(take token: WaitGroupToken) returns Result<Unit, SyncError> effects [concurrent]
   do
     let WaitGroupToken(sender: rawSender) = take token
     var sender = stdlib::concurrent::moved(take rawSender)
-    var failure: Option<SyncError> = None
+    var closedFailure = false
     select
       case send(edit sender, 1)
       case closed
-        failure = Some(SyncError::Closed)
+        closedFailure = true
       case cancelled
-        failure = Some(SyncError::Cancelled)
     end
     stdlib::concurrent::closeSender(take sender)
-    return match failure
-      case Some(cause)
-        Err(cause)
-      case None
-        Ok()
+    if closedFailure
+      return Err(SyncError::Closed)
     end
+    return Ok()
   end
 
   -- Suspends until every registered worker has called `waitGroupDone`.
-  function waitGroupWait(edit group: WaitGroup) returns Result<Unit, SyncError> effects [concurrent]
+  function waitGroupWait(edit group: WaitGroup) returns Result<Unit, SyncError> effects [alloc, concurrent]
   do
-    while group.pendingCount > 0
+    while listLength(group.workerReceivers) > 0
+      let lastIndex = listLength(group.workerReceivers) - 1
+      let receiverHandle = listGet(group.workerReceivers, lastIndex)
+      var receiver: stdlib::concurrent::ChannelReceiver<Int> = stdlib::concurrent::ChannelReceiver(handle: receiverHandle)
+      var completed = false
       select
-        case recv(edit group.doneChannel.receiver)
-          group.pendingCount = group.pendingCount - 1
+        case recv(edit receiver)
+          completed = true
         case closed
-          return Err(SyncError::Closed)
+          completed = true
         case cancelled
-          return Err(SyncError::Cancelled)
+      end
+      if completed
+        stdlib::concurrent::closeReceiver(take receiver)
+        let _ = listPop(edit group.workerReceivers)
+        if group.pendingCount > 0
+          group.pendingCount = group.pendingCount - 1
+        end
+      else
+        let stdlib::concurrent::ChannelReceiver(handle: _) = take receiver
+        return Err(SyncError::Cancelled)
       end
     end
     return Ok()
   end
 
-  -- Closes the WaitGroup channel.
+  -- Closes all pending WaitGroup worker channels.
   function waitGroupClose(take group: WaitGroup) effects [concurrent]
   do
-    let WaitGroup(doneChannel: pair, pendingCount: _) = take group
-    stdlib::concurrent::closeChannel(take pair)
+    let WaitGroup(workerReceivers: receivers, pendingCount: _) = take group
+    for index in 0..listLength(receivers)
+      let receiverHandle = listGet(receivers, index)
+      let receiver: stdlib::concurrent::ChannelReceiver<Int> = stdlib::concurrent::ChannelReceiver(handle: receiverHandle)
+      stdlib::concurrent::closeReceiver(take receiver)
+    end
   end
 
   -- Multi-fiber rendezvous barrier built purely on `Int` channel message passing.

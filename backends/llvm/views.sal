@@ -17,6 +17,31 @@ namespace backends.llvm.views
     element: MirType
   end
 
+  record ListSliceSource
+    dataPointer: String
+    length: String
+    element: MirType
+    boxed: Bool
+  end
+
+  private function unwrapSecretType(valueType: MirType) returns MirType effects [alloc]
+  do
+    return match valueType
+      case MirTypeSecret(inner)
+        unwrapSecretType(unbox(inner))
+      else
+        valueType
+    end
+  end
+
+  function storageElement(element: MirType) returns MirType effects [alloc]
+  do
+    if element == MirTypeStringSlice
+      return MirTypeInteger(MirUInt8)
+    end
+    return element
+  end
+
   function sliceParts(edit builder: LlvmBuilder, value: LlvmValue) returns SliceParts effects [alloc]
   do
     let address = registerValue(edit builder, "extractvalue " + typed(value) + ", 0")
@@ -24,6 +49,8 @@ namespace backends.llvm.views
     match value.valueType
       case MirTypeSlice(element)
         return SliceParts(address, length, unbox(element))
+      case MirTypeStringSlice
+        return SliceParts(address, length, MirTypeStringSlice)
       else
         return SliceParts(address, length, MirTypeInteger(MirUInt8))
     end
@@ -46,12 +73,152 @@ namespace backends.llvm.views
     return registerValue(edit builder, "insertvalue { ptr, i64 } " + first + ", i64 " + parts.length + ", 1")
   end
 
+  function needsPackedListSlice(edit builder: LlvmBuilder, element: MirType, isInline: Bool) returns Bool effects [alloc]
+  do
+    if boxedListElement(element)
+      return not isInline
+    end
+    if element == MirTypeBool
+      return false
+    end
+    let spelling = llvmTypeForModule(builder.module, element)
+    return spelling == "i1" or spelling == "i8" or spelling == "i16" or spelling == "i32" or spelling == "float"
+  end
+
+  function materializeListSlice(edit builder: LlvmBuilder, source: ListSliceSource) returns String effects [alloc]
+  do
+    let elementSpelling = llvmTypeForModule(builder.module, source.element)
+    let elementSize = llvmSize(builder.module, source.element)
+    let product = emitInvocation(edit builder, "{ i64, i1 }", "llvm.umul.with.overflow.i64(i64 " + source.length + ", i64 " + elementSize + ")")
+    let totalBytes = registerValue(edit builder, "extractvalue { i64, i1 } " + product + ", 0")
+    let overflowed = registerValue(edit builder, "extractvalue { i64, i1 } " + product + ", 1")
+    trapWhen(edit builder, overflowed, 1)
+    let resultSlot = allocateSlot(edit builder, "ptr")
+    instruction(edit builder, "store ptr " + source.dataPointer + ", ptr " + resultSlot)
+    let hasBytes = registerValue(edit builder, "icmp ugt i64 " + totalBytes + ", 0")
+    let stagingBlock = freshName(edit builder)
+    let doneBlock = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + hasBytes + ", label %" + stagingBlock + ", label %" + doneBlock)
+    openBlock(edit builder, stagingBlock)
+    let wordType = if builder.module.pointerBits == 32
+      "i32"
+    else
+      "i64"
+    end
+    let requestBytes = if builder.module.pointerBits == 32
+      registerValue(edit builder, "trunc i64 " + totalBytes + " to i32")
+    else
+      totalBytes
+    end
+    requestDeclaration(edit builder, "ptr @malloc(" + wordType + ")")
+    requestDeclaration(edit builder, "void @free(ptr)")
+    let stage = registerValue(edit builder, "call ptr @malloc(" + wordType + " " + requestBytes + ")")
+    let stageFailed = registerValue(edit builder, "icmp eq ptr " + stage + ", null")
+    trapWhen(edit builder, stageFailed, 1)
+    let indexSlot = allocateSlot(edit builder, "i64")
+    instruction(edit builder, "store i64 0, ptr " + indexSlot)
+    let loopHead = freshName(edit builder)
+    let loopBody = freshName(edit builder)
+    let publishBlock = freshName(edit builder)
+    jumpTo(edit builder, loopHead)
+    openBlock(edit builder, loopHead)
+    let index = registerValue(edit builder, "load i64, ptr " + indexSlot)
+    let more = registerValue(edit builder, "icmp ult i64 " + index + ", " + source.length)
+    finishBlock(edit builder, "br i1 " + more + ", label %" + loopBody + ", label %" + publishBlock)
+    openBlock(edit builder, loopBody)
+    let sourceAddress = registerValue(edit builder, "getelementptr i64, ptr " + source.dataPointer + ", i64 " + index)
+    let rawWord = registerValue(edit builder, "load i64, ptr " + sourceAddress + ", align 8")
+    let targetAddress = registerValue(edit builder, "getelementptr " + elementSpelling + ", ptr " + stage + ", i64 " + index)
+    if source.boxed
+      let payloadWord = emitInvocation(edit builder, "i64", "sal_rt_own_data(i64 " + rawWord + ")")
+      let payloadPointer = checkedDataAddress(edit builder, payloadWord)
+      let elementValue = registerValue(edit builder, "load " + elementSpelling + ", ptr " + payloadPointer + ", align 1")
+      instruction(edit builder, "store " + elementSpelling + " " + elementValue + ", ptr " + targetAddress + ", align 1")
+    else
+      let scalarValue = fromWord(edit builder, rawWord, unwrapSecretType(source.element))
+      instruction(edit builder, "store " + elementSpelling + " " + scalarValue + ", ptr " + targetAddress + ", align 1")
+    end
+    let nextIndex = registerValue(edit builder, "add i64 " + index + ", 1")
+    instruction(edit builder, "store i64 " + nextIndex + ", ptr " + indexSlot)
+    jumpTo(edit builder, loopHead)
+    openBlock(edit builder, publishBlock)
+    let stageWord = registerValue(edit builder, "ptrtoint ptr " + stage + " to i64")
+    let ownHandle = emitInvocation(edit builder, "i64", "sal_rt_own_new_bytes(i64 " + stageWord + ", i64 " + totalBytes + ")")
+    let secretElement = containsSecret(builder.module, source.element)
+    if secretElement
+      let memsetName = if builder.module.pointerBits == 32
+        "llvm.memset.p0.i32"
+      else
+        "llvm.memset.p0.i64"
+      end
+      requestDeclaration(edit builder, "void @" + memsetName + "(ptr, i8, " + wordType + ", i1)")
+      instruction(edit builder, "call void @" + memsetName + "(ptr " + stage + ", i8 0, " + wordType + " " + requestBytes + ", i1 true)")
+    end
+    instruction(edit builder, "call void @free(ptr " + stage + ")")
+    let ownerType = if secretElement
+      MirTypeSecret(own(MirTypeOwn(own(MirTypeInteger(MirUInt8)))))
+    else
+      MirTypeOwn(own(MirTypeInteger(MirUInt8)))
+    end
+    let handleSlot = allocateSlot(edit builder, "i64")
+    let handleAddress = LlvmValue(ownerType, handleSlot)
+    trackSlot(edit builder, handleAddress, true)
+    replaceValue(edit builder, handleAddress, LlvmValue(ownerType, ownHandle))
+    checkSticky(edit builder)
+    let packedWord = emitInvocation(edit builder, "i64", "sal_rt_own_data(i64 " + ownHandle + ")")
+    let packedPointer = checkedDataAddress(edit builder, packedWord)
+    instruction(edit builder, "store ptr " + packedPointer + ", ptr " + resultSlot)
+    jumpTo(edit builder, doneBlock)
+    openBlock(edit builder, doneBlock)
+    return registerValue(edit builder, "load ptr, ptr " + resultSlot)
+  end
+
+  private function stringViewWithBacking(edit builder: LlvmBuilder, word: String, placeAddress: String) returns String
+    effects [alloc]
+  do
+    let pointerSlot = allocateSlot(edit builder, "ptr")
+    let lengthSlot = allocateSlot(edit builder, "i64")
+    let masked = registerValue(edit builder, "and i64 " + word + ", -576460752303423488")
+    let inlineTag = registerValue(edit builder, "icmp eq i64 " + masked + ", -4611686018427387904")
+    let inlineBlock = freshName(edit builder)
+    let heapBlock = freshName(edit builder)
+    let doneBlock = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + inlineTag + ", label %" + inlineBlock + ", label %" + heapBlock)
+    openBlock(edit builder, inlineBlock)
+    var inlinePointer = placeAddress
+    if inlinePointer == ""
+      let inlineSlot = allocateSlot(edit builder, "i64")
+      let payload = registerValue(edit builder, "and i64 " + word + ", 72057594037927935")
+      instruction(edit builder, "store i64 " + payload + ", ptr " + inlineSlot + ", align 8")
+      inlinePointer = inlineSlot
+    end
+    let shifted = registerValue(edit builder, "lshr i64 " + word + ", 56")
+    let inlineLength = registerValue(edit builder, "and i64 " + shifted + ", 7")
+    instruction(edit builder, "store ptr " + inlinePointer + ", ptr " + pointerSlot)
+    instruction(edit builder, "store i64 " + inlineLength + ", ptr " + lengthSlot)
+    jumpTo(edit builder, doneBlock)
+    openBlock(edit builder, heapBlock)
+    let dataWord = emitInvocation(edit builder, "i64", "sal_rt_str_data(i64 " + word + ")")
+    let heapPointer = registerValue(edit builder, "inttoptr i64 " + dataWord + " to ptr")
+    let heapLength = emitInvocation(edit builder, "i64", "sal_rt_str_len(i64 " + word + ")")
+    instruction(edit builder, "store ptr " + heapPointer + ", ptr " + pointerSlot)
+    instruction(edit builder, "store i64 " + heapLength + ", ptr " + lengthSlot)
+    jumpTo(edit builder, doneBlock)
+    openBlock(edit builder, doneBlock)
+    let finalPointer = registerValue(edit builder, "load ptr, ptr " + pointerSlot)
+    let finalLength = registerValue(edit builder, "load i64, ptr " + lengthSlot)
+    return makeSlice(edit builder, SliceParts(finalPointer, finalLength, MirTypeInteger(MirUInt8)))
+  end
+
+  function stringViewPlace(edit builder: LlvmBuilder, place: LlvmValue) returns String effects [alloc]
+  do
+    let word = loadValue(edit builder, place)
+    return stringViewWithBacking(edit builder, word, place.operand)
+  end
+
   function stringView(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
   do
-    let data = emitInvocation(edit builder, "i64", "sal_rt_str_data(" + typed(value) + ")")
-    let address = registerValue(edit builder, "inttoptr i64 " + data + " to ptr")
-    let length = emitInvocation(edit builder, "i64", "sal_rt_str_len(" + typed(value) + ")")
-    return makeSlice(edit builder, SliceParts(address, length, MirTypeInteger(MirUInt8)))
+    return stringViewWithBacking(edit builder, value.operand, "")
   end
 
   function viewEquals(edit builder: LlvmBuilder, pair: LlvmPair) returns String effects [alloc]
@@ -76,7 +243,7 @@ namespace backends.llvm.views
 
   function offsetAddress(edit builder: LlvmBuilder, parts: SliceParts, offset: String) returns String effects [alloc]
   do
-    let elementSpelling = llvmTypeForModule(builder.module, parts.element)
+    let elementSpelling = llvmTypeForModule(builder.module, storageElement(parts.element))
     return registerValue(edit builder, "getelementptr " + elementSpelling + ", ptr " + parts.address + ", i64 " + offset)
   end
 
@@ -86,7 +253,23 @@ namespace backends.llvm.views
     let offset = indexWord(edit builder, index)
     let invalid = registerValue(edit builder, "icmp uge i64 " + offset + ", " + parts.length)
     trapWhen(edit builder, invalid, 5)
-    return LlvmValue(parts.element, offsetAddress(edit builder, parts, offset))
+    return LlvmValue(storageElement(parts.element), offsetAddress(edit builder, parts, offset))
+  end
+
+  function checkUtf8Boundary(edit builder: LlvmBuilder, parts: SliceParts, offset: String) effects [alloc]
+  do
+    let inside = registerValue(edit builder, "icmp ult i64 " + offset + ", " + parts.length)
+    let checkBlock = freshName(edit builder)
+    let doneBlock = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + inside + ", label %" + checkBlock + ", label %" + doneBlock)
+    openBlock(edit builder, checkBlock)
+    let byteAddress = registerValue(edit builder, "getelementptr i8, ptr " + parts.address + ", i64 " + offset)
+    let byteValue = registerValue(edit builder, "load i8, ptr " + byteAddress)
+    let masked = registerValue(edit builder, "and i8 " + byteValue + ", 192")
+    let continuation = registerValue(edit builder, "icmp eq i8 " + masked + ", 128")
+    trapWhen(edit builder, continuation, 5)
+    jumpTo(edit builder, doneBlock)
+    openBlock(edit builder, doneBlock)
   end
 
   function subslice(edit builder: LlvmBuilder, parts: SliceParts, limits: LlvmPair) returns String effects [alloc]
@@ -97,6 +280,10 @@ namespace backends.llvm.views
     let outside = registerValue(edit builder, "icmp ugt i64 " + finish + ", " + parts.length)
     let invalid = registerValue(edit builder, "or i1 " + reversed + ", " + outside)
     trapWhen(edit builder, invalid, 5)
+    if parts.element == MirTypeStringSlice
+      checkUtf8Boundary(edit builder, parts, start)
+      checkUtf8Boundary(edit builder, parts, finish)
+    end
     let address = offsetAddress(edit builder, parts, start)
     let length = registerValue(edit builder, "sub i64 " + finish + ", " + start)
     return makeSlice(edit builder, SliceParts(address, length, parts.element))

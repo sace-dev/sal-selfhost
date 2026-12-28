@@ -1,0 +1,285 @@
+namespace shell.native_entry
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::parallel
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::wellformed
+
+  use shell::symbol_parallel
+
+  private extern function sal_rt_sched_init(workers: Int) effects [concurrent]
+
+  private extern function sal_rt_sched_shutdown() effects [concurrent]
+
+  private extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]
+
+  private extern function sal_rt_chan_clone_sender(channel: Int) returns Int effects [concurrent]
+
+  private extern function sal_rt_chan_close_sender(channel: Int) effects [concurrent]
+
+  private extern function sal_rt_chan_close_receiver(channel: Int) effects [concurrent]
+
+  private must record ChannelSender<item>
+    handle: Int
+  end
+
+  private must record ChannelReceiver<item>
+    handle: Int
+  end
+
+  private function closeCheckSender<item>(take sender: ChannelSender<item>) effects [concurrent]
+  do
+    let ChannelSender(handle: channel) = take sender
+    sal_rt_chan_close_sender(channel)
+  end
+
+  private function closeCheckReceiver<item>(take receiver: ChannelReceiver<item>) effects [concurrent]
+  do
+    let ChannelReceiver(handle: channel) = take receiver
+    sal_rt_chan_close_receiver(channel)
+  end
+
+  private function cloneCheckSender<item>(edit sender: ChannelSender<item>) returns ChannelSender<item> effects [concurrent]
+  do
+    return ChannelSender(handle: sal_rt_chan_clone_sender(sender.handle))
+  end
+
+  private function ensureCheckFiberStack() effects [ffi]
+  do
+    let _ = posixSetEnvironment("SAL_FIBER_STACK_BYTES", "1048576", false)
+  end
+
+  private function checkWorkerCount(taskCount: Int) returns Int effects [ffi]
+  do
+    let requested = nativeJobs()
+    let target = if requested <= 0
+      16
+    else
+      requested
+    end
+    let rawWorkers = clampWorkerCount(target, taskCount)
+    if rawWorkers > 16
+      return 16
+    end
+    return rawWorkers
+  end
+
+  private record WorkerBodySlice
+    firstNode: Int
+    nodeTypes: List<Int32>
+    nodeTargets: List<Int32>
+  end
+
+  private record WorkerBodyResult
+    workerSlot: Int
+    hasErrors: Bool
+    types: TypeTable
+    slices: List<WorkerBodySlice>
+  end
+
+  private record TypeMergeState
+    target: TypeTable
+    worker: TypeTable
+    remap: List<Int>
+    initialRows: Int
+  end
+
+  private function remapTypeIndex(merge: TypeMergeState, typeIndex: Int) returns Int
+  do
+    if typeIndex < merge.initialRows
+      return typeIndex
+    end
+    return listGet(merge.remap, typeIndex - merge.initialRows)
+  end
+
+  private function remapTypeList(edit merge: TypeMergeState, listIndex: Int, shift: Int) returns Int effects [alloc]
+  do
+    if listIndex == 0
+      return 0
+    end
+    let nextList = listRest(merge.worker, listIndex)
+    let item = listItem(merge.worker, listIndex)
+    let rest = remapTypeList(edit merge, nextList, shift)
+    let modeMask = (1 << shift) - 1
+    let remapped = remapTypeIndex(merge, item >> shift) << shift | item & modeMask
+    return consType(edit merge.target, remapped, rest)
+  end
+
+  private function mergeWorkerTypes(edit target: TypeTable, worker: TypeTable, initialRows: Int) returns List<Int>
+    effects [alloc]
+  do
+    var merge = TypeMergeState(target, worker, listNew(), initialRows)
+    for rowIndex in initialRows..listLength(worker.rows)
+      let row = listGet(worker.rows, rowIndex)
+      let kind = rowKind(row)
+      var first = row.first
+      var second = row.second
+      if kind == kindFunctionType()
+        first = remapTypeList(edit merge, row.first, 2)
+        second = remapTypeIndex(merge, row.second)
+      else if kind == kindNamedType()
+        second = remapTypeList(edit merge, row.second, 0)
+      else if kind == kindResultType() or kind == kindMapType()
+        first = remapTypeIndex(merge, row.first)
+        second = remapTypeIndex(merge, row.second)
+      else if kind != kindScalarType() and kind != kindParameterType()
+        first = remapTypeIndex(merge, row.first)
+      end
+      let newIndex = internType(edit merge.target, TypeRow(row.head & identityMask(), first, second))
+      listPush(edit merge.remap, newIndex)
+    end
+    target = merge.target
+    return merge.remap
+  end
+
+  private function runBodyWorker(shared: FlatIndex, workerSlot: Int, workerCount: Int) returns WorkerBodyResult
+    effects [alloc]
+  do
+    var localIndex = privateIndex(shared)
+    var checker = newFileChecker(edit localIndex)
+    var slices: List<WorkerBodySlice> = listNew()
+    for file in 0..shared.programFiles
+      if file % workerCount != workerSlot
+        continue
+      end
+      checkDeclarations(edit checker.checker.index, file)
+      if listLength(checker.checker.index.reports.keys) > 0
+        return WorkerBodyResult(workerSlot, true, checker.checker.index.types, listNew())
+      end
+      narrowToFile(edit checker, file)
+      checkFile(edit checker, file)
+      if listLength(checker.checker.index.reports.keys) > 0
+        return WorkerBodyResult(workerSlot, true, checker.checker.index.types, listNew())
+      end
+      let rows = listGet(checker.checker.index.files, file)
+      let spanLength = rows.endNode - rows.firstNode
+      var fileTypes: List<Int32> = listNew()
+      var fileTargets: List<Int32> = listNew()
+      for offset in 0..spanLength
+        listPush(edit fileTypes, listGet(checker.checker.output.nodeTypes, offset + 1))
+        listPush(edit fileTargets, listGet(checker.checker.output.nodeTargets, offset + 1))
+      end
+      listPush(edit slices, WorkerBodySlice(rows.firstNode, fileTypes, fileTargets))
+    end
+    return WorkerBodyResult(workerSlot, false, checker.checker.index.types, slices)
+  end
+
+  private function serialCheckBodies(edit index: FlatIndex) returns Option<BodyCheckOutput> effects [alloc]
+  do
+    for file in 0..index.programFiles
+      checkDeclarations(edit index, file)
+    end
+    if listLength(index.reports.keys) > 0
+      return None
+    end
+    let bodies = checkBodies(edit index)
+    if listLength(index.reports.keys) > 0
+      return None
+    end
+    return Some(bodies)
+  end
+
+  private function mergeBodyResults(
+    edit index: FlatIndex,
+    ordered: List<Option<WorkerBodyResult>>,
+    initialRows: Int
+  ) returns BodyCheckOutput
+    effects [alloc]
+  do
+    var mergedTypes: List<Int32> = listNew()
+    var mergedTargets: List<Int32> = listNew()
+    for _ in 0..index.tree.nodeCount
+      listPush(edit mergedTypes, 0)
+      listPush(edit mergedTargets, 0)
+    end
+    for slot in 0..listLength(ordered)
+      match listGet(ordered, slot)
+        case None
+        case Some(item)
+          let remap = mergeWorkerTypes(edit index.types, item.types, initialRows)
+          for sliceIndex in 0..listLength(item.slices)
+            let slice = listGet(item.slices, sliceIndex)
+            for offset in 0..listLength(slice.nodeTypes)
+              let rawType = listGet(slice.nodeTypes, offset) as Int
+              let finalType = if rawType >= initialRows
+                listGet(remap, rawType - initialRows)
+              else
+                rawType
+              end
+              listSet(edit mergedTypes, slice.firstNode + offset, finalType as Int32)
+              listSet(edit mergedTargets, slice.firstNode + offset, listGet(slice.nodeTargets, offset))
+            end
+          end
+      end
+    end
+    return BodyCheckOutput(mergedTypes, mergedTargets, 0)
+  end
+
+  private function parallelCheckBodiesActive(edit index: FlatIndex, workers: Int) returns Option<BodyCheckOutput>
+    effects [alloc, concurrent]
+  do
+    let initialRows = listLength(index.types.rows)
+    let initialNames = listLength(index.types.names.rows)
+    let initialPaths = listLength(index.types.paths.rows)
+    let shared = index
+    var ordered: List<Option<WorkerBodyResult>> = listNew()
+    for _ in 0..workers
+      listPush(edit ordered, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<WorkerBodyResult>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<WorkerBodyResult>> = ChannelReceiver(handle: channel)
+    scope group do
+      for workerSlot in 0..workers
+        var workerSender = cloneCheckSender(edit sender)
+        spawn(edit group, take workerSender) do
+          let produced = own(runBodyWorker(shared, workerSlot, workers))
+          select
+            case send(edit workerSender, take produced)
+            case closed
+            case cancelled
+          end
+          closeCheckSender(take workerSender)
+        end
+      end
+      closeCheckSender(take sender)
+      var collected = 0
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let item = unbox(boxed)
+            listSet(edit ordered, item.workerSlot, Some(item))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeCheckReceiver(take receiver)
+    for slot in 0..workers
+      match listGet(ordered, slot)
+        case None
+          return None
+        case Some(item)
+          if item.hasErrors
+            return None
+          end
+          if listLength(item.types.names.rows) != initialNames or listLength(item.types.paths.rows) != initialPaths
+            return serialCheckBodies(edit index)
+          end
+      end
+    end
+    return Some(mergeBodyResults(edit index, ordered, initialRows))
+  end
+
+end

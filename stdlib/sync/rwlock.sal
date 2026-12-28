@@ -13,16 +13,48 @@ namespace stdlib.sync
     slots: stdlib::concurrent::ChannelPair<RwBox<item>>
     readerPermits: stdlib::concurrent::ChannelPair<Int>
     readerLimit: Int
+    initialSupplier: Fn() returns RwBox<item>
+    unseededSlots: Int
+    unseededPermits: Int
   end
 
-  private function releaseReaderPermits(edit permits: stdlib::concurrent::ChannelSender<Int>, count: Int) effects [concurrent]
+  private function releaseReaderPermits(edit permits: stdlib::concurrent::ChannelSender<Int>, count: Int) returns Int
+    effects [concurrent]
   do
-    for _ in 0..count
+    var released = 0
+    var halted = false
+    while released < count and not halted
       select
         case send(edit permits, 1)
+          released = released + 1
         case closed
+          halted = true
         case cancelled
+          halted = true
       end
+    end
+    return count - released
+  end
+
+  private function seedRwLock<item>(edit lock: RwLock<item>) effects [concurrent]
+  do
+    if lock.unseededSlots > 0
+      let supplier = lock.initialSupplier
+      let boxed = supplier()
+      var slotsHalted = false
+      while lock.unseededSlots > 0 and not slotsHalted
+        select
+          case send(edit lock.slots.sender, boxed)
+            lock.unseededSlots = lock.unseededSlots - 1
+          case closed
+            slotsHalted = true
+          case cancelled
+            slotsHalted = true
+        end
+      end
+    end
+    if lock.unseededPermits > 0
+      lock.unseededPermits = releaseReaderPermits(edit lock.readerPermits.sender, lock.unseededPermits)
     end
   end
 
@@ -34,25 +66,37 @@ namespace stdlib.sync
     var slotPair = stdlib::concurrent::channelNew<RwBox<item>>(readerLimit)
     var permitPair = stdlib::concurrent::channelNewInt(readerLimit)
     let boxed = RwBox(value: initialValue)
-    for _ in 0..readerLimit
+    let supplier = function() returns RwBox<item> do
+      return boxed
+    end
+    var seededSlots = 0
+    var slotsHalted = false
+    while seededSlots < readerLimit and not slotsHalted
       select
         case send(edit slotPair.sender, boxed)
+          seededSlots = seededSlots + 1
         case closed
+          slotsHalted = true
         case cancelled
-      end
-      select
-        case send(edit permitPair.sender, 1)
-        case closed
-        case cancelled
+          slotsHalted = true
       end
     end
-    return RwLock(slots: take slotPair, readerPermits: take permitPair, readerLimit: readerLimit)
+    let remainingPermits = releaseReaderPermits(edit permitPair.sender, readerLimit)
+    return RwLock(
+      slots: take slotPair,
+      readerPermits: take permitPair,
+      readerLimit: readerLimit,
+      initialSupplier: supplier,
+      unseededSlots: readerLimit - seededSlots,
+      unseededPermits: remainingPermits,
+    )
   end
 
   -- Acquires a shared read lock and returns a value snapshot of the guarded value.
   -- Pair with `rwLockReadUnlock(edit lock, snapshot)` once finished reading.
   function rwLockReadLock<item>(edit lock: RwLock<item>) returns Result<item, SyncError> effects [concurrent]
   do
+    seedRwLock(edit lock)
     select
       case recv(edit lock.readerPermits.receiver)
       case closed
@@ -65,10 +109,10 @@ namespace stdlib.sync
         let RwBox(value: snapshot) = take boxed
         return Ok(take snapshot)
       case closed
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Err(SyncError::Closed)
       case cancelled
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Err(SyncError::Cancelled)
     end
   end
@@ -76,6 +120,7 @@ namespace stdlib.sync
   -- Non-blocking shared read lock attempt; returns `Ok(None)` while a writer holds the lock.
   function rwLockTryReadLock<item>(edit lock: RwLock<item>) returns Result<Option<item>, SyncError> effects [concurrent]
   do
+    seedRwLock(edit lock)
     select
       case recv(edit lock.readerPermits.receiver)
       case after(0)
@@ -90,13 +135,13 @@ namespace stdlib.sync
         let RwBox(value: snapshot) = take boxed
         return Ok(Some(take snapshot))
       case after(0)
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Ok(None)
       case closed
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Err(SyncError::Closed)
       case cancelled
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Err(SyncError::Cancelled)
     end
   end
@@ -108,13 +153,13 @@ namespace stdlib.sync
     let boxed = RwBox(value: snapshot)
     select
       case send(edit lock.slots.sender, boxed)
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Ok()
       case closed
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Err(SyncError::Closed)
       case cancelled
-        releaseReaderPermits(edit lock.readerPermits.sender, 1)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, 1)
         return Err(SyncError::Cancelled)
     end
   end
@@ -122,16 +167,17 @@ namespace stdlib.sync
   -- Acquires exclusive write access by draining all reader permits and taking the guarded value.
   function rwLockWriteLock<item>(edit lock: RwLock<item>) returns Result<item, SyncError> effects [concurrent]
   do
+    seedRwLock(edit lock)
     var acquired = 0
     while acquired < lock.readerLimit
       select
         case recv(edit lock.readerPermits.receiver)
           acquired = acquired + 1
         case closed
-          releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+          lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
           return Err(SyncError::Closed)
         case cancelled
-          releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+          lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
           return Err(SyncError::Cancelled)
       end
     end
@@ -140,10 +186,10 @@ namespace stdlib.sync
         let RwBox(value: guarded) = take boxed
         return Ok(take guarded)
       case closed
-        releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
         return Err(SyncError::Closed)
       case cancelled
-        releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
         return Err(SyncError::Cancelled)
     end
   end
@@ -151,19 +197,20 @@ namespace stdlib.sync
   -- Non-blocking exclusive write lock attempt; returns `Ok(None)` if any reader or writer is active.
   function rwLockTryWriteLock<item>(edit lock: RwLock<item>) returns Result<Option<item>, SyncError> effects [concurrent]
   do
+    seedRwLock(edit lock)
     var acquired = 0
     while acquired < lock.readerLimit
       select
         case recv(edit lock.readerPermits.receiver)
           acquired = acquired + 1
         case after(0)
-          releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+          lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
           return Ok(None)
         case closed
-          releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+          lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
           return Err(SyncError::Closed)
         case cancelled
-          releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+          lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
           return Err(SyncError::Cancelled)
       end
     end
@@ -172,13 +219,13 @@ namespace stdlib.sync
         let RwBox(value: guarded) = take boxed
         return Ok(Some(take guarded))
       case after(0)
-        releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
         return Ok(None)
       case closed
-        releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
         return Err(SyncError::Closed)
       case cancelled
-        releaseReaderPermits(edit lock.readerPermits.sender, acquired)
+        lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, acquired)
         return Err(SyncError::Cancelled)
     end
   end
@@ -206,7 +253,7 @@ namespace stdlib.sync
           return Err(SyncError::Cancelled)
       end
     end
-    releaseReaderPermits(edit lock.readerPermits.sender, lock.readerLimit)
+    lock.unseededPermits = lock.unseededPermits + releaseReaderPermits(edit lock.readerPermits.sender, lock.readerLimit)
     return Ok()
   end
 
@@ -215,7 +262,7 @@ namespace stdlib.sync
   do
     var movedLock = stdlib::concurrent::moved(take lock)
     let outcome = rwLockWriteLock(edit movedLock)
-    let RwLock(slots: slotPair, readerPermits: permitPair, readerLimit: _) = take movedLock
+    let RwLock(slots: slotPair, readerPermits: permitPair, readerLimit: _, initialSupplier: _, unseededSlots: _, unseededPermits: _) = take movedLock
     stdlib::concurrent::closeChannel(take permitPair)
     stdlib::concurrent::closeChannel(take slotPair)
     return outcome
@@ -224,7 +271,7 @@ namespace stdlib.sync
   -- Closes both underlying channels and releases any guarded snapshots.
   function rwLockClose<item>(take lock: RwLock<item>) effects [concurrent]
   do
-    let RwLock(slots: slotPair, readerPermits: permitPair, readerLimit: _) = take lock
+    let RwLock(slots: slotPair, readerPermits: permitPair, readerLimit: _, initialSupplier: _, unseededSlots: _, unseededPermits: _) = take lock
     stdlib::concurrent::closeChannel(take permitPair)
     stdlib::concurrent::closeChannel(take slotPair)
   end

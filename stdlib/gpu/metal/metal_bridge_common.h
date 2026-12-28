@@ -3,24 +3,14 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-static inline int64_t sal_mtl_retain(id object) {
-  return object != nil ? (int64_t)(intptr_t)CFBridgingRetain(object) : 0;
-}
-
-static inline void sal_mtl_release(int64_t handle) {
-  if (handle != 0) {
-    (void)CFBridgingRelease((CFTypeRef)(intptr_t)handle);
-  }
-}
-
-static inline id sal_mtl_borrow(int64_t handle) {
-  return handle != 0 ? (__bridge id)(void *)(intptr_t)handle : nil;
-}
+#include "metal_bridge_handles.inc"
 
 static inline NSString *sal_mtl_string(const char *pointer, int64_t length) {
   if (pointer == NULL || length <= 0) {
@@ -31,7 +21,7 @@ static inline NSString *sal_mtl_string(const char *pointer, int64_t length) {
 
 int64_t sal_mtl_create_system_default_device(void) {
   @autoreleasepool {
-    return sal_mtl_retain(MTLCreateSystemDefaultDevice());
+    return sal_mtl_retain_kind(MTLCreateSystemDefaultDevice(), SAL_MTL_KIND_DEVICE);
   }
 }
 
@@ -40,19 +30,19 @@ int64_t sal_mtl_create_default_device(void) {
 }
 
 void sal_mtl_release_device(int64_t device) {
-  @autoreleasepool { sal_mtl_release(device); }
+  @autoreleasepool { (void)sal_mtl_release_kind(device, SAL_MTL_KIND_DEVICE); }
 }
 
 bool sal_mtl_device_has_unified_memory(int64_t device) {
   @autoreleasepool {
-    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow(device);
+    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow_kind(device, SAL_MTL_KIND_DEVICE);
     return dev != nil && [dev hasUnifiedMemory];
   }
 }
 
 int64_t sal_mtl_device_name_length(int64_t device) {
   @autoreleasepool {
-    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow(device);
+    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow_kind(device, SAL_MTL_KIND_DEVICE);
     const char *utf8 = dev != nil ? [[dev name] UTF8String] : NULL;
     return utf8 != NULL ? (int64_t)strlen(utf8) : 0;
   }
@@ -60,7 +50,7 @@ int64_t sal_mtl_device_name_length(int64_t device) {
 
 int64_t sal_mtl_device_name_byte(int64_t device, int64_t index) {
   @autoreleasepool {
-    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow(device);
+    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow_kind(device, SAL_MTL_KIND_DEVICE);
     const char *utf8 = dev != nil ? [[dev name] UTF8String] : NULL;
     if (utf8 == NULL || index < 0 || index >= (int64_t)strlen(utf8)) {
       return 0;
@@ -71,8 +61,8 @@ int64_t sal_mtl_device_name_byte(int64_t device, int64_t index) {
 
 int64_t sal_mtl_device_new_command_queue(int64_t device) {
   @autoreleasepool {
-    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow(device);
-    return dev != nil ? sal_mtl_retain([dev newCommandQueue]) : 0;
+    id<MTLDevice> dev = (id<MTLDevice>)sal_mtl_borrow_kind(device, SAL_MTL_KIND_DEVICE);
+    return dev != nil ? sal_mtl_retain_kind([dev newCommandQueue], SAL_MTL_KIND_COMMAND_QUEUE) : 0;
   }
 }
 
@@ -81,7 +71,7 @@ int64_t sal_mtl_create_command_queue(int64_t device) {
 }
 
 void sal_mtl_release_command_queue(int64_t commandQueue) {
-  @autoreleasepool { sal_mtl_release(commandQueue); }
+  @autoreleasepool { (void)sal_mtl_release_kind(commandQueue, SAL_MTL_KIND_COMMAND_QUEUE); }
 }
 
 #endif

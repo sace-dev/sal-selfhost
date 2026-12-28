@@ -17,7 +17,7 @@ TEST_FILES = [
     ROOT / "stdlib/net/ffi.sal", ROOT / "stdlib/net/tcp.sal", ROOT / "stdlib/net/udp.sal",
     ROOT / "tests/runtime/rt_strings_tests.sal", ROOT / "tests/runtime/rt_collections_tests.sal",
     ROOT / "tests/runtime/rt_values_extra_tests.sal", ROOT / "tests/runtime/rt_fibers_tests.sal",
-    ROOT / "tests/runtime/rt_os_tests.sal",
+    ROOT / "tests/runtime/rt_channel_owned_drop_tests.sal", ROOT / "tests/runtime/rt_os_tests.sal",
 ]
 
 

@@ -1,0 +1,208 @@
+namespace backends.devices.spirv_access
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_bindings
+
+  use backends::devices::spirv_intrinsics
+
+  use util::text
+
+  -- SPIR-V 1.6 bounds-guarded storage and workgroup loads/stores.
+  -- Checked accesses execute `OpAccessChain` and `OpLoad`/`OpStore` strictly inside
+  -- the in-bounds branch of `OpSelectionMerge` + `OpBranchConditional`, setting
+  -- `sal_fault` and returning `OpConstantNull` via `OpPhi` on out-of-bounds.
+
+  record SpirvAccessRequest
+    binding: SpirvBindingEntry
+    indexId: UInt32
+    unchecked: Bool
+  end
+
+  private function constantNullValue(edit emitter: SpirvEmitter, typeId: UInt32) returns UInt32 effects [alloc]
+  do
+    let key = "null:" + integerText(typeId as Int)
+    let existing = spirvLookupInterned(emitter.constantKeys, emitter.constantIds, key)
+    if existing != 0
+      return existing
+    end
+    let constantId = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.typesGlobals, 46, SpirvTernaryOperands(typeId, constantId, 0))
+    listPush(edit emitter.constantKeys, key)
+    listPush(edit emitter.constantIds, constantId)
+    return constantId
+  end
+
+  private function emitElementPointer(edit emitter: SpirvEmitter, binding: SpirvBindingEntry, indexId: UInt32) returns UInt32
+    effects [alloc]
+  do
+    let elementPointerType = spirvTypePointer(edit emitter, binding.storageClass, binding.elementTypeId)
+    let pointerId = spirvNextId(edit emitter)
+    var operands: List<UInt32> = listNew()
+    listPush(edit operands, elementPointerType)
+    listPush(edit operands, pointerId)
+    listPush(edit operands, binding.variableId)
+    if binding.isStructWrapped
+      listPush(edit operands, spirvConstantUInt32(edit emitter, 0))
+    end
+    listPush(edit operands, indexId)
+    spirvAppendInstruction(edit emitter.sections.functions, 65, operands)
+    return pointerId
+  end
+
+  private function emitBoundsSelectionHeader(edit emitter: SpirvEmitter, request: SpirvAccessRequest) returns SpirvTernaryOperands
+    effects [alloc]
+  do
+    let _ = spirvEnsureFaultGlobal(edit emitter)
+    let limitId = if request.binding.bindingKind == GpuWorkgroup
+      let limit = if request.binding.slotCount > 0
+        request.binding.slotCount
+      else if emitter.activeWorkgroupSlots > 0
+        emitter.activeWorkgroupSlots
+      else if emitter.config.workgroupSlotCount > 0
+        emitter.config.workgroupSlotCount as UInt32
+      else
+        256
+      end
+      spirvConstantUInt32(edit emitter, limit)
+    else
+      let uintType = spirvTypeInteger(edit emitter, 32, 0)
+      let lengthId = spirvNextId(edit emitter)
+      spirvAppendBinary(edit emitter.sections.functions, 68, SpirvBinaryTriple(uintType, lengthId, request.binding.variableId, 0))
+      lengthId
+    end
+    let boolType = spirvTypeBool(edit emitter)
+    let inBoundsId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 176, SpirvBinaryTriple(boolType, inBoundsId, request.indexId, limitId))
+    let inBoundsLabel = spirvNextId(edit emitter)
+    let faultLabel = spirvNextId(edit emitter)
+    let mergeLabel = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.functions, 247, SpirvTernaryOperands(mergeLabel, 0, 0))
+    spirvAppendThree(edit emitter.sections.functions, 250, SpirvTernaryOperands(inBoundsId, inBoundsLabel, faultLabel))
+    spirvAppendOne(edit emitter.sections.functions, 248, inBoundsLabel)
+    return SpirvTernaryOperands(inBoundsLabel, faultLabel, mergeLabel)
+  end
+
+  private function emitBoundsFaultBranch(edit emitter: SpirvEmitter, faultLabel: UInt32, mergeLabel: UInt32) effects [alloc]
+  do
+    let faultGlobal = spirvEnsureFaultGlobal(edit emitter)
+    spirvAppendOne(edit emitter.sections.functions, 249, mergeLabel)
+    spirvAppendOne(edit emitter.sections.functions, 248, faultLabel)
+    let faultCode = spirvConstantUInt32(edit emitter, 3)
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(faultGlobal, faultCode, 0))
+    spirvAppendOne(edit emitter.sections.functions, 249, mergeLabel)
+    spirvAppendOne(edit emitter.sections.functions, 248, mergeLabel)
+  end
+
+  function spirvEmitGuardedLoad(edit emitter: SpirvEmitter, request: SpirvAccessRequest) returns UInt32 effects [alloc]
+  do
+    if request.unchecked
+      let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
+      let loadedId = spirvNextId(edit emitter)
+      spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(request.binding.elementTypeId, loadedId, pointerId))
+      return loadedId
+    end
+    let labels = emitBoundsSelectionHeader(edit emitter, request)
+    let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
+    let loadedId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(request.binding.elementTypeId, loadedId, pointerId))
+    emitBoundsFaultBranch(edit emitter, labels.secondId, labels.thirdId)
+    let fallbackId = constantNullValue(edit emitter, request.binding.elementTypeId)
+    let resultId = spirvNextId(edit emitter)
+    var mergeOperands: List<UInt32> = listNew()
+    listPush(edit mergeOperands, request.binding.elementTypeId)
+    listPush(edit mergeOperands, resultId)
+    listPush(edit mergeOperands, loadedId)
+    listPush(edit mergeOperands, labels.firstId)
+    listPush(edit mergeOperands, fallbackId)
+    listPush(edit mergeOperands, labels.secondId)
+    spirvAppendInstruction(edit emitter.sections.functions, 245, mergeOperands)
+    return resultId
+  end
+
+  function spirvEmitGuardedStore(edit emitter: SpirvEmitter, request: SpirvAccessRequest, valueId: UInt32) effects [alloc]
+  do
+    if request.unchecked
+      let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
+      spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, valueId, 0))
+      return
+    end
+    let labels = emitBoundsSelectionHeader(edit emitter, request)
+    let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, valueId, 0))
+    emitBoundsFaultBranch(edit emitter, labels.secondId, labels.thirdId)
+  end
+
+  function spirvPrepareShaderEntry(edit emitter: SpirvEmitter, shader: GpuShaderDescriptor) effects [alloc]
+  do
+    emitter.bindings = listNew()
+    emitter.locals = listNew()
+    emitter.interfaceIds = listNew()
+    emitter.currentReturnType = MirTypeUnit
+    if shader.workgroup.isValid and shader.workgroup.totalInvocations > 0
+      emitter.activeWorkgroupSlots = shader.workgroup.totalInvocations as UInt32
+      return
+    end
+    match shader.stage
+      case GpuCompute(width, height, depth)
+        if width > 0 and height > 0 and depth > 0
+          emitter.activeWorkgroupSlots = (width * height * depth) as UInt32
+          return
+        end
+      else
+    end
+    emitter.activeWorkgroupSlots = if emitter.config.workgroupSlotCount > 0
+      emitter.config.workgroupSlotCount as UInt32
+    else
+      256
+    end
+  end
+
+  function spirvRejectBindingArgument(edit emitter: SpirvEmitter, argument: MirArgument) returns Bool effects [alloc]
+  do
+    let bindingName = match argument
+      case MirArgumentValue(argumentValue)
+        match argumentValue.kind
+          case MirExpressionLocal(name)
+            name
+          else
+            ""
+        end
+      case MirArgumentPlace(place)
+        match place
+          case PlaceLocal(name, _)
+            name
+          case PlaceField(_, _, _)
+            ""
+        end
+    end
+    if bindingName != "" and spirvFindBinding(emitter, bindingName) != None
+      let _ = spirvFail(edit emitter, "unsupported SPIR-V feature: helper call cannot accept GPU resource parameter " + bindingName)
+      return true
+    end
+    return false
+  end
+
+  function spirvEmitLocalLoad(edit emitter: SpirvEmitter, name: String, valueType: MirType) returns UInt32 effects [alloc]
+  do
+    return match spirvFindLocal(emitter, name)
+      case Some(localEntry)
+        let loadedId = spirvNextId(edit emitter)
+        spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(localEntry.spirvTypeId, loadedId, localEntry.variableId))
+        loadedId
+      case None
+        if spirvFindBinding(emitter, name) != None
+          spirvFail(edit emitter, "unsupported SPIR-V feature: GPU resource binding cannot be used as a value: " + name)
+        else if valueType == MirTypeUnit
+          0
+        else
+          spirvFail(edit emitter, "unknown SPIR-V local variable " + name)
+        end
+    end
+  end
+end
