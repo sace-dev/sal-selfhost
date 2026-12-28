@@ -1,0 +1,393 @@
+namespace backends.devices.cuda_types
+  use types::mir
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::literals
+
+  use backends::devices::names
+
+  use util::text
+
+  -- NVIDIA CUDA C (sm_80+) writer state, guarded freestanding/NVCC device preamble,
+  -- type mapping, keyword escaping, and top-level record/choice declarations.
+
+  record CudaBindingEntry
+    parameterName: String
+    cudaName: String
+    bindingKind: GpuBindingKind
+    lengthName: String
+  end
+
+  record CudaPreambleFlags
+    usesVectorMath: Bool
+    usesMatrixMath: Bool
+    usesFloatMath: Bool
+    usesWarpIntrinsics: Bool
+  end
+
+  record CudaWriter
+    choiceLayouts: MirSeq<GpuChoiceLayout>
+    bodyLines: List<String>
+    depth: Int
+    bindings: List<CudaBindingEntry>
+    workgroupSlotCount: Int
+    usesFault: Bool
+    usesStorageBounds: Bool
+    usesWorkgroupBounds: Bool
+    usesVectorMath: Bool
+    usesMatrixMath: Bool
+    usesHalfMath: Bool
+    usesFloatMath: Bool
+    usesWarpIntrinsics: Bool
+    inKernel: Bool
+    currentReturnType: String
+    failure: String
+  end
+
+  function cudaCreateWriter() returns CudaWriter effects [alloc]
+  do
+    return CudaWriter(MirNil, listNew(), 1, listNew(), 256, false, false, false, false, false, false, false, false, false, "void", "")
+  end
+
+  function cudaUnsupported(feature: String) returns String effects [alloc]
+  do
+    return "CUDA backend does not support " + feature
+  end
+
+  function cudaFail(edit writer: CudaWriter, message: String) returns String effects [alloc]
+  do
+    if writer.failure == ""
+      writer.failure = message
+    end
+    return "0"
+  end
+
+  function cudaLine(edit writer: CudaWriter, line: String) effects [alloc]
+  do
+    listPush(edit writer.bodyLines, repeatText("  ", writer.depth) + line + "\n")
+  end
+
+  private function isCudaKeyword(name: String) returns Bool
+  do
+    let keywords = ["global", "device", "shared", "host", "constant", "half", "half2", "half4", "float2", "float3", "float4", "int2", "int3", "int4", "uint2", "uint3", "uint4", "double", "bool", "void", "struct", "class", "template", "typename", "return", "if", "else", "while", "for", "break", "continue", "true", "false", "const", "static", "inline", "extern", "asm", "switch", "case", "default", "operator", "unsigned", "signed", "register", "volatile", "restrict"]
+    for index in 0..47
+      if name == arrayGet(keywords, index)
+        return true
+      end
+    end
+    return false
+  end
+
+  function cudaIdentifier(raw: String) returns String effects [alloc]
+  do
+    if containsText(raw, "::")
+      let parts = splitText(raw, "::")
+      var encoded = "sal_ns_"
+      for index in 0..listLength(parts)
+        let segment = encodeName(listGet(parts, index))
+        encoded = encoded + integerText(stringLength(segment)) + segment
+      end
+      return encoded
+    end
+    if isCudaKeyword(raw)
+      return "sal_" + raw
+    end
+    return encodeName(raw)
+  end
+
+  function cudaLocalName(raw: String) returns String effects [alloc]
+  do
+    if startsWith(raw, "$checked.")
+      return "sal_checked_" + listGet(splitText(raw, "."), 1)
+    end
+    if startsWith(raw, "$owner")
+      return "sal_owner_" + stringSlice(raw, 6, stringLength(raw))
+    end
+    let parts = splitText(raw, "$")
+    if listLength(parts) == 2
+      let base = listGet(parts, 0)
+      let suffix = listGet(parts, 1)
+      return if isCudaKeyword(base)
+        "sal_" + base + "_" + suffix
+      else
+        base + "_" + suffix
+      end
+    end
+    return cudaIdentifier(raw)
+  end
+
+  function cudaShortName(raw: String) returns String effects [alloc]
+  do
+    return listGet(splitText(raw, "$"), 0)
+  end
+
+  function cudaFindBinding(writer: CudaWriter, name: String) returns Option<CudaBindingEntry> effects [alloc]
+  do
+    let shortName = cudaShortName(name)
+    for index in 0..listLength(writer.bindings)
+      let entry = listGet(writer.bindings, index)
+      if entry.parameterName == name or entry.parameterName == shortName
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  function cudaNamedMathType(name: String) returns String
+  do
+    let names = ["Float16", "Vec2h", "Vec4h", "Vec2f", "Vec3f", "Vec4f", "Vec2i", "Vec3i", "Vec4i", "Vec2u", "Vec3u", "Vec4u", "Mat2f", "Mat3f", "Mat4f"]
+    let cudaNames = ["sal_half", "half2", "half4", "float2", "float3", "float4", "int2", "int3", "int4", "uint2", "uint3", "uint4", "sal_mat2f", "sal_mat3f", "sal_mat4f"]
+    for index in 0..15
+      if name == arrayGet(names, index)
+        return arrayGet(cudaNames, index)
+      end
+    end
+    return ""
+  end
+
+  private function noteMathType(edit writer: CudaWriter, name: String)
+  do
+    if name == "Float16" or name == "Vec2h" or name == "Vec4h"
+      writer.usesHalfMath = true
+    end
+    if startsWith(name, "Vec")
+      writer.usesVectorMath = true
+    end
+    if startsWith(name, "Mat")
+      writer.usesVectorMath = true
+      writer.usesMatrixMath = true
+    end
+  end
+
+  function cudaMirType(edit writer: CudaWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeUnit
+        "void"
+      case MirTypeBool
+        "bool"
+      case MirTypeInteger(width)
+        match width
+          case MirInt8
+            "int8_t"
+          case MirUInt8
+            "uint8_t"
+          case MirInt16
+            "int16_t"
+          case MirUInt16
+            "uint16_t"
+          case MirInt32
+            "int32_t"
+          case MirUInt32
+            "uint32_t"
+          case MirInt64
+            "int64_t"
+          case MirUInt64
+            "uint64_t"
+          else
+            cudaFail(edit writer, cudaUnsupported("128-bit integer type"))
+        end
+      case MirTypeFloat32
+        "float"
+      case MirTypeFloat64
+        "double"
+      case MirTypeChoice(_)
+        "uint32_t"
+      case MirTypeArray(element, length)
+        "sal_array<" + cudaMirType(edit writer, unbox(element)) + ", " + integerText(length as Int) + "u>"
+      case MirTypeRecord(name)
+        let mathName = cudaNamedMathType(name)
+        if mathName != ""
+          noteMathType(edit writer, name)
+          mathName
+        else
+          cudaIdentifier(name)
+        end
+      case MirTypeContainer(name, _)
+        let mathName = cudaNamedMathType(name)
+        if mathName != ""
+          noteMathType(edit writer, name)
+          mathName
+        else
+          cudaFail(edit writer, cudaUnsupported("container type `" + name + "`"))
+        end
+      else
+        cudaFail(edit writer, cudaUnsupported("value type in CUDA kernel"))
+    end
+  end
+
+  function cudaTypeText(edit writer: CudaWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeChoice(choiceName)
+        if gpuChoiceLayoutHasPayload(writer.choiceLayouts, choiceName)
+          cudaIdentifier(choiceName)
+        else
+          "uint32_t"
+        end
+      case MirTypeArray(element, length)
+        "sal_array<" + cudaTypeText(edit writer, unbox(element)) + ", " + integerText(length as Int) + "u>"
+      else
+        cudaMirType(edit writer, valueType)
+    end
+  end
+
+  function cudaBinarySymbol(operator: MirBinaryOperator) returns String
+  do
+    return match operator
+      case MirOperatorAdd
+        " + "
+      case MirOperatorSubtract
+        " - "
+      case MirOperatorMultiply
+        " * "
+      case MirOperatorDivide
+        " / "
+      case MirOperatorRemainder
+        " % "
+      case MirOperatorEqual
+        " == "
+      case MirOperatorNotEqual
+        " != "
+      case MirOperatorLess
+        " < "
+      case MirOperatorLessEqual
+        " <= "
+      case MirOperatorGreater
+        " > "
+      case MirOperatorGreaterEqual
+        " >= "
+      case MirOperatorAnd
+        " && "
+      case MirOperatorOr
+        " || "
+      case MirOperatorBitAnd
+        " & "
+      case MirOperatorBitOr
+        " | "
+      case MirOperatorBitXor
+        " ^ "
+      case MirOperatorShiftLeft
+        " << "
+      case MirOperatorShiftRight
+        " >> "
+      case MirOperatorImplies
+        " || "
+    end
+  end
+
+  function cudaStructDeclaration(edit writer: CudaWriter, declaration: MirRecordDeclaration) returns String
+    effects [alloc]
+  do
+    var text = "struct " + cudaIdentifier(declaration.name) + " {\n"
+    var cursor = declaration.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          text = text + "  " + cudaMirType(edit writer, field.valueType) + " " + cudaIdentifier(field.name) + ";\n"
+          cursor = unbox(tail)
+      end
+    end
+    return text + "};\n\n"
+  end
+
+  function cudaChoiceConstantName(choiceName: String, variantName: String) returns String effects [alloc]
+  do
+    let parts = splitText(variantName, "::")
+    let tail = listGet(parts, listLength(parts) - 1)
+    return cudaIdentifier(choiceName) + "_" + encodeName(tail)
+  end
+
+  function cudaVariantTagText(writer: CudaWriter, choiceName: String, tag: Int64) returns String effects [alloc]
+  do
+    var cursor = writer.choiceLayouts
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let layout = unbox(head)
+          if layout.name == choiceName
+            match findVariantDeclaration(layout.declaration.variants, tag)
+              case Some(variant)
+                return cudaChoiceConstantName(choiceName, variant.name)
+              case None
+                break
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return integerText(tag as Int) + "u"
+  end
+
+  function cudaChoiceDeclarations(choices: MirSeq<GpuChoiceLayout>) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    var cursor = choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head).declaration
+          var variants = declaration.variants
+          while true
+            match variants
+              case MirNil
+                break
+              case MirCons(variantHead, variantTail)
+                let variant = unbox(variantHead)
+                let constantName = cudaChoiceConstantName(declaration.name, variant.name)
+                listPush(edit lines, "static constexpr uint32_t " + constantName + " = " + signedNumber(variant.tag as Int128) + "u;\n")
+                variants = unbox(variantTail)
+            end
+          end
+          listPush(edit lines, "\n")
+          cursor = unbox(tail)
+      end
+    end
+    return joinText(lines, "")
+  end
+
+  private function cudaRuntimePreamble() returns String effects [alloc]
+  do
+    return "#include <stdint.h>\n" + "#if defined(__CUDACC__) && __has_include(<cuda_runtime.h>)\n" + "#include <cuda_fp16.h>\n" + "#define SAL_CUDA_HAS_RUNTIME 1\n" + "typedef __half sal_half;\n" + "struct __attribute__((aligned(8))) half4 { sal_half x, y, z, w; };\n" + "__device__ static inline uint3 sal_cuda_gid(void) { return make_uint3(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y, blockIdx.z * blockDim.z + threadIdx.z); }\n" + "__device__ static inline uint3 sal_cuda_lid(void) { return make_uint3(threadIdx.x, threadIdx.y, threadIdx.z); }\n" + "__device__ static inline uint3 sal_cuda_wid(void) { return make_uint3(blockIdx.x, blockIdx.y, blockIdx.z); }\n" + "__device__ static inline uint3 sal_cuda_nwg(void) { return make_uint3(gridDim.x, gridDim.y, gridDim.z); }\n" + "__device__ static inline uint32_t sal_cuda_lidx(void) { return (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x; }\n" + "__device__ static inline void sal_cuda_syncthreads(void) { __syncthreads(); }\n" + "__device__ static inline void sal_cuda_threadfence(void) { __threadfence(); }\n" + "__device__ static inline void sal_cuda_syncwarp(void) { __syncwarp(); }\n" + "__device__ static inline uint32_t sal_cuda_atomic_or(uint32_t* target, uint32_t value) { return atomicOr(target, value); }\n" + "#else\n" + "#define __global__ __attribute__((global))\n" + "#define __device__ __attribute__((device))\n" + "#define __shared__ __attribute__((shared))\n" + "#define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))\n" + "typedef _Float16 sal_half;\n" + "struct __attribute__((aligned(4))) half2 { sal_half x, y; };\n" + "struct __attribute__((aligned(8))) half4 { sal_half x, y, z, w; };\n" + "struct __attribute__((aligned(8))) float2 { float x, y; };\n" + "struct float3 { float x, y, z; };\n" + "struct __attribute__((aligned(16))) float4 { float x, y, z, w; };\n" + "struct __attribute__((aligned(8))) int2 { int32_t x, y; };\n" + "struct int3 { int32_t x, y, z; };\n" + "struct __attribute__((aligned(16))) int4 { int32_t x, y, z, w; };\n" + "struct __attribute__((aligned(8))) uint2 { uint32_t x, y; };\n" + "struct uint3 { uint32_t x, y, z; };\n" + "struct __attribute__((aligned(16))) uint4 { uint32_t x, y, z, w; };\n" + "__device__ static inline uint3 sal_cuda_gid(void) { return uint3{ static_cast<uint32_t>(__nvvm_read_ptx_sreg_ctaid_x() * __nvvm_read_ptx_sreg_ntid_x() + __nvvm_read_ptx_sreg_tid_x()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_ctaid_y() * __nvvm_read_ptx_sreg_ntid_y() + __nvvm_read_ptx_sreg_tid_y()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_ctaid_z() * __nvvm_read_ptx_sreg_ntid_z() + __nvvm_read_ptx_sreg_tid_z()) }; }\n" + "__device__ static inline uint3 sal_cuda_lid(void) { return uint3{ static_cast<uint32_t>(__nvvm_read_ptx_sreg_tid_x()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_tid_y()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_tid_z()) }; }\n" + "__device__ static inline uint3 sal_cuda_wid(void) { return uint3{ static_cast<uint32_t>(__nvvm_read_ptx_sreg_ctaid_x()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_ctaid_y()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_ctaid_z()) }; }\n" + "__device__ static inline uint3 sal_cuda_nwg(void) { return uint3{ static_cast<uint32_t>(__nvvm_read_ptx_sreg_nctaid_x()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_nctaid_y()), static_cast<uint32_t>(__nvvm_read_ptx_sreg_nctaid_z()) }; }\n" + "__device__ static inline uint32_t sal_cuda_lidx(void) { return static_cast<uint32_t>((__nvvm_read_ptx_sreg_tid_z() * __nvvm_read_ptx_sreg_ntid_y() + __nvvm_read_ptx_sreg_tid_y()) * __nvvm_read_ptx_sreg_ntid_x() + __nvvm_read_ptx_sreg_tid_x()); }\n" + "__device__ static inline void sal_cuda_syncthreads(void) { __nvvm_bar_sync(0); }\n" + "__device__ static inline void sal_cuda_threadfence(void) { asm volatile(\"membar.gl;\" ::: \"memory\"); }\n" + "__device__ static inline void sal_cuda_syncwarp(void) { asm volatile(\"bar.warp.sync 0xffffffff;\" ::: \"memory\"); }\n" + "__device__ static inline uint32_t sal_cuda_atomic_or(uint32_t* target, uint32_t value) { return __atomic_fetch_or(target, value, __ATOMIC_RELAXED); }\n" + "#endif\n\n" + "template <typename Item, uint32_t Count>\n" + "struct sal_array {\n" + "  Item items[Count];\n" + "  __device__ Item& operator[](uint32_t index) { return items[index]; }\n" + "  __device__ const Item& operator[](uint32_t index) const { return items[index]; }\n" + "};\n\n"
+  end
+
+  private function cudaOptionalHelpers(flags: CudaPreambleFlags) returns String effects [alloc]
+  do
+    var out = ""
+    if flags.usesFloatMath or flags.usesVectorMath
+      out = out + "#if defined(SAL_CUDA_HAS_RUNTIME)\n" + "__device__ static inline float sal_cuda_sqrtf(float value) { return sqrtf(value); }\n" + "__device__ static inline float sal_cuda_fabsf(float value) { return fabsf(value); }\n" + "__device__ static inline float sal_cuda_floorf(float value) { return floorf(value); }\n" + "__device__ static inline float sal_cuda_ceilf(float value) { return ceilf(value); }\n" + "__device__ static inline float sal_cuda_truncf(float value) { return truncf(value); }\n" + "__device__ static inline float sal_cuda_fminf(float left, float right) { return fminf(left, right); }\n" + "__device__ static inline float sal_cuda_fmaxf(float left, float right) { return fmaxf(left, right); }\n" + "__device__ static inline float sal_cuda_fmaf(float first, float second, float third) { return fmaf(first, second, third); }\n" + "__device__ static inline float sal_cuda_sinf(float value) { return sinf(value); }\n" + "__device__ static inline float sal_cuda_cosf(float value) { return cosf(value); }\n" + "__device__ static inline float sal_cuda_tanf(float value) { return tanf(value); }\n" + "__device__ static inline float sal_cuda_expf(float value) { return expf(value); }\n" + "__device__ static inline float sal_cuda_logf(float value) { return logf(value); }\n" + "__device__ static inline float sal_cuda_atan2f(float left, float right) { return atan2f(left, right); }\n" + "__device__ static inline float sal_cuda_powf(float base, float exponent) { return powf(base, exponent); }\n" + "#else\n" + "__device__ static inline float sal_cuda_sqrtf(float value) { return __builtin_sqrtf(value); }\n" + "__device__ static inline float sal_cuda_fabsf(float value) { return __builtin_fabsf(value); }\n" + "__device__ static inline float sal_cuda_floorf(float value) { return __builtin_floorf(value); }\n" + "__device__ static inline float sal_cuda_ceilf(float value) { return __builtin_ceilf(value); }\n" + "__device__ static inline float sal_cuda_truncf(float value) { return __builtin_truncf(value); }\n" + "__device__ static inline float sal_cuda_fminf(float left, float right) { return __builtin_fminf(left, right); }\n" + "__device__ static inline float sal_cuda_fmaxf(float left, float right) { return __builtin_fmaxf(left, right); }\n" + "__device__ static inline float sal_cuda_fmaf(float first, float second, float third) { return __builtin_fmaf(first, second, third); }\n" + "__device__ static inline float sal_cuda_sinf(float value) { float out; asm(\"sin.approx.f32 %0, %1;\" : \"=f\"(out) : \"f\"(value)); return out; }\n" + "__device__ static inline float sal_cuda_cosf(float value) { float out; asm(\"cos.approx.f32 %0, %1;\" : \"=f\"(out) : \"f\"(value)); return out; }\n" + "__device__ static inline float sal_cuda_tanf(float value) { return sal_cuda_sinf(value) / sal_cuda_cosf(value); }\n" + "__device__ static inline float sal_cuda_expf(float value) { float out; asm(\"ex2.approx.f32 %0, %1;\" : \"=f\"(out) : \"f\"(value * 1.44269504f)); return out; }\n" + "__device__ static inline float sal_cuda_logf(float value) { float out; asm(\"lg2.approx.f32 %0, %1;\" : \"=f\"(out) : \"f\"(value)); return out * 0.69314718f; }\n" + "__device__ static inline float sal_cuda_atan2f(float left, float right) { return left / (sal_cuda_sqrtf(left * left + right * right) + 1.0e-7f); }\n" + "__device__ static inline float sal_cuda_powf(float base, float exponent) { return sal_cuda_expf(exponent * sal_cuda_logf(base)); }\n" + "#endif\n\n"
+    end
+    if flags.usesWarpIntrinsics
+      out = out + "#if defined(SAL_CUDA_HAS_RUNTIME)\n" + "__device__ static inline float sal_cuda_warp_shuffle_f32(float value, uint32_t lane) { return __shfl_sync(0xffffffffu, value, lane); }\n" + "__device__ static inline float sal_cuda_warp_sum_f32(float value) { value += __shfl_down_sync(0xffffffffu, value, 16); value += __shfl_down_sync(0xffffffffu, value, 8); value += __shfl_down_sync(0xffffffffu, value, 4); value += __shfl_down_sync(0xffffffffu, value, 2); value += __shfl_down_sync(0xffffffffu, value, 1); return __shfl_sync(0xffffffffu, value, 0); }\n" + "__device__ static inline uint4 sal_cuda_warp_ballot(bool predicate) { return make_uint4(__ballot_sync(0xffffffffu, predicate ? 1 : 0), 0u, 0u, 0u); }\n" + "#else\n" + "__device__ static inline float sal_cuda_warp_shuffle_f32(float value, uint32_t lane) { float out; asm volatile(\"shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;\" : \"=f\"(out) : \"f\"(value), \"r\"(lane)); return out; }\n" + "__device__ static inline float sal_cuda_warp_sum_f32(float value) { float other; asm volatile(\"shfl.sync.down.b32 %0, %1, 16, 0x1f, 0xffffffff;\" : \"=f\"(other) : \"f\"(value)); value += other; asm volatile(\"shfl.sync.down.b32 %0, %1, 8, 0x1f, 0xffffffff;\" : \"=f\"(other) : \"f\"(value)); value += other; asm volatile(\"shfl.sync.down.b32 %0, %1, 4, 0x1f, 0xffffffff;\" : \"=f\"(other) : \"f\"(value)); value += other; asm volatile(\"shfl.sync.down.b32 %0, %1, 2, 0x1f, 0xffffffff;\" : \"=f\"(other) : \"f\"(value)); value += other; asm volatile(\"shfl.sync.down.b32 %0, %1, 1, 0x1f, 0xffffffff;\" : \"=f\"(other) : \"f\"(value)); value += other; return sal_cuda_warp_shuffle_f32(value, 0u); }\n" + "__device__ static inline uint4 sal_cuda_warp_ballot(bool predicate) { uint32_t mask = 0u; uint32_t flag = predicate ? 1u : 0u; asm volatile(\"{ .reg .pred p; setp.ne.u32 p, %1, 0; vote.sync.ballot.b32 %0, p, 0xffffffff; }\" : \"=r\"(mask) : \"r\"(flag)); return uint4{ mask, 0u, 0u, 0u }; }\n" + "#endif\n\n"
+    end
+    if flags.usesVectorMath
+      out = out + "__device__ static inline float2 sal_splat_float2(float v) { return float2{ v, v }; }\n" + "__device__ static inline float3 sal_splat_float3(float v) { return float3{ v, v, v }; }\n" + "__device__ static inline float4 sal_splat_float4(float v) { return float4{ v, v, v, v }; }\n" + "__device__ static inline int2 sal_splat_int2(int32_t v) { return int2{ v, v }; }\n" + "__device__ static inline int3 sal_splat_int3(int32_t v) { return int3{ v, v, v }; }\n" + "__device__ static inline int4 sal_splat_int4(int32_t v) { return int4{ v, v, v, v }; }\n" + "__device__ static inline uint2 sal_splat_uint2(uint32_t v) { return uint2{ v, v }; }\n" + "__device__ static inline uint3 sal_splat_uint3(uint32_t v) { return uint3{ v, v, v }; }\n" + "__device__ static inline uint4 sal_splat_uint4(uint32_t v) { return uint4{ v, v, v, v }; }\n" + "__device__ static inline float2 sal_vec_add(float2 a, float2 b) { return float2{ a.x + b.x, a.y + b.y }; }\n" + "__device__ static inline float3 sal_vec_add(float3 a, float3 b) { return float3{ a.x + b.x, a.y + b.y, a.z + b.z }; }\n" + "__device__ static inline float4 sal_vec_add(float4 a, float4 b) { return float4{ a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w }; }\n" + "__device__ static inline float2 sal_vec_sub(float2 a, float2 b) { return float2{ a.x - b.x, a.y - b.y }; }\n" + "__device__ static inline float3 sal_vec_sub(float3 a, float3 b) { return float3{ a.x - b.x, a.y - b.y, a.z - b.z }; }\n" + "__device__ static inline float4 sal_vec_sub(float4 a, float4 b) { return float4{ a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w }; }\n" + "__device__ static inline float2 sal_vec_mul(float2 a, float2 b) { return float2{ a.x * b.x, a.y * b.y }; }\n" + "__device__ static inline float3 sal_vec_mul(float3 a, float3 b) { return float3{ a.x * b.x, a.y * b.y, a.z * b.z }; }\n" + "__device__ static inline float4 sal_vec_mul(float4 a, float4 b) { return float4{ a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w }; }\n" + "__device__ static inline float2 sal_vec_div(float2 a, float2 b) { return float2{ a.x / b.x, a.y / b.y }; }\n" + "__device__ static inline float3 sal_vec_div(float3 a, float3 b) { return float3{ a.x / b.x, a.y / b.y, a.z / b.z }; }\n" + "__device__ static inline float4 sal_vec_div(float4 a, float4 b) { return float4{ a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w }; }\n" + "__device__ static inline float sal_dot(float2 a, float2 b) { return a.x * b.x + a.y * b.y; }\n" + "__device__ static inline float sal_dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\n" + "__device__ static inline float sal_dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }\n" + "__device__ static inline float3 sal_cross(float3 a, float3 b) { return float3{ a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }\n" + "__device__ static inline float sal_length(float3 a) { return sal_cuda_sqrtf(sal_dot(a, a)); }\n" + "__device__ static inline float sal_length(float4 a) { return sal_cuda_sqrtf(sal_dot(a, a)); }\n" + "__device__ static inline float3 sal_normalize(float3 a) { float inv = 1.0f / sal_length(a); return float3{ a.x * inv, a.y * inv, a.z * inv }; }\n" + "__device__ static inline float4 sal_normalize(float4 a) { float inv = 1.0f / sal_length(a); return float4{ a.x * inv, a.y * inv, a.z * inv, a.w * inv }; }\n" + "__device__ static inline float4 sal_fma(float4 a, float4 b, float4 c) { return float4{ sal_cuda_fmaf(a.x, b.x, c.x), sal_cuda_fmaf(a.y, b.y, c.y), sal_cuda_fmaf(a.z, b.z, c.z), sal_cuda_fmaf(a.w, b.w, c.w) }; }\n" + "__device__ static inline float4 sal_min(float4 a, float4 b) { return float4{ sal_cuda_fminf(a.x, b.x), sal_cuda_fminf(a.y, b.y), sal_cuda_fminf(a.z, b.z), sal_cuda_fminf(a.w, b.w) }; }\n" + "__device__ static inline float4 sal_max(float4 a, float4 b) { return float4{ sal_cuda_fmaxf(a.x, b.x), sal_cuda_fmaxf(a.y, b.y), sal_cuda_fmaxf(a.z, b.z), sal_cuda_fmaxf(a.w, b.w) }; }\n" + "__device__ static inline float sal_vec_get(float4 v, uint32_t i) { return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w)); }\n" + "__device__ static inline float sal_vec_get(float3 v, uint32_t i) { return i == 0u ? v.x : (i == 1u ? v.y : v.z); }\n" + "__device__ static inline float sal_vec_get(float2 v, uint32_t i) { return i == 0u ? v.x : v.y; }\n" + "__device__ static inline uint32_t sal_vec_get(uint3 v, uint32_t i) { return i == 0u ? v.x : (i == 1u ? v.y : v.z); }\n" + "__device__ static inline int32_t sal_vec_get(int3 v, uint32_t i) { return i == 0u ? v.x : (i == 1u ? v.y : v.z); }\n\n"
+    end
+    if flags.usesMatrixMath
+      out = out + "struct sal_mat2f { float2 cols[2]; };\n" + "struct sal_mat3f { float3 cols[3]; };\n" + "struct sal_mat4f { float4 cols[4]; };\n" + "__device__ static inline float4 sal_mat_mul_vec(sal_mat4f m, float4 v) { return float4{ m.cols[0].x * v.x + m.cols[1].x * v.y + m.cols[2].x * v.z + m.cols[3].x * v.w, m.cols[0].y * v.x + m.cols[1].y * v.y + m.cols[2].y * v.z + m.cols[3].y * v.w, m.cols[0].z * v.x + m.cols[1].z * v.y + m.cols[2].z * v.z + m.cols[3].z * v.w, m.cols[0].w * v.x + m.cols[1].w * v.y + m.cols[2].w * v.z + m.cols[3].w * v.w }; }\n\n"
+    end
+    return out
+  end
+
+  function cudaPreamble(archName: String, flags: CudaPreambleFlags) returns String effects [alloc]
+  do
+    let targetLabel = if archName == ""
+      "sm_80"
+    else
+      archName
+    end
+    return "// Generated by SAL CUDA C (" + targetLabel + "+) backend\n\n" + cudaRuntimePreamble() + cudaOptionalHelpers(flags)
+  end
+end

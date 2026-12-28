@@ -1,0 +1,390 @@
+namespace backends.devices.hlsl_types
+  use types::mir
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::literals
+
+  use backends::devices::names
+
+  use util::text
+
+  -- DirectX 12 HLSL Shader Model 6.6 writer state, type mapping,
+  -- register-bound resource formatting, and top-level record/choice declarations.
+
+  record HlslBindingEntry
+    parameterName: String
+    globalName: String
+    bindingKind: GpuBindingKind
+    bindingIndex: Int
+    workgroupSlots: UInt32
+  end
+
+  record HlslResourceEntry
+    globalName: String
+    declarationText: String
+  end
+
+  record HlslWriter
+    records: MirSeq<MirRecordDeclaration>
+    choiceLayouts: MirSeq<GpuChoiceLayout>
+    bodyLines: List<String>
+    depth: Int
+    serial: Int
+    bindings: List<HlslBindingEntry>
+    resources: List<HlslResourceEntry>
+    builtins: List<String>
+    workgroupSlotCount: Int
+    maximumBindingIndex: Int
+    usesFault: Bool
+    usesStorageBounds: Bool
+    usesWorkgroupBounds: Bool
+    usesWorkgroupGrid: Bool
+    isVertexReturn: Bool
+    vertexReturnStruct: String
+    currentReturnType: String
+    failure: String
+  end
+
+  function hlslCreateWriter() returns HlslWriter effects [alloc]
+  do
+    return HlslWriter(MirNil, MirNil, listNew(), 1, 0, listNew(), listNew(), listNew(), 256, 0, false, false, false, false, false, "", "void", "")
+  end
+
+  function hlslUnsupported(feature: String) returns String effects [alloc]
+  do
+    return "HLSL backend does not support " + feature
+  end
+
+  function hlslRewriteDiagnostic(message: String) returns String effects [alloc]
+  do
+    let wgslPrefix = unsupportedFeatureDiagnostic(TargetWgsl, "")
+    if startsWith(message, wgslPrefix)
+      return hlslUnsupported(stringSlice(message, stringLength(wgslPrefix), stringLength(message)))
+    end
+    return message
+  end
+
+  function hlslFail(edit writer: HlslWriter, message: String) returns String effects [alloc]
+  do
+    if writer.failure == ""
+      writer.failure = message
+    end
+    return "0"
+  end
+
+  function hlslLine(edit writer: HlslWriter, line: String) effects [alloc]
+  do
+    listPush(edit writer.bodyLines, repeatText("  ", writer.depth) + line + "\n")
+  end
+
+  function hlslReturnStatement(writer: HlslWriter) returns String effects [alloc]
+  do
+    if writer.currentReturnType == "void"
+      return "return;"
+    end
+    return "return (" + writer.currentReturnType + ")0;"
+  end
+
+  private function isHlslKeyword(name: String) returns Bool
+  do
+    let keywords = ["cbuffer", "tbuffer", "groupshared", "shared", "volatile", "precise", "linear", "centroid", "nointerpolation", "noperspective", "globallycoherent", "snorm", "unorm", "extern", "inline", "typedef", "unsigned", "signed", "long", "short", "char", "void", "register", "packoffset", "row_major", "column_major", "half", "half2", "half3", "half4", "float", "float2", "float3", "float4", "float2x2", "float3x3", "float4x4", "min16float", "min16float2", "min16float3", "min16float4", "int", "int2", "int3", "int4", "uint", "uint2", "uint3", "uint4", "bool", "bool2", "bool3", "bool4", "double", "string", "sample", "sampler", "point", "line", "triangle", "in", "out", "inout", "uniform", "static", "const", "struct", "return", "if", "else", "while", "for", "do", "break", "continue", "switch", "case", "default", "true", "false", "discard", "matrix", "vector", "Buffer", "RWBuffer", "StructuredBuffer", "RWStructuredBuffer", "ConstantBuffer", "Texture2D", "SamplerState", "RayQuery"]
+    for index in 0..91
+      if name == arrayGet(keywords, index)
+        return true
+      end
+    end
+    return false
+  end
+
+  function hlslIdentifier(raw: String) returns String effects [alloc]
+  do
+    if containsText(raw, "::")
+      let parts = splitText(raw, "::")
+      var encoded = "sal_ns_"
+      for index in 0..listLength(parts)
+        let segment = encodeName(listGet(parts, index))
+        encoded = encoded + integerText(stringLength(segment)) + segment
+      end
+      return encoded
+    end
+    if isHlslKeyword(raw)
+      return "sal_" + raw
+    end
+    return encodeName(raw)
+  end
+
+  function hlslLocalName(raw: String) returns String effects [alloc]
+  do
+    if startsWith(raw, "$checked.")
+      return "sal_checked_" + listGet(splitText(raw, "."), 1)
+    end
+    if startsWith(raw, "$owner")
+      return "sal_owner_" + stringSlice(raw, 6, stringLength(raw))
+    end
+    let parts = splitText(raw, "$")
+    if listLength(parts) == 2
+      let base = listGet(parts, 0)
+      let suffix = listGet(parts, 1)
+      if isHlslKeyword(base)
+        return "sal_" + base + "_" + suffix
+      end
+      return base + "_" + suffix
+    end
+    return hlslIdentifier(raw)
+  end
+
+  function hlslShortName(raw: String) returns String effects [alloc]
+  do
+    return listGet(splitText(raw, "$"), 0)
+  end
+
+  function hlslFindBinding(writer: HlslWriter, name: String) returns Option<HlslBindingEntry> effects [alloc]
+  do
+    let shortName = hlslShortName(name)
+    for index in 0..listLength(writer.bindings)
+      let entry = listGet(writer.bindings, index)
+      if entry.parameterName == name or entry.parameterName == shortName
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  function hlslNamedMathType(name: String) returns String
+  do
+    let names = ["Float16", "Vec2h", "Vec4h", "Vec2f", "Vec3f", "Vec4f", "Vec2i", "Vec3i", "Vec4i", "Vec2u", "Vec3u", "Vec4u", "Mat2f", "Mat3f", "Mat4f"]
+    let hlslNames = ["min16float", "min16float2", "min16float4", "float2", "float3", "float4", "int2", "int3", "int4", "uint2", "uint3", "uint4", "float2x2", "float3x3", "float4x4"]
+    for index in 0..15
+      if name == arrayGet(names, index)
+        return arrayGet(hlslNames, index)
+      end
+    end
+    return ""
+  end
+
+  function hlslTypeText(edit writer: HlslWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeUnit
+        "void"
+      case MirTypeBool
+        "bool"
+      case MirTypeInteger(width)
+        if width == MirInt128 or width == MirUInt128
+          hlslFail(edit writer, hlslUnsupported("128-bit integer type"))
+        else if mirIntegerSigned(width)
+          "int"
+        else
+          "uint"
+        end
+      case MirTypeFloat32
+        "float"
+      case MirTypeFloat64
+        hlslFail(edit writer, hlslUnsupported("64-bit floating-point type `Float64`"))
+      case MirTypeChoice(choiceName)
+        if gpuChoiceLayoutHasPayload(writer.choiceLayouts, choiceName)
+          hlslIdentifier(choiceName)
+        else
+          "uint"
+        end
+      case MirTypeRecord(name)
+        let mathName = hlslNamedMathType(name)
+        if mathName != ""
+          mathName
+        else if gpuResourceTypeKind(valueType) != ""
+          hlslFail(edit writer, hlslUnsupported("GPU resource value type `" + name + "`"))
+        else
+          hlslIdentifier(name)
+        end
+      case MirTypeContainer(name, _)
+        let mathName = hlslNamedMathType(name)
+        if mathName != ""
+          mathName
+        else
+          hlslFail(edit writer, hlslUnsupported("container type `" + name + "`"))
+        end
+      case MirTypeArray(element, _)
+        hlslTypeText(edit writer, unbox(element))
+      else
+        hlslFail(edit writer, hlslUnsupported("non-GPU value type"))
+    end
+  end
+
+  function hlslVariableDeclaration(edit writer: HlslWriter, valueType: MirType, variableName: String) returns String
+    effects [alloc]
+  do
+    var suffixes = ""
+    var element = valueType
+    while true
+      match element
+        case MirTypeArray(inner, length)
+          suffixes = suffixes + "[" + integerText(length as Int) + "]"
+          element = unbox(inner)
+        else
+          break
+      end
+    end
+    return hlslTypeText(edit writer, element) + " " + variableName + suffixes
+  end
+
+  function hlslStructDeclaration(edit writer: HlslWriter, declaration: MirRecordDeclaration) returns String
+    effects [alloc]
+  do
+    let structName = hlslIdentifier(declaration.name)
+    var fieldLines: List<String> = listNew()
+    var parameters: List<String> = listNew()
+    var assignments: List<String> = listNew()
+    var cursor = declaration.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let fieldName = hlslIdentifier(field.name)
+          let declared = hlslVariableDeclaration(edit writer, field.valueType, fieldName)
+          var prefix = ""
+          if startsWith(declared, "float2x2 ") or startsWith(declared, "float3x3 ") or startsWith(declared, "float4x4 ")
+            prefix = "column_major "
+          end
+          listPush(edit fieldLines, "  " + prefix + declared + ";\n")
+          listPush(edit parameters, declared)
+          listPush(edit assignments, "  sal_value." + fieldName + " = " + fieldName + ";\n")
+          cursor = unbox(tail)
+      end
+    end
+    var bodyText = joinText(fieldLines, "")
+    if listLength(fieldLines) == 0
+      bodyText = "  uint sal_empty;\n"
+    end
+    let builder = structName + " sal_make_" + structName + "(" + joinText(parameters, ", ") + ") {\n  " + structName + " sal_value = (" + structName + ")0;\n" + joinText(assignments, "") + "  return sal_value;\n}\n\n"
+    return "struct " + structName + " {\n" + bodyText + "};\n\n" + builder
+  end
+
+  function hlslChoiceConstantName(choiceName: String, variantName: String) returns String effects [alloc]
+  do
+    let parts = splitText(variantName, "::")
+    return hlslIdentifier(choiceName) + "_" + encodeName(listGet(parts, listLength(parts) - 1))
+  end
+
+  function hlslVariantTagText(writer: HlslWriter, choiceName: String, tag: Int64) returns String effects [alloc]
+  do
+    var cursor = writer.choiceLayouts
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let layout = unbox(head)
+          if layout.name == choiceName
+            match findVariantDeclaration(layout.declaration.variants, tag)
+              case Some(variant)
+                return hlslChoiceConstantName(choiceName, variant.name)
+              case None
+                break
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return integerText(tag as Int) + "u"
+  end
+
+  function hlslChoiceDeclarations(choices: MirSeq<GpuChoiceLayout>) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    var cursor = choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head).declaration
+          var variants = declaration.variants
+          while true
+            match variants
+              case MirNil
+                break
+              case MirCons(variantHead, variantTail)
+                let variant = unbox(variantHead)
+                let constantName = hlslChoiceConstantName(declaration.name, variant.name)
+                listPush(edit lines, "static const uint " + constantName + " = " + signedNumber(variant.tag as Int128) + "u;\n")
+                variants = unbox(variantTail)
+            end
+          end
+          listPush(edit lines, "\n")
+          cursor = unbox(tail)
+      end
+    end
+    return joinText(lines, "")
+  end
+
+  function hlslResourceDeclaration(
+    edit writer: HlslWriter,
+    binding: GpuNormalizedBinding,
+    globalName: String
+  ) returns String
+    effects [alloc]
+  do
+    let elementType = hlslTypeText(edit writer, binding.elementType)
+    let slotText = integerText(binding.bindingIndex)
+    return match binding.bindingKind
+      case GpuUniform
+        "cbuffer sal_cb_" + globalName + " : register(b" + slotText + ", space0) {\n  " + hlslVariableDeclaration(edit writer, binding.elementType, globalName) + ";\n};\n"
+      case GpuStorageRead
+        "StructuredBuffer<" + elementType + "> " + globalName + " : register(t" + slotText + ", space0);\n"
+      case GpuStorageReadWrite
+        "RWStructuredBuffer<" + elementType + "> " + globalName + " : register(u" + slotText + ", space0);\n"
+      case GpuWorkgroup
+        var slotCount = 256
+        if binding.workgroupSlots > 0
+          slotCount = binding.workgroupSlots as Int
+        end
+        "groupshared " + elementType + " " + globalName + "[" + integerText(slotCount) + "];\n"
+    end
+  end
+
+  function hlslBuiltinParameterList(builtins: List<String>) returns List<String> effects [alloc]
+  do
+    let keys = ["global_invocation_id", "local_invocation_id", "workgroup_id", "local_invocation_index"]
+    let declarations = ["uint3 sal_global_invocation_id : SV_DispatchThreadID", "uint3 sal_local_invocation_id : SV_GroupThreadID", "uint3 sal_workgroup_id : SV_GroupID", "uint sal_local_invocation_index : SV_GroupIndex"]
+    var parameters: List<String> = listNew()
+    for index in 0..4
+      if listHas(builtins, arrayGet(keys, index))
+        listPush(edit parameters, arrayGet(declarations, index))
+      end
+    end
+    return parameters
+  end
+
+  function hlslBinaryOperator(operator: MirBinaryOperator) returns String
+  do
+    let allOperators = [MirOperatorAdd, MirOperatorSubtract, MirOperatorMultiply, MirOperatorDivide, MirOperatorRemainder, MirOperatorEqual, MirOperatorNotEqual, MirOperatorLess, MirOperatorLessEqual, MirOperatorGreater, MirOperatorGreaterEqual, MirOperatorAnd, MirOperatorOr, MirOperatorBitAnd, MirOperatorBitOr, MirOperatorBitXor, MirOperatorShiftLeft, MirOperatorShiftRight, MirOperatorImplies]
+    let symbols = [" + ", " - ", " * ", " / ", " % ", " == ", " != ", " < ", " <= ", " > ", " >= ", " && ", " || ", " & ", " | ", " ^ ", " << ", " >> ", " || "]
+    for index in 0..19
+      if operator == arrayGet(allOperators, index)
+        return arrayGet(symbols, index)
+      end
+    end
+    return " + "
+  end
+
+  function hlslFloatMathCallee(operator: MirFloatOperation) returns String
+  do
+    let operations = [MirFloatSquareRoot, MirFloatAbsolute, MirFloatFloor, MirFloatCeiling, MirFloatTruncate, MirFloatMinimum, MirFloatMaximum, MirFloatSine, MirFloatCosine, MirFloatTangent, MirFloatExponential, MirFloatNaturalLog, MirFloatArcTangent2, MirFloatPower]
+    let callees = ["sqrt", "abs", "floor", "ceil", "trunc", "min", "max", "sin", "cos", "tan", "exp", "log", "atan2", "pow"]
+    for index in 0..14
+      if operator == arrayGet(operations, index)
+        return arrayGet(callees, index)
+      end
+    end
+    return ""
+  end
+end

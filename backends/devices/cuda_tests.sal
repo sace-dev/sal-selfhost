@@ -1,0 +1,261 @@
+namespace backends.devices.cuda_tests
+  use types::mir
+
+  use kernels::effect
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::cuda_emit
+
+  use backends::devices::cuda_wmma
+
+  use util::text
+
+  private function emitCudaForSource(source: String) returns Result<String, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("unchecked: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower-error: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitCudaShaders(lowered.module, shaders)
+  end
+
+  private function rewriteCudaUnchecked(expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
+          mirExpressionOf(MirExpressionRuntime(symbol + "$unchecked", arguments, false), expression.valueType)
+        else
+          mirExpressionOf(MirExpressionRuntime(symbol, arguments, checked), expression.valueType)
+        end
+      else
+        expression
+    end
+  end
+
+  private function markCudaUnchecked(module: MirModule) returns MirModule effects [alloc]
+  do
+    var reverseFunctions: MirSeq<MirFunction> = MirNil
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var updated = unbox(head)
+          var reverseBody: MirSeq<MirStatement> = MirNil
+          var bodyCursor = updated.body
+          while true
+            match bodyCursor
+              case MirNil
+                break
+              case MirCons(bodyHead, bodyTail)
+                let rewritten = match unbox(bodyHead)
+                  case MirLet(name, valueType, value)
+                    MirLet(name, valueType, rewriteCudaUnchecked(value))
+                  case MirExpressionStatement(value)
+                    MirExpressionStatement(rewriteCudaUnchecked(value))
+                  else
+                    unbox(bodyHead)
+                end
+                reverseBody = MirCons(own(rewritten), own(reverseBody))
+                bodyCursor = unbox(bodyTail)
+            end
+          end
+          updated.body = orderedMir(reverseBody)
+          reverseFunctions = MirCons(own(updated), own(reverseFunctions))
+          cursor = unbox(tail)
+      end
+    end
+    var result = module
+    result.functions = orderedMir(reverseFunctions)
+    return result
+  end
+
+  test "CUDA C emits vectorAdd compute kernel with guarded preamble, bounds checks, and sal_fault" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (64, 1, 1)) function vectorAdd(left: StorageRead<Float32>, right: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let first = storageReadAt(left, lane)\n" + "  let second = storageReadAt(right, lane)\n" + "  storageWriteAt(edit output, lane, first + second)\n" + "end\n"
+    match emitCudaForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(cudaText)
+        assert(containsText(cudaText, "#if defined(__CUDACC__) && __has_include(<cuda_runtime.h>)"))
+        assert(containsText(cudaText, "__nvvm_read_ptx_sreg_ctaid_x()"))
+        assert(containsText(cudaText, "extern \"C\" __global__ __launch_bounds__(64) void sal_ns_4demo9vectorAdd("))
+        assert(containsText(cudaText, "const float* __restrict__ left, uint32_t left_len"))
+        assert(containsText(cudaText, "const float* __restrict__ right, uint32_t right_len"))
+        assert(containsText(cudaText, "float* __restrict__ output, uint32_t output_len"))
+        assert(containsText(cudaText, "uint32_t* sal_fault"))
+        assert(containsText(cudaText, "sal_cuda_atomic_or(sal_fault, 3u)"))
+        assert(containsText(cudaText, "sal_cuda_gid()"))
+    end
+  end
+
+  test "CUDA C emits __shared__ workgroup array, uniform parameter, and __syncthreads barrier" effects [alloc]
+  do
+    let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(params: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(params)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let groupIndex = vec3uGet(workgroupId(), 0)\n" + "  let totalGroups = vec3uGet(numWorkgroups(), 0)\n" + "  let localX = vec3uGet(localInvocationId(), 0)\n" + "  let sample = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sample * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  if groupIndex < totalGroups and localX < 64\n" + "    storageWriteAt(edit output, globalIndex, cached)\n" + "  end\n" + "end\n"
+    match emitCudaForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(cudaText)
+        assert(containsText(cudaText, "const sal_ns_4demo12FrameUniform params"))
+        assert(containsText(cudaText, "__shared__ float sal_shared[64];"))
+        assert(containsText(cudaText, "sal_cuda_syncthreads();"))
+        assert(containsText(cudaText, "sal_cuda_threadfence();"))
+        assert(containsText(cudaText, "sal_cuda_lidx()"))
+        assert(containsText(cudaText, "sal_cuda_wid()"))
+        assert(containsText(cudaText, "sal_cuda_nwg()"))
+        assert(containsText(cudaText, "sal_cuda_lid()"))
+        assert(containsText(cudaText, ">= 64u"))
+    end
+  end
+
+  test "CUDA C rejects vertex and fragment graphics stages and unsupported pre-Ampere architectures" effects [alloc]
+  do
+    let vertexSource = "gpu vertex function projectVertex(position: Vec3f) returns Vec4f\n" + "do\n" + "  return vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)\n" + "end\n"
+    match emitCudaForSource(vertexSource)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "CUDA backend does not support shader stage 'vertex'"))
+    end
+    let fragmentSource = "gpu fragment function shadeFragment(uv: Vec2f) returns Vec4f\n" + "do\n" + "  return vec4fNew(vec2fGet(uv, 0), vec2fGet(uv, 1), 0.0, 1.0)\n" + "end\n"
+    match emitCudaForSource(fragmentSource)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "CUDA backend does not support shader stage 'fragment'"))
+    end
+    let emptyModule = MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    match emitCudaShadersForArch(emptyModule, MirNil, "sm_70")
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "CUDA backend does not support CUDA architecture 'sm_70'"))
+    end
+  end
+
+  test "CUDA C emits reachable __device__ helpers before kernels, skips host main, and lowers MirMatch" effects [alloc]
+  do
+    let source = "choice Shape\n" + "  Empty\n" + "  Circle(radius: Float32)\n" + "  Square(side: Float32)\n" + "end\n" + "function measureShape(shape: Shape) returns Float32\n" + "do\n" + "  match shape\n" + "    case Circle(radius)\n" + "      return radius * 2.0\n" + "    else\n" + "      return 0.0\n" + "  end\n" + "end\n" + "function unusedHostHelper(number: Int) returns Int\n" + "do\n" + "  return number + 1\n" + "end\n" + "gpu compute(workgroup = (32, 1, 1)) function evalShape(edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let shape = Circle(3.5)\n" + "  storageWriteAt(edit output, 0, measureShape(shape))\n" + "end\n" + "function main() returns Int\n" + "do\n" + "  return unusedHostHelper(0)\n" + "end\n"
+    match emitCudaForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(cudaText)
+        let parts = splitText(cudaText, "extern \"C\" __global__ __launch_bounds__(32) void sal_ns_4demo9evalShape(")
+        assertEq(listLength(parts), 2)
+        assert(containsText(listGet(parts, 0), "__device__ static inline float sal_ns_4demo12measureShape("))
+        assert(containsText(cudaText, "struct sal_ns_4demo5Shape {"))
+        assert(containsText(cudaText, "uint32_t tag;"))
+        assert(containsText(cudaText, "float variant_1_radius;"))
+        assert(containsText(cudaText, ".tag == sal_ns_4demo5Shape_Circle"))
+        assert(not containsText(cudaText, "main("))
+        assert(not containsText(cudaText, "unusedHostHelper"))
+    end
+  end
+
+  test "CUDA C elides bounds checks for unchecked accesses and lowers warp intrinsics" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (32, 1, 1)) function copy(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let item = storageReadAt(input, lane)\n" + "  storageWriteAt(edit output, lane, item)\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    let uncheckedModule = markCudaUnchecked(lowered.module)
+    match emitCudaShaders(uncheckedModule, shaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(cudaText)
+        assert(containsText(cudaText, "output["))
+        assert(not containsText(cudaText, "sal_fault"))
+    end
+    let sumCall = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_add", MirCons(own(mirExpressionOf(MirExpressionFloat(3.0), MirTypeFloat32)), own(MirNil)), false), MirTypeFloat32)
+    let shuffleCall = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_shuffle", MirCons(own(sumCall), own(MirCons(own(mirExpressionOf(MirExpressionInteger(1), MirTypeInteger(MirUInt32))), own(MirNil)))), false), MirTypeFloat32)
+    let barrierCall = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_barrier", MirNil, false), MirTypeUnit)
+    let body: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(barrierCall)), own(MirCons(own(MirReturn(Some(shuffleCall))), own(MirNil))))
+    let warpFunction = MirFunction(
+      name: "warpCombine",
+      parameters: MirNil,
+      returnType: MirTypeFloat32,
+      effectMask: effectNone(),
+      body: body,
+      span: None,
+    )
+    let syntheticModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(warpFunction), own(MirNil)), listNew())
+    match emitCudaSource(syntheticModule)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(cudaText)
+        assert(containsText(cudaText, "sal_cuda_syncwarp();"))
+        assert(containsText(cudaText, "sal_cuda_warp_sum_f32(3.0f)"))
+        assert(containsText(cudaText, "sal_cuda_warp_shuffle_f32("))
+    end
+  end
+
+  test "CUDA C emits Tensor Core WMMA GEMM, FlashAttention, and host launcher header" effects [alloc]
+  do
+    let gemmConfig = CudaWmmaGemmConfig(
+      entryName: "wmmaGemm16",
+      tileRows: 16,
+      tileColumns: 16,
+      tileInner: 16,
+      useHalfInputs: true,
+      accumulateFloat: true,
+    )
+    match emitCudaWmmaGemm(gemmConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(source)
+        assert(containsText(source, "extern \"C\" __global__ __launch_bounds__(32) void wmmaGemm16("))
+        assert(containsText(source, "wmma::mma_sync"))
+        assert(containsText(source, "wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32"))
+    end
+    let attentionConfig = CudaFlashAttentionConfig(
+      entryName: "flashAttentionCuda",
+      rowTileSize: 16,
+      columnTileSize: 16,
+      headDim: 64,
+      causal: true,
+    )
+    match emitCudaFlashAttention(attentionConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(source)
+        assert(containsText(source, "extern \"C\" __global__ __launch_bounds__(32) void flashAttentionCuda("))
+        assert(containsText(source, "wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32"))
+        assert(containsText(source, "causalMode = 1u"))
+    end
+    let source = "gpu compute(workgroup = (64, 1, 1)) function scaleKernel(edit values: StorageReadWrite<Float32>)\n" + "do\n" + "  storageWriteAt(edit values, 0, 1.0)\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    match emitCudaHostWrapper(shaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(header)
+        assert(containsText(header, "cuModuleGetFunction"))
+        assert(containsText(header, "cuLaunchKernel"))
+        assert(containsText(header, "sal_launch_sal_ns_4demo11scaleKernel"))
+    end
+  end
+end

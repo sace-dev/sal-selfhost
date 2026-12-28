@@ -1,0 +1,207 @@
+namespace backends.devices.hlsl_tests
+  use types::mir
+
+  use kernels::effect
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::gpu_stages
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::hlsl_emit
+
+  use backends::devices::hlsl_rt_mesh
+
+  use util::text
+
+  private function emitHlslForSource(source: String) returns Result<String, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("unchecked: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower-error: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitHlslShaders(lowered.module, shaders)
+  end
+
+  test "HLSL SM 6.6 emits vectorAdd compute shader with GetDimensions bounds guards and fault buffer" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (64, 1, 1)) function vectorAdd(left: StorageRead<Float32>, right: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let sum = storageReadAt(left, lane) + storageReadAt(right, lane)\n" + "  storageWriteAt(edit output, lane, sum)\n" + "end\n"
+    match emitHlslForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(hlslText)
+        assert(containsText(hlslText, "StructuredBuffer<float> left : register(t0, space0);"))
+        assert(containsText(hlslText, "StructuredBuffer<float> right : register(t1, space0);"))
+        assert(containsText(hlslText, "RWStructuredBuffer<float> output : register(u2, space0);"))
+        assert(containsText(hlslText, "RWStructuredBuffer<uint> sal_fault : register(u15, space0);"))
+        assert(containsText(hlslText, "[numthreads(64, 1, 1)]"))
+        assert(containsText(hlslText, "uint3 sal_global_invocation_id : SV_DispatchThreadID"))
+        assert(containsText(hlslText, ".GetDimensions("))
+        assert(containsText(hlslText, "InterlockedOr(sal_fault[0], 3u);"))
+    end
+  end
+
+  test "HLSL SM 6.6 emits groupshared workgroup barriers, cbuffer uniforms, and dispatch grid builtins" effects [alloc]
+  do
+    let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(uniformData: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(uniformData)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let groupIndex = vec3uGet(workgroupId(), 0)\n" + "  let totalGroups = vec3uGet(numWorkgroups(), 0)\n" + "  let localX = vec3uGet(localInvocationId(), 0)\n" + "  let sampleValue = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sampleValue * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  if groupIndex < totalGroups and localX < 64\n" + "    storageWriteAt(edit output, globalIndex, cached)\n" + "  end\n" + "end\n"
+    match emitHlslForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(hlslText)
+        assert(containsText(hlslText, "cbuffer sal_cb_uniformData : register(b0, space0)"))
+        assert(containsText(hlslText, "groupshared float sal_shared[64];"))
+        assert(containsText(hlslText, "cbuffer sal_dispatch_grid : register(b14, space0)"))
+        assert(containsText(hlslText, "uint3 sal_num_workgroups;"))
+        assert(containsText(hlslText, "SV_GroupIndex"))
+        assert(containsText(hlslText, "SV_GroupThreadID"))
+        assert(containsText(hlslText, "SV_GroupID"))
+        assert(containsText(hlslText, "GroupMemoryBarrierWithGroupSync();"))
+        assert(containsText(hlslText, "DeviceMemoryBarrierWithGroupSync();"))
+    end
+  end
+
+  test "HLSL SM 6.6 emits vertex and fragment stages with column_major matrices, mul, and deduplicated cbuffer" effects [alloc]
+  do
+    let source = "choice BlendMode\n" + "  Opaque\n" + "  Additive\n" + "end\n" + "gpu_layout record CameraUniform\n" + "  viewProj: Mat4f\n" + "  normalMatrix: Mat3f\n" + "  tint: Vec4h\n" + "  gain: Float16\n" + "  color: Vec4f\n" + "end\n" + "gpu vertex function projectVertex(camera: Uniform<CameraUniform>, position: Vec3f, texcoord: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let homogeneous = vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)\n" + "  let offset = vec2fGet(texcoord, 0) + vec2fGet(texcoord, 1)\n" + "  return vec4fAdd(vec4fMul(config.color, homogeneous), vec4fSplat(offset))\n" + "end\n" + "gpu fragment function shadeFragment(camera: Uniform<CameraUniform>, texcoord: Vec2f) returns Vec4f\n" + "do\n" + "  let config = uniformRead(camera)\n" + "  let weight = vec4fDot(config.color, vec4fSplat(vec2fGet(texcoord, 0)))\n" + "  let mode = Additive\n" + "  if mode == Additive\n" + "    return vec4fAdd(config.color, vec4fSplat(weight))\n" + "  end\n" + "  return config.color\n" + "end\n"
+    match emitHlslForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(hlslText)
+        assert(containsText(hlslText, "static const uint sal_ns_4demo9BlendMode_Opaque = 0u;"))
+        assert(containsText(hlslText, "static const uint sal_ns_4demo9BlendMode_Additive = 1u;"))
+        assert(containsText(hlslText, "column_major float4x4 viewProj;"))
+        assert(containsText(hlslText, "column_major float3x3 normalMatrix;"))
+        assert(containsText(hlslText, "min16float4 tint;"))
+        assert(containsText(hlslText, "sal_ns_4demo13projectVertex_out"))
+        assert(containsText(hlslText, "position : SV_Position;"))
+        assert(containsText(hlslText, ") : SV_Target0 {"))
+        assert(containsText(hlslText, "dot("))
+        assertEq(listLength(splitText(hlslText, "cbuffer sal_cb_camera")), 2)
+    end
+  end
+
+  test "HLSL SM 6.6 lowers payload MirMatch, keeps match-arm helpers, and skips host main" effects [alloc]
+  do
+    let source = "choice Shape\n" + "  Empty\n" + "  Circle(radius: Float32)\n" + "  Square(side: Float32)\n" + "end\n" + "record HostOnlyInfo\n" + "  count: Int\n" + "end\n" + "function circleArea(radius: Float32) returns Float32\n" + "do\n" + "  return radius * radius * 3.0\n" + "end\n" + "gpu compute(workgroup = (16, 1, 1)) function measureShape(edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let shape = Circle(3.5)\n" + "  match shape\n" + "    case Circle(radius)\n" + "      storageWriteAt(edit output, lane, circleArea(radius))\n" + "    else\n" + "      storageWriteAt(edit output, lane, 0.0)\n" + "  end\n" + "end\n" + "function unusedHostHelper(item: HostOnlyInfo) returns Int\n" + "do\n" + "  return item.count + 1\n" + "end\n" + "function main() returns Int\n" + "do\n" + "  return unusedHostHelper(HostOnlyInfo(count: 7))\n" + "end\n"
+    match emitHlslForSource(source)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(hlslText)
+        assert(containsText(hlslText, "struct sal_ns_4demo5Shape {"))
+        assert(containsText(hlslText, "sal_make_sal_ns_4demo5Shape_1("))
+        assert(containsText(hlslText, ".tag == sal_ns_4demo5Shape_Circle"))
+        assert(containsText(hlslText, ".variant_1_radius;"))
+        assert(containsText(hlslText, "sal_ns_4demo10circleArea("))
+        assert(not containsText(hlslText, "unusedHostHelper"))
+        assert(not containsText(hlslText, "HostOnlyInfo"))
+        assert(not containsText(hlslText, "4main("))
+    end
+  end
+
+  test "HLSL SM 6.6 elides bounds for unchecked accesses and lowers Wave intrinsics" effects [alloc]
+  do
+    let bufferLocal = mirExpressionOf(MirExpressionLocal("output$0"), MirTypeContainer("StorageReadWrite", MirCons(own(MirTypeFloat32), own(MirNil))))
+    let indexLiteral = mirExpressionOf(MirExpressionInteger(0), MirTypeInteger(MirUInt32))
+    let waveSum = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_add", MirCons(own(mirExpressionOf(MirExpressionFloat(3.0), MirTypeFloat32)), own(MirNil)), false), MirTypeFloat32)
+    let waveShuffle = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_shuffle", MirCons(own(waveSum), own(MirCons(own(mirExpressionOf(MirExpressionInteger(1), MirTypeInteger(MirUInt32))), own(MirNil)))), false), MirTypeFloat32)
+    let waveBarrier = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_barrier", MirNil, false), MirTypeUnit)
+    let uncheckedWrite = mirExpressionOf(MirExpressionRuntime("$gpu.storage_write_at$unchecked", MirCons(own(bufferLocal), own(MirCons(own(indexLiteral), own(MirCons(own(waveShuffle), own(MirNil)))))), false), MirTypeUnit)
+    let body: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(waveBarrier)), own(MirCons(own(MirExpressionStatement(uncheckedWrite)), own(MirNil))))
+    let parameter = MirParameter("output$0", MirTypeContainer("StorageReadWrite", MirCons(own(MirTypeFloat32), own(MirNil))), MirModeEdit)
+    let kernel = MirFunction("waveStore", MirCons(own(parameter), own(MirNil)), MirTypeUnit, effectNone(), body, None)
+    let binding = GpuBindingDescriptor("output$0", 0, GpuStorageReadWrite, MirTypeFloat32, "Float32", None, ir::mono_gpu_layout::GpuTypeMetrics(4, 4, 4, 4, 4, true, ""), true)
+    let shader = GpuShaderDescriptor("waveStore", GpuCompute(32, 1, 1), GpuWorkgroupSize(32, 1, 1, 32, true), MirCons(own(binding), own(MirNil)), 1, MirNil, 0, MirTypeUnit, "Unit", None, false, false, true)
+    let program = MirModule(MirNil, MirNil, MirNil, MirCons(own(kernel), own(MirNil)), listNew())
+    match emitHlslShaders(program, MirCons(own(shader), own(MirNil)))
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(hlslText)
+        assert(containsText(hlslText, "AllMemoryBarrier();"))
+        assert(containsText(hlslText, "WaveActiveSum(3.0f)"))
+        assert(containsText(hlslText, "WaveReadLaneAt("))
+        assert(containsText(hlslText, "output[0u] = "))
+        assert(not containsText(hlslText, "sal_fault"))
+        assert(not containsText(hlslText, "GetDimensions"))
+    end
+  end
+
+  test "HLSL SM 6.6 rejects Float64, Int128, heap containers, and helper GPU resource parameters" effects [alloc]
+  do
+    let float64Function = MirFunction("badFloat64", MirNil, MirTypeFloat64, effectNone(), MirCons(own(MirReturn(Some(mirExpressionOf(MirExpressionFloat(1.0), MirTypeFloat64)))), own(MirNil)), None)
+    match emitHlslSource(MirModule(MirNil, MirNil, MirNil, MirCons(own(float64Function), own(MirNil)), listNew()))
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "HLSL backend does not support"))
+        assert(containsText(reason, "Float64"))
+    end
+
+    let wideIntegerFunction = MirFunction("badInt128", MirNil, MirTypeInteger(MirInt128), effectNone(), MirCons(own(MirReturn(Some(mirExpressionOf(MirExpressionInteger(1), MirTypeInteger(MirInt128))))), own(MirNil)), None)
+    match emitHlslSource(MirModule(MirNil, MirNil, MirNil, MirCons(own(wideIntegerFunction), own(MirNil)), listNew()))
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "HLSL backend does not support"))
+        assert(containsText(reason, "128-bit"))
+    end
+
+    let listType = MirTypeContainer("List", MirCons(own(MirTypeFloat32), own(MirNil)))
+    let listFunction = MirFunction("badList", MirCons(own(MirParameter("items$0", listType, MirModeRead)), own(MirNil)), MirTypeUnit, effectNone(), MirNil, None)
+    match emitHlslSource(MirModule(MirNil, MirNil, MirNil, MirCons(own(listFunction), own(MirNil)), listNew()))
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "HLSL backend does not support"))
+        assert(containsText(reason, "List"))
+    end
+
+    let resourceParameter = MirParameter("values$0", MirTypeContainer("StorageRead", MirCons(own(MirTypeFloat32), own(MirNil))), MirModeRead)
+    let badHelper = MirFunction("badHelper", MirCons(own(resourceParameter), own(MirNil)), MirTypeUnit, effectNone(), MirNil, None)
+    match emitHlslSource(MirModule(MirNil, MirNil, MirNil, MirCons(own(badHelper), own(MirNil)), listNew()))
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "HLSL backend does not support"))
+        assert(containsText(reason, "badHelper"))
+    end
+  end
+
+  test "HLSL DXR 1.1 RayQuery and SM 6.5 Amplification/Mesh emitters produce valid shaders" effects [alloc]
+  do
+    match emitHlslRayQueryShader(defaultHlslRayQueryConfig("tracePrimary"))
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(source)
+        assert(containsText(source, "RaytracingAccelerationStructure accel : register(t0, space0);"))
+        assert(containsText(source, "RayQuery<RAY_FLAG_NONE> query;"))
+        assert(containsText(source, "query.TraceRayInline(accel, RAY_FLAG_NONE, 255u, query_ray);"))
+        assert(containsText(source, "COMMITTED_TRIANGLE_HIT"))
+    end
+
+    let meshConfig = HlslMeshPipelineConfig("cullAmplification", "buildMeshlets", 64, 124, 32)
+    match emitHlslMeshShader(meshConfig)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(meshSource)
+        assert(containsText(meshSource, "DispatchMesh(sharedPayload.visibleCount, 1u, 1u, sharedPayload);"))
+        assert(containsText(meshSource, "[outputtopology(\"triangle\")]"))
+        assert(containsText(meshSource, "SetMeshOutputCounts(vertexCount, primitiveCount);"))
+        assert(containsText(meshSource, "out vertices VertexOut outVertices[64]"))
+    end
+  end
+end

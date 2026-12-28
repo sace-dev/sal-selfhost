@@ -1,0 +1,425 @@
+namespace backends.wasm.wit_emit
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use util::text_index
+
+  use backends::caps
+
+  -- Tracks declarations emitted in topological order for a single WIT document.
+  record WitEmitter
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    visiting: TextIndex
+    emitted: TextIndex
+    declarations: List<String>
+    needsDecimal: Bool
+    problem: String
+  end
+
+  record WitCallable
+    name: String
+    parameters: MirSeq<MirParameter>
+    returnType: MirType
+  end
+
+  private function isEmptySeq<item>(items: MirSeq<item>) returns Bool
+  do
+    return match items
+      case MirNil
+        true
+      case MirCons(_, _)
+        false
+    end
+  end
+
+  private function failWit(edit emitter: WitEmitter, reason: String) returns String
+  do
+    if emitter.problem == ""
+      emitter.problem = reason
+    end
+    return ""
+  end
+
+  -- Convert a SAL identifier or qualified path into a canonical WIT kebab-case word.
+  function salToWitKebab(name: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    var pendingDash = false
+    var previousKind = 0
+    for index in 0..stringLength(name)
+      let octet = stringByteAt(name, index)
+      if octet >= 65 and octet <= 90
+        let nextByte = byteAt(name, index + 1)
+        let boundary = previousKind == 1 or previousKind == 2 and nextByte >= 97 and nextByte <= 122
+        if bytesLength(output) > 0 and (pendingDash or boundary)
+          bytesPush(edit output, 45)
+        end
+        bytesPush(edit output, (octet + 32) as UInt8)
+        pendingDash = false
+        previousKind = 2
+      else if octet >= 97 and octet <= 122 or octet >= 48 and octet <= 57
+        if bytesLength(output) > 0 and pendingDash
+          bytesPush(edit output, 45)
+        end
+        bytesPush(edit output, octet as UInt8)
+        pendingDash = false
+        previousKind = 1
+      else
+        pendingDash = bytesLength(output) > 0
+        previousKind = 0
+      end
+    end
+    if bytesLength(output) == 0
+      return "item"
+    end
+    let kebab = bytesToString(output)
+    if byteAt(kebab, 0) >= 48 and byteAt(kebab, 0) <= 57
+      return "item-" + kebab
+    end
+    return kebab
+  end
+
+  function witIdentifier(name: String) returns String effects [alloc]
+  do
+    let reserved = "use type func u8 u16 u32 u64 s8 s16 s32 s64 f32 f64 char record resource own borrow flags variant enum union bool string option result future stream list tuple as from static interface import export world package include with constructor error-context async callback"
+    let kebab = salToWitKebab(name)
+    if listHas(words(reserved), kebab)
+      return "%" + kebab
+    end
+    return kebab
+  end
+
+  private function variantFieldsByLabel(variants: MirSeq<MirVariantDeclaration>, label: String) returns Option<MirSeq<MirField>>
+    effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let full = unbox(head).name
+          let parts = splitText(full, "::")
+          if listGet(parts, listLength(parts) - 1) == label or endsWith(full, "_" + label)
+            return Some(unbox(head).fields)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function singleFieldOrUnit(fields: MirSeq<MirField>) returns MirType effects [alloc]
+  do
+    return match fields
+      case MirNil
+        MirTypeUnit
+      case MirCons(head, tail)
+        if isEmptySeq(unbox(tail))
+          unbox(head).valueType
+        else
+          MirTypeHandle
+        end
+    end
+  end
+
+  private function builtinChoiceWit(edit emitter: WitEmitter, declaration: MirChoiceDeclaration) returns String effects [alloc]
+  do
+    let emptyFields: MirSeq<MirField> = MirNil
+    if startsWith(declaration.name, "__sal_opt_") or declaration.name == "Option" or startsWith(declaration.name, "Option<")
+      let noneFields = variantFieldsByLabel(declaration.variants, "None")
+      let someFields = variantFieldsByLabel(declaration.variants, "Some")
+      let inner = singleFieldOrUnit(unwrapOr(someFields, emptyFields))
+      if not isNone(noneFields) and not isNone(someFields) and isEmptySeq(unwrapOr(noneFields, emptyFields)) and inner != MirTypeUnit and inner != MirTypeHandle
+        return "option<" + emitWitType(edit emitter, inner) + ">"
+      end
+    end
+    if not (startsWith(declaration.name, "__sal_res_") or declaration.name == "Result" or startsWith(declaration.name, "Result<"))
+      return ""
+    end
+    let successFields = variantFieldsByLabel(declaration.variants, "Ok")
+    let failureFields = variantFieldsByLabel(declaration.variants, "Err")
+    let first = singleFieldOrUnit(unwrapOr(successFields, emptyFields))
+    let second = singleFieldOrUnit(unwrapOr(failureFields, emptyFields))
+    if isNone(successFields) or isNone(failureFields) or first == MirTypeHandle or second == MirTypeHandle
+      return ""
+    end
+    if first == MirTypeUnit and second == MirTypeUnit
+      return "result"
+    end
+    if first == MirTypeUnit
+      return "result<_, " + emitWitType(edit emitter, second) + ">"
+    end
+    if second == MirTypeUnit
+      return "result<" + emitWitType(edit emitter, first) + ">"
+    end
+    return "result<" + emitWitType(edit emitter, first) + ", " + emitWitType(edit emitter, second) + ">"
+  end
+
+  private function witContainerType(edit emitter: WitEmitter, name: String, arguments: MirSeq<MirType>) returns String
+    effects [alloc]
+  do
+    match arguments
+      case MirCons(first, rest)
+        match unbox(rest)
+          case MirNil
+            if name == "List" or name == "Set" or name == "Queue"
+              return "list<" + emitWitType(edit emitter, unbox(first)) + ">"
+            end
+          case MirCons(second, tail)
+            if name == "Map" and isEmptySeq(unbox(tail))
+              return "list<tuple<" + emitWitType(edit emitter, unbox(first)) + ", " + emitWitType(edit emitter, unbox(second)) + ">>"
+            end
+        end
+      case MirNil
+    end
+    return failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "container `" + name + "` in WIT interface"))
+  end
+
+  private function beginDeclaration(edit emitter: WitEmitter, name: String, kind: String) returns Bool effects [alloc]
+  do
+    if textPosition(emitter.emitted, name) >= 0
+      return false
+    end
+    if textPosition(emitter.visiting, name) >= 0
+      let _ = failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "recursive " + kind + " `" + name + "` in WIT interface"))
+      return false
+    end
+    let _ = indexFirstText(edit emitter.visiting, name, 1)
+    return true
+  end
+
+  private function emitRecordDeclaration(edit emitter: WitEmitter, name: String) returns String effects [alloc]
+  do
+    if startsWith(name, "__sal_closure")
+      return failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "closure value `" + name + "` in WIT interface"))
+    end
+    let witName = witIdentifier(name)
+    if not beginDeclaration(edit emitter, name, "record")
+      return witName
+    end
+    match indexedName(emitter.records, name)
+      case None
+        return failWit(edit emitter, "unknown record `" + name + "` in WIT interface")
+      case Some(declaration)
+        var fields: List<String> = listNew()
+        var cursor = declaration.fields
+        while emitter.problem == ""
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              listPush(edit fields, "    " + witIdentifier(unbox(head).name) + ": " + emitWitType(edit emitter, unbox(head).valueType) + ",")
+              cursor = unbox(tail)
+          end
+        end
+        listPush(edit emitter.declarations, "  record " + witName + " {\n" + joinText(fields, "\n") + "\n  }")
+        let _ = indexFirstText(edit emitter.emitted, name, 1)
+        return witName
+    end
+  end
+
+  private function emitChoiceDeclaration(edit emitter: WitEmitter, name: String) returns String effects [alloc]
+  do
+    if startsWith(name, "__sal_environment") or startsWith(name, "__sal_closure")
+      return failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "closure value `" + name + "` in WIT interface"))
+    end
+    match indexedName(emitter.choices, name)
+      case None
+        return failWit(edit emitter, "unknown choice `" + name + "` in WIT interface")
+      case Some(declaration)
+        let builtin = builtinChoiceWit(edit emitter, declaration)
+        if builtin != "" or emitter.problem != ""
+          return builtin
+        end
+        let witName = witIdentifier(name)
+        if not beginDeclaration(edit emitter, name, "choice")
+          return witName
+        end
+        var payloadFree = true
+        var cases: List<String> = listNew()
+        var cursor = declaration.variants
+        while emitter.problem == ""
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let variant = unbox(head)
+              payloadFree = payloadFree and isEmptySeq(variant.fields)
+              let pieces = splitText(variant.name, "::")
+              let label = witIdentifier(listGet(pieces, listLength(pieces) - 1))
+              var parts: List<String> = listNew()
+              var fieldCursor = variant.fields
+              while emitter.problem == ""
+                match fieldCursor
+                  case MirNil
+                    break
+                  case MirCons(fieldHead, fieldTail)
+                    listPush(edit parts, emitWitType(edit emitter, unbox(fieldHead).valueType))
+                    fieldCursor = unbox(fieldTail)
+                end
+              end
+              let suffix = if listLength(parts) == 0
+                ","
+              else if listLength(parts) == 1
+                "(" + listGet(parts, 0) + "),"
+              else
+                "(tuple<" + joinText(parts, ", ") + ">),"
+              end
+              listPush(edit cases, "    " + label + suffix)
+              cursor = unbox(tail)
+          end
+        end
+        let head = if payloadFree
+          "  enum "
+        else
+          "  variant "
+        end
+        listPush(edit emitter.declarations, head + witName + " {\n" + joinText(cases, "\n") + "\n  }")
+        let _ = indexFirstText(edit emitter.emitted, name, 1)
+        return witName
+    end
+  end
+
+  function emitWitType(edit emitter: WitEmitter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        let bits = mirIntegerBits(width)
+        if bits == 128
+          failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, if mirIntegerSigned(width)
+            "128-bit integer `Int128` in WIT interface"
+          else
+            "128-bit integer `UInt128` in WIT interface"
+          end))
+        else if mirIntegerSigned(width)
+          "s" + integerText(bits as Int)
+        else
+          "u" + integerText(bits as Int)
+        end
+      case MirTypeFloat32
+        "f32"
+      case MirTypeFloat64
+        "f64"
+      case MirTypeDecimal
+        if not emitter.needsDecimal
+          emitter.needsDecimal = true
+          listPush(edit emitter.declarations, "  record sal-decimal {\n    coefficient: string,\n    scale: u8,\n  }")
+        end
+        "sal-decimal"
+      case MirTypeBool
+        "bool"
+      case MirTypeString
+        "string"
+      case MirTypeStringSlice
+        "string"
+      case MirTypeBytes
+        "list<u8>"
+      case MirTypeOwn(inner)
+        emitWitType(edit emitter, unbox(inner))
+      case MirTypeArray(element, _)
+        "list<" + emitWitType(edit emitter, unbox(element)) + ">"
+      case MirTypeSlice(element)
+        "list<" + emitWitType(edit emitter, unbox(element)) + ">"
+      case MirTypeContainer(name, arguments)
+        witContainerType(edit emitter, name, arguments)
+      case MirTypeRecord(name)
+        emitRecordDeclaration(edit emitter, name)
+      case MirTypeChoice(name)
+        emitChoiceDeclaration(edit emitter, name)
+      case MirTypeHandle
+        failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "raw pointer / handle in WIT interface"))
+      case MirTypeSecret(_)
+        failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "Secret<T> in public WIT interface"))
+      case MirTypeUnit
+        failWit(edit emitter, unsupportedFeatureDiagnostic(TargetWasm, "Unit value in WIT type position"))
+    end
+  end
+
+  private function emitCallableLine(edit emitter: WitEmitter, callable: WitCallable) returns String effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    var used = newTextIndex()
+    var cursor = callable.parameters
+    while emitter.problem == ""
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let raw = unbox(head).name
+          var label = witIdentifier(listGet(splitText(raw, "$"), 0))
+          if textPosition(used, label) >= 0
+            label = witIdentifier(raw)
+          end
+          let _ = indexFirstText(edit used, label, 1)
+          listPush(edit entries, label + ": " + emitWitType(edit emitter, unbox(head).valueType))
+          cursor = unbox(tail)
+      end
+    end
+    let headText = "  " + witIdentifier(callable.name) + ": func(" + joinText(entries, ", ") + ")"
+    if callable.returnType == MirTypeUnit
+      return headText + ";"
+    end
+    return headText + " -> " + emitWitType(edit emitter, callable.returnType) + ";"
+  end
+
+  -- Emit a standalone Component Model `.wit` document for a MIR module.
+  function emitWitSourceNamed(module: MirModule, packageName: String) returns Result<String, String> effects [alloc]
+  do
+    var emitter = WitEmitter(indexRecords(module.records), indexChoices(module.choices), newTextIndex(), newTextIndex(), listNew(), false, "")
+    var importLines: List<String> = listNew()
+    var externCursor = module.externs
+    while emitter.problem == ""
+      match externCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let external = unbox(head)
+          listPush(edit importLines, emitCallableLine(edit emitter, WitCallable(external.name, external.parameters, external.returnType)))
+          externCursor = unbox(tail)
+      end
+    end
+    var exportLines: List<String> = listNew()
+    var usesIo = false
+    var functionCursor = module.functions
+    while emitter.problem == ""
+      match functionCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          usesIo = usesIo or routine.effectMask.io
+          if not startsWith(routine.name, "__sal")
+            listPush(edit exportLines, emitCallableLine(edit emitter, WitCallable(routine.name, routine.parameters, routine.returnType)))
+          end
+          functionCursor = unbox(tail)
+      end
+    end
+    if emitter.problem != ""
+      return Err(emitter.problem)
+    end
+    let slug = salToWitKebab(packageName)
+    if listLength(exportLines) > 0
+      listPush(edit emitter.declarations, joinText(exportLines, "\n"))
+    end
+    var document = "package sal:" + slug + "@0.1.0;"
+    var worldBody = ""
+    if usesIo
+      worldBody = "  // requires wasi:cli/stdout@0.2.0\n"
+    end
+    if listLength(importLines) > 0
+      document = document + "\n\ninterface imports {\n" + joinText(importLines, "\n") + "\n}"
+      worldBody = worldBody + "  import imports;\n"
+    end
+    return Ok(document + "\n\ninterface exports {\n" + joinText(emitter.declarations, "\n\n") + "\n}\n\nworld " + witIdentifier(slug) + " {\n" + worldBody + "  export exports;\n}\n")
+  end
+
+  function emitWitSource(module: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return emitWitSourceNamed(module, "app")
+  end
+end

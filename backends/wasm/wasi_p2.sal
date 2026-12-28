@@ -1,0 +1,386 @@
+namespace backends.wasm.wasi_p2
+  use types::mir
+
+  use util::text
+
+  use util::text_index
+
+  use backends::caps
+
+  use backends::wasm::encode
+
+  use backends::wasm::opcodes
+
+  use backends::wasm::library
+
+  use backends::wasm::assembler
+
+  use backends::wasm::layout
+
+  use backends::wasm::state
+
+  use backends::wasm::runtime_symbols
+
+  use backends::wasm::signatures
+
+  use backends::wasm::emit_edits
+
+  use backends::wasm::emit_stmt
+
+  use backends::wasm::wasm_emit
+
+  choice WasiMode
+    WasiCli
+    WasiComponent
+  end
+
+  record WasiBuildOptions
+    mode: WasiMode
+    entryName: String
+  end
+
+  record WasiImportPlan
+    usesPrintText: Bool
+    usesPrintInteger: Bool
+    hasStart: Bool
+    entryReturn: ValueKind
+    entryTarget: String
+  end
+
+  private record WasiImportEntry
+    moduleName: String
+    fieldName: String
+    targetKey: String
+  end
+
+  private record WasiBuildState
+    builder: ModuleBuilder
+    emitter: Emitter
+  end
+
+  -- Reject effects and async fiber primitives unsupported under WASI Preview 2.
+  function validateWasiModule(module: MirModule) returns String effects [alloc]
+  do
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.effectMask.concurrent
+            return unsupportedFeatureDiagnostic(TargetWasm, "WASI effect 'concurrent' (JSPI fibers) in `" + routine.name + "`")
+          end
+          if routine.effectMask.hardware
+            return unsupportedFeatureDiagnostic(TargetWasm, "WASI effect 'hw' in `" + routine.name + "`")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(backends::wasm::async_fibers::collectFiberEntries(module.functions)) > 0
+      return unsupportedFeatureDiagnostic(TargetWasm, "WASI fibers / async suspension")
+    end
+    return verifiedModule(module)
+  end
+
+  private function appendWasiImport(edit builder: ModuleBuilder, entry: WasiImportEntry, signature: WasmSignature) effects [alloc]
+  do
+    if textPosition(builder.numbers, entry.targetKey) >= 0
+      return
+    end
+    let kind = typeNumber(edit builder, signature)
+    appendName(edit builder.imports, entry.moduleName)
+    appendName(edit builder.imports, entry.fieldName)
+    appendOctet(edit builder.imports, 0)
+    appendCount(edit builder.imports, kind)
+    let number = builder.importCount
+    let _ = indexFirstText(edit builder.numbers, entry.targetKey, number)
+    builder.importCount = number + 1
+  end
+
+  private function fdWriteSignature() returns WasmSignature effects [alloc]
+  do
+    var parameters: List<WasmType> = listNew()
+    listPush(edit parameters, WasmInt32)
+    listPush(edit parameters, WasmInt32)
+    listPush(edit parameters, WasmInt32)
+    listPush(edit parameters, WasmInt32)
+    var results: List<WasmType> = listNew()
+    listPush(edit results, WasmInt32)
+    return WasmSignature(parameters, results)
+  end
+
+  private function procExitSignature() returns WasmSignature effects [alloc]
+  do
+    var parameters: List<WasmType> = listNew()
+    listPush(edit parameters, WasmInt32)
+    let results: List<WasmType> = listNew()
+    return WasmSignature(parameters, results)
+  end
+
+  private function findEntryRoutine(functions: MirSeq<MirFunction>, entryName: String) returns Option<MirFunction> effects [alloc]
+  do
+    if entryName == ""
+      return None
+    end
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == entryName
+            return Some(routine)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- Collect WASI imports (`fd_write`, `proc_exit`) and any user `extern` imports.
+  private function addWasiImports(edit builder: ModuleBuilder, edit emitter: Emitter, edit plan: WasiImportPlan) effects [alloc]
+  do
+    let targets = builder.store.code.targets
+    for index in 0..listLength(targets)
+      let target = listGet(targets, index)
+      if not startsWith(target, "!")
+        continue
+      end
+      if target == "!print_text"
+        plan.usesPrintText = true
+      else if target == "!print_int"
+        plan.usesPrintInteger = true
+      else if textPosition(builder.numbers, target) < 0
+        let name = stringSlice(target, 1, stringLength(target))
+        let signature = importSignature(edit emitter, name)
+        let hostModule = if name == "clock_time_get"
+          "wasi_snapshot_preview1"
+        else
+          "env"
+        end
+        appendWasiImport(edit builder, WasiImportEntry(hostModule, name, target), signature)
+      end
+    end
+    if plan.usesPrintText or plan.usesPrintInteger
+      appendWasiImport(edit builder, WasiImportEntry("wasi_snapshot_preview1", "fd_write", "!wasi_fd_write"), fdWriteSignature())
+    end
+    if plan.hasStart
+      appendWasiImport(edit builder, WasiImportEntry("wasi_snapshot_preview1", "proc_exit", "!wasi_proc_exit"), procExitSignature())
+    end
+  end
+
+  -- Register folded-WAT runtime bridges for WASI stdout printing and Canonical ABI `cabi_realloc`.
+  function wasiRuntimeRoutines(edit library: RoutineLibrary) effects [alloc]
+  do
+    routine(edit library, "wasi_print_text", "start:i count:i ; scratch:i")
+    line(edit library, "(set scratch (call allocate 32 0 0))")
+    line(edit library, "(if (i32.gt_u count 0)")
+    line(edit library, "(i32.store 16 scratch start)")
+    line(edit library, "(i32.store 20 scratch count)")
+    line(edit library, "(drop (call !wasi_fd_write 1 (i32.add scratch 16) 1 (i32.add scratch 24))))")
+    line(edit library, "(i32.store8 28 scratch 10)")
+    line(edit library, "(i32.store 16 scratch (i32.add scratch 28))")
+    line(edit library, "(i32.store 20 scratch 1)")
+    line(edit library, "(drop (call !wasi_fd_write 1 (i32.add scratch 16) 1 (i32.add scratch 24)))")
+    line(edit library, "(call discard scratch)")
+    routine(edit library, "wasi_print_int", "value:l ; text:i")
+    line(edit library, "(set text (call text_from_i64 value))")
+    line(edit library, "(call wasi_print_text (i32.add text 16) (i32.load 12 text))")
+    line(edit library, "(call release text)")
+    routine(edit library, "cabi_realloc", "previous:i previous_size:i alignment:i next_size:i > i ; fresh:i count:i")
+    line(edit library, "(set fresh (call allocate next_size 0 next_size))")
+    line(edit library, "(if (i32.and (i32.ne previous 0) (i32.gt_u previous_size 0))")
+    line(edit library, "(set count (select previous_size next_size (i32.lt_u previous_size next_size)))")
+    line(edit library, "(call copy_octets (i32.add fresh 16) previous count))")
+    line(edit library, "(i32.add fresh 16)")
+  end
+
+  private function registerStartRoutine(edit library: RoutineLibrary, plan: WasiImportPlan) effects [alloc]
+  do
+    let callText = "(call " + plan.entryTarget + ")"
+    if plan.entryReturn == KindWord
+      routine(edit library, "wasi_start", "; code:i")
+      line(edit library, "(set code (i32.wrap_i64 " + callText + "))")
+      line(edit library, "(if (i32.ge_s (global fault) 0) (call !wasi_proc_exit (i32.add (global fault) 1)))")
+      line(edit library, "(if code (call !wasi_proc_exit code))")
+      return
+    end
+    routine(edit library, "wasi_start", "")
+    if plan.entryReturn == KindNone
+      line(edit library, callText)
+    else if plan.entryReturn == KindHandle
+      line(edit library, "(call release " + callText + ")")
+    else
+      line(edit library, "(drop " + callText + ")")
+    end
+    line(edit library, "(if (i32.ge_s (global fault) 0) (call !wasi_proc_exit (i32.add (global fault) 1)))")
+  end
+
+  private function reservedWasiExport(name: String) returns Bool
+  do
+    return reservedExport(name) or name == "_start" or name == "cabi_realloc"
+  end
+
+  private function emitProgramBodies(edit state: WasiBuildState, functions: MirSeq<MirFunction>) effects [alloc]
+  do
+    var cursor = functions
+    while state.emitter.problem == ""
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let body = emitRoutine(edit state.emitter, routine)
+          if state.emitter.problem != ""
+            let unsupportedPrefix = unsupportedFeatureDiagnostic(TargetWasm, "")
+            if startsWith(state.emitter.problem, unsupportedPrefix)
+              state.emitter.problem = state.emitter.problem + " (in `" + routine.name + "`)"
+            else
+              state.emitter.problem = routine.name + ": " + state.emitter.problem
+            end
+          end
+          storeBody(edit state.builder.store, body.locals, body.code)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function numberProgramFunctions(edit state: WasiBuildState, functions: MirSeq<MirFunction>) effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let number = numberFunction(edit state.builder, functionTarget(routine.name), functionSignature(routine))
+          if reservedWasiExport(routine.name)
+            reject(edit state.emitter, "reserved WASI export name " + routine.name)
+          end
+          if not startsWith(routine.name, "__sal")
+            exportItem(edit state.builder, routine.name, ExportItem(0, number))
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function addNamedWasiRoutine(edit state: WasiBuildState, library: RoutineLibrary, name: String) returns Int
+    effects [alloc]
+  do
+    let existing = textPosition(state.builder.numbers, name)
+    if existing >= 0
+      return existing
+    end
+    match findRoutine(library, name)
+      case Some(source)
+        addRoutine(edit state.builder, edit state.emitter, source)
+        return textPosition(state.builder.numbers, name)
+      case None
+        reject(edit state.emitter, "unknown WASI routine " + name)
+        return -1
+    end
+  end
+
+  private function addWasiRoutines(edit state: WasiBuildState, plan: WasiImportPlan) effects [alloc]
+  do
+    var library = runtimeLibrary()
+    wasiRuntimeRoutines(edit library)
+    if plan.hasStart
+      registerStartRoutine(edit library, plan)
+    end
+    if plan.usesPrintText
+      let number = addNamedWasiRoutine(edit state, library, "wasi_print_text")
+      let _ = indexFirstText(edit state.builder.numbers, "!print_text", number)
+    end
+    if plan.usesPrintInteger
+      let number = addNamedWasiRoutine(edit state, library, "wasi_print_int")
+      let _ = indexFirstText(edit state.builder.numbers, "!print_int", number)
+    end
+    let reallocNumber = addNamedWasiRoutine(edit state, library, "cabi_realloc")
+    exportItem(edit state.builder, "cabi_realloc", ExportItem(0, reallocNumber))
+    if plan.hasStart
+      let startNumber = addNamedWasiRoutine(edit state, library, "wasi_start")
+      exportItem(edit state.builder, "_start", ExportItem(0, startNumber))
+    end
+    let roots = words(hostRoutines())
+    var position = 0
+    while position < listLength(roots) + listLength(state.builder.store.code.targets) and state.emitter.problem == ""
+      let name = if position < listLength(roots)
+        listGet(roots, position)
+      else
+        listGet(state.builder.store.code.targets, position - listLength(roots))
+      end
+      position = position + 1
+      if textPosition(state.builder.numbers, name) >= 0
+        continue
+      end
+      match findRoutine(library, name)
+        case Some(source)
+          addRoutine(edit state.builder, edit state.emitter, source)
+        case None
+          reject(edit state.emitter, "unknown function " + name)
+      end
+    end
+  end
+
+  -- Emit a standalone WASI-runnable `.wasm` binary (CLI with `_start` or Component core module).
+  function emitWasiModule(module: MirModule, options: WasiBuildOptions) returns Result<Bytes, String> effects [alloc]
+  do
+    let rejection = validateWasiModule(module)
+    if rejection != ""
+      return Err(rejection)
+    end
+    let entryName = if options.entryName == ""
+      "main"
+    else
+      options.entryName
+    end
+    var plan = WasiImportPlan(false, false, false, KindNone, "")
+    if options.mode == WasiCli
+      match findEntryRoutine(module.functions, entryName)
+        case Some(entryRoutine)
+          match entryRoutine.parameters
+            case MirCons(_, _)
+              return Err("WASI `_start` entry `" + entryName + "` must take no parameters")
+            case MirNil
+          end
+          plan.hasStart = true
+          plan.entryReturn = valueKind(entryRoutine.returnType)
+          plan.entryTarget = functionTarget(entryRoutine.name)
+        case None
+      end
+    end
+    var emitter = newEmitter()
+    emitter.opcodes = opcodeTable()
+    emitter.symbols = symbolIndex()
+    indexCallables(edit emitter, module.functions, module.externs)
+    indexLayouts(edit emitter, module.records, module.choices)
+    var state = WasiBuildState(newBuilder(), emitter)
+    emitProgramBodies(edit state, module.functions)
+    if state.emitter.problem != ""
+      return Err(state.emitter.problem)
+    end
+    addWasiImports(edit state.builder, edit state.emitter, edit plan)
+    numberProgramFunctions(edit state, module.functions)
+    addWasiRoutines(edit state, plan)
+    if state.emitter.problem != ""
+      return Err(state.emitter.problem)
+    end
+    exportRuntime(edit state.builder)
+    return Ok(renderModule(state.builder, state.emitter.data))
+  end
+
+  function emitWasiBytes(module: MirModule, mode: WasiMode) returns Result<Bytes, String> effects [alloc]
+  do
+    return emitWasiModule(module, WasiBuildOptions(mode, "main"))
+  end
+
+  function emitWasiBinary(module: MirModule, entryName: String) returns Result<Bytes, String> effects [alloc]
+  do
+    return emitWasiModule(module, WasiBuildOptions(WasiCli, entryName))
+  end
+end
