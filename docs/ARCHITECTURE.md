@@ -14,7 +14,7 @@
 | **Verification Engine** | `prove/` (125) | Tier 0 interval/exact-Ite prover, Z3 SMT (`rlimit=`), Lean 4 runner, property testing, 7-rule trusted certificate kernel (`cert_rules.sal`), `refined_fields.sal`, `diff_prove.sal`, `board_assumptions.sal`, `sal.proofs`, and `.sal/proof-log.jsonl`. |
 | **Target Backends** | `backends/` (434) | `caps.sal` (`TargetCapabilities`), Tier 0 Bytecode VM (`vm/`), Tier 2 LLVM IR `.ll` (`llvm/`), WebAssembly / WASI P2 / WIT (`wasm/`), zero-heap systems (`text/`: C11, Rust), managed hosts (`hosts/`: Swift, Kotlin, JavaScript + `.d.ts`), verified devices (`devices/`: Metal 3 MSL, Vulkan SPIR-V, WebGPU WGSL, DX12 HLSL, CUDA C, GLSL, IEC 61131-3 Structured Text), and formal extractors (`formal/`: SMT, Lean, Quint). |
 | **Pure-SAL Runtime & Hosted FFI** | `runtime/` (298) | Zero C/asm runtime files. `runtime/abi.sal` + `runtime/sal/` (98 `.sal` files) + `runtime/stdlib_ffi/` (199-file Rust hosted FFI crate). |
-| **Standard Library & Tooling** | `stdlib/` (340), `bindgen/` (9), `docgen/` (6), `lsp/` (12), `repl/` (5) | 40 stdlib subsystems (334 `.sal` files + `ffi_codes.sal`), Clang AST JSON -> SAL bindgen, doc/AI-index generator, LSP server, and REPL. |
+| **Standard Library & Tooling** | `stdlib/` (341), `bindgen/` (9), `docgen/` (6), `lsp/` (12), `repl/` (5) | 40 stdlib subsystems (335 `.sal` files + `ffi_codes.sal`), Clang AST JSON -> SAL bindgen, doc/AI-index generator, LSP server, and REPL. |
 | **Packages, Diagnostics & Shell** | `pkg/` (42), `diag/` (4), `util/` (8), `shell/` (93), `packages/` (36) | Manifests, module graph/SCC resolution, `sal.proofs`, unsafe audit/policy, structured diagnostics, incremental caches, CLI dispatch, ITF replay, and Web/Mobile host bridges (`packages/sal-web`, `packages/sal-mobile`). |
 
 ---
@@ -117,7 +117,7 @@ sal-selfhost/
                               #   + freestanding bump_allocator, stack_buffer, byte_slice
     stdlib_ffi/               # 199 files — Rust hosted FFI crate (fs, net, crypto, sqlite, audio, gfx, ...)
 
-  stdlib/                     # 340 files (334 .sal) — 40 subsystems + ffi_codes.sal
+  stdlib/                     # 341 files (335 .sal) — 40 subsystems + ffi_codes.sal
                               #   ai, archive, args, audio, bytes, compress, concurrent, crypto, csv, dns,
                               #   encoding, fs, gfx, gpu, hash, http, http2, ipc, json, log, math, net, os,
                               #   path, platform, plc, proc, rand, regex, sqlite, sync, tensor, text, time,
