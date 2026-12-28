@@ -56,7 +56,7 @@ def run_case(case: FuzzCase, targets: List[str], compiler: str, root_tmp: Path, 
         bdir = case_dir / backend; bdir.mkdir(exist_ok=True)
         outcomes[backend] = run_one_backend(backend, compiler, sal_path, bdir, caches, rt_obj, timeout)
     ref = outcomes.get("vm") or outcomes.get("native-dev") or next(iter(outcomes.values()))
-    return {b: matches_reference(b, outcomes[b], ref) for b in targets}, outcomes
+    return {b: matches_reference(b, outcomes[b], ref, allow_matching_traps=True) for b in targets}, outcomes
 
 
 def main() -> int:

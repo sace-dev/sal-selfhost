@@ -1,0 +1,242 @@
+namespace tests.gpu.gpu_elision_soundness_tests
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::check_lower
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use prove::elision
+
+  use prove::gpu_elision_types
+
+  use prove::gpu_elision
+
+  private function runtimeCallMatches(value: MirExpression, wantChecked: Bool) returns Int
+  do
+    return match value.kind
+      case MirExpressionRuntime(symbol, _, _)
+        if wantChecked and isGpuBoundsRuntimeSymbol(symbol)
+          1
+        else if not wantChecked and isGpuElidedRuntimeSymbol(symbol)
+          1
+        else
+          0
+        end
+      else
+        0
+    end
+  end
+
+  private function countBlockCalls(body: MirSeq<MirStatement>, wantChecked: Bool) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              total = total + runtimeCallMatches(value, wantChecked)
+            case MirAssign(_, value)
+              total = total + runtimeCallMatches(value, wantChecked)
+            case MirExpressionStatement(value)
+              total = total + runtimeCallMatches(value, wantChecked)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  total = total + runtimeCallMatches(value, wantChecked)
+                case None
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countBlockCalls(thenBody, wantChecked) + countBlockCalls(elseBody, wantChecked)
+            case MirWhile(_, inner)
+              total = total + countBlockCalls(inner, wantChecked)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countBlockCalls(inner, wantChecked)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countModuleCalls(moduleValue: MirModule, wantChecked: Bool) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + countBlockCalls(unbox(head).body, wantChecked)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function lowerAndElide(source: String, expandChecks: Bool) returns GpuElisionResult effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let targetModule = if expandChecks
+      match lowerCheckedOperations(lowered.module, capabilitiesFor(TargetWgsl))
+        case Ok(expanded)
+          expanded
+        case Err(_)
+          lowered.module
+      end
+    else
+      lowered.module
+    end
+    return proveGpuBoundsElision(program, targetModule)
+  end
+
+  test "P0 #6: arbitrary parameter and uniform field names (count/size/limit/outputLen) NEVER elide storage bounds" effects [alloc]
+  do
+    let fakeCount = "gpu compute(workgroup = (64, 1, 1)) function fakeCount(edit output: StorageReadWrite<Float32>, count: UInt32)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if lane < count\n" + "    storageWriteAt(edit output, lane, 1.0 as Float32)\n" + "  end\n" + "end\n"
+    let countOutcome = lowerAndElide(fakeCount, false)
+    assertEq(countOutcome.report.provedCount, 0)
+    assertEq(countOutcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(countOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(countOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(fakeCount).provedCount, 0)
+
+    let fakeNamed = "gpu compute(workgroup = (64, 1, 1)) function fakeOutputLen(edit output: StorageReadWrite<Float32>, outputLen: UInt32, limit: UInt32)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if lane < outputLen and lane < limit\n" + "    storageWriteAt(edit output, lane, 1.0 as Float32)\n" + "  end\n" + "end\n"
+    let namedOutcome = lowerAndElide(fakeNamed, false)
+    assertEq(namedOutcome.report.provedCount, 0)
+    assertEq(countModuleCalls(namedOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(namedOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(fakeNamed).provedCount, 0)
+
+    let fakeUniform = "gpu_layout record DispatchInfo\n" + "  count: UInt32\n" + "  size: UInt32\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function fakeUniformCount(info: Uniform<DispatchInfo>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let config = uniformRead(info)\n" + "  let lane = localInvocationIndex()\n" + "  if lane < config.count and lane < config.size\n" + "    storageWriteAt(edit output, lane, 1.0 as Float32)\n" + "  end\n" + "end\n"
+    let uniformOutcome = lowerAndElide(fakeUniform, false)
+    assertEq(uniformOutcome.report.provedCount, 0)
+    assertEq(countModuleCalls(uniformOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(uniformOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(fakeUniform).provedCount, 0)
+
+    let fakeSizeRead = "gpu compute(workgroup = (64, 1, 1)) function fakeSizeRead(input: StorageRead<Float32>, size: UInt32, edit tile: Workgroup<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if lane < size\n" + "    let loaded = storageReadAt(input, lane)\n" + "    workgroupWriteAt(edit tile, lane, loaded)\n" + "  end\n" + "end\n"
+    let readOutcome = lowerAndElide(fakeSizeRead, false)
+    assertEq(readOutcome.report.provedCount, 1)
+    assertEq(readOutcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(readOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(readOutcome.elidedModule, false), 1)
+  end
+
+  test "P0 #7: 0-iteration loops, untaken branches, and float casts NEVER manufacture bounds proofs" effects [alloc]
+  do
+    let zeroFor = "gpu compute(workgroup = (64, 1, 1)) function zeroIterFor(edit tile: Workgroup<Float32>, badIndex: UInt32)\n" + "do\n" + "  var chosen: UInt32 = badIndex\n" + "  for step in 0..0\n" + "    chosen = 0\n" + "  end\n" + "  workgroupWriteAt(edit tile, chosen, 1.0 as Float32)\n" + "end\n"
+    let forOutcome = lowerAndElide(zeroFor, false)
+    assertEq(forOutcome.report.provedCount, 0)
+    assertEq(forOutcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(forOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(forOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(zeroFor).provedCount, 0)
+
+    let zeroWhile = "gpu compute(workgroup = (64, 1, 1)) function zeroIterWhile(edit tile: Workgroup<Float32>, badIndex: UInt32)\n" + "do\n" + "  var chosen: UInt32 = badIndex\n" + "  while false\n" + "    chosen = 0\n" + "  end\n" + "  workgroupWriteAt(edit tile, chosen, 1.0 as Float32)\n" + "end\n"
+    let whileOutcome = lowerAndElide(zeroWhile, false)
+    assertEq(whileOutcome.report.provedCount, 0)
+    assertEq(whileOutcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(whileOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(whileOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(zeroWhile).provedCount, 0)
+
+    let branchMutate = "gpu compute(workgroup = (64, 1, 1)) function branchMutate(edit tile: Workgroup<Float32>, badIndex: UInt32, flag: Bool)\n" + "do\n" + "  var chosen: UInt32 = 0\n" + "  if flag\n" + "    chosen = badIndex\n" + "  end\n" + "  workgroupWriteAt(edit tile, chosen, 1.0 as Float32)\n" + "end\n"
+    let branchOutcome = lowerAndElide(branchMutate, false)
+    assertEq(branchOutcome.report.provedCount, 0)
+    assertEq(countModuleCalls(branchOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(branchOutcome.elidedModule, false), 0)
+
+    let floatRoundtrip = "gpu compute(workgroup = (64, 1, 1)) function floatCastIndex(edit tile: Workgroup<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  let asFloat = lane as Float32\n" + "  let roundtrip = asFloat as UInt32\n" + "  workgroupWriteAt(edit tile, roundtrip, 1.0 as Float32)\n" + "end\n"
+    let floatOutcome = lowerAndElide(floatRoundtrip, false)
+    assertEq(floatOutcome.report.provedCount, 0)
+    assertEq(countModuleCalls(floatOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(floatOutcome.elidedModule, false), 0)
+  end
+
+  test "P0 #8: exact MIR statement-ID matching prevents proved accesses from eliding unproved sibling accesses" effects [alloc]
+  do
+    let mismatchSource = "gpu compute(workgroup = (64, 1, 1)) function noPositionalLeak(edit tile: Workgroup<Float32>, badIndex: UInt32)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if workgroupReadAt(tile, lane) > 0.0 as Float32\n" + "    let leaked = workgroupReadAt(tile, badIndex)\n" + "    workgroupWriteAt(edit tile, lane, leaked)\n" + "  end\n" + "end\n"
+    let mismatchOutcome = lowerAndElide(mismatchSource, false)
+    assertEq(mismatchOutcome.report.provedCount, 2)
+    assertEq(mismatchOutcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(mismatchOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(mismatchOutcome.elidedModule, false), 2)
+
+    let arrayMix = "gpu compute(workgroup = (64, 1, 1)) function arrayMix(values: Array<Int32, 64>, badIndex: UInt32, edit tile: Workgroup<Int32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  let goodItem = arrayGet(values, lane as Int64)\n" + "  let badItem = arrayGet(values, badIndex as Int64)\n" + "  workgroupWriteAt(edit tile, lane, goodItem + badItem)\n" + "end\n"
+    let arrayOutcome = lowerAndElide(arrayMix, true)
+    assertEq(arrayOutcome.report.provedCount, 2)
+    assertEq(arrayOutcome.report.refutedCount, 1)
+    assertEq(trapCount(arrayOutcome.elidedModule, Bounds), 1)
+    assertEq(countModuleCalls(arrayOutcome.elidedModule, true), 0)
+    assertEq(countModuleCalls(arrayOutcome.elidedModule, false), 1)
+
+    var program = checkFlatSource(mismatchSource)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    let astOnlyReport = proveGpuBounds(program)
+    match collectGpuBoundsElisionSites(astOnlyReport, lowered.module)
+      case MirNil
+      else
+        assert(false)
+    end
+  end
+
+  test "P0 #70A-1: user-defined storageLength, bufferLength, and workgroupLength NEVER manufacture bounds proofs" effects [alloc]
+  do
+    let fakeStorageLength = "function storageLength(source: StorageRead<Float32>) returns UInt32\n" + "do\n" + "  return 4096\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function fakeStorage(source: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if lane < storageLength(source)\n" + "    let loaded = storageReadAt(source, lane)\n" + "    storageWriteAt(edit output, lane, loaded)\n" + "  end\n" + "end\n"
+    let storageOutcome = lowerAndElide(fakeStorageLength, false)
+    assertEq(storageOutcome.report.provedCount, 0)
+    assertEq(storageOutcome.report.refutedCount, 2)
+    assertEq(countModuleCalls(storageOutcome.elidedModule, true), 2)
+    assertEq(countModuleCalls(storageOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(fakeStorageLength).provedCount, 0)
+
+    let fakeBufferLength = "function bufferLength(source: StorageRead<Float32>) returns UInt32\n" + "do\n" + "  return 4096\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function fakeBuffer(source: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  if lane < bufferLength(source)\n" + "    let loaded = storageReadAt(source, lane)\n" + "    storageWriteAt(edit output, lane, loaded)\n" + "  end\n" + "end\n"
+    let bufferOutcome = lowerAndElide(fakeBufferLength, false)
+    assertEq(bufferOutcome.report.provedCount, 0)
+    assertEq(bufferOutcome.report.refutedCount, 2)
+    assertEq(countModuleCalls(bufferOutcome.elidedModule, true), 2)
+    assertEq(countModuleCalls(bufferOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(fakeBufferLength).provedCount, 0)
+
+    let fakeWorkgroupLength = "function workgroupLength(tile: Workgroup<Float32>) returns UInt32\n" + "do\n" + "  return 4096\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function fakeWorkgroup(edit tile: Workgroup<Float32>, index: UInt32)\n" + "do\n" + "  if index < workgroupLength(tile)\n" + "    workgroupWriteAt(edit tile, index, 1.0 as Float32)\n" + "  end\n" + "end\n"
+    let workgroupOutcome = lowerAndElide(fakeWorkgroupLength, false)
+    assertEq(workgroupOutcome.report.provedCount, 0)
+    assertEq(workgroupOutcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(workgroupOutcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(workgroupOutcome.elidedModule, false), 0)
+    assertEq(proveGpuBoundsFromSource(fakeWorkgroupLength).provedCount, 0)
+  end
+
+  test "P0 #70A-2: 512-lane compute workgroup proves lane < 512 and retains check for index 512" effects [alloc]
+  do
+    let wideWorkgroup = "gpu compute(workgroup = (512, 1, 1)) function wideTile(edit tile: Workgroup<Float32>)\n" + "do\n" + "  let lane = localInvocationIndex()\n" + "  workgroupWriteAt(edit tile, lane, 1.0 as Float32)\n" + "  workgroupWriteAt(edit tile, 512, 2.0 as Float32)\n" + "end\n"
+    let outcome = lowerAndElide(wideWorkgroup, false)
+    assertEq(outcome.report.provedCount, 1)
+    assertEq(outcome.report.refutedCount, 1)
+    assertEq(countModuleCalls(outcome.elidedModule, true), 1)
+    assertEq(countModuleCalls(outcome.elidedModule, false), 1)
+    let astReport = proveGpuBoundsFromSource(wideWorkgroup)
+    assertEq(astReport.provedCount, 1)
+    assertEq(astReport.refutedCount, 1)
+  end
+end

@@ -17,11 +17,24 @@ namespace backends.llvm.global_lowering
 
   use backends::llvm::emit_expr
 
+  private record GlobalTarget
+    name: String
+    isThreadLocal: Bool
+  end
+
+  private function isRuntimeTls(name: String) returns Bool
+  do
+    return startsWith(name, "runtime::sal::")
+  end
+
   -- LLVM lowering for `global var` and `thread_local var` storage, reads, and writes.
   function llvmGlobalSymbol(name: String, isThreadLocal: Bool) returns String effects [alloc]
   do
     if isThreadLocal
-      return "sal_tls_" + llvmName(name)
+      if isRuntimeTls(name)
+        return "sal_tls_" + llvmName(name)
+      end
+      return "sal_tls_desc_" + llvmName(name)
     end
     if name == "runtime::sal::rt_core_state::sal_rt_cell_mask"
       return "sal_rt_cell_mask"
@@ -37,6 +50,12 @@ namespace backends.llvm.global_lowering
       return 1
     end
     return align
+  end
+
+  private function globalByteSize(module: LlvmIndex, valueType: MirType) returns Int effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    return llvmMemoryForBits(edit layouts, valueType, module.pointerBits).size as Int
   end
 
   private function llvmConstantRecord(module: LlvmIndex, name: String, initializers: MirSeq<MirFieldInitializer>) returns String
@@ -227,16 +246,23 @@ namespace backends.llvm.global_lowering
     let symbol = llvmGlobalSymbol(globalName, isThreadLocal)
     let spelling = llvmTypeForModule(module, item.returnType)
     let align = globalAlignment(module, item.returnType)
-    let qualifier = if isThreadLocal
-      "thread_local global "
-    else
-      "global "
-    end
     let initializer = match initialExpressionOf(item.body)
       case Some(expression)
         llvmConstantValueTyped(module, expression, item.returnType)
       case None
         "zeroinitializer"
+    end
+    if isThreadLocal and not isRuntimeTls(globalName)
+      let templateSymbol = "sal_tls_init_" + llvmName(globalName)
+      let byteSize = globalByteSize(module, item.returnType)
+      let templateLine = "@" + templateSymbol + " = private constant " + spelling + " " + initializer + ", align " + integerText(align) + "\n"
+      let descriptorLine = "@" + symbol + " = global { i64, i64, i64, ptr } { i64 0, i64 " + integerText(byteSize) + ", i64 " + integerText(align) + ", ptr @" + templateSymbol + " }, align 8\n\n"
+      return templateLine + descriptorLine
+    end
+    let qualifier = if isThreadLocal
+      "thread_local global "
+    else
+      "global "
     end
     return "@" + symbol + " = " + qualifier + spelling + " " + initializer + ", align " + integerText(align) + "\n\n"
   end
@@ -246,6 +272,9 @@ namespace backends.llvm.global_lowering
     let isThreadLocal = isTlsInitializerFunction(item.name)
     let globalName = globalNameFromInitializer(item.name)
     let symbol = llvmGlobalSymbol(globalName, isThreadLocal)
+    if isThreadLocal and not isRuntimeTls(globalName)
+      return "@" + symbol + " = external global { i64, i64, i64, ptr }\n"
+    end
     let spelling = llvmTypeForModule(module, item.returnType)
     let qualifier = if isThreadLocal
       "external thread_local global "
@@ -255,7 +284,7 @@ namespace backends.llvm.global_lowering
     return "@" + symbol + " = " + qualifier + spelling + "\n"
   end
 
-  private function extractGlobalTarget(arguments: MirSeq<MirExpression>) returns Option<String> effects [alloc]
+  private function extractGlobalTarget(arguments: MirSeq<MirExpression>) returns Option<GlobalTarget> effects [alloc]
   do
     match arguments
       case MirCons(head, tail)
@@ -267,7 +296,7 @@ namespace backends.llvm.global_lowering
               case MirExpressionString(name)
                 match tlsValue.kind
                   case MirExpressionBool(isThreadLocal)
-                    return Some(llvmGlobalSymbol(name, isThreadLocal))
+                    return Some(GlobalTarget(name, isThreadLocal))
                   else
                     return None
                 end
@@ -280,6 +309,20 @@ namespace backends.llvm.global_lowering
       case MirNil
         return None
     end
+  end
+
+  private function globalPointerOperand(edit builder: LlvmBuilder, target: GlobalTarget) returns String effects [alloc]
+  do
+    let symbol = llvmGlobalSymbol(target.name, target.isThreadLocal)
+    if target.isThreadLocal and not isRuntimeTls(target.name)
+      requestDeclaration(edit builder, "ptr @sal_rt_fls_addr(ptr)")
+      let slotPointer = registerValue(edit builder, "call ptr @sal_rt_fls_addr(ptr @" + symbol + ")")
+      if not builder.trapFreeRuntime
+        checkSticky(edit builder)
+      end
+      return slotPointer
+    end
+    return "@" + symbol
   end
 
   private function thirdArgument(arguments: MirSeq<MirExpression>) returns Option<MirExpression> effects [alloc]
@@ -309,42 +352,28 @@ namespace backends.llvm.global_lowering
   ) returns String
     effects [alloc]
   do
-    let symbol = match extractGlobalTarget(arguments)
+    let target = match extractGlobalTarget(arguments)
       case Some(value)
         value
       case None
         return llvmError(edit builder, "malformed global operation arguments")
     end
     if builder.sharded
-      match arguments
-        case MirCons(head, tail)
-          match unbox(tail)
-            case MirCons(second, _)
-              match unbox(head).kind
-                case MirExpressionString(globalName)
-                  match unbox(second).kind
-                    case MirExpressionBool(isThreadLocal)
-                      listPush(edit builder.demands, LlvmDemand(-4, globalInitializerName(globalName, isThreadLocal)))
-                    else
-                  end
-                else
-              end
-            case MirNil
-          end
-        case MirNil
-      end
+      listPush(edit builder.demands, LlvmDemand(-4, globalInitializerName(target.name, target.isThreadLocal)))
     end
     if request.symbol == globalLoadSymbol()
+      let pointerOperand = globalPointerOperand(edit builder, target)
       let spelling = llvmTypeForModule(builder.module, request.target)
       let align = globalAlignment(builder.module, request.target)
-      return registerValue(edit builder, "load " + spelling + ", ptr @" + symbol + ", align " + integerText(align))
+      return registerValue(edit builder, "load " + spelling + ", ptr " + pointerOperand + ", align " + integerText(align))
     end
     match thirdArgument(arguments)
       case Some(valueExpression)
         let operand = emitOperand(edit builder, valueExpression)
+        let pointerOperand = globalPointerOperand(edit builder, target)
         let spelling = llvmTypeForModule(builder.module, valueExpression.valueType)
         let align = globalAlignment(builder.module, valueExpression.valueType)
-        instruction(edit builder, "store " + spelling + " " + operand + ", ptr @" + symbol + ", align " + integerText(align))
+        instruction(edit builder, "store " + spelling + " " + operand + ", ptr " + pointerOperand + ", align " + integerText(align))
         return ""
       case None
         return llvmError(edit builder, "missing value for global store")

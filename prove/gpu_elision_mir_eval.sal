@@ -1,0 +1,399 @@
+namespace prove.gpu_elision_mir_eval
+  use types::fir
+
+  use types::mir
+
+  use util::text
+
+  use kernels::mir_verify
+
+  use ir::mir_util
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::gpu_stages
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use prove::atoms
+
+  use prove::entail
+
+  use prove::formula
+
+  use prove::terms
+
+  use prove::types
+
+  use prove::gpu_elision_types
+
+  use prove::gpu_elision_state
+
+  use prove::gpu_elision_mir_state
+
+  record MirAccessSite
+    statementIndex: Int
+    expression: MirExpression
+  end
+
+  private record MirBoundsCheck
+    statementIndex: Int
+    accessKind: GpuAccessKind
+    bufferName: String
+    indexTerms: Linear
+    boundTerms: Linear
+  end
+
+  private function mirIsIntegerType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(_)
+        true
+      else
+        false
+    end
+  end
+
+  private function shortCalleeName(callee: String) returns String effects [alloc]
+  do
+    let parts = splitText(callee, "::")
+    let leaf = listGet(parts, listLength(parts) - 1)
+    let stripped = splitText(leaf, "$")
+    return listGet(stripped, 0)
+  end
+
+  private function isBufferLengthRuntimeSymbol(symbol: String) returns Bool
+  do
+    return symbol == "$gpu.buffer_length" or symbol == "$gpu.storage_length" or symbol == "$gpu.workgroup_length"
+  end
+
+  private function isBuiltinBufferLengthCall(index: FlatIndex, callee: String) returns Bool effects [alloc]
+  do
+    let shortName = shortCalleeName(callee)
+    if shortName != "bufferLength" and shortName != "storageLength" and shortName != "workgroupLength"
+      return false
+    end
+    let limit = index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(index.declarations, declaration)
+      if row.path != 0 and declarationKind(row) == declaredFunction()
+        let fullName = pathName(index.types, row.path, "::")
+        if fullName == callee or shortCalleeName(fullName) == shortName
+          return false
+        end
+      end
+    end
+    let total = listLength(index.declarations)
+    for declaration in limit..total
+      let row = listGet(index.declarations, declaration)
+      if row.path != 0 and declarationKind(row) == declaredFunction()
+        if shortCalleeName(pathName(index.types, row.path, "::")) == shortName
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function nthMirExpression(arguments: MirSeq<MirExpression>, target: Int) returns Option<MirExpression> effects [alloc]
+  do
+    var cursor = arguments
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          if position == target
+            return Some(unbox(head))
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function firstMirCallLocal(arguments: MirSeq<MirArgument>) returns String
+  do
+    return match arguments
+      case MirNil
+        ""
+      case MirCons(head, _)
+        match unbox(head)
+          case MirArgumentValue(value)
+            match value.kind
+              case MirExpressionLocal(name)
+                name
+              else
+                ""
+            end
+          case MirArgumentPlace(place)
+            mirPlaceRootName(place)
+        end
+    end
+  end
+
+  function mirVectorKindOfExpression(state: GpuMirState, expression: MirExpression) returns Int
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        getMirVectorKind(state, name)
+      case MirExpressionRuntime(symbol, _, _)
+        if symbol == "$gpu.local_invocation_id"
+          1
+        else if symbol == "$gpu.global_invocation_id"
+          2
+        else if symbol == "$gpu.workgroup_id"
+          3
+        else if symbol == "$gpu.num_workgroups"
+          4
+        else
+          0
+        end
+      else
+        0
+    end
+  end
+
+  private function recordMirObligation(context: GpuMirContext, edit state: GpuMirState, check: MirBoundsCheck) effects [alloc]
+  do
+    let verdict = if not check.indexTerms.isExact or not check.boundTerms.isExact
+      VerdictUnknown("non-linear GPU index or bound")
+    else
+      let lowerDecision = decide(edit state.table, state.facts, atMost(constantLinear(0), check.indexTerms))
+      let upperDecision = decide(edit state.table, state.facts, lessThan(check.indexTerms, check.boundTerms))
+      if lowerDecision == DecisionHolds and upperDecision == DecisionHolds
+        VerdictProved(TrustTier0)
+      else
+        VerdictRefuted(check.bufferName + " MIR bounds check not proved at stmt#" + integerText(check.statementIndex))
+      end
+    end
+    let elidable = check.statementIndex > 0 and isProved(verdict)
+    let accessIndex = state.nextAccessIndex
+    state.nextAccessIndex = accessIndex + 1
+    let origin = if check.statementIndex > 0
+      "gpu_mir:" + context.functionName + "#" + integerText(check.statementIndex)
+    else
+      "gpu_nested:" + context.functionName + "#" + integerText(accessIndex)
+    end
+    listPush(edit state.obligations, GpuBoundsObligation(context.functionName, accessIndex, check.statementIndex, check.accessKind, check.bufferName, origin, verdict, elidable))
+  end
+
+  function checkMirRuntimeAccess(context: GpuMirContext, edit state: GpuMirState, site: MirAccessSite) returns Bool
+    effects [alloc]
+  do
+    match site.expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        match gpuAccessKindFromRuntimeSymbol(symbol)
+          case Some(accessKind)
+            let rawName = match nthMirExpression(arguments, 0)
+              case Some(bufferExpression)
+                match bufferExpression.kind
+                  case MirExpressionLocal(localName)
+                    localName
+                  else
+                    ""
+                end
+              case None
+                ""
+            end
+            let bufferName = resolveMirBufferName(state, rawName)
+            let indexTerms = match nthMirExpression(arguments, 1)
+              case Some(indexExpression)
+                evaluateMirLinear(context, edit state, indexExpression)
+              case None
+                inexactLinear()
+            end
+            match nthMirExpression(arguments, 2)
+              case Some(valueExpression)
+                let _ = evaluateMirLinear(context, edit state, valueExpression)
+              case None
+            end
+            let boundTerms = match getMirBufferBound(state, bufferName)
+              case Some(found)
+                found
+              case None
+                let fallback = atomLinear(freshAtom(edit state.table))
+                state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), fallback))
+                fallback
+            end
+            let reportedName = if bufferName != ""
+              bufferName
+            else
+              rawName
+            end
+            recordMirObligation(context, edit state, MirBoundsCheck(site.statementIndex, accessKind, reportedName, indexTerms, boundTerms))
+            return true
+          case None
+            return false
+        end
+      else
+        return false
+    end
+  end
+
+  private function evaluateMirRuntime(context: GpuMirContext, edit state: GpuMirState, expression: MirExpression) returns Linear
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == rawSpelling(RawCast)
+          match nthMirExpression(arguments, 0)
+            case Some(innerExpression)
+              if mirIsIntegerType(expression.valueType) and mirIsIntegerType(innerExpression.valueType)
+                return evaluateMirLinear(context, edit state, innerExpression)
+              end
+              let _ = evaluateMirLinear(context, edit state, innerExpression)
+            case None
+          end
+          return inexactLinear()
+        end
+        if symbol == "$gpu.local_invocation_index"
+          let atom = atomLinear(freshAtom(edit state.table))
+          state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), atom))
+          if context.stageKind == gpuStageCompute() and context.workgroup.isValid and context.workgroup.totalInvocations > 0 and context.workgroup.totalInvocations <= gpuWorkgroupInvocationLimit()
+            state.facts = assume(edit state.table, state.facts, lessThan(atom, constantLinear(context.workgroup.totalInvocations as Int128)))
+          end
+          return atom
+        end
+        if symbol == "$simd.vec3u_get"
+          let vectorKind = match nthMirExpression(arguments, 0)
+            case Some(vectorExpression)
+              mirVectorKindOfExpression(state, vectorExpression)
+            case None
+              0
+          end
+          let laneLinear = match nthMirExpression(arguments, 1)
+            case Some(laneExpression)
+              evaluateMirLinear(context, edit state, laneExpression)
+            case None
+              inexactLinear()
+          end
+          if vectorKind != 0 and isConstant(laneLinear)
+            return mirVectorLaneLinear(context, edit state, VectorLaneQuery(vectorKind, laneLinear.offset as Int))
+          end
+          let unknownLane = atomLinear(freshAtom(edit state.table))
+          state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), unknownLane))
+          return unknownLane
+        end
+        if isBufferLengthRuntimeSymbol(symbol)
+          match nthMirExpression(arguments, 0)
+            case Some(bufferExpression)
+              match bufferExpression.kind
+                case MirExpressionLocal(localName)
+                  let resolved = resolveMirBufferName(state, localName)
+                  match getMirBufferBound(state, resolved)
+                    case Some(boundTerms)
+                      return boundTerms
+                    case None
+                  end
+                else
+              end
+            case None
+          end
+          return inexactLinear()
+        end
+        if checkMirRuntimeAccess(context, edit state, MirAccessSite(-1, expression))
+          return inexactLinear()
+        end
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let _ = evaluateMirLinear(context, edit state, unbox(head))
+              cursor = unbox(tail)
+          end
+        end
+        return inexactLinear()
+      else
+        return inexactLinear()
+    end
+  end
+
+  function evaluateMirLinear(context: GpuMirContext, edit state: GpuMirState, expression: MirExpression) returns Linear
+    effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(number)
+        constantLinear(number)
+      case MirExpressionLocal(name)
+        match getMirVariableTerm(state, name)
+          case Some(terms)
+            terms
+          case None
+            inexactLinear()
+        end
+      case MirExpressionCast(operandBox)
+        let inner = unbox(operandBox)
+        if mirIsIntegerType(expression.valueType) and mirIsIntegerType(inner.valueType)
+          evaluateMirLinear(context, edit state, inner)
+        else
+          let _ = evaluateMirLinear(context, edit state, inner)
+          inexactLinear()
+        end
+      case MirExpressionDeepClone(innerBox)
+        evaluateMirLinear(context, edit state, unbox(innerBox))
+      case MirExpressionUnary(operator, operandBox)
+        let operand = evaluateMirLinear(context, edit state, unbox(operandBox))
+        if operator == MirOperatorNegate
+          scaledLinear(operand, -1)
+        else
+          inexactLinear()
+        end
+      case MirExpressionBinary(operator, leftBox, rightBox)
+        let left = evaluateMirLinear(context, edit state, unbox(leftBox))
+        let right = evaluateMirLinear(context, edit state, unbox(rightBox))
+        if operator == MirOperatorAdd
+          linearSum(left, right)
+        else if operator == MirOperatorSubtract
+          linearDifference(left, right)
+        else if operator == MirOperatorMultiply
+          if isConstant(left)
+            scaledLinear(right, left.offset)
+          else if isConstant(right)
+            scaledLinear(left, right.offset)
+          else
+            inexactLinear()
+          end
+        else
+          inexactLinear()
+        end
+      case MirExpressionRuntime(_, _, _)
+        evaluateMirRuntime(context, edit state, expression)
+      case MirExpressionCall(callee, arguments)
+        if isBuiltinBufferLengthCall(context.index, callee)
+          let resolved = resolveMirBufferName(state, firstMirCallLocal(arguments))
+          match getMirBufferBound(state, resolved)
+            case Some(boundTerms)
+              return boundTerms
+            case None
+          end
+        end
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(argumentValue)
+                  let _ = evaluateMirLinear(context, edit state, argumentValue)
+                case MirArgumentPlace(place)
+                  havocMirVariable(edit state, mirPlaceRootName(place))
+              end
+              cursor = unbox(tail)
+          end
+        end
+        inexactLinear()
+      else
+        inexactLinear()
+    end
+  end
+end

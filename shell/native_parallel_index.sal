@@ -1,0 +1,340 @@
+namespace shell.native_entry
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use frontend::flat_check::parallel
+
+  use frontend::flat_check::run_join
+
+  use frontend::flat_check::run_resolve
+
+  use frontend::flat_check::run_rows
+
+  use frontend::flat_check::run_scan
+
+  use frontend::flat_check::table
+
+  private record ChunkWindow
+    chunkIndex: Int
+    chunkCount: Int
+  end
+
+  private record ParseChunkResult
+    chunkIndex: Int
+    hasErrors: Bool
+    scanned: ScannedRun
+  end
+
+  private record ResolveChunkResult
+    chunkIndex: Int
+    resolved: ResolvedRun
+  end
+
+  private function parseSourceChunk(
+    files: List<SourceFile>,
+    chunkIndex: Int,
+    chunkCount: Int
+  ) returns ParseChunkResult
+    effects [alloc]
+  do
+    let total = listLength(files)
+    let start = chunkIndex * total / chunkCount
+    let finish = (chunkIndex + 1) * total / chunkCount
+    var run = newHeaderRun()
+    for fileIndex in start..finish
+      readHeader(edit run, listGet(files, fileIndex).text, fileIndex as UInt32)
+    end
+    let hasErrors = listLength(run.parser.diagnostics) > 0
+    var activeParser = run.parser
+    let scanned = scanRun(take activeParser, run.sources, chunkIndex == chunkCount - 1)
+    return ParseChunkResult(chunkIndex, hasErrors, scanned)
+  end
+
+  private function parseDiskChunk(
+    paths: List<String>,
+    expectedLengths: List<Int>,
+    window: ChunkWindow
+  ) returns ParseChunkResult
+    effects [alloc, ffi]
+  do
+    let total = listLength(paths)
+    let start = window.chunkIndex * total / window.chunkCount
+    let finish = (window.chunkIndex + 1) * total / window.chunkCount
+    let checkLengths = listLength(expectedLengths) == total
+    var run = newHeaderRun()
+    var readFailed = false
+    for fileIndex in start..finish
+      let path = listGet(paths, fileIndex)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        readFailed = true
+        break
+      end
+      let source = nativeText(handle)
+      if checkLengths
+        let expected = listGet(expectedLengths, fileIndex)
+        if expected >= 0 and stringLength(source) != expected
+          readFailed = true
+          break
+        end
+      end
+      readHeader(edit run, source, fileIndex as UInt32)
+    end
+    let hasErrors = readFailed or listLength(run.parser.diagnostics) > 0
+    var activeParser = run.parser
+    let scanned = scanRun(take activeParser, run.sources, window.chunkIndex == window.chunkCount - 1)
+    return ParseChunkResult(window.chunkIndex, hasErrors, scanned)
+  end
+
+  private function parallelParseChunks(files: List<SourceFile>, workers: Int) returns List<Option<ParseChunkResult>>
+    effects [alloc, concurrent, ffi]
+  do
+    var scannedRuns: List<Option<ParseChunkResult>> = listNew()
+    for _ in 0..workers
+      listPush(edit scannedRuns, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<ParseChunkResult>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<ParseChunkResult>> = ChannelReceiver(handle: channel)
+    scope parseGroup do
+      for workerSlot in 0..workers
+        var workerSender = cloneCheckSender(edit sender)
+        spawn(edit parseGroup, take workerSender) do
+          let chunk = own(parseSourceChunk(files, workerSlot, workers))
+          select
+            case send(edit workerSender, take chunk)
+            case closed
+            case cancelled
+          end
+          closeCheckSender(take workerSender)
+        end
+      end
+      closeCheckSender(take sender)
+      var collected = 0
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let chunk = unbox(boxed)
+            listSet(edit scannedRuns, chunk.chunkIndex, Some(chunk))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeCheckReceiver(take receiver)
+    return scannedRuns
+  end
+
+  private function parallelParseDiskChunks(
+    paths: List<String>,
+    expectedLengths: List<Int>,
+    workers: Int
+  ) returns List<Option<ParseChunkResult>>
+    effects [alloc, concurrent, ffi]
+  do
+    var scannedRuns: List<Option<ParseChunkResult>> = listNew()
+    for _ in 0..workers
+      listPush(edit scannedRuns, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<ParseChunkResult>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<ParseChunkResult>> = ChannelReceiver(handle: channel)
+    scope parseGroup do
+      for workerSlot in 0..workers
+        var workerSender = cloneCheckSender(edit sender)
+        spawn(edit parseGroup, take workerSender) do
+          let chunk = own(parseDiskChunk(paths, expectedLengths, ChunkWindow(workerSlot, workers)))
+          select
+            case send(edit workerSender, take chunk)
+            case closed
+            case cancelled
+          end
+          closeCheckSender(take workerSender)
+        end
+      end
+      closeCheckSender(take sender)
+      var collected = 0
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let chunk = unbox(boxed)
+            listSet(edit scannedRuns, chunk.chunkIndex, Some(chunk))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeCheckReceiver(take receiver)
+    return scannedRuns
+  end
+
+  private function parallelResolveChunks(sharedJoin: ProgramJoin) returns List<Option<ResolveChunkResult>>
+    effects [alloc, concurrent, ffi]
+  do
+    let resolveCount = listLength(sharedJoin.runs)
+    var resolvedChunks: List<Option<ResolveChunkResult>> = listNew()
+    for _ in 0..resolveCount
+      listPush(edit resolvedChunks, None)
+    end
+    let channel = sal_rt_chan_new(resolveCount)
+    var sender: ChannelSender<Own<ResolveChunkResult>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<ResolveChunkResult>> = ChannelReceiver(handle: channel)
+    scope resolveGroup do
+      for slot in 0..resolveCount
+        var workerSender = cloneCheckSender(edit sender)
+        spawn(edit resolveGroup, take workerSender) do
+          let result = own(ResolveChunkResult(slot, resolveRun(sharedJoin, slot)))
+          select
+            case send(edit workerSender, take result)
+            case closed
+            case cancelled
+          end
+          closeCheckSender(take workerSender)
+        end
+      end
+      closeCheckSender(take sender)
+      var collected = 0
+      while collected < resolveCount
+        select
+          case recv(edit receiver) => boxed
+            let item = unbox(boxed)
+            listSet(edit resolvedChunks, item.chunkIndex, Some(item))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeCheckReceiver(take receiver)
+    return resolvedChunks
+  end
+
+  private function finishScannedChunks(
+    scannedRuns: List<Option<ParseChunkResult>>,
+    strictImports: Bool
+  ) returns Option<FlatIndex>
+    effects [alloc, concurrent, ffi]
+  do
+    var join = newProgramJoin(strictImports)
+    for slot in 0..listLength(scannedRuns)
+      match listGet(scannedRuns, slot)
+        case None
+          return None
+        case Some(chunk)
+          if chunk.hasErrors
+            return None
+          end
+          var part = chunk.scanned
+          joinScan(edit join, edit part)
+          if join.isBroken
+            return None
+          end
+      end
+    end
+    for slot in 0..listLength(join.runs)
+      let rows = movedRows(join, slot)
+      placeRows(edit join.index, rows)
+    end
+    let resolvedChunks = parallelResolveChunks(join)
+    for slot in 0..listLength(resolvedChunks)
+      match listGet(resolvedChunks, slot)
+        case None
+          return None
+        case Some(item)
+          addResolved(edit join, slot, item.resolved)
+      end
+    end
+    let index = finishJoin(edit join)
+    if listLength(index.reports.keys) > 0 or not hasCleanGraph(index)
+      return None
+    end
+    return Some(index)
+  end
+
+  private function parallelIndexSources(files: List<SourceFile>, strictImports: Bool) returns Option<FlatIndex>
+    effects [alloc, concurrent, ffi]
+  do
+    let workers = checkWorkerCount(listLength(files))
+    ensureCheckFiberStack()
+    sal_rt_sched_init(workers)
+    let scannedRuns = parallelParseChunks(files, workers)
+    let result = finishScannedChunks(scannedRuns, strictImports)
+    sal_rt_sched_shutdown()
+    return result
+  end
+
+  private function parallelCheckSources(files: List<SourceFile>, strictImports: Bool) returns Option<CheckedFlatProgram>
+    effects [alloc, concurrent, ffi]
+  do
+    let workers = checkWorkerCount(listLength(files))
+    if listLength(files) < 16 or workers <= 1
+      let serial = checkFlatSources(files, strictImports)
+      if listLength(serial.diagnostics) == 0 and hasCleanGraph(serial.index)
+        return Some(serial)
+      end
+      return None
+    end
+    ensureCheckFiberStack()
+    sal_rt_sched_init(workers)
+    let scannedRuns = parallelParseChunks(files, workers)
+    let indexed = finishScannedChunks(scannedRuns, strictImports)
+    match indexed
+      case None
+        sal_rt_sched_shutdown()
+        return None
+      case Some(found)
+        var index = found
+        let checked = parallelCheckBodiesActive(edit index, workers)
+        sal_rt_sched_shutdown()
+        match checked
+          case None
+            return None
+          case Some(bodies)
+            return Some(CheckedFlatProgram(index, bodies, listNew()))
+        end
+    end
+  end
+
+  private function parallelCheckDiskPaths(
+    paths: List<String>,
+    expectedLengths: List<Int>,
+    strictImports: Bool
+  ) returns Option<CheckedFlatProgram>
+    effects [alloc, concurrent, ffi]
+  do
+    let workers = checkWorkerCount(listLength(paths))
+    if listLength(paths) < 16 or workers <= 1
+      return None
+    end
+    ensureCheckFiberStack()
+    sal_rt_sched_init(workers)
+    let scannedRuns = parallelParseDiskChunks(paths, expectedLengths, workers)
+    let indexed = finishScannedChunks(scannedRuns, strictImports)
+    match indexed
+      case None
+        sal_rt_sched_shutdown()
+        return None
+      case Some(found)
+        var index = found
+        let checked = parallelCheckBodiesActive(edit index, workers)
+        sal_rt_sched_shutdown()
+        match checked
+          case None
+            return None
+          case Some(bodies)
+            return Some(CheckedFlatProgram(index, bodies, listNew()))
+        end
+    end
+  end
+end

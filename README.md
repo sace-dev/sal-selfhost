@@ -1,6 +1,6 @@
 # `sal-selfhost` — Self-Hosted SAL Compiler (Stage 1)
 
-SAL is a compiled systems language with mutable value semantics, declared effects, linear `Result`s and contracts that can be tested or proved. There is no garbage collector and there are no lifetime annotations.
+SAL is a compiled systems language with mutable value semantics, declared effects, linear `must` types, mandatory `Result` handling, and contracts that can be tested or proved. There is no garbage collector and there are no lifetime annotations.
 
 This repository is the SAL compiler written in SAL. The compiler is called `sal3`. It compiles itself, and the output is byte-identical from one generation to the next. To build it from source you start from an earlier `sal3`.
 

@@ -1,0 +1,315 @@
+namespace prove.gpu_elision_mir
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::gpu_stages
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use prove::atoms
+
+  use prove::entail
+
+  use prove::formula
+
+  use prove::terms
+
+  use prove::types
+
+  use prove::gpu_elision_types
+
+  use prove::gpu_elision_mir_state
+
+  use prove::gpu_elision_mir_eval
+
+  use prove::gpu_elision_mir_cond
+
+  private record MirLocalBinding
+    name: String
+    value: MirExpression
+  end
+
+  private function bindMirLocal(context: GpuMirContext, edit state: GpuMirState, binding: MirLocalBinding) effects [alloc]
+  do
+    let vectorKind = mirVectorKindOfExpression(state, binding.value)
+    let bufferTarget = match binding.value.kind
+      case MirExpressionLocal(sourceName)
+        resolveMirBufferName(state, sourceName)
+      else
+        ""
+    end
+    let boolPredicate = if binding.value.valueType == MirTypeBool
+      mirConditionFormula(context, edit state, binding.value)
+    else
+      None
+    end
+    let terms = evaluateMirLinear(context, edit state, binding.value)
+    clearMirVariableMetadata(edit state, binding.name)
+    if vectorKind != 0
+      setMirVectorKind(edit state, binding.name, vectorKind)
+    end
+    if bufferTarget != ""
+      setMirBufferAlias(edit state, binding.name, bufferTarget)
+    end
+    if isSome(boolPredicate)
+      setMirBooleanFormula(edit state, binding.name, boolPredicate)
+    end
+    setMirVariableTerm(edit state, binding.name, terms)
+  end
+
+  private function walkMirIf(context: GpuMirContext, edit state: GpuMirState, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirIf(condition, thenBody, elseBody)
+        let _ = evaluateMirLinear(context, edit state, condition)
+        let preBranch = snapshotMirState(state)
+        assumeMirCondition(context, edit state, MirConditionQuery(condition, true))
+        walkMirStatements(context, edit state, thenBody)
+        restoreMirState(edit state, preBranch)
+        assumeMirCondition(context, edit state, MirConditionQuery(condition, false))
+        walkMirStatements(context, edit state, elseBody)
+        restoreMirState(edit state, preBranch)
+        havocMirAssigned(edit state, thenBody)
+        havocMirAssigned(edit state, elseBody)
+        let thenExits = mirBlockCannotFallThrough(thenBody)
+        let elseExits = mirBlockCannotFallThrough(elseBody)
+        match elseBody
+          case MirNil
+            if thenExits
+              assumeMirCondition(context, edit state, MirConditionQuery(condition, false))
+            end
+          else
+            match thenBody
+              case MirNil
+                if elseExits
+                  assumeMirCondition(context, edit state, MirConditionQuery(condition, true))
+                end
+              else
+            end
+        end
+      else
+    end
+  end
+
+  private function walkMirLoop(context: GpuMirContext, edit state: GpuMirState, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, inner)
+        let lower = evaluateMirLinear(context, edit state, rangeStart)
+        let upper = evaluateMirLinear(context, edit state, rangeEnd)
+        havocMirAssigned(edit state, inner)
+        let postHavoc = snapshotMirState(state)
+        let counter = atomLinear(freshAtom(edit state.table))
+        match valueType
+          case MirTypeInteger(width)
+            let ranges = mirIntegerRangeFormulas(width, counter)
+            for slot in 0..listLength(ranges)
+              state.facts = assume(edit state.table, state.facts, listGet(ranges, slot))
+            end
+          else
+        end
+        if lower.isExact
+          state.facts = assume(edit state.table, state.facts, atMost(lower, counter))
+        end
+        if upper.isExact
+          state.facts = assume(edit state.table, state.facts, lessThan(counter, upper))
+        end
+        clearMirVariableMetadata(edit state, loopVariable)
+        setMirVariableTerm(edit state, loopVariable, counter)
+        walkMirStatements(context, edit state, inner)
+        restoreMirState(edit state, postHavoc)
+      case MirWhile(condition, inner)
+        havocMirAssigned(edit state, inner)
+        let postHavoc = snapshotMirState(state)
+        let _ = evaluateMirLinear(context, edit state, condition)
+        assumeMirCondition(context, edit state, MirConditionQuery(condition, true))
+        walkMirStatements(context, edit state, inner)
+        restoreMirState(edit state, postHavoc)
+      else
+    end
+  end
+
+  private function walkMirMatch(context: GpuMirContext, edit state: GpuMirState, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirMatch(scrutinee, arms)
+        let _ = evaluateMirLinear(context, edit state, scrutinee)
+        let preMatch = snapshotMirState(state)
+        var armCursor = arms
+        while true
+          match armCursor
+            case MirNil
+              break
+            case MirCons(armHead, armTail)
+              restoreMirState(edit state, preMatch)
+              walkMirStatements(context, edit state, unbox(armHead).body)
+              armCursor = unbox(armTail)
+          end
+        end
+        restoreMirState(edit state, preMatch)
+        var havocCursor = arms
+        while true
+          match havocCursor
+            case MirNil
+              break
+            case MirCons(armHead, armTail)
+              havocMirAssigned(edit state, unbox(armHead).body)
+              havocCursor = unbox(armTail)
+          end
+        end
+      else
+    end
+  end
+
+  private function walkMirStatements(context: GpuMirContext, edit state: GpuMirState, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          state.statementIndex = state.statementIndex + 1
+          let siteIndex = state.statementIndex
+          match statement
+            case MirTrapIf(condition, code, _)
+              if code == Bounds
+                let dead = mirTrapNeverFires(context, edit state, condition)
+                let verdict = if dead
+                  VerdictProved(TrustTier0)
+                else
+                  VerdictRefuted("MIR bounds trap not proved dead at stmt#" + integerText(siteIndex))
+                end
+                let accessIndex = state.nextAccessIndex
+                state.nextAccessIndex = accessIndex + 1
+                let origin = "gpu_mir:" + context.functionName + "#" + integerText(siteIndex)
+                listPush(edit state.obligations, GpuBoundsObligation(context.functionName, accessIndex, siteIndex, GpuFixedArrayIndex, "array", origin, verdict, dead))
+              else if code == Contract
+                assumeMirCondition(context, edit state, MirConditionQuery(condition, false))
+              end
+            case MirLet(name, _, value)
+              let matched = checkMirRuntimeAccess(context, edit state, MirAccessSite(siteIndex, value))
+              if matched
+                clearMirVariableMetadata(edit state, name)
+                setMirVariableTerm(edit state, name, inexactLinear())
+              else
+                bindMirLocal(context, edit state, MirLocalBinding(name, value))
+              end
+            case MirAssign(place, value)
+              let matched = checkMirRuntimeAccess(context, edit state, MirAccessSite(siteIndex, value))
+              match place
+                case PlaceLocal(name, _)
+                  if matched
+                    clearMirVariableMetadata(edit state, name)
+                    setMirVariableTerm(edit state, name, inexactLinear())
+                  else
+                    bindMirLocal(context, edit state, MirLocalBinding(name, value))
+                  end
+                case PlaceField(_, _, _)
+                  if not matched
+                    let _ = evaluateMirLinear(context, edit state, value)
+                  end
+                  havocMirVariable(edit state, mirPlaceRootName(place))
+              end
+            case MirExpressionStatement(value)
+              if not checkMirRuntimeAccess(context, edit state, MirAccessSite(siteIndex, value))
+                let _ = evaluateMirLinear(context, edit state, value)
+              end
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  if not checkMirRuntimeAccess(context, edit state, MirAccessSite(siteIndex, value))
+                    let _ = evaluateMirLinear(context, edit state, value)
+                  end
+                case None
+              end
+            case MirIf(_, _, _)
+              walkMirIf(context, edit state, statement)
+            case MirForRange(_, _, _, _, _)
+              walkMirLoop(context, edit state, statement)
+            case MirWhile(_, _)
+              walkMirLoop(context, edit state, statement)
+            case MirMatch(_, _)
+              walkMirMatch(context, edit state, statement)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function findGpuDeclarationRow(index: FlatIndex, targetName: String) returns Option<DeclarationRow> effects [alloc]
+  do
+    let limit = index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(index.declarations, declaration)
+      if row.node != 0 and row.path != 0 and declarationKind(row) == declaredFunction()
+        if hasFlag(nodeAt(index.tree, row.node), flagGpu()) and pathName(index.types, row.path, "::") == targetName
+          return Some(row)
+        end
+      end
+    end
+    return None
+  end
+
+  -- Proves GPU bounds directly on MIR, binding every obligation to its exact MIR `statementIndex`.
+  function analyzeGpuMirBounds(index: FlatIndex, executable: MirModule) returns GpuBoundsReport effects [alloc]
+  do
+    var obligations: List<GpuBoundsObligation> = listNew()
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          match findGpuDeclarationRow(index, routine.name)
+            case Some(row)
+              let functionNode = nodeAt(index.tree, row.node)
+              let stageNodeId = functionGpuStage(index.tree, functionNode)
+              let stageKind = if stageNodeId != 0
+                nodeExtra(nodeAt(index.tree, stageNodeId))
+              else
+                0
+              end
+              let workgroup = gpuWorkgroupSize(index, stageNodeId)
+              let context = GpuMirContext(index, routine.name, stageKind, workgroup)
+              var state = newGpuMirState()
+              initializeMirShaderParameters(context, edit state, GpuMirRoutineTarget(row, routine))
+              walkMirStatements(context, edit state, routine.body)
+              for position in 0..listLength(state.obligations)
+                listPush(edit obligations, listGet(state.obligations, position))
+              end
+            case None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var provedCount = 0
+    var refutedCount = 0
+    var unknownCount = 0
+    for position in 0..listLength(obligations)
+      let item = listGet(obligations, position)
+      if isProved(item.verdict)
+        provedCount = provedCount + 1
+      else if isRefuted(item.verdict)
+        refutedCount = refutedCount + 1
+      else
+        unknownCount = unknownCount + 1
+      end
+    end
+    return GpuBoundsReport(obligations, provedCount, refutedCount, unknownCount)
+  end
+end

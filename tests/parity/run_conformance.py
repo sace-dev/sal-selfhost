@@ -7,7 +7,7 @@ from conformance_c11_rt import ensure_runtime_object, run_c11
 from conformance_hosts import run_js, run_kotlin, run_swift
 from conformance_native import run_native, run_vm, run_wasm
 from conformance_rust import run_rust
-from conformance_types import ALL_BACKENDS, DEFAULT_TIMEOUT, Fixture, Outcome, discover_fixtures, matches_reference
+from conformance_types import ALL_BACKENDS, DEFAULT_TIMEOUT, Fixture, Outcome, discover_fixtures, is_pinned_unsupported, matches_reference
 
 HERE = Path(__file__).resolve().parent
 
@@ -52,10 +52,13 @@ def evaluate_fixture(fixture: Fixture, targets: List[str], compiler: str, root_t
         evaluated[backend] = {}
         for entry in fixture.entries:
             ref, obs = ref_source[entry.name], raw[backend][entry.name]
-            if entry.expected_trap and (ref.status != "TRAP" or ref.trap != entry.expected_trap):
-                verdict, detail = "FAIL", f"ref {ref} != expected trap {entry.expected_trap}"
+            if obs.status == "UNSUPPORTED_EXPLICIT":
+                if is_pinned_unsupported(fixture, backend, entry.name):
+                    verdict, detail = "UNSUPPORTED_EXPLICIT", obs.detail
+                else:
+                    verdict, detail = "FAIL", f"unexpected UNSUPPORTED_EXPLICIT on {backend}: {obs.detail}"
             else:
-                verdict, detail = matches_reference(backend, obs, ref)
+                verdict, detail = matches_reference(backend, obs, ref, entry.expected_trap)
             evaluated[backend][entry.name] = {"verdict": verdict, "detail": detail, "outcome": obs.__dict__}
     return evaluated
 
