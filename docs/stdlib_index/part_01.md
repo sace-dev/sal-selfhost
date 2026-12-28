@@ -192,6 +192,33 @@ stdlib.audio::triOsc | function triOsc(read phase: Int32) returns Int32 effects 
 stdlib.audio::wrapPhase | function wrapPhase(read phase: Int32) returns Int32 effects none | ensures result >= 0 and result < 1024
 stdlib.audio::Adsr | record Adsr { attackSamples: Int32, decaySamples: Int32, sustainQ10: Int32, releaseSamples: Int32 }
 
+### stdlib.audio.output
+stdlib.audio.output::AudioBackendKind | choice AudioBackendKind = AudioBackendCoreAudio | AudioBackendAlsa | AudioBackendWinMm | AudioBackendWebAudio | AudioBackendNull
+stdlib.audio.output::audioPlayBufferBlocking | function audioPlayBufferBlocking(read config: stdlib::audio::output::AudioOutputConfig, read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw, io]
+stdlib.audio.output::audioProbeBackend | function audioProbeBackend() returns stdlib::audio::output::AudioDeviceDetails effects [alloc, ffi, hw]
+stdlib.audio.output::coreAudioLibraryPath | function coreAudioLibraryPath() returns String effects none
+stdlib.audio.output::loadAlsaProcedures | function loadAlsaProcedures() returns Result<stdlib::audio::output::AlsaProcedures, String> effects [alloc, ffi, hw]
+stdlib.audio.output::loadCoreAudioProcedures | function loadCoreAudioProcedures() returns Result<stdlib::audio::output::CoreAudioProcedures, String> effects [alloc, ffi, hw]
+stdlib.audio.output::loadWinMmProcedures | function loadWinMmProcedures() returns Result<stdlib::audio::output::WinMmProcedures, String> effects [alloc, ffi, hw]
+stdlib.audio.output::playAlsaBlocking | function playAlsaBlocking(read bufferFrames: Int32, read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw]
+stdlib.audio.output::playCoreAudioBlocking | function playCoreAudioBlocking(read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw, io]
+stdlib.audio.output::playWinMmBlocking | function playWinMmBlocking(read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw, io]
+stdlib.audio.output::AlsaProcedures | record AlsaProcedures { libraryHandle: UInt64, pcmOpen: UInt64, pcmSetParameters: UInt64, pcmWriteInterleaved: UInt64, pcmDrain: UInt64, pcmClose: UInt64 }
+stdlib.audio.output::AudioDeviceDetails | record AudioDeviceDetails { backend: stdlib::audio::output::AudioBackendKind, available: Bool, libraryName: String, sampleRate: Int32, channels: Int32 }
+stdlib.audio.output::AudioOutputConfig | record AudioOutputConfig { sampleRate: Int32, channels: Int32, bufferFrames: Int32, headless: Bool }
+stdlib.audio.output::CoreAudioProcedures | record CoreAudioProcedures { libraryHandle: UInt64, newOutput: UInt64, allocateBuffer: UInt64, enqueueBuffer: UInt64, startQueue: UInt64, stopQueue: UInt64, disposeQueue: UInt64 }
+stdlib.audio.output::WinMmProcedures | record WinMmProcedures { libraryHandle: UInt64, waveOutOpen: UInt64, waveOutPrepareHeader: UInt64, waveOutWrite: UInt64, waveOutUnprepareHeader: UInt64, waveOutClose: UInt64 }
+
+### stdlib.audio.wav
+stdlib.audio.wav::AudioSampleFormat | choice AudioSampleFormat = Pcm16 | Float32Pcm
+stdlib.audio.wav::WavError | choice WavError = WavInvalidHeader | WavUnsupportedFormat(reason: String) | WavTruncatedData
+stdlib.audio.wav::audioFloat32ToPcm16 | function audioFloat32ToPcm16(read sample: Float32) returns Int32 effects none
+stdlib.audio.wav::audioPcm16ToFloat32 | function audioPcm16ToFloat32(read sample: Int32) returns Float32 effects none
+stdlib.audio.wav::audioRenderSineClip | function audioRenderSineClip(read frequencyHz: Int32, read sampleRate: Int32, read sampleCount: Int) returns stdlib::audio::wav::AudioBuffer effects [alloc]
+stdlib.audio.wav::wavDecode | function wavDecode(read data: Bytes) returns Result<stdlib::audio::wav::AudioBuffer, stdlib::audio::wav::WavError> effects [alloc]
+stdlib.audio.wav::wavEncodePcm16 | function wavEncodePcm16(read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Bytes, stdlib::audio::wav::WavError> effects [alloc]
+stdlib.audio.wav::AudioBuffer | record AudioBuffer { sampleRate: Int32, channels: Int32, samplesPcm16: List<Int32> }
+
 ### stdlib.bytes (1/2)
 stdlib.bytes::BufError | choice BufError = UnexpectedEof | InvalidVarint | VarintOverflow | OutOfBounds | LengthTooLarge
 stdlib.bytes::INT24_MAX | function INT24_MAX() returns Int32 effects none | ensures result == 8388607
@@ -313,46 +340,3 @@ stdlib.bytes::Octets3 | record Octets3 { b0: UInt8, b1: UInt8, b2: UInt8 }
 stdlib.bytes::Octets4 | record Octets4 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8 }
 stdlib.bytes::Octets6 | record Octets6 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8, b5: UInt8 }
 stdlib.bytes::Octets8 | record Octets8 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8, b5: UInt8, b6: UInt8, b7: UInt8 }
-
-### stdlib.compress
-stdlib.compress::CompressErrorKind | choice CompressErrorKind = UnexpectedEof | InvalidHeader | InvalidBlockType | InvalidHuffmanCode | InvalidDistance | InvalidChecksum | InvalidLength | CorruptStream | OutputTooLarge
-stdlib.compress::compressFail | function compressFail(read kind: stdlib::compress::CompressErrorKind, read message: String) returns stdlib::compress::CompressError effects none
-stdlib.compress::compressPushU16Le | function compressPushU16Le(edit output: Bytes, read value: UInt32) returns Unit effects [alloc]
-stdlib.compress::compressPushU32Le | function compressPushU32Le(edit output: Bytes, read value: UInt32) returns Unit effects [alloc]
-stdlib.compress::compressReadU16Le | function compressReadU16Le(read data: Bytes, read offset: Int) returns UInt32 effects none
-stdlib.compress::compressReadU32Le | function compressReadU32Le(read data: Bytes, read offset: Int) returns UInt32 effects none
-stdlib.compress::crc32 | function crc32(read data: Bytes) returns UInt32 effects none
-stdlib.compress::crc32StepByte | function crc32StepByte(read state: UInt32, read byte: UInt8) returns UInt32 effects none
-stdlib.compress::crc32UpdateBytes | function crc32UpdateBytes(read state: UInt32, read data: Bytes) returns UInt32 effects none
-stdlib.compress::deflateAlignByte | function deflateAlignByte(edit reader: stdlib::compress::DeflateBitReader) returns Unit effects none
-stdlib.compress::deflateBitReaderNew | function deflateBitReaderNew(read startOffset: Int) returns stdlib::compress::DeflateBitReader effects none
-stdlib.compress::deflateBitWriterNew | function deflateBitWriterNew() returns stdlib::compress::DeflateBitWriter effects [alloc]
-stdlib.compress::deflateCodeLengthOrder | function deflateCodeLengthOrder(read index: Int) returns Int effects none
-stdlib.compress::deflateCompress | function deflateCompress(read data: Bytes) returns Bytes effects [alloc]
-stdlib.compress::deflateCompressFixed | function deflateCompressFixed(read data: Bytes) returns Bytes effects [alloc]
-stdlib.compress::deflateCompressStored | function deflateCompressStored(read data: Bytes) returns Bytes effects [alloc]
-stdlib.compress::deflateDecompress | function deflateDecompress(read data: Bytes) returns Result<Bytes, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::deflateDecompressFromOffset | function deflateDecompressFromOffset(read data: Bytes, read startOffset: Int) returns Result<stdlib::compress::DeflateDecodeResult, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::deflateDistanceEntry | function deflateDistanceEntry(read code: Int) returns stdlib::compress::DeflateCodeEntry effects none
-stdlib.compress::deflateFixedTables | function deflateFixedTables() returns Result<stdlib::compress::HuffmanPair, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::deflateFlushBits | function deflateFlushBits(edit writer: stdlib::compress::DeflateBitWriter) returns Unit effects [alloc]
-stdlib.compress::deflateLengthEntry | function deflateLengthEntry(read code: Int) returns stdlib::compress::DeflateCodeEntry effects none
-stdlib.compress::deflateReadBits | function deflateReadBits(read data: Bytes, edit reader: stdlib::compress::DeflateBitReader, read count: Int) returns Result<Int, stdlib::compress::CompressError> effects none
-stdlib.compress::deflateReverseBits | function deflateReverseBits(read code: Int, read width: Int) returns UInt32 effects none
-stdlib.compress::deflateUnreadBytes | function deflateUnreadBytes(read reader: stdlib::compress::DeflateBitReader) returns Int effects none
-stdlib.compress::deflateWriteBits | function deflateWriteBits(edit writer: stdlib::compress::DeflateBitWriter, read bits: UInt32, read count: Int) returns Unit effects [alloc]
-stdlib.compress::gzipCompress | function gzipCompress(read data: Bytes) returns Bytes effects [alloc]
-stdlib.compress::gzipDecompress | function gzipDecompress(read data: Bytes) returns Result<Bytes, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::huffmanBuild | function huffmanBuild(read lengths: List<Int>, read symbolCount: Int) returns Result<stdlib::compress::HuffmanTable, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::huffmanDecode | function huffmanDecode(read data: Bytes, edit reader: stdlib::compress::DeflateBitReader, read table: stdlib::compress::HuffmanTable) returns Result<Int, stdlib::compress::CompressError> effects none
-stdlib.compress::lz4Compress | function lz4Compress(read data: Bytes) returns Bytes effects [alloc]
-stdlib.compress::lz4CompressBlock | function lz4CompressBlock(read data: Bytes) returns Bytes effects [alloc]
-stdlib.compress::lz4Decompress | function lz4Decompress(read data: Bytes) returns Result<Bytes, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::lz4DecompressBlock | function lz4DecompressBlock(read data: Bytes, read outputLimitBytes: Int) returns Result<Bytes, stdlib::compress::CompressError> effects [alloc]
-stdlib.compress::CompressError | record CompressError { kind: stdlib::compress::CompressErrorKind, message: String }
-stdlib.compress::DeflateBitReader | record DeflateBitReader { byteOffset: Int, bitBuffer: UInt32, bitCount: Int }
-stdlib.compress::DeflateBitWriter | record DeflateBitWriter { output: Bytes, bitBuffer: UInt32, bitCount: Int }
-stdlib.compress::DeflateCodeEntry | record DeflateCodeEntry { base: Int, extraBits: Int }
-stdlib.compress::DeflateDecodeResult | record DeflateDecodeResult { data: Bytes, bytesConsumed: Int }
-stdlib.compress::HuffmanPair | record HuffmanPair { literalTable: stdlib::compress::HuffmanTable, distanceTable: stdlib::compress::HuffmanTable }
-stdlib.compress::HuffmanTable | record HuffmanTable { counts: List<Int>, symbols: List<Int>, maximumBits: Int }

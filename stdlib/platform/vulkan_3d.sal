@@ -1,0 +1,409 @@
+namespace stdlib.platform.vulkan_3d
+  use stdlib::platform::dynlib
+
+  use stdlib::platform::vulkan_constants
+
+  use stdlib::platform::vulkan_abi
+
+  use stdlib::platform::vulkan_structs
+
+  use stdlib::platform::vulkan_core
+
+  use stdlib::platform::vulkan_resources
+
+  use stdlib::platform::vulkan_offscreen
+
+  use stdlib::platform::vulkan_2d_structs
+
+  use stdlib::platform::vulkan_2d
+
+  use stdlib::platform::vulkan_3d_structs
+
+  -- Pure-SAL Vulkan 1.3 multi-pass 3D renderer:
+  --   Pass 1 (optional): Directional shadow map (Depth32Float) + vkCmdPipelineBarrier2 depth transition
+  --   Pass 2 (required): Main 3D PBR + Reversed-Z Depth32Float (32-byte vertices, UInt32 indices)
+  --   Pass 3 (optional): Load-preserving 2D instanced HUD overlay (VK_ATTACHMENT_LOAD_OP_LOAD)
+  --   RGBA8 staging readback.
+
+  private record Scene3dExecution
+    colorImage: UInt64
+    shadowImage: UInt64
+    stagingBuffer: UInt64
+    shadowObjects: VulkanPass3dObjects
+    shadowDraws: List<VulkanUploadedDraw3d>
+    mainObjects: VulkanPass3dObjects
+    mainDraws: List<VulkanUploadedDraw3d>
+    hudObjects: VulkanHudObjects3d
+  end
+
+  private record RecordPassState
+    commandBuffer: UInt64
+    execution: Scene3dExecution
+    request: VulkanScene3dRequest
+  end
+
+  private record Scene3dPrepared
+    colorImage: VulkanImageAllocation
+    depthImage: VulkanImageAllocation
+    whiteImage: VulkanImageAllocation
+    samplerHandle: UInt64
+    shadowImage: VulkanImageAllocation
+    shadowObjects: VulkanPass3dObjects
+    shadowDraws: List<VulkanUploadedDraw3d>
+    mainObjects: VulkanPass3dObjects
+    mainDraws: List<VulkanUploadedDraw3d>
+    hudObjects: VulkanHudObjects3d
+  end
+
+  private function clearDepthFloat(reversedDepth: Bool) returns Float32
+  do
+    if reversedDepth
+      return 0.0 as Float32
+    end
+    return 1.0 as Float32
+  end
+
+  private function recordShadowPass(context: VulkanContext, state: RecordPassState) returns Result<Bool, String>
+    effects [alloc, ffi, hw]
+  do
+    let shadow = state.request.shadowPass
+    if not shadow.enabled
+      return Ok(true)
+    end
+    let barrier2Procedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdPipelineBarrier2")
+    let beginPassProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdBeginRenderPass")
+    let endPassProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdEndRenderPass")
+    let bindPipelineProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdBindPipeline")
+    if barrier2Procedure == 0 as UInt64
+      return Err("Vulkan 1.3 vkCmdPipelineBarrier2 missing for shadow depth transition")
+    end
+    let depthStages = vkPipelineStage2EarlyFragmentTestsBit() | vkPipelineStage2LateFragmentTestsBit()
+    var toDepthAttachment = vkBuildImageBarrier2AspectPack(VkImageBarrier2AspectFields(
+      imageHandle: state.execution.shadowImage,
+      aspectMask: vkImageAspectDepthBit(),
+      sourceStageMask: vkPipelineStage2TopOfPipeBit(),
+      sourceAccessMask: 0 as UInt64,
+      targetStageMask: depthStages,
+      targetAccessMask: vkAccess2DepthStencilAttachmentWriteBit(),
+      oldLayout: vkImageLayoutUndefined(),
+      newLayout: vkImageLayoutDepthStencilAttachmentOptimal(),
+    ))
+    let _ = vkCall2(barrier2Procedure, VulkanCall2(first: state.commandBuffer, second: toDepthAttachment.createBuffer.address))
+    vkFreeOwnedDescriptorPack(edit toDepthAttachment)
+
+    var depthClear = nativeBufferAllocate(16)
+    bytesWriteF32Le(depthClear, 0, clearDepthFloat(shadow.reversedDepth))
+    var shadowPassBegin = vkBuildRenderPassBeginMultiDescriptor(VkRenderPassBeginMultiFields(
+      renderPass: state.execution.shadowObjects.renderPass,
+      framebuffer: state.execution.shadowObjects.framebuffer,
+      width: shadow.width as UInt32,
+      height: shadow.height as UInt32,
+      clearValueCount: 1 as UInt32,
+      clearValueAddress: depthClear.address,
+    ))
+    let _ = vkCall3(beginPassProcedure, VulkanCall3(first: state.commandBuffer, second: shadowPassBegin.address, third: 0 as UInt64))
+    let _ = vkCall3(bindPipelineProcedure, VulkanCall3(first: state.commandBuffer, second: 0 as UInt64, third: state.execution.shadowObjects.pipeline))
+    vkRecordIndexedDraws3d(context, DrawLoop3dInput(
+      commandBuffer: state.commandBuffer,
+      pipelineLayout: state.execution.shadowObjects.pipelineLayout,
+      draws: state.execution.shadowDraws,
+    ))
+    let _ = vkCall1(endPassProcedure, state.commandBuffer)
+    nativeBufferFree(edit shadowPassBegin)
+    nativeBufferFree(edit depthClear)
+
+    var toShaderRead = vkBuildImageBarrier2AspectPack(VkImageBarrier2AspectFields(
+      imageHandle: state.execution.shadowImage,
+      aspectMask: vkImageAspectDepthBit(),
+      sourceStageMask: vkPipelineStage2LateFragmentTestsBit(),
+      sourceAccessMask: vkAccess2DepthStencilAttachmentWriteBit(),
+      targetStageMask: vkPipelineStage2FragmentShaderBit(),
+      targetAccessMask: vkAccess2ShaderReadBit(),
+      oldLayout: vkImageLayoutDepthStencilAttachmentOptimal(),
+      newLayout: vkImageLayoutShaderReadOnlyOptimal(),
+    ))
+    let _ = vkCall2(barrier2Procedure, VulkanCall2(first: state.commandBuffer, second: toShaderRead.createBuffer.address))
+    vkFreeOwnedDescriptorPack(edit toShaderRead)
+    return Ok(true)
+  end
+
+  private function recordMainAndHudPasses(context: VulkanContext, state: RecordPassState) effects [alloc, ffi, hw]
+  do
+    let beginPassProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdBeginRenderPass")
+    let endPassProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdEndRenderPass")
+    let bindPipelineProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdBindPipeline")
+    let bindSetsProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdBindDescriptorSets")
+    let drawProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdDraw")
+    let copyProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkCmdCopyImageToBuffer")
+    let request = state.request
+    let execution = state.execution
+    let commandBuffer = state.commandBuffer
+
+    var clearValues = nativeBufferAllocate(32)
+    bytesWriteF32Le(clearValues, 0, request.clearColor.red)
+    bytesWriteF32Le(clearValues, 4, request.clearColor.green)
+    bytesWriteF32Le(clearValues, 8, request.clearColor.blue)
+    bytesWriteF32Le(clearValues, 12, request.clearColor.alpha)
+    bytesWriteF32Le(clearValues, 16, clearDepthFloat(request.reversedDepth))
+    var mainPassBegin = vkBuildRenderPassBeginMultiDescriptor(VkRenderPassBeginMultiFields(
+      renderPass: execution.mainObjects.renderPass,
+      framebuffer: execution.mainObjects.framebuffer,
+      width: request.width as UInt32,
+      height: request.height as UInt32,
+      clearValueCount: 2 as UInt32,
+      clearValueAddress: clearValues.address,
+    ))
+    let _ = vkCall3(beginPassProcedure, VulkanCall3(first: commandBuffer, second: mainPassBegin.address, third: 0 as UInt64))
+    let _ = vkCall3(bindPipelineProcedure, VulkanCall3(first: commandBuffer, second: 0 as UInt64, third: execution.mainObjects.pipeline))
+    vkRecordIndexedDraws3d(context, DrawLoop3dInput(
+      commandBuffer: commandBuffer,
+      pipelineLayout: execution.mainObjects.pipelineLayout,
+      draws: execution.mainDraws,
+    ))
+    let _ = vkCall1(endPassProcedure, commandBuffer)
+    nativeBufferFree(edit mainPassBegin)
+    nativeBufferFree(edit clearValues)
+
+    if execution.hudObjects.enabled and request.hudOverlay.instanceCount > 0 as UInt32
+      var hudPassBegin = vkBuildRenderPassBeginMultiDescriptor(VkRenderPassBeginMultiFields(
+        renderPass: execution.hudObjects.pipelineResources.renderPass,
+        framebuffer: execution.hudObjects.pipelineResources.framebuffer,
+        width: request.width as UInt32,
+        height: request.height as UInt32,
+        clearValueCount: 0 as UInt32,
+        clearValueAddress: 0 as UInt64,
+      ))
+      let _ = vkCall3(beginPassProcedure, VulkanCall3(first: commandBuffer, second: hudPassBegin.address, third: 0 as UInt64))
+      let _ = vkCall3(bindPipelineProcedure, VulkanCall3(first: commandBuffer, second: 0 as UInt64, third: execution.hudObjects.pipelineResources.pipeline))
+      var hudSetSlot = nativeBufferAllocate(8)
+      bytesWriteU64Le(hudSetSlot, 0, execution.hudObjects.pipelineResources.descriptorSet)
+      let _ = vkCall8(bindSetsProcedure, VulkanCall8(
+        first: commandBuffer,
+        second: 0 as UInt64,
+        third: execution.hudObjects.pipelineResources.pipelineLayout,
+        fourth: 0 as UInt64,
+        fifth: 1 as UInt64,
+        sixth: hudSetSlot.address,
+        seventh: 0 as UInt64,
+        eighth: 0 as UInt64,
+      ))
+      nativeBufferFree(edit hudSetSlot)
+      let _ = vkCall5(drawProcedure, VulkanCall5(
+        first: commandBuffer,
+        second: 6 as UInt64,
+        third: request.hudOverlay.instanceCount as UInt64,
+        fourth: 0 as UInt64,
+        fifth: 0 as UInt64,
+      ))
+      let _ = vkCall1(endPassProcedure, commandBuffer)
+      nativeBufferFree(edit hudPassBegin)
+    end
+
+    var copyRegion = vkBuildBufferImageCopyDescriptor(request.width as UInt32, request.height as UInt32)
+    let _ = vkCall6(copyProcedure, VulkanCall6(
+      first: commandBuffer,
+      second: execution.colorImage,
+      third: vkImageLayoutTransferSourceOptimal() as UInt64,
+      fourth: execution.stagingBuffer,
+      fifth: 1 as UInt64,
+      sixth: copyRegion.address,
+    ))
+    nativeBufferFree(edit copyRegion)
+  end
+
+  private function recordAndSubmitScene3d(
+    context: VulkanContext,
+    execution: Scene3dExecution,
+    request: VulkanScene3dRequest
+  ) returns Result<Bool, String>
+    effects [alloc, ffi, hw]
+  do
+    let allocateProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkAllocateCommandBuffers")
+    let freeProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkFreeCommandBuffers")
+    let beginProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkBeginCommandBuffer")
+    let endProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkEndCommandBuffer")
+    var allocateDescriptor = vkBuildCommandBufferAllocateDescriptor(context.commandPool)
+    var commandSlot = nativeBufferAllocate(8)
+    let allocateStatus = vkCall3(allocateProcedure, VulkanCall3(first: context.device, second: allocateDescriptor.address, third: commandSlot.address))
+    nativeBufferFree(edit allocateDescriptor)
+    let commandBuffer = bytesReadU64Le(commandSlot, 0)
+    if not vkStatusSuccess(allocateStatus) or commandBuffer == 0 as UInt64
+      nativeBufferFree(edit commandSlot)
+      return Err("vkAllocateCommandBuffers for 3D scene failed")
+    end
+    var beginDescriptor = vkBuildCommandBufferBeginDescriptor()
+    let beginStatus = vkCall2(beginProcedure, VulkanCall2(first: commandBuffer, second: beginDescriptor.address))
+    nativeBufferFree(edit beginDescriptor)
+    if not vkStatusSuccess(beginStatus)
+      let _ = vkCall4(freeProcedure, VulkanCall4(first: context.device, second: context.commandPool, third: 1 as UInt64, fourth: commandSlot.address))
+      nativeBufferFree(edit commandSlot)
+      return Err("vkBeginCommandBuffer for 3D scene failed")
+    end
+    let recordState = RecordPassState(commandBuffer: commandBuffer, execution: execution, request: request)
+    let outcome: Result<Bool, String> = match recordShadowPass(context, recordState)
+      case Err(reason)
+        Err(reason)
+      case Ok(_)
+        recordMainAndHudPasses(context, recordState)
+        if vkStatusSuccess(vkCall1(endProcedure, commandBuffer))
+          vkExecuteCommandSlotWithFence(context, commandSlot.address)
+        else
+          Err("vkEndCommandBuffer for 3D scene failed")
+        end
+    end
+    let _ = vkCall4(freeProcedure, VulkanCall4(first: context.device, second: context.commandPool, third: 1 as UInt64, fourth: commandSlot.address))
+    nativeBufferFree(edit commandSlot)
+    return outcome
+  end
+
+  private function destroyPreparedScene3d(context: VulkanContext, edit prepared: Scene3dPrepared) effects [alloc, ffi, hw]
+  do
+    vkDestroyHudObjects3d(context, edit prepared.hudObjects)
+    vkDestroyPass3dObjects(context, edit prepared.mainObjects)
+    vkDestroyUploadedDraw3dList(context, edit prepared.mainDraws)
+    vkDestroyPass3dObjects(context, edit prepared.shadowObjects)
+    vkDestroyUploadedDraw3dList(context, edit prepared.shadowDraws)
+    vkDestroyImageAllocation(context, edit prepared.shadowImage)
+    vkDestroyDeviceObject(context, "vkDestroySampler", prepared.samplerHandle)
+    vkDestroyImageAllocation(context, edit prepared.whiteImage)
+    vkDestroyImageAllocation(context, edit prepared.depthImage)
+    vkDestroyImageAllocation(context, edit prepared.colorImage)
+    prepared.samplerHandle = 0 as UInt64
+  end
+
+  private function setupShadowAndMain3d(
+    context: VulkanContext,
+    edit prepared: Scene3dPrepared,
+    request: VulkanScene3dRequest
+  ) returns Result<Bool, String>
+    effects [alloc, ffi, hw]
+  do
+    if request.shadowPass.enabled
+      if request.shadowPass.width <= 0 as Int32 or request.shadowPass.height <= 0 as Int32
+        return Err("Shadow map dimensions must be positive")
+      end
+      prepared.shadowImage = try vkCreateDepthTargetImage(context, VulkanDepthImageRequest(
+        width: request.shadowPass.width as UInt32,
+        height: request.shadowPass.height as UInt32,
+        shaderReadable: true,
+      ))
+      prepared.shadowDraws = try vkUploadDraw3dList(context, request.shadowPass.draws, prepared.whiteImage)
+      prepared.shadowObjects = try vkBuildShadowPass3dObjects(context, prepared.shadowImage, request.shadowPass)
+      let _ = try vkBindShadowDrawDescriptors3d(context, prepared.shadowObjects, edit prepared.shadowDraws)
+    end
+    let hasHud = request.hudOverlay.enabled and request.hudOverlay.instanceCount > 0 as UInt32
+    let shadowView = if request.shadowPass.enabled and prepared.shadowImage.imageViewHandle != 0 as UInt64
+      prepared.shadowImage.imageViewHandle
+    else
+      prepared.whiteImage.imageViewHandle
+    end
+    let mainTargets = VulkanMainTargets3d(
+      colorImage: prepared.colorImage,
+      depthImage: prepared.depthImage,
+      shadowImageView: shadowView,
+      samplerHandle: prepared.samplerHandle,
+      hasHudOverlay: hasHud,
+    )
+    prepared.mainDraws = try vkUploadDraw3dList(context, request.draws, prepared.whiteImage)
+    prepared.mainObjects = try vkBuildMainPass3dObjects(context, mainTargets, request)
+    let _ = try vkBindMainDrawDescriptors3d(context, VulkanBindDraws3dRequest(objects: prepared.mainObjects, targets: mainTargets), edit prepared.mainDraws)
+    if hasHud
+      prepared.hudObjects = try vkBuildHudOverlay3dObjects(context, prepared.colorImage, request)
+    end
+    return Ok(true)
+  end
+
+  function vulkanRenderScene3dOffscreen(
+    context: VulkanContext,
+    request: VulkanScene3dRequest
+  ) returns Result<VulkanReadback, String>
+    effects [alloc, ffi, hw]
+  do
+    if request.width <= 0 as Int32 or request.height <= 0 as Int32
+      return Err("Offscreen 3D dimensions must be positive")
+    end
+    let emptyImage = VulkanImageAllocation(imageHandle: 0 as UInt64, memoryHandle: 0 as UInt64, imageViewHandle: 0 as UInt64)
+    let emptyShadowDraws: List<VulkanUploadedDraw3d> = listNew()
+    let emptyMainDraws: List<VulkanUploadedDraw3d> = listNew()
+    var prepared = Scene3dPrepared(
+      colorImage: emptyImage,
+      depthImage: emptyImage,
+      whiteImage: emptyImage,
+      samplerHandle: 0 as UInt64,
+      shadowImage: emptyImage,
+      shadowObjects: vkEmptyPass3dObjects(),
+      shadowDraws: emptyShadowDraws,
+      mainObjects: vkEmptyPass3dObjects(),
+      mainDraws: emptyMainDraws,
+      hudObjects: vkEmptyHudObjects3d(),
+    )
+    let baseOutcome: Result<Bool, String> = match vkCreateColorTargetImage(context, request.width as UInt32, request.height as UInt32)
+      case Err(reason)
+        Err(reason)
+      case Ok(colorImage)
+        prepared.colorImage = colorImage
+        match vkCreateDepthTargetImage(context, VulkanDepthImageRequest(width: request.width as UInt32, height: request.height as UInt32, shaderReadable: false))
+          case Err(reason)
+            Err(reason)
+          case Ok(depthImage)
+            prepared.depthImage = depthImage
+            match vkCreateWhiteTexture3d(context)
+              case Err(reason)
+                Err(reason)
+              case Ok(whiteImage)
+                prepared.whiteImage = whiteImage
+                match vkCreateLinearSampler(context)
+                  case Err(reason)
+                    Err(reason)
+                  case Ok(sampler)
+                    prepared.samplerHandle = sampler
+                    setupShadowAndMain3d(context, edit prepared, request)
+                end
+            end
+        end
+    end
+    let pixelByteCount = request.width as Int * request.height as Int * 4
+    var stagingBuffer = VulkanBufferAllocation(bufferHandle: 0 as UInt64, memoryHandle: 0 as UInt64, byteLength: 0 as UInt64)
+    let readbackResult: Result<List<UInt8>, String> = match baseOutcome
+      case Err(reason)
+        Err(reason)
+      case Ok(_)
+        match vkCreateHostBuffer(context, pixelByteCount as UInt64, vkBufferUsageTransferTargetBit())
+          case Err(reason)
+            Err(reason)
+          case Ok(createdStaging)
+            stagingBuffer = createdStaging
+            let execution = Scene3dExecution(
+              colorImage: prepared.colorImage.imageHandle,
+              shadowImage: prepared.shadowImage.imageHandle,
+              stagingBuffer: stagingBuffer.bufferHandle,
+              shadowObjects: prepared.shadowObjects,
+              shadowDraws: prepared.shadowDraws,
+              mainObjects: prepared.mainObjects,
+              mainDraws: prepared.mainDraws,
+              hudObjects: prepared.hudObjects,
+            )
+            match recordAndSubmitScene3d(context, execution, request)
+              case Ok(_)
+                vkReadHostBytes(context, stagingBuffer, pixelByteCount)
+              case Err(reason)
+                Err(reason)
+            end
+        end
+    end
+    vkDestroyBufferAllocation(context, edit stagingBuffer)
+    destroyPreparedScene3d(context, edit prepared)
+    match readbackResult
+      case Ok(pixels)
+        return Ok(VulkanReadback(
+          width: request.width,
+          height: request.height,
+          pixels: pixels,
+          deviceName: context.deviceName,
+          isSoftwareLavapipe: context.isSoftwareLavapipe,
+        ))
+      case Err(reason)
+        return Err(reason)
+    end
+  end
+end

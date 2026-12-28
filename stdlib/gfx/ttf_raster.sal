@@ -1,0 +1,266 @@
+namespace stdlib.gfx.ttf
+  use stdlib::gfx::font
+
+  -- Pure-SAL TrueType glyph rasterizer entrypoints and power-of-2 RGBA8 ASCII atlas packer.
+
+  record TtfRasterGlyph
+    codePoint: Int32
+    glyphId: Int32
+    width: Int32
+    height: Int32
+    bearingLeft: Float32
+    bearingTop: Float32
+    advanceWidth: Float32
+    coverageAlpha: List<UInt8>
+    isSignedDistance: Bool
+  end
+
+  record TtfRasterOptions
+    pixelHeight: Float32
+    isSignedDistance: Bool
+  end
+
+  private record AtlasBlitSlot
+    targetX: Int32
+    targetY: Int32
+    atlasWidth: Int32
+  end
+
+  -- Rasterizes a glyph using either 4x4 supersampled anti-aliasing or signed-distance-field mode.
+  function ttfRasterizeGlyphStyled(
+    font: TtfFont,
+    codePoint: Int32,
+    options: TtfRasterOptions
+  ) returns Result<TtfRasterGlyph, FontError>
+    effects [alloc]
+  do
+    if options.pixelHeight <= 0.0
+      return Err(FontOutOfBounds("Rasterization pixelHeight must be positive"))
+    end
+    let glyphId = ttfGlyphId(font, codePoint)
+    let outline = try ttfGlyphOutline(font, glyphId)
+    let scale = options.pixelHeight / font.unitsPerEm as Float32
+    let advanceWidth = ttfHorizontalAdvance(font, glyphId) as Float32 * scale
+    let pointCount = listLength(outline.points)
+    if pointCount == 0 or listLength(outline.contourEnds) == 0
+      return Ok(TtfRasterGlyph(
+        codePoint: codePoint,
+        glyphId: glyphId,
+        width: 0,
+        height: 0,
+        bearingLeft: ttfLeftSideBearing(font, glyphId) as Float32 * scale,
+        bearingTop: 0.0,
+        advanceWidth: advanceWidth,
+        coverageAlpha: listNew(),
+        isSignedDistance: options.isSignedDistance,
+      ))
+    end
+    let firstPoint = listGet(outline.points, 0)
+    var lowestX = firstPoint.pointX
+    var highestX = firstPoint.pointX
+    var lowestY = firstPoint.pointY
+    var highestY = firstPoint.pointY
+    for pointIndex in 1..pointCount
+      let point = listGet(outline.points, pointIndex)
+      lowestX = f32Min(lowestX, point.pointX)
+      highestX = f32Max(highestX, point.pointX)
+      lowestY = f32Min(lowestY, point.pointY)
+      highestY = f32Max(highestY, point.pointY)
+    end
+    let padding: Int32 = if options.isSignedDistance
+      4
+    else
+      1
+    end
+    let leftPixel = f32Floor(lowestX * scale) as Int32 - padding
+    let rightPixel = f32Ceil(highestX * scale) as Int32 + padding
+    let topPixel = f32Floor((0.0 - highestY) * scale) as Int32 - padding
+    let bottomPixel = f32Ceil((0.0 - lowestY) * scale) as Int32 + padding
+    let bitmapWidth = if rightPixel > leftPixel
+      rightPixel - leftPixel
+    else
+      1
+    end
+    let bitmapHeight = if bottomPixel > topPixel
+      bottomPixel - topPixel
+    else
+      1
+    end
+    var edges: List<TtfRasterEdge> = listNew()
+    var contourStart = 0
+    for contourIndex in 0..listLength(outline.contourEnds)
+      let contourEnd = listGet(outline.contourEnds, contourIndex) as Int
+      ttfFlattenContour(edit edges, outline, TtfContourFlattenTask(
+        startIndex: contourStart,
+        endIndex: contourEnd,
+        scale: scale,
+        leftPixel: leftPixel,
+        topPixel: topPixel,
+      ))
+      contourStart = contourEnd + 1
+    end
+    let grid = TtfRasterGridSize(width: bitmapWidth, height: bitmapHeight)
+    let coverage = if options.isSignedDistance
+      ttfRasterizeEdgesSdf(edges, grid)
+    else
+      ttfRasterizeEdgesAntialiased(edges, grid)
+    end
+    return Ok(TtfRasterGlyph(
+      codePoint: codePoint,
+      glyphId: glyphId,
+      width: bitmapWidth,
+      height: bitmapHeight,
+      bearingLeft: leftPixel as Float32,
+      bearingTop: (0 - topPixel) as Float32,
+      advanceWidth: advanceWidth,
+      coverageAlpha: coverage,
+      isSignedDistance: options.isSignedDistance,
+    ))
+  end
+
+  -- Rasterizes a single TrueType glyph with 4x4 supersampled non-zero winding anti-aliasing.
+  function ttfRasterizeGlyph(
+    font: TtfFont,
+    codePoint: Int32,
+    pixelHeight: Float32
+  ) returns Result<TtfRasterGlyph, FontError>
+    effects [alloc]
+  do
+    return ttfRasterizeGlyphStyled(font, codePoint, TtfRasterOptions(pixelHeight: pixelHeight, isSignedDistance: false))
+  end
+
+  private function atlasFitsDimension(glyphs: List<TtfRasterGlyph>, dimension: Int32) returns Bool
+  do
+    var cursorX: Int32 = 1
+    var cursorY: Int32 = 1
+    var shelfHeight: Int32 = 0
+    for glyphIndex in 0..listLength(glyphs)
+      let glyph = listGet(glyphs, glyphIndex)
+      if glyph.width > 0 and glyph.height > 0
+        if glyph.width + 2 > dimension or glyph.height + 2 > dimension
+          return false
+        end
+        if cursorX + glyph.width + 1 > dimension
+          cursorX = 1
+          cursorY = cursorY + shelfHeight + 1
+          shelfHeight = 0
+        end
+        if cursorY + glyph.height + 1 > dimension
+          return false
+        end
+        cursorX = cursorX + glyph.width + 1
+        if glyph.height > shelfHeight
+          shelfHeight = glyph.height
+        end
+      end
+    end
+    return true
+  end
+
+  private function blitGlyphToAtlas(edit pixels: List<UInt8>, glyph: TtfRasterGlyph, slot: AtlasBlitSlot) effects [alloc]
+  do
+    let glyphWidth = glyph.width as Int
+    let glyphHeight = glyph.height as Int
+    let atlasWidth = slot.atlasWidth as Int
+    let baseX = slot.targetX as Int
+    let baseY = slot.targetY as Int
+    for row in 0..glyphHeight
+      for column in 0..glyphWidth
+        let alphaByte = listGet(glyph.coverageAlpha, row * glyphWidth + column)
+        let targetOffset = ((baseY + row) * atlasWidth + baseX + column) * 4
+        listSet(edit pixels, targetOffset + 3, alphaByte)
+      end
+    end
+  end
+
+  -- Packs printable ASCII (32..126) into a power-of-2 RGBA8 FontAtlas with configurable AA or SDF mode.
+  function ttfBuildAsciiAtlasWithMode(font: TtfFont, options: TtfRasterOptions) returns Result<FontAtlas, FontError>
+    effects [alloc]
+  do
+    var glyphs: List<TtfRasterGlyph> = listNew()
+    for glyphOffset in 0..95
+      let rasterized = try ttfRasterizeGlyphStyled(font, (32 + glyphOffset) as Int32, options)
+      listPush(edit glyphs, rasterized)
+    end
+    var atlasSize: Int32 = 64
+    while atlasSize < 4096 and not atlasFitsDimension(glyphs, atlasSize)
+      atlasSize = atlasSize * 2
+    end
+    if not atlasFitsDimension(glyphs, atlasSize)
+      return Err(FontOutOfBounds("ASCII glyph atlas exceeds maximum 4096x4096 texture size"))
+    end
+    let pixelCount = atlasSize as Int * atlasSize as Int
+    var pixels: List<UInt8> = listNew()
+    for _ in 0..pixelCount
+      listPush(edit pixels, 255)
+      listPush(edit pixels, 255)
+      listPush(edit pixels, 255)
+      listPush(edit pixels, 0)
+    end
+    var metrics: List<FontGlyphMetric> = listNew()
+    var cursorX: Int32 = 1
+    var cursorY: Int32 = 1
+    var shelfHeight: Int32 = 0
+    let inverseDimension = 1.0 / atlasSize as Float32
+    for glyphIndex in 0..listLength(glyphs)
+      let glyph = listGet(glyphs, glyphIndex)
+      var uvLeft: Float32 = 0.0
+      var uvTop: Float32 = 0.0
+      var uvRight: Float32 = 0.0
+      var uvBottom: Float32 = 0.0
+      if glyph.width > 0 and glyph.height > 0
+        if cursorX + glyph.width + 1 > atlasSize
+          cursorX = 1
+          cursorY = cursorY + shelfHeight + 1
+          shelfHeight = 0
+        end
+        blitGlyphToAtlas(edit pixels, glyph, AtlasBlitSlot(targetX: cursorX, targetY: cursorY, atlasWidth: atlasSize))
+        uvLeft = cursorX as Float32 * inverseDimension
+        uvTop = cursorY as Float32 * inverseDimension
+        uvRight = (cursorX + glyph.width) as Float32 * inverseDimension
+        uvBottom = (cursorY + glyph.height) as Float32 * inverseDimension
+        cursorX = cursorX + glyph.width + 1
+        if glyph.height > shelfHeight
+          shelfHeight = glyph.height
+        end
+      end
+      listPush(edit metrics, FontGlyphMetric(
+        codePoint: glyph.codePoint,
+        atlasLeft: uvLeft,
+        atlasTop: uvTop,
+        atlasRight: uvRight,
+        atlasBottom: uvBottom,
+        bearingLeft: glyph.bearingLeft,
+        bearingTop: glyph.bearingTop,
+        glyphWidth: glyph.width as Float32,
+        glyphHeight: glyph.height as Float32,
+        advanceWidth: glyph.advanceWidth,
+      ))
+    end
+    let scale = options.pixelHeight / font.unitsPerEm as Float32
+    let ascent = font.ascent as Float32 * scale
+    let lineHeight = (font.ascent - font.descent + font.lineGap) as Float32 * scale
+    return Ok(FontAtlas(
+      textureWidth: atlasSize,
+      textureHeight: atlasSize,
+      pixelsRgba8: pixels,
+      pixelHeight: options.pixelHeight,
+      lineHeight: lineHeight,
+      ascent: ascent,
+      isSignedDistance: options.isSignedDistance,
+      metrics: metrics,
+    ))
+  end
+
+  -- Packs printable ASCII (32..126) into a power-of-2 anti-aliased RGBA8 FontAtlas.
+  function ttfBuildAsciiAtlas(font: TtfFont, pixelHeight: Float32) returns Result<FontAtlas, FontError> effects [alloc]
+  do
+    return ttfBuildAsciiAtlasWithMode(font, TtfRasterOptions(pixelHeight: pixelHeight, isSignedDistance: false))
+  end
+
+  -- Packs printable ASCII (32..126) into a power-of-2 signed-distance-field RGBA8 FontAtlas.
+  function ttfBuildAsciiSdfAtlas(font: TtfFont, pixelHeight: Float32) returns Result<FontAtlas, FontError> effects [alloc]
+  do
+    return ttfBuildAsciiAtlasWithMode(font, TtfRasterOptions(pixelHeight: pixelHeight, isSignedDistance: true))
+  end
+end

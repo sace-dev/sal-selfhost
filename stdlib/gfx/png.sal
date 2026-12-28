@@ -1,0 +1,338 @@
+namespace stdlib.gfx.png
+  use stdlib::compress
+
+  -- Pure-SAL spec-compliant PNG decoder (color types 0/2/3/4/6, bit depths 1/2/4/8/16,
+  -- all 5 scanline filters, Adam7 interlacing, PLTE/tRNS, multi-IDAT, CRC-32 checks)
+  -- and RGBA8 PNG encoder.
+
+  private record PngParsedChunks
+    context: PngColorContext
+    imageData: Bytes
+  end
+
+  private record PngRange
+    startOffset: Int
+    endOffset: Int
+  end
+
+  private record PngPassDecodeState
+    context: PngColorContext
+    inflated: Bytes
+    pass: PngPassGeometry
+    bytesPerPixel: Int
+  end
+
+  private function pngReadU32Be(data: Bytes, offset: Int) returns UInt32
+  do
+    let byteZero = bytesGet(data, offset) as UInt32
+    let byteOne = bytesGet(data, offset + 1) as UInt32
+    let byteTwo = bytesGet(data, offset + 2) as UInt32
+    let byteThree = bytesGet(data, offset + 3) as UInt32
+    return byteZero << 24 | byteOne << 16 | byteTwo << 8 | byteThree
+  end
+
+  private function pngPushU32Be(edit output: Bytes, value: UInt32) effects [alloc]
+  do
+    bytesPush(edit output, (value >> 24 & 255) as UInt8)
+    bytesPush(edit output, (value >> 16 & 255) as UInt8)
+    bytesPush(edit output, (value >> 8 & 255) as UInt8)
+    bytesPush(edit output, (value & 255) as UInt8)
+  end
+
+  private function pngRangeCrc32(data: Bytes, range: PngRange) returns UInt32
+  do
+    var crc: UInt32 = 4294967295
+    for index in range.startOffset..range.endOffset
+      crc = crc32StepByte(crc, bytesGet(data, index))
+    end
+    return crc ^ 4294967295
+  end
+
+  private function pngHasValidSignature(data: Bytes) returns Bool
+  do
+    if bytesLength(data) < 8
+      return false
+    end
+    return bytesGet(data, 0) == 137 and bytesGet(data, 1) == 80 and bytesGet(data, 2) == 78 and bytesGet(data, 3) == 71 and bytesGet(data, 4) == 13 and bytesGet(data, 5) == 10 and bytesGet(data, 6) == 26 and bytesGet(data, 7) == 10
+  end
+
+  private function pngIsValidColorBitDepth(colorType: Int, bitDepth: Int) returns Bool
+  do
+    if colorType == 0
+      return bitDepth == 1 or bitDepth == 2 or bitDepth == 4 or bitDepth == 8 or bitDepth == 16
+    else if colorType == 2
+      return bitDepth == 8 or bitDepth == 16
+    else if colorType == 3
+      return bitDepth == 1 or bitDepth == 2 or bitDepth == 4 or bitDepth == 8
+    else if colorType == 4
+      return bitDepth == 8 or bitDepth == 16
+    else if colorType == 6
+      return bitDepth == 8 or bitDepth == 16
+    end
+    return false
+  end
+
+  private function pngParseHeader(data: Bytes, payloadOffset: Int, chunkLength: Int) returns Result<PngHeader, PngError>
+  do
+    if chunkLength != 13
+      return Err(PngCorruptChunk("IHDR"))
+    end
+    let width = pngReadU32Be(data, payloadOffset) as Int
+    let height = pngReadU32Be(data, payloadOffset + 4) as Int
+    if width <= 0 or height <= 0
+      return Err(PngCorruptChunk("IHDR"))
+    end
+    if width > 67108864 or height > 67108864 or width * height > 67108864
+      return Err(PngUnsupportedFormat("PNG dimensions exceed 67108864 pixel limit"))
+    end
+    let bitDepth = bytesGet(data, payloadOffset + 8) as Int
+    let colorType = bytesGet(data, payloadOffset + 9) as Int
+    let compressionMethod = bytesGet(data, payloadOffset + 10) as Int
+    let filterMethod = bytesGet(data, payloadOffset + 11) as Int
+    let interlaceMethod = bytesGet(data, payloadOffset + 12) as Int
+    if not pngIsValidColorBitDepth(colorType, bitDepth)
+      return Err(PngUnsupportedFormat("invalid PNG color type and bit depth combination"))
+    end
+    if compressionMethod != 0
+      return Err(PngUnsupportedFormat("unsupported PNG compression method"))
+    end
+    if filterMethod != 0
+      return Err(PngUnsupportedFormat("unsupported PNG filter method"))
+    end
+    if interlaceMethod != 0 and interlaceMethod != 1
+      return Err(PngUnsupportedFormat("unsupported PNG interlace method"))
+    end
+    return Ok(PngHeader(width: width, height: height, bitDepth: bitDepth, colorType: colorType, interlaceMethod: interlaceMethod))
+  end
+
+  private function pngParseChunks(data: Bytes) returns Result<PngParsedChunks, PngError> effects [alloc]
+  do
+    let total = bytesLength(data)
+    var offset = 8
+    var hasHeader = false
+    var hasEnd = false
+    var header = PngHeader(width: 0, height: 0, bitDepth: 8, colorType: 6, interlaceMethod: 0)
+    var palette = bytesNew()
+    var transparency = bytesNew()
+    var imageData = bytesNew()
+    while offset < total and not hasEnd
+      if offset + 12 > total
+        return Err(PngTruncatedData)
+      end
+      let chunkLengthU32 = pngReadU32Be(data, offset)
+      let chunkTypeBytes = bytesSlice(data, offset + 4, offset + 8)
+      let chunkType = bytesToString(chunkTypeBytes)
+      if chunkLengthU32 > 2147483647
+        return Err(PngCorruptChunk(chunkType))
+      end
+      let chunkLength = chunkLengthU32 as Int
+      let payloadStart = offset + 8
+      if chunkLength > total - offset - 12
+        return Err(PngTruncatedData)
+      end
+      let payloadEnd = payloadStart + chunkLength
+      let expectedCrc = pngReadU32Be(data, payloadEnd)
+      let actualCrc = pngRangeCrc32(data, PngRange(startOffset: offset + 4, endOffset: payloadEnd))
+      if actualCrc != expectedCrc
+        return Err(PngCorruptChunk(chunkType))
+      end
+      if not hasHeader and chunkType != "IHDR"
+        return Err(PngCorruptChunk(chunkType))
+      end
+      if chunkType == "IHDR"
+        if hasHeader
+          return Err(PngCorruptChunk("IHDR"))
+        end
+        header = try pngParseHeader(data, payloadStart, chunkLength)
+        hasHeader = true
+      else if chunkType == "PLTE"
+        if chunkLength == 0 or chunkLength > 768 or chunkLength % 3 != 0
+          return Err(PngCorruptChunk("PLTE"))
+        end
+        palette = bytesSlice(data, payloadStart, payloadEnd)
+      else if chunkType == "tRNS"
+        if header.colorType == 0 and chunkLength != 2
+          return Err(PngCorruptChunk("tRNS"))
+        else if header.colorType == 2 and chunkLength != 6
+          return Err(PngCorruptChunk("tRNS"))
+        else if header.colorType == 3 and (chunkLength == 0 or chunkLength > 256)
+          return Err(PngCorruptChunk("tRNS"))
+        else if header.colorType == 4 or header.colorType == 6
+          return Err(PngCorruptChunk("tRNS"))
+        end
+        transparency = bytesSlice(data, payloadStart, payloadEnd)
+      else if chunkType == "IDAT"
+        bytesAppend(edit imageData, bytesSlice(data, payloadStart, payloadEnd))
+      else if chunkType == "IEND"
+        if chunkLength != 0
+          return Err(PngCorruptChunk("IEND"))
+        end
+        hasEnd = true
+      else
+        let firstTypeByte = bytesGet(data, offset + 4) as Int
+        if firstTypeByte & 32 == 0
+          return Err(PngUnsupportedFormat(stringConcat("unsupported critical chunk ", chunkType)))
+        end
+      end
+      offset = payloadEnd + 4
+    end
+    if not hasHeader or not hasEnd
+      return Err(PngTruncatedData)
+    end
+    if header.colorType == 3
+      if bytesLength(palette) == 0
+        return Err(PngCorruptChunk("PLTE"))
+      end
+      if bytesLength(transparency) > bytesLength(palette) / 3
+        return Err(PngCorruptChunk("tRNS"))
+      end
+    end
+    if bytesLength(imageData) == 0
+      return Err(PngTruncatedData)
+    end
+    let context = PngColorContext(header: header, palette: palette, transparency: transparency)
+    return Ok(PngParsedChunks(context: context, imageData: imageData))
+  end
+
+  private function pngRunSinglePass(
+    state: PngPassDecodeState,
+    edit streamOffset: Int,
+    edit pixels: List<UInt8>
+  ) returns Result<Unit, PngError>
+    effects [alloc]
+  do
+    if state.pass.passWidth == 0 or state.pass.passHeight == 0
+      return Ok()
+    end
+    let rowBytes = pngScanlineBytes(state.pass.passWidth, state.context.header)
+    let totalBytes = bytesLength(state.inflated)
+    var priorRow: List<UInt8> = listNew()
+    for passRow in 0..state.pass.passHeight
+      if streamOffset + 1 + rowBytes > totalBytes
+        return Err(PngTruncatedData)
+      end
+      let filterType = bytesGet(state.inflated, streamOffset) as Int
+      var currentRow: List<UInt8> = listNew()
+      let filterRequest = PngFilterRowRequest(
+        rawData: state.inflated,
+        rowStart: streamOffset + 1,
+        rowBytes: rowBytes,
+        bytesPerPixel: state.bytesPerPixel,
+        filterType: filterType,
+      )
+      try pngUnfilterScanline(filterRequest, priorRow, edit currentRow)
+      let expandRequest = PngExpandRowRequest(context: state.context, pass: state.pass, passRow: passRow, scanline: currentRow)
+      try pngExpandScanlineToRgba8(expandRequest, edit pixels)
+      priorRow = currentRow
+      streamOffset = streamOffset + 1 + rowBytes
+    end
+    return Ok()
+  end
+
+  function pngDecode(data: Bytes) returns Result<PngImage, PngError> effects [alloc]
+  do
+    if not pngHasValidSignature(data)
+      return Err(PngInvalidSignature)
+    end
+    let parsed = try pngParseChunks(data)
+    let inflated = match zlibDecompress(parsed.imageData)
+      case Ok(decoded)
+        decoded
+      case Err(failure)
+        return Err(PngDecompressFailed(failure.message))
+    end
+    let header = parsed.context.header
+    let totalPixels = header.width * header.height
+    var pixels: List<UInt8> = listNew()
+    for index in 0..totalPixels * 4
+      listPush(edit pixels, 0)
+    end
+    let bytesPerPixel = pngBytesPerPixel(header.colorType, header.bitDepth)
+    var streamOffset = 0
+    if header.interlaceMethod == 0
+      let singlePass = PngPassGeometry(startX: 0, stepX: 1, startY: 0, stepY: 1, passWidth: header.width, passHeight: header.height)
+      let passState = PngPassDecodeState(context: parsed.context, inflated: inflated, pass: singlePass, bytesPerPixel: bytesPerPixel)
+      try pngRunSinglePass(passState, edit streamOffset, edit pixels)
+    else
+      for passIndex in 0..7
+        let passGeometry = pngAdam7Pass(passIndex, header)
+        let passState = PngPassDecodeState(context: parsed.context, inflated: inflated, pass: passGeometry, bytesPerPixel: bytesPerPixel)
+        try pngRunSinglePass(passState, edit streamOffset, edit pixels)
+      end
+    end
+    return Ok(PngImage(width: header.width as Int32, height: header.height as Int32, pixels: pixels))
+  end
+
+  private function pngAppendChunk(edit output: Bytes, chunkType: String, payload: Bytes) effects [alloc]
+  do
+    pngPushU32Be(edit output, bytesLength(payload) as UInt32)
+    let crcStart = bytesLength(output)
+    for index in 0..4
+      bytesPush(edit output, stringByteAt(chunkType, index) as UInt8)
+    end
+    bytesAppend(edit output, payload)
+    let crcEnd = bytesLength(output)
+    let checksum = pngRangeCrc32(output, PngRange(startOffset: crcStart, endOffset: crcEnd))
+    pngPushU32Be(edit output, checksum)
+  end
+
+  function pngEncodeRgba8(image: PngImage) returns Result<Bytes, PngError> effects [alloc]
+  do
+    let width = image.width as Int
+    let height = image.height as Int
+    if width <= 0 or height <= 0
+      return Err(PngUnsupportedFormat("PNG dimensions must be positive"))
+    end
+    if width > 67108864 or height > 67108864 or width * height > 67108864
+      return Err(PngUnsupportedFormat("PNG dimensions exceed 67108864 pixel limit"))
+    end
+    let expectedBytes = width * height * 4
+    if listLength(image.pixels) != expectedBytes
+      return Err(PngTruncatedData)
+    end
+    var output = bytesNew()
+    bytesPush(edit output, 137)
+    bytesPush(edit output, 80)
+    bytesPush(edit output, 78)
+    bytesPush(edit output, 71)
+    bytesPush(edit output, 13)
+    bytesPush(edit output, 10)
+    bytesPush(edit output, 26)
+    bytesPush(edit output, 10)
+
+    var headerPayload = bytesNew()
+    pngPushU32Be(edit headerPayload, width as UInt32)
+    pngPushU32Be(edit headerPayload, height as UInt32)
+    bytesPush(edit headerPayload, 8)
+    bytesPush(edit headerPayload, 6)
+    bytesPush(edit headerPayload, 0)
+    bytesPush(edit headerPayload, 0)
+    bytesPush(edit headerPayload, 0)
+    pngAppendChunk(edit output, "IHDR", headerPayload)
+
+    let rowBytes = width * 4
+    var filteredScanlines = bytesNew()
+    var priorRow: List<UInt8> = listNew()
+    for rowIndex in 0..height
+      let rowStart = rowIndex * rowBytes
+      let rowRequest = PngEncodeRowRequest(
+        pixels: image.pixels,
+        rowStart: rowStart,
+        rowBytes: rowBytes,
+        bytesPerPixel: 4,
+        hasPriorRow: rowIndex > 0,
+      )
+      pngEncodeFilteredRow(rowRequest, priorRow, edit filteredScanlines)
+      var nextPrior: List<UInt8> = listNew()
+      for byteIndex in 0..rowBytes
+        listPush(edit nextPrior, listGet(image.pixels, rowStart + byteIndex))
+      end
+      priorRow = nextPrior
+    end
+
+    let compressed = zlibCompress(filteredScanlines)
+    pngAppendChunk(edit output, "IDAT", compressed)
+    pngAppendChunk(edit output, "IEND", bytesNew())
+    return Ok(output)
+  end
+end

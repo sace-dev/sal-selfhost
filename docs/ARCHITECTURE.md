@@ -1,25 +1,25 @@
 # `sal-selfhost` Architecture: Verified Microkernel & Shared MIR Pipeline
 
-`sal-selfhost` is the self-hosted SAL compiler (`sal3`), bootstrapped from the `seed-v5` CI seed on a 100% pure-SAL, zero-C runtime (Stage 0 is retired). The compiler separates pure, Lean 4–proved decision microkernels (`kernels/`), a flat integer-table frontend (`frontend/`), one shared `SAL-MIR` pipeline (`ir/`), a multi-tier verifier with a 7-rule trusted certificate kernel (`prove/` + `proofs/`), cleanly split target emitters (`backends/`), and a pure-SAL runtime paired with a Rust hosted FFI crate (`runtime/`).
+`sal-selfhost` is the self-hosted SAL compiler (`sal3`), bootstrapped from the `seed-v6` CI seed on a 100% pure-SAL, zero-C runtime (Stage 0 is retired). The compiler separates pure, Lean 4–proved decision microkernels (`kernels/`), a flat integer-table frontend (`frontend/`), one shared `SAL-MIR` pipeline (`ir/`), a multi-tier verifier with a 7-rule trusted certificate kernel (`prove/` + `proofs/`), cleanly split target emitters (`backends/`), and a pure-SAL runtime paired with a Rust hosted FFI crate (`runtime/`).
 
 ## Compilation, Verification & Execution Pipeline
 
 | Layer | Directory | Role |
 |---|---|---|
 | **Core Data Shapes** | `types/` (6) | Phase-scoped pure types (`span`, `diag`, `mir`, `fir`, `bc`, `refined`). |
-| **Verified Microkernels** | `kernels/` (17) | Pure (`effects none`) compiler/runtime decision kernels: 1,815 Lean 4 obligations (0 `sorry`) and 6 Quint state-machine models (`tests/kernels/`). |
-| **Memory-Model Proofs** | `proofs/` (14) | Standalone Lean 4 `MemoryModel` (44 theorems, 0 `sorry`, 0 axioms). |
-| **Flat Frontend** | `frontend/` (195) | Integer-table lexer/parser (`flat/`), semantic/MVS/effect/refinement checker (`flat_check/`), and formatter (`fmt/`). |
-| **Shared MIR Pipeline** | `ir/` (98) | Flat MIR lowering, monomorphization, verification fork (`fir_lower.sal`), check elision, secret/CoW lowering, optimization, capability-driven check expansion, and SIMD/Memory/Shared/HW/Device ops. |
-| **Verification Engine** | `prove/` (101) | Tier 0 interval/exact-Ite prover, Z3 SMT (`rlimit=`), Lean 4 runner, property testing, 7-rule trusted certificate kernel (`cert_rules.sal`), `refined_fields.sal`, `diff_prove.sal`, `board_assumptions.sal`, `sal.proofs`, and `.sal/proof-log.jsonl`. |
-| **Target Backends** | `backends/` (342) | `caps.sal` (`TargetCapabilities`), Tier 0 Bytecode VM (`vm/`), Tier 2 LLVM IR `.ll` (`llvm/`), WebAssembly (`wasm/`), zero-heap systems (`text/`: C11, Rust), managed hosts (`hosts/`: Swift, Kotlin, JavaScript), verified devices (`devices/`: WGSL, GLSL, Structured Text), and formal extractors (`formal/`: SMT, Lean, Quint). |
-| **Pure-SAL Runtime & Hosted FFI** | `runtime/` (288) | Zero C/asm runtime files. `runtime/abi.sal` (326L) + `runtime/sal/` (90 `.sal` files, 26,371L) + `runtime/stdlib_ffi/` (197-file Rust hosted FFI crate). |
-| **Standard Library & Bindgen** | `stdlib/` (108), `bindgen/` (9) | 21 stdlib subsystems + `ffi_codes.sal` (including `plc`), plus Clang AST JSON -> SAL FFI binding generator. |
-| **Packages, Diagnostics & Shell** | `pkg/` (28), `diag/` (4), `util/` (8), `shell/` (76) | Manifests, module graph/SCC resolution, `sal.proofs`, unsafe audit/policy, structured diagnostics, incremental caches, CLI dispatch, and ITF replay. |
+| **Verified Microkernels** | `kernels/` (17 kernels, 18 files) | Pure (`effects none`) compiler/runtime decision kernels: 1,815 Lean 4 obligations (0 `sorry`) and 6 Quint state-machine models (`tests/kernels/`). |
+| **Memory-Model Proofs** | `proofs/` (33) | Standalone Lean 4 `MemoryModel` (44 theorems, 0 `sorry`, 0 axioms) plus uniform MVS/CoW semantics proofs. |
+| **Flat Frontend** | `frontend/` (216) | Integer-table lexer/parser (`flat/`), semantic/MVS/effect/refinement checker (`flat_check/`), and formatter (`fmt/`). |
+| **Shared MIR Pipeline** | `ir/` (116) | Flat MIR lowering, monomorphization, verification fork (`fir_lower.sal`), check elision, secret/CoW lowering, optimization, capability-driven check expansion, and SIMD/Memory/Shared/HW/Device ops. |
+| **Verification Engine** | `prove/` (125) | Tier 0 interval/exact-Ite prover, Z3 SMT (`rlimit=`), Lean 4 runner, property testing, 7-rule trusted certificate kernel (`cert_rules.sal`), `refined_fields.sal`, `diff_prove.sal`, `board_assumptions.sal`, `sal.proofs`, and `.sal/proof-log.jsonl`. |
+| **Target Backends** | `backends/` (434) | `caps.sal` (`TargetCapabilities`), Tier 0 Bytecode VM (`vm/`), Tier 2 LLVM IR `.ll` (`llvm/`), WebAssembly / WASI P2 / WIT (`wasm/`), zero-heap systems (`text/`: C11, Rust), managed hosts (`hosts/`: Swift, Kotlin, JavaScript + `.d.ts`), verified devices (`devices/`: Metal 3 MSL, Vulkan SPIR-V, WebGPU WGSL, DX12 HLSL, CUDA C, GLSL, IEC 61131-3 Structured Text), and formal extractors (`formal/`: SMT, Lean, Quint). |
+| **Pure-SAL Runtime & Hosted FFI** | `runtime/` (298) | Zero C/asm runtime files. `runtime/abi.sal` + `runtime/sal/` (98 `.sal` files) + `runtime/stdlib_ffi/` (199-file Rust hosted FFI crate). |
+| **Standard Library & Tooling** | `stdlib/` (341), `bindgen/` (9), `docgen/` (6), `lsp/` (12), `repl/` (5) | 40 stdlib subsystems (335 `.sal` files + `ffi_codes.sal`), Clang AST JSON -> SAL bindgen, doc/AI-index generator, LSP server, and REPL. |
+| **Packages, Diagnostics & Shell** | `pkg/` (42), `diag/` (4), `util/` (8), `shell/` (93), `packages/` (36) | Manifests, module graph/SCC resolution, `sal.proofs`, unsafe audit/policy, structured diagnostics, incremental caches, CLI dispatch, ITF replay, and Web/Mobile host bridges (`packages/sal-web`, `packages/sal-mobile`). |
 
 ---
 
-## Live Repository Layout (1,473 Files)
+## Live Repository Layout (2,077 Files)
 
 ```text
 sal-selfhost/
@@ -46,7 +46,7 @@ sal-selfhost/
     bc.sal                    # BcOp, BcChunk, BcModule (Tier 0 Bytecode VM)
     refined.sal               # FieldRefinement, RefinedFieldTarget, RefinedFieldObligation
 
-  kernels/                    # 17 files — pure (effects none), Lean 4 / Quint proved
+  kernels/                    # 18 files (17 proved microkernels + mvs_tests.sal) — pure (effects none)
     arith.sal                 # Checked integer ops & interval arithmetic
     conc.sal                  # Structured concurrency Scope, Channel, select protocol
     cow.sal                   # CoW refcount, detach, drop, secret zeroize, own-direct gate
@@ -65,18 +65,18 @@ sal-selfhost/
     types.sal                 # Type equality, cast legality, refinement bounds
     utf8.sal                  # UTF-8 validation & char boundaries
 
-  proofs/                     # 14 files — Lean 4 MemoryModel (44 theorems, 0 sorry, 0 axioms)
+  proofs/                     # 33 files — Lean 4 MemoryModel (44 theorems, 0 sorry, 0 axioms) + uniform CoW proofs
     lakefile.toml
     MemoryModel.lean
     MemoryModel/              # Types, Step, AllocLemmas, RangeOps, SafetyLinearity,
                               # Erasure, ErasureRuntime, Soundness{Basic,Free,Lend,Range}, Lemmas
 
-  frontend/                   # 195 files — table-driven compiler frontend (effects [alloc])
-    flat/                     # 40 files — token tape, parser, syntax tree as integer tables
-    flat_check/               # 136 files — symbols, types, bodies, MVS/effects/refinements, strict imports
-    fmt/                      # 19 files — canonical formatter on the flat syntax tree
+  frontend/                   # 216 files — table-driven compiler frontend (effects [alloc])
+    flat/                     # 41 files — token tape, parser, syntax tree as integer tables
+    flat_check/               # 155 files — symbols, types, bodies, MVS/effects/refinements, strict imports
+    fmt/                      # 20 files — canonical formatter on the flat syntax tree
 
-  ir/                         # 98 files — ONE shared SAL-MIR pipeline before any backend
+  ir/                         # 116 files — ONE shared SAL-MIR pipeline before any backend
     flat_lower.sal            # Checked flat tables -> SAL-MIR
     flat_mono.sal             # Generics & target(...) overrides (ONCE)
     flat_pipeline.sal         # Entry points: lowerFlatMir, lowerFlatFir
@@ -89,7 +89,7 @@ sal-selfhost/
     verify.sal                # Stage-by-stage MIR verifier driving kernels/mir_verify.sal
                               # Plus SIMD, Memory, Shared, Global, HW, and Device ops
 
-  prove/                      # 101 files — verification engines consuming FIR
+  prove/                      # 125 files — verification engines consuming FIR
     tier0.sal                 # In-process interval + FirExpr::Requires + exact-Ite prover
     smt.sal                   # SMT-LIB 2.6 encoding + Z3 (`rlimit=`) worker + model decoder
     lean.sal                  # Lean 4 kernel runner + tactic-error mapper
@@ -100,34 +100,40 @@ sal-selfhost/
     diff_prove.sal            # Differential proof checking & replay
     board_assumptions.sal     # Hardware/board assumption records for verification
 
-  backends/                   # 342 files — thin emitters consuming pre-lowered SAL-MIR + TargetCapabilities
+  backends/                   # 434 files — thin emitters consuming pre-lowered SAL-MIR + TargetCapabilities
     caps.sal                  # TargetCapabilities struct + per-target presets
-    llvm/                     # 89 files — Tier 2 release & self-host LLVM IR (.ll), shards, SIMD/memory/fibers
-    vm/                       # 61 files — Tier 0 bytecode VM (compile_bc, interp, value, fibers, sim)
-    wasm/                     # 30 files — direct WebAssembly 1.0 binary encoder
-    text/                     # 39 files — zero-heap systems text emitters (c11, rust)
-    hosts/                    # 38 files — managed host bindings (swift, kotlin, javascript)
-    devices/                  # 26 files — verified zero-heap device emitters (wgsl, glsl, structured_text)
-    formal/                   # 58 files — formal extractors (smt_emit, lean_emit, quint_emit)
+    llvm/                     # 101 files — Tier 2 release & self-host LLVM IR (.ll), shards, SIMD/memory/fibers
+    vm/                       # 71 files — Tier 0 bytecode VM (compile_bc, interp, value, fibers, sim)
+    wasm/                     # 43 files — WebAssembly 1.0 binary encoder, WASI P2, WIT components
+    text/                     # 45 files — zero-heap systems text emitters (c11 + .h, rust)
+    hosts/                    # 47 files — managed host bindings (swift, kotlin, javascript + .d.ts)
+    devices/                  # 66 files — verified zero-heap device emitters (msl, spirv, wgsl, hlsl, cuda, glsl, structured_text)
+    formal/                   # 60 files — formal extractors (smt_emit, lean_emit, quint_emit)
 
-  runtime/                    # 288 files — ZERO C/asm runtime files
-    abi.sal                   # 326L — single authority for sal_rt_* signatures & RuntimeGroup rows
-    sal/                      # 90 .sal files (26,371L) — 10 zero-trap pure-SAL ABIs + 4 runtime groups
+  runtime/                    # 298 files — ZERO C/asm runtime files
+    abi.sal                   # Single authority for sal_rt_* signatures & RuntimeGroup rows
+    sal/                      # 98 .sal files — 10 zero-trap pure-SAL ABIs + 4 runtime groups
                               #   (rt_core_*, rt_collections_*, rt_values_*, rt_os_*) + host/test runner
                               #   + freestanding bump_allocator, stack_buffer, byte_slice
-    stdlib_ffi/               # 197 files — Rust hosted FFI crate (fs, net, crypto, sqlite, audio, gfx, ...)
+    stdlib_ffi/               # 199 files — Rust hosted FFI crate (fs, net, crypto, sqlite, audio, gfx, ...)
 
-  stdlib/                     # 108 files — 21 subsystems + ffi_codes.sal
-                              #   audio, bytes, concurrent, crypto, encoding, fs, gfx, hash, http, ipc,
-                              #   json, log, math, net, os, plc, proc, sqlite, text, time, utf8
+  stdlib/                     # 341 files (335 .sal) — 40 subsystems + ffi_codes.sal
+                              #   ai, archive, args, audio, bytes, compress, concurrent, crypto, csv, dns,
+                              #   encoding, fs, gfx, gpu, hash, http, http2, ipc, json, log, math, net, os,
+                              #   path, platform, plc, proc, rand, regex, sqlite, sync, tensor, text, time,
+                              #   tls_pq, toml, url, utf8, uuid, ws
 
   bindgen/                    # 9 files — Clang AST JSON -> SAL extern binding generator
-  pkg/                        # 28 files — manifest, graph/SCC resolver, sal.proofs, unsafe audit/policy
-  shell/                      # 76 files — effectful CLI (effects [alloc, io, ffi]), caches, ITF replay
+  docgen/                     # 6 files — HTML / Markdown / AI stdlib index generator
+  lsp/                        # 12 files — Language Server Protocol implementation
+  repl/                       # 5 files — Interactive REPL
+  packages/                   # 36 files — Web (`sal-web`) and Mobile (`sal-mobile`) host bridges
+  pkg/                        # 42 files — manifest, graph/SCC resolver, sal.proofs, unsafe audit/policy
+  shell/                      # 93 files — effectful CLI (effects [alloc, io, ffi]), caches, ITF replay
   diag/                       # 4 files — hints, source caret & NDJSON diagnostic rendering
   util/                       # 8 files — string interning, SHA-256, text helpers & line index
   examples/                   # 7 files — hello_sal.sal, kv_stress/, full_stack_stress/
-  tests/                      # 112 files — bootstrap/, fibers/, kernels/, native/, oracle/, package/, parity/, runtime/
+  tests/                      # 166 files — bootstrap/, ci/, fibers/, gpu/, gpu_hardware/, kernels/, native/, oracle/, package/, parity/, runtime/
 ```
 
 ---

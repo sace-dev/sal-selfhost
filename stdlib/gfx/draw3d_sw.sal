@@ -1,0 +1,284 @@
+namespace stdlib.gfx.draw3d
+  use stdlib::gfx::types
+
+  use stdlib::gfx::mesh3d
+
+  use stdlib::gfx::draw2d
+
+  use stdlib::gfx::sw3d
+
+  use stdlib::math::linalg
+
+  -- Tier-3 Pure-SAL CPU 3D renderer (sw_3d) with Reversed-Z directional shadow map
+  -- pass and premultiplied 2D HUD compositing.
+
+  private record ShadowProjectedPoint
+    screenX: Float32
+    screenY: Float32
+    depth: Float32
+  end
+
+  private record ShadowTriangle
+    first: ShadowProjectedPoint
+    second: ShadowProjectedPoint
+    third: ShadowProjectedPoint
+    signedArea: Float32
+  end
+
+  private record ShadowRasterContext
+    shadowSize: Int32
+    lightViewProjection: Mat4f
+  end
+
+  private function clampChannelByte(value: Float32) returns UInt8
+  do
+    let rounded = f32Floor(value + 0.5 as Float32) as Int32
+    if rounded < 0
+      return 0 as UInt8
+    end
+    if rounded > 255
+      return 255 as UInt8
+    end
+    return rounded as UInt8
+  end
+
+  private function shadowEdgeCross(first: Vec2f, second: Vec2f, sample: Vec2f) returns Float32
+  do
+    let deltaSampleX: Float32 = vec2fGet(sample, 0) - vec2fGet(first, 0)
+    let deltaSampleY: Float32 = vec2fGet(sample, 1) - vec2fGet(first, 1)
+    let deltaEdgeX: Float32 = vec2fGet(second, 0) - vec2fGet(first, 0)
+    let deltaEdgeY: Float32 = vec2fGet(second, 1) - vec2fGet(first, 1)
+    return deltaSampleX * deltaEdgeY - deltaSampleY * deltaEdgeX
+  end
+
+  private function projectShadowVertex(
+    lightModelViewProjection: Mat4f,
+    position: Vec3f,
+    shadowSide: Float32
+  ) returns Option<ShadowProjectedPoint>
+  do
+    let clip = mat4fMulVec4f(lightModelViewProjection, vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0 as Float32))
+    let clipW = vec4fGet(clip, 3)
+    if f32Abs(clipW) <= 0.00001 as Float32
+      return None
+    end
+    let inverseW: Float32 = 1.0 as Float32 / clipW
+    let ndcX: Float32 = vec4fGet(clip, 0) * inverseW
+    let ndcY: Float32 = vec4fGet(clip, 1) * inverseW
+    let ndcZ: Float32 = vec4fGet(clip, 2) * inverseW
+    return Some(ShadowProjectedPoint(
+      screenX: (ndcX * 0.5 as Float32 + 0.5 as Float32) * shadowSide,
+      screenY: (0.5 as Float32 - ndcY * 0.5 as Float32) * shadowSide,
+      depth: ndcZ,
+    ))
+  end
+
+  private function rasterizeShadowTriangle(edit depthBuffer: List<Float32>, shadowSize: Int32, triangle: ShadowTriangle)
+    effects [alloc]
+  do
+    let lowestX = f32Min(triangle.first.screenX, f32Min(triangle.second.screenX, triangle.third.screenX))
+    let highestX = f32Max(triangle.first.screenX, f32Max(triangle.second.screenX, triangle.third.screenX))
+    let lowestY = f32Min(triangle.first.screenY, f32Min(triangle.second.screenY, triangle.third.screenY))
+    let highestY = f32Max(triangle.first.screenY, f32Max(triangle.second.screenY, triangle.third.screenY))
+    let leftPixel = sw3dClampRange(f32Floor(lowestX) as Int32, shadowSize)
+    let rightPixel = sw3dClampRange(f32Ceil(highestX) as Int32, shadowSize)
+    let topPixel = sw3dClampRange(f32Floor(lowestY) as Int32, shadowSize)
+    let bottomPixel = sw3dClampRange(f32Ceil(highestY) as Int32, shadowSize)
+    let firstPoint = vec2fNew(triangle.first.screenX, triangle.first.screenY)
+    let secondPoint = vec2fNew(triangle.second.screenX, triangle.second.screenY)
+    let thirdPoint = vec2fNew(triangle.third.screenX, triangle.third.screenY)
+    let inverseArea: Float32 = 1.0 as Float32 / triangle.signedArea
+    let stride = shadowSize as Int
+    for rowIndex in topPixel as Int..bottomPixel as Int
+      let sampleY: Float32 = rowIndex as Float32 + 0.5 as Float32
+      let rowOffset = rowIndex * stride
+      for columnIndex in leftPixel as Int..rightPixel as Int
+        let samplePoint = vec2fNew(columnIndex as Float32 + 0.5 as Float32, sampleY)
+        let weightFirst: Float32 = shadowEdgeCross(secondPoint, thirdPoint, samplePoint) * inverseArea
+        let weightSecond: Float32 = shadowEdgeCross(thirdPoint, firstPoint, samplePoint) * inverseArea
+        let weightThird: Float32 = shadowEdgeCross(firstPoint, secondPoint, samplePoint) * inverseArea
+        if weightFirst >= 0.0 as Float32 and weightSecond >= 0.0 as Float32 and weightThird >= 0.0 as Float32
+          let depth: Float32 = weightFirst * triangle.first.depth + weightSecond * triangle.second.depth + weightThird * triangle.third.depth
+          if depth >= 0.0 as Float32 - 0.0001 as Float32 and depth <= 1.0001 as Float32
+            let clampedDepth = sw3dClampUnit(depth)
+            let pixelIndex = rowOffset + columnIndex
+            if clampedDepth > listGet(depthBuffer, pixelIndex)
+              listSet(edit depthBuffer, pixelIndex, clampedDepth)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  private function rasterizeShadowCasterItem(edit depthBuffer: List<Float32>, context: ShadowRasterContext, item: Draw3dItem)
+    effects [alloc]
+  do
+    let vertexCount = item.mesh.vertexCount as Int
+    let triangleCount = listLength(item.mesh.indices) / 3
+    if vertexCount <= 0 or triangleCount <= 0
+      return
+    end
+    let lightTransform = mat4fMul(context.lightViewProjection, item.modelMatrix)
+    let shadowSide = context.shadowSize as Float32
+    var projected: List<Option<ShadowProjectedPoint>> = listNew()
+    for vertexIndex in 0..vertexCount
+      let unpacked = unpackVertex3d(item.mesh.vertexBytes, vertexIndex)
+      listPush(edit projected, projectShadowVertex(lightTransform, unpacked.position, shadowSide))
+    end
+    for triangleIndex in 0..triangleCount
+      let baseOffset = triangleIndex * 3
+      let firstVertex = listGet(item.mesh.indices, baseOffset) as Int
+      let secondVertex = listGet(item.mesh.indices, baseOffset + 1) as Int
+      let thirdVertex = listGet(item.mesh.indices, baseOffset + 2) as Int
+      if firstVertex >= 0 and firstVertex < vertexCount and secondVertex >= 0 and secondVertex < vertexCount and thirdVertex >= 0 and thirdVertex < vertexCount
+        match listGet(projected, firstVertex)
+          case None
+            let _ = 0
+          case Some(firstPoint)
+            match listGet(projected, secondVertex)
+              case None
+                let _ = 0
+              case Some(secondPoint)
+                match listGet(projected, thirdVertex)
+                  case None
+                    let _ = 0
+                  case Some(thirdPoint)
+                    let signedArea = shadowEdgeCross(vec2fNew(firstPoint.screenX, firstPoint.screenY), vec2fNew(secondPoint.screenX, secondPoint.screenY), vec2fNew(thirdPoint.screenX, thirdPoint.screenY))
+                    if f32Abs(signedArea) > 0.000001 as Float32
+                      rasterizeShadowTriangle(edit depthBuffer, context.shadowSize, ShadowTriangle(first: firstPoint, second: secondPoint, third: thirdPoint, signedArea: signedArea))
+                    end
+                end
+            end
+        end
+      end
+    end
+  end
+
+  private function buildSoftwareShadowMap(scene: Draw3dScene) returns Sw3dShadowMap effects [alloc]
+  do
+    if not scene.sunLight.castShadows or not scene.quality.shadowsEnabled
+      return sw3dEmptyShadowMap()
+    end
+    var hasCaster = false
+    for itemIndex in 0..listLength(scene.items)
+      if listGet(scene.items, itemIndex).castShadow
+        hasCaster = true
+        break
+      end
+    end
+    if not hasCaster
+      return sw3dEmptyShadowMap()
+    end
+    let requested = scene.quality.shadowMapResolution
+    let shadowSize: Int32 = if requested >= 256
+      256
+    else if requested >= 128
+      requested
+    else
+      128
+    end
+    var depthBuffer: List<Float32> = listNew()
+    for _ in 0..shadowSize as Int * shadowSize as Int
+      listPush(edit depthBuffer, 0.0 as Float32)
+    end
+    let context = ShadowRasterContext(shadowSize: shadowSize, lightViewProjection: scene.lightViewProjection)
+    for itemIndex in 0..listLength(scene.items)
+      let item = listGet(scene.items, itemIndex)
+      if item.castShadow
+        rasterizeShadowCasterItem(edit depthBuffer, context, item)
+      end
+    end
+    return Sw3dShadowMap(
+      size: shadowSize,
+      lightViewProjection: scene.lightViewProjection,
+      depthBuffer: depthBuffer,
+      bias: 0.005 as Float32,
+      enabled: true,
+    )
+  end
+
+  private function compositeHudOverFrame(edit target: GfxFrameBufferRgba8, overlay: GfxFrameBufferRgba8) effects [alloc]
+  do
+    let totalPixels = target.width as Int * target.height as Int
+    let limitPixels = overlay.width as Int * overlay.height as Int
+    let count = if totalPixels < limitPixels
+      totalPixels
+    else
+      limitPixels
+    end
+    for pixelIndex in 0..count
+      let offset = pixelIndex * 4
+      let alphaByte = listGet(overlay.pixels, offset + 3) as Int
+      if alphaByte > 0
+        if alphaByte >= 255
+          listSet(edit target.pixels, offset, listGet(overlay.pixels, offset))
+          listSet(edit target.pixels, offset + 1, listGet(overlay.pixels, offset + 1))
+          listSet(edit target.pixels, offset + 2, listGet(overlay.pixels, offset + 2))
+          listSet(edit target.pixels, offset + 3, 255 as UInt8)
+        else
+          let inverseAlpha: Float32 = 1.0 as Float32 - alphaByte as Float32 / 255.0 as Float32
+          let redOut = listGet(overlay.pixels, offset) as Int as Float32 + listGet(target.pixels, offset) as Int as Float32 * inverseAlpha
+          let greenOut = listGet(overlay.pixels, offset + 1) as Int as Float32 + listGet(target.pixels, offset + 1) as Int as Float32 * inverseAlpha
+          let blueOut = listGet(overlay.pixels, offset + 2) as Int as Float32 + listGet(target.pixels, offset + 2) as Int as Float32 * inverseAlpha
+          listSet(edit target.pixels, offset, clampChannelByte(redOut))
+          listSet(edit target.pixels, offset + 1, clampChannelByte(greenOut))
+          listSet(edit target.pixels, offset + 2, clampChannelByte(blueOut))
+          listSet(edit target.pixels, offset + 3, 255 as UInt8)
+        end
+      end
+    end
+  end
+
+  function draw3dRenderSoftware(
+    size: GfxSurfaceSize,
+    clearColor: GfxClearColor,
+    scene: Draw3dScene
+  ) returns GfxFrameBufferRgba8
+    effects [alloc]
+  do
+    var target = sw3dCreateTarget(size.width, size.height, clearColor)
+    let shadowMap = buildSoftwareShadowMap(scene)
+    let light = Sw3dLight(
+      direction: scene.sunLight.direction,
+      color: scene.sunLight.color,
+      intensity: scene.sunLight.intensity,
+      ambientStrength: scene.sunLight.ambientStrength,
+    )
+    for itemIndex in 0..listLength(scene.items)
+      let item = listGet(scene.items, itemIndex)
+      var vertices: List<Sw3dVertex> = listNew()
+      let vertexCount = item.mesh.vertexCount as Int
+      for vertexIndex in 0..vertexCount
+        let unpacked = unpackVertex3d(item.mesh.vertexBytes, vertexIndex)
+        listPush(edit vertices, Sw3dVertex(position: unpacked.position, normal: unpacked.normal, texCoord: unpacked.texCoord))
+      end
+      let material = Sw3dMaterial(
+        baseColor: item.material.baseColor,
+        metallic: item.material.metallic,
+        roughness: item.material.roughness,
+        hasTexture: item.material.hasAlbedoTexture,
+        textureWidth: item.material.albedoWidth,
+        textureHeight: item.material.albedoHeight,
+        texturePixelsRgba8: item.material.albedoPixelsRgba8,
+      )
+      sw3dDrawIndexedMeshShadowed(edit target, Sw3dDrawMesh(
+        modelMatrix: item.modelMatrix,
+        viewProjection: scene.viewProjection,
+        vertices: vertices,
+        indices: item.mesh.indices,
+        material: material,
+        light: light,
+        cullBackFaces: true,
+        wireframe: scene.wireframe,
+      ), shadowMap)
+    end
+    var frame = sw3dIntoFrameBuffer(target)
+    if scene.hasHud and draw2dInstanceCount(scene.hudList) > 0
+      let transparent = GfxClearColor(red: 0.0 as Float32, green: 0.0 as Float32, blue: 0.0 as Float32, alpha: 0.0 as Float32)
+      let hudFrame = draw2dRenderSoftware(size, transparent, scene.hudList)
+      compositeHudOverFrame(edit frame, hudFrame)
+    end
+    return frame
+  end
+end

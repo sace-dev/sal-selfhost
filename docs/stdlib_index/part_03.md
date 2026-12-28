@@ -50,307 +50,291 @@ stdlib.gfx::textWidth5x7 | function textWidth5x7(read charCount: Int32, read sca
 stdlib.gfx::Point2 | record Point2 { x: Int32, y: Int32 }
 stdlib.gfx::Rect | record Rect { x: Int32, y: Int32, w: Int32, h: Int32 }
 
-### stdlib.gpu (1/2)
-stdlib.gpu::GpuError | choice GpuError = GpuNoAdapter | GpuDeviceLost(reason: String) | GpuInvalidLayout(reason: String) | GpuBindingMismatch(reason: String) | GpuShaderCompileFailed(reason: String) | GpuSurfaceUnavailable | GpuOutOfBounds(reason: String) | GpuBackendError(code: Int32)
-stdlib.gpu::GpuFormat | choice GpuFormat = FormatRgba8Unorm | FormatBgra8Unorm | FormatRgba16Float | FormatRgba32Float | FormatDepth24Plus | FormatDepth32Float
-stdlib.gpu::SDL_CreateWindow | function SDL_CreateWindow(read title: StrSlice, read width: Int32, read height: Int32, read flags: UInt64) returns Int effects [ffi]
-stdlib.gpu::SDL_DestroyWindow | function SDL_DestroyWindow(read window: Int) returns Unit effects [ffi]
-stdlib.gpu::SDL_GetWindowSizeInPixels | function SDL_GetWindowSizeInPixels(read window: Int, read widthPointer: Int, read heightPointer: Int) returns Bool effects [ffi]
-stdlib.gpu::SDL_Init | function SDL_Init(read flags: UInt32) returns Bool effects [ffi]
-stdlib.gpu::SDL_PollEvent | function SDL_PollEvent(read eventPointer: Int) returns Bool effects [ffi]
-stdlib.gpu::SDL_Quit | function SDL_Quit() returns Unit effects [ffi]
-stdlib.gpu::gpuAlignUp | function gpuAlignUp(read offset: Int, read alignment: Int) returns Int effects none
-stdlib.gpu::gpuBindGroupClose | function gpuBindGroupClose(take bindGroup: stdlib::gpu::GpuBindGroup) returns Unit effects none
-stdlib.gpu::gpuBufferClose | function gpuBufferClose(take buffer: stdlib::gpu::GpuBuffer) returns Unit effects none
-stdlib.gpu::gpuBufferReadBytes | function gpuBufferReadBytes(edit buffer: stdlib::gpu::GpuBuffer, read offset: Int, read byteCount: Int) returns Result<Bytes, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuBufferWriteBytes | function gpuBufferWriteBytes(edit buffer: stdlib::gpu::GpuBuffer, read offset: Int, read data: Bytes) returns Result<Unit, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuBytesToOctets | function gpuBytesToOctets(read data: Bytes) returns List<UInt8> effects [alloc]
-stdlib.gpu::gpuCreateBindGroup | function gpuCreateBindGroup(edit pipeline: stdlib::gpu::GpuPipeline, read bindings: List<stdlib::gpu::GpuBindingDescriptor>) returns Result<stdlib::gpu::GpuBindGroup, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuCreateBuffer | function gpuCreateBuffer(edit device: stdlib::gpu::GpuDevice, read byteLength: Int, read usage: stdlib::gpu::GpuUsage) returns Result<stdlib::gpu::GpuBuffer, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuCreateCommandEncoder | function gpuCreateCommandEncoder(edit device: stdlib::gpu::GpuDevice) returns Result<stdlib::gpu::GpuCommandEncoder, stdlib::gpu::GpuError> effects none
-stdlib.gpu::gpuCreateComputePipeline | function gpuCreateComputePipeline(edit device: stdlib::gpu::GpuDevice, read descriptor: stdlib::gpu::GpuComputePipelineDescriptor) returns Result<stdlib::gpu::GpuPipeline, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuCreateSimulatedDevice | function gpuCreateSimulatedDevice() returns stdlib::gpu::GpuDevice effects [alloc]
-stdlib.gpu::gpuCreateSimulatedSurface | function gpuCreateSimulatedSurface(read config: stdlib::gpu::GpuWindowConfig) returns Result<stdlib::gpu::GpuSurface, stdlib::gpu::GpuError> effects none
-stdlib.gpu::gpuCreateTexture | function gpuCreateTexture(edit device: stdlib::gpu::GpuDevice, read descriptor: stdlib::gpu::GpuTextureDescriptor) returns Result<stdlib::gpu::GpuTexture, stdlib::gpu::GpuError> effects none
-stdlib.gpu::gpuDeviceClose | function gpuDeviceClose(take device: stdlib::gpu::GpuDevice) returns Unit effects none
-stdlib.gpu::gpuEncoderFinish | function gpuEncoderFinish(take encoder: stdlib::gpu::GpuCommandEncoder) returns Int effects none
-stdlib.gpu::gpuEncoderRecordCompute | function gpuEncoderRecordCompute(edit encoder: stdlib::gpu::GpuCommandEncoder, edit pipeline: stdlib::gpu::GpuPipeline, read workgroups: stdlib::gpu::GpuWorkgroups) returns Result<Int, stdlib::gpu::GpuError> effects none
-stdlib.gpu::gpuErrorMessage | function gpuErrorMessage(read error: stdlib::gpu::GpuError) returns String effects [alloc]
-stdlib.gpu::gpuFindBoundaryToken | function gpuFindBoundaryToken(read source: String, read token: String) returns Int effects none
-stdlib.gpu::gpuFindMatchingClose | function gpuFindMatchingClose(read source: String, read openIndex: Int, read closeByte: Int) returns Int effects none
-stdlib.gpu::gpuFloat32Bits | function gpuFloat32Bits(read value: Float32) returns UInt32 effects none
-stdlib.gpu::gpuFormatCode | function gpuFormatCode(read format: stdlib::gpu::GpuFormat) returns UInt32 effects none
-stdlib.gpu::gpuFormatName | function gpuFormatName(read format: stdlib::gpu::GpuFormat) returns String effects none
-stdlib.gpu::gpuInitialFrameInput | function gpuInitialFrameInput(read width: Int, read height: Int) returns stdlib::gpu::GpuFrameInput effects none
-stdlib.gpu::gpuIsBalancedDelimiter | function gpuIsBalancedDelimiter(read source: String, read openByte: Int, read closeByte: Int) returns Bool effects none
-stdlib.gpu::gpuIsPowerOfTwo | function gpuIsPowerOfTwo(read value: Int) returns Bool effects none
-stdlib.gpu::gpuMoved | function gpuMoved<item>(take value: item) returns item effects none
-stdlib.gpu::gpuPackFloat32LittleEndian | function gpuPackFloat32LittleEndian(edit output: Bytes, read value: Float32) returns Unit effects [alloc]
-stdlib.gpu::gpuPackUInt32LittleEndian | function gpuPackUInt32LittleEndian(edit output: Bytes, read value: UInt32) returns Unit effects [alloc]
-stdlib.gpu::gpuPipelineClose | function gpuPipelineClose(take pipeline: stdlib::gpu::GpuPipeline) returns Unit effects none
-stdlib.gpu::gpuSkipShaderSpace | function gpuSkipShaderSpace(read source: String, read startCursor: Int) returns Int effects none
-stdlib.gpu::gpuSurfaceClose | function gpuSurfaceClose(take surface: stdlib::gpu::GpuSurface) returns Unit effects none
-stdlib.gpu::gpuSurfaceResize | function gpuSurfaceResize(edit surface: stdlib::gpu::GpuSurface, read width: Int, read height: Int) returns Result<Unit, stdlib::gpu::GpuError> effects none
-stdlib.gpu::gpuTextContains | function gpuTextContains(read haystack: String, read needle: String) returns Bool effects none
-stdlib.gpu::gpuTextureClose | function gpuTextureClose(take texture: stdlib::gpu::GpuTexture) returns Unit effects none
-stdlib.gpu::gpuUnpackUInt32LittleEndian | function gpuUnpackUInt32LittleEndian(read data: Bytes, read offset: Int) returns Result<UInt32, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuUsageBits | function gpuUsageBits(read usage: stdlib::gpu::GpuUsage) returns UInt64 effects none
-stdlib.gpu::gpuUsageStagingRead | function gpuUsageStagingRead() returns stdlib::gpu::GpuUsage effects none
-stdlib.gpu::gpuUsageStorage | function gpuUsageStorage() returns stdlib::gpu::GpuUsage effects none
-stdlib.gpu::gpuUsageUniform | function gpuUsageUniform() returns stdlib::gpu::GpuUsage effects none
-stdlib.gpu::gpuUsageVertex | function gpuUsageVertex() returns stdlib::gpu::GpuUsage effects none
-stdlib.gpu::gpuValidateBindGroup | function gpuValidateBindGroup(edit pipeline: stdlib::gpu::GpuPipeline, read bindings: List<stdlib::gpu::GpuBindingDescriptor>) returns Result<String, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuValidateComputeShader | function gpuValidateComputeShader(read shaderSource: String, read entryPoint: String) returns Result<Unit, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuValidateRecordLayout | function gpuValidateRecordLayout(read name: String, read fields: List<stdlib::gpu::GpuFieldDescriptor>) returns Result<stdlib::gpu::GpuLayoutSummary, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuValidateWgslStage | function gpuValidateWgslStage(read shaderSource: String, read requiredEntry: String) returns Result<Unit, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu::gpuWindowConfig | function gpuWindowConfig(read title: String, read width: Int, read height: Int) returns stdlib::gpu::GpuWindowConfig effects none
-stdlib.gpu::gpuWorkgroups1D | function gpuWorkgroups1D(read count: Int) returns stdlib::gpu::GpuWorkgroups effects none
-stdlib.gpu::gpuWorkgroups2D | function gpuWorkgroups2D(read width: Int, read height: Int) returns stdlib::gpu::GpuWorkgroups effects none
-stdlib.gpu::sal_gpu_create_buffer | function sal_gpu_create_buffer(read device: Int, read byteLength: Int, read usageBits: UInt64) returns Int effects [ffi]
-stdlib.gpu::sal_gpu_create_compute_pipeline | function sal_gpu_create_compute_pipeline(read device: Int, read shaderSource: StrSlice, read entryPoint: StrSlice) returns Int effects [ffi]
-stdlib.gpu::sal_gpu_dispatch_compute | function sal_gpu_dispatch_compute(read device: Int, read pipeline: Int, read workgroupWidth: Int32, read workgroupHeight: Int32, read workgroupDepth: Int32) returns Int32 effects [ffi]
-stdlib.gpu::sal_gpu_open_canvas | function sal_gpu_open_canvas(read title: StrSlice, read width: Int32, read height: Int32, read flags: Int32) returns Int effects [ffi]
-stdlib.gpu::sal_gpu_poll_input | function sal_gpu_poll_input(read surface: Int, read outputPointer: Int) returns Int32 effects [ffi]
-stdlib.gpu::sal_gpu_present_frame | function sal_gpu_present_frame(read surface: Int, read frameIndex: Int32) returns Int32 effects [ffi]
-stdlib.gpu::sal_gpu_read_buffer | function sal_gpu_read_buffer(read device: Int, read buffer: Int, read offset: Int, read dataPointer: Int, read byteLength: Int) returns Int32 effects [ffi]
-stdlib.gpu::sal_gpu_release_buffer | function sal_gpu_release_buffer(read buffer: Int) returns Unit effects [ffi]
-stdlib.gpu::sal_gpu_release_device | function sal_gpu_release_device(read device: Int) returns Unit effects [ffi]
-stdlib.gpu::sal_gpu_request_device | function sal_gpu_request_device(read preferWebGpu: Int32) returns Int effects [ffi]
-stdlib.gpu::sal_gpu_write_buffer | function sal_gpu_write_buffer(read device: Int, read buffer: Int, read offset: Int, read dataPointer: Int, read byteLength: Int) returns Int32 effects [ffi]
-stdlib.gpu::sdlHighDensityWindowFlag | function sdlHighDensityWindowFlag() returns UInt64 effects none
-stdlib.gpu::sdlResizableWindowFlag | function sdlResizableWindowFlag() returns UInt64 effects none
-stdlib.gpu::sdlVideoSubsystemFlag | function sdlVideoSubsystemFlag() returns UInt32 effects none
-stdlib.gpu::wgpuAdapterRelease | function wgpuAdapterRelease(read adapter: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuAdapterRequestDevice | function wgpuAdapterRequestDevice(read adapter: Int, read descriptor: Int, read callback: Int, read userData: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuBindGroupRelease | function wgpuBindGroupRelease(read bindGroup: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuBufferMapAsync | function wgpuBufferMapAsync(read buffer: Int, read mode: UInt64, read offset: Int, read byteSize: Int, read callback: Int, read userData: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuBufferRelease | function wgpuBufferRelease(read buffer: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuBufferUnmap | function wgpuBufferUnmap(read buffer: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuCommandEncoderFinish | function wgpuCommandEncoderFinish(read encoder: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuCommandEncoderRelease | function wgpuCommandEncoderRelease(read encoder: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuComputePipelineRelease | function wgpuComputePipelineRelease(read pipeline: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuCreateInstance | function wgpuCreateInstance(read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateBindGroup | function wgpuDeviceCreateBindGroup(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateBindGroupLayout | function wgpuDeviceCreateBindGroupLayout(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateBuffer | function wgpuDeviceCreateBuffer(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateCommandEncoder | function wgpuDeviceCreateCommandEncoder(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateComputePipeline | function wgpuDeviceCreateComputePipeline(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateRenderPipeline | function wgpuDeviceCreateRenderPipeline(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateShaderModule | function wgpuDeviceCreateShaderModule(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceCreateTexture | function wgpuDeviceCreateTexture(read device: Int, read descriptor: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceGetQueue | function wgpuDeviceGetQueue(read device: Int) returns Int effects [ffi]
-stdlib.gpu::wgpuDeviceRelease | function wgpuDeviceRelease(read device: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuInstanceRelease | function wgpuInstanceRelease(read instance: Int) returns Unit effects [ffi]
+### stdlib.gfx.app
+stdlib.gfx.app::gfxDefaultTriangleRequest | function gfxDefaultTriangleRequest(read width: Int32, read height: Int32) returns stdlib::gfx::app::GfxTriangleRenderRequest effects none
+stdlib.gfx.app::gfxMetalTriangleMslSource | function gfxMetalTriangleMslSource(read fillColor: stdlib::math::linalg::Color) returns String effects [alloc]
+stdlib.gfx.app::gfxMetalTriangleVertexBytes | function gfxMetalTriangleVertexBytes() returns List<UInt8> effects [alloc]
+stdlib.gfx.app::gfxRenderTriangleHeadless | function gfxRenderTriangleHeadless(read request: stdlib::gfx::app::GfxTriangleRenderRequest) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, concurrent, ffi, hw]
+stdlib.gfx.app::gfxRun | function gfxRun(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.app::gfxRunAndroidLoop | function gfxRunAndroidLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.app::gfxRunDarwinLoop | function gfxRunDarwinLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.app::gfxRunHeadlessLoop | function gfxRunHeadlessLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc]
+stdlib.gfx.app::gfxRunIosLoop | function gfxRunIosLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.app::gfxRunLinuxLoop | function gfxRunLinuxLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.app::gfxRunWasmLoop | function gfxRunWasmLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.app::gfxRunWindowsLoop | function gfxRunWindowsLoop(read config: stdlib::gfx::types::GfxWindowConfig, read onFrame: Fn(stdlib::gfx::types::GfxFrameInput) returns Bool) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.app::gfxVulkanFragmentEntry | function gfxVulkanFragmentEntry() returns String effects none
+stdlib.gfx.app::gfxVulkanTriangleFragmentSpirvHex | function gfxVulkanTriangleFragmentSpirvHex(read fillColor: stdlib::math::linalg::Color) returns String effects [alloc]
+stdlib.gfx.app::gfxVulkanTriangleVertexPositions | function gfxVulkanTriangleVertexPositions() returns List<Float32> effects [alloc]
+stdlib.gfx.app::gfxVulkanTriangleVertexSpirvHex | function gfxVulkanTriangleVertexSpirvHex() returns String effects none
+stdlib.gfx.app::gfxVulkanVertexEntry | function gfxVulkanVertexEntry() returns String effects none
+stdlib.gfx.app::GfxTriangleRenderRequest | record GfxTriangleRenderRequest { config: stdlib::gfx::types::GfxWindowConfig, clearColor: stdlib::gfx::types::GfxClearColor, fillColor: stdlib::math::linalg::Color }
 
-### stdlib.gpu (2/2)
-stdlib.gpu::wgpuInstanceRequestAdapter | function wgpuInstanceRequestAdapter(read instance: Int, read options: Int, read callback: Int, read userData: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuMapReadBit | function wgpuMapReadBit() returns UInt64 effects none
-stdlib.gpu::wgpuMapWriteBit | function wgpuMapWriteBit() returns UInt64 effects none
-stdlib.gpu::wgpuQueueRelease | function wgpuQueueRelease(read queue: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuQueueSubmit | function wgpuQueueSubmit(read queue: Int, read commandCount: Int, read commandsPointer: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuQueueWriteBuffer | function wgpuQueueWriteBuffer(read queue: Int, read buffer: Int, read bufferOffset: UInt64, read dataPointer: Int, read byteSize: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuRenderPipelineRelease | function wgpuRenderPipelineRelease(read pipeline: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuShaderModuleRelease | function wgpuShaderModuleRelease(read shaderModule: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuStorageBit | function wgpuStorageBit() returns UInt64 effects none
-stdlib.gpu::wgpuSurfaceConfigure | function wgpuSurfaceConfigure(read surface: Int, read configPointer: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuSurfacePresent | function wgpuSurfacePresent(read surface: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuSurfaceRelease | function wgpuSurfaceRelease(read surface: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuTextureRelease | function wgpuTextureRelease(read texture: Int) returns Unit effects [ffi]
-stdlib.gpu::wgpuUniformBit | function wgpuUniformBit() returns UInt64 effects none
-stdlib.gpu::GpuBindGroup | must record GpuBindGroup { handle: Int, bindingCount: Int, layoutSignature: String, isSimulated: Bool }
-stdlib.gpu::GpuBindingDescriptor | record GpuBindingDescriptor { slot: Int, kind: String, strideBytes: Int, alignmentBytes: Int }
-stdlib.gpu::GpuBuffer | must record GpuBuffer { handle: Int, byteLength: Int, usageBits: UInt64, isSimulated: Bool, hostData: Bytes }
-stdlib.gpu::GpuCommandEncoder | must record GpuCommandEncoder { handle: Int, commandCount: Int, isSimulated: Bool }
-stdlib.gpu::GpuComputeBinding | record GpuComputeBinding { slot: Int, kind: String, octets: List<UInt8>, alignmentBytes: Int }
-stdlib.gpu::GpuComputePipelineDescriptor | record GpuComputePipelineDescriptor { shaderName: String, shaderSource: String, entryPoint: String, expectedBindings: Int }
-stdlib.gpu::GpuComputeResult | record GpuComputeResult { workgroupsDispatched: Int, invocationsEstimate: Int, readbackBuffers: List<stdlib::gpu::GpuReadbackBuffer>, backendName: String }
-stdlib.gpu::GpuDevice | must record GpuDevice { handle: Int, queueHandle: Int, isSimulated: Bool, backendName: String }
-stdlib.gpu::GpuFieldDescriptor | record GpuFieldDescriptor { name: String, byteSize: Int, alignmentBytes: Int }
-stdlib.gpu::GpuFrameInput | record GpuFrameInput { timeSeconds: Float32, deltaSeconds: Float32, width: Int, height: Int, pointerHorizontal: Float32, pointerVertical: Float32, pointerDown: Bool, keyCode: Int, gamepadHorizontal: Float32, gamepadVertical: Float32, frameIndex: Int }
-stdlib.gpu::GpuLayoutSummary | record GpuLayoutSummary { name: String, std140Bytes: Int, std430Bytes: Int, alignmentBytes: Int, isValid: Bool }
-stdlib.gpu::GpuPipeline | must record GpuPipeline { handle: Int, shaderName: String, entryPoint: String, isCompute: Bool, expectedBindings: Int, isSimulated: Bool }
-stdlib.gpu::GpuReadbackBuffer | record GpuReadbackBuffer { slot: Int, octets: List<UInt8> }
-stdlib.gpu::GpuSurface | must record GpuSurface { handle: Int, windowHandle: Int, width: Int, height: Int, format: stdlib::gpu::GpuFormat, isSimulated: Bool }
-stdlib.gpu::GpuTexture | must record GpuTexture { handle: Int, width: Int, height: Int, format: stdlib::gpu::GpuFormat, isSimulated: Bool }
-stdlib.gpu::GpuTextureDescriptor | record GpuTextureDescriptor { width: Int, height: Int, format: stdlib::gpu::GpuFormat }
-stdlib.gpu::GpuUsage | record GpuUsage { mapRead: Bool, mapWrite: Bool, uniform: Bool, storage: Bool, copySource: Bool, copyDestination: Bool, vertex: Bool, index: Bool, renderTarget: Bool }
-stdlib.gpu::GpuWindowConfig | record GpuWindowConfig { title: String, width: Int, height: Int, format: stdlib::gpu::GpuFormat, fullscreen: Bool, preferWebGpu: Bool }
-stdlib.gpu::GpuWorkgroups | record GpuWorkgroups { width: Int, height: Int, depth: Int }
+### stdlib.gfx.camera3d
+stdlib.gfx.camera3d::firstPersonCameraDefault | function firstPersonCameraDefault(read position: Vec3f, read aspectRatio: Float32) returns stdlib::gfx::camera3d::FirstPersonCamera effects none
+stdlib.gfx.camera3d::firstPersonCameraForward | function firstPersonCameraForward(read camera: stdlib::gfx::camera3d::FirstPersonCamera) returns Vec3f effects none
+stdlib.gfx.camera3d::firstPersonCameraLook | function firstPersonCameraLook(edit camera: stdlib::gfx::camera3d::FirstPersonCamera, read deltaYaw: Float32, read deltaPitch: Float32) returns Unit effects none
+stdlib.gfx.camera3d::firstPersonCameraMove | function firstPersonCameraMove(edit camera: stdlib::gfx::camera3d::FirstPersonCamera, read forwardDelta: Float32, read rightDelta: Float32) returns Unit effects none
+stdlib.gfx.camera3d::firstPersonCameraViewMatrix | function firstPersonCameraViewMatrix(read camera: stdlib::gfx::camera3d::FirstPersonCamera) returns Mat4f effects none
+stdlib.gfx.camera3d::firstPersonCameraViewProjection | function firstPersonCameraViewProjection(read camera: stdlib::gfx::camera3d::FirstPersonCamera) returns Mat4f effects none
+stdlib.gfx.camera3d::firstPersonCameraViewProjectionReversedZ | function firstPersonCameraViewProjectionReversedZ(read camera: stdlib::gfx::camera3d::FirstPersonCamera) returns Mat4f effects none
+stdlib.gfx.camera3d::orbitCameraDefault | function orbitCameraDefault(read aspectRatio: Float32) returns stdlib::gfx::camera3d::OrbitCamera effects none
+stdlib.gfx.camera3d::orbitCameraDrag | function orbitCameraDrag(edit camera: stdlib::gfx::camera3d::OrbitCamera, read deltaYaw: Float32, read deltaPitch: Float32) returns Unit effects none
+stdlib.gfx.camera3d::orbitCameraEyePosition | function orbitCameraEyePosition(read camera: stdlib::gfx::camera3d::OrbitCamera) returns Vec3f effects none
+stdlib.gfx.camera3d::orbitCameraPan | function orbitCameraPan(edit camera: stdlib::gfx::camera3d::OrbitCamera, read deltaHorizontal: Float32, read deltaVertical: Float32) returns Unit effects none
+stdlib.gfx.camera3d::orbitCameraViewMatrix | function orbitCameraViewMatrix(read camera: stdlib::gfx::camera3d::OrbitCamera) returns Mat4f effects none
+stdlib.gfx.camera3d::orbitCameraViewProjection | function orbitCameraViewProjection(read camera: stdlib::gfx::camera3d::OrbitCamera) returns Mat4f effects none
+stdlib.gfx.camera3d::orbitCameraViewProjectionReversedZ | function orbitCameraViewProjectionReversedZ(read camera: stdlib::gfx::camera3d::OrbitCamera) returns Mat4f effects none
+stdlib.gfx.camera3d::orbitCameraZoom | function orbitCameraZoom(edit camera: stdlib::gfx::camera3d::OrbitCamera, read wheelDelta: Float32) returns Unit effects none
+stdlib.gfx.camera3d::FirstPersonCamera | record FirstPersonCamera { position: Vec3f, yawRadians: Float32, pitchRadians: Float32, fieldOfViewRadians: Float32, aspectRatio: Float32, nearPlane: Float32, farPlane: Float32 }
+stdlib.gfx.camera3d::OrbitCamera | record OrbitCamera { target: Vec3f, distance: Float32, yawRadians: Float32, pitchRadians: Float32, fieldOfViewRadians: Float32, aspectRatio: Float32, nearPlane: Float32, farPlane: Float32 }
 
-### stdlib.gpu.canvas
-stdlib.gpu.canvas::CanvasPrimitiveKind | choice CanvasPrimitiveKind = PrimitiveRect | PrimitiveStrokeRect | PrimitiveRoundedRect | PrimitiveCircle | PrimitiveLine | PrimitiveGlyph
-stdlib.gpu.canvas::canvasBegin | function canvasBegin(read viewportWidth: Int, read viewportHeight: Int) returns stdlib::gpu::canvas::Canvas2d effects [alloc]
-stdlib.gpu.canvas::canvasBuildGlyphAtlas | function canvasBuildGlyphAtlas() returns stdlib::gpu::canvas::GlyphAtlas effects [alloc]
-stdlib.gpu.canvas::canvasClear | function canvasClear(edit canvas: stdlib::gpu::canvas::Canvas2d, read color: stdlib::gpu::canvas::ColorRgba) returns Unit effects none
-stdlib.gpu.canvas::canvasColorBlack | function canvasColorBlack() returns stdlib::gpu::canvas::ColorRgba effects none
-stdlib.gpu.canvas::canvasColorWhite | function canvasColorWhite() returns stdlib::gpu::canvas::ColorRgba effects none
-stdlib.gpu.canvas::canvasCurrentClip | function canvasCurrentClip(read canvas: stdlib::gpu::canvas::Canvas2d) returns stdlib::gpu::canvas::CanvasRect effects none
-stdlib.gpu.canvas::canvasDrawLine | function canvasDrawLine(edit canvas: stdlib::gpu::canvas::Canvas2d, read segment: stdlib::gpu::canvas::CanvasLineSegment, read style: stdlib::gpu::canvas::CanvasStrokeStyle) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasDrawText | function canvasDrawText(edit canvas: stdlib::gpu::canvas::Canvas2d, read placement: stdlib::gpu::canvas::CanvasTextPlacement, read style: stdlib::gpu::canvas::CanvasTextStyle) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasEnd | function canvasEnd(read canvas: stdlib::gpu::canvas::Canvas2d) returns Result<stdlib::gpu::canvas::CanvasRenderBatch, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.canvas::canvasFillCircle | function canvasFillCircle(edit canvas: stdlib::gpu::canvas::Canvas2d, read center: stdlib::gpu::canvas::CanvasPoint, read style: stdlib::gpu::canvas::CanvasCircleStyle) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasFillRect | function canvasFillRect(edit canvas: stdlib::gpu::canvas::Canvas2d, read bounds: stdlib::gpu::canvas::CanvasRect, read color: stdlib::gpu::canvas::ColorRgba) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasFillRoundedRect | function canvasFillRoundedRect(edit canvas: stdlib::gpu::canvas::Canvas2d, read bounds: stdlib::gpu::canvas::CanvasRect, read style: stdlib::gpu::canvas::CanvasRoundedStyle) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasGlyphRows | function canvasGlyphRows(read codePoint: Int) returns List<UInt8> effects [alloc]
-stdlib.gpu.canvas::canvasInstanceLayoutFields | function canvasInstanceLayoutFields() returns List<stdlib::gpu::GpuFieldDescriptor> effects [alloc]
-stdlib.gpu.canvas::canvasLookupGlyph | function canvasLookupGlyph(read atlas: stdlib::gpu::canvas::GlyphAtlas, read codePoint: Int) returns stdlib::gpu::canvas::GlyphAtlasRegion effects none
-stdlib.gpu.canvas::canvasMeasureTextWidth | function canvasMeasureTextWidth(read text: String, read fontSize: Float32) returns Float32 effects none
-stdlib.gpu.canvas::canvasPopClip | function canvasPopClip(edit canvas: stdlib::gpu::canvas::Canvas2d) returns Result<Unit, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.canvas::canvasPrimitiveKindCode | function canvasPrimitiveKindCode(read kind: stdlib::gpu::canvas::CanvasPrimitiveKind) returns UInt32 effects none
-stdlib.gpu.canvas::canvasPushClip | function canvasPushClip(edit canvas: stdlib::gpu::canvas::Canvas2d, read clipRect: stdlib::gpu::canvas::CanvasRect) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasStrokeRect | function canvasStrokeRect(edit canvas: stdlib::gpu::canvas::Canvas2d, read bounds: stdlib::gpu::canvas::CanvasRect, read style: stdlib::gpu::canvas::CanvasStrokeStyle) returns Unit effects [alloc]
-stdlib.gpu.canvas::canvasUberWgslShader | function canvasUberWgslShader() returns String effects [alloc]
-stdlib.gpu.canvas::Canvas2d | record Canvas2d { viewportWidth: Int, viewportHeight: Int, clearColor: stdlib::gpu::canvas::ColorRgba, commands: List<stdlib::gpu::canvas::CanvasCommand>, clipStack: List<stdlib::gpu::canvas::CanvasRect> }
-stdlib.gpu.canvas::CanvasCircleStyle | record CanvasCircleStyle { radius: Float32, color: stdlib::gpu::canvas::ColorRgba }
-stdlib.gpu.canvas::CanvasCommand | record CanvasCommand { kind: stdlib::gpu::canvas::CanvasPrimitiveKind, bounds: stdlib::gpu::canvas::CanvasRect, clipBounds: stdlib::gpu::canvas::CanvasRect, color: stdlib::gpu::canvas::ColorRgba, cornerRadius: Float32, strokeWidth: Float32, glyphCode: Int }
-stdlib.gpu.canvas::CanvasLineSegment | record CanvasLineSegment { startPoint: stdlib::gpu::canvas::CanvasPoint, endPoint: stdlib::gpu::canvas::CanvasPoint }
-stdlib.gpu.canvas::CanvasPoint | record CanvasPoint { horizontal: Float32, vertical: Float32 }
-stdlib.gpu.canvas::CanvasRect | record CanvasRect { left: Float32, top: Float32, width: Float32, height: Float32 }
-stdlib.gpu.canvas::CanvasRenderBatch | record CanvasRenderBatch { viewportWidth: Int, viewportHeight: Int, clearColor: stdlib::gpu::canvas::ColorRgba, instanceCount: Int, instanceStrideBytes: Int, instanceOctets: List<UInt8>, uniformOctets: List<UInt8>, shaderSource: String, layoutSummary: stdlib::gpu::GpuLayoutSummary }
-stdlib.gpu.canvas::CanvasRoundedStyle | record CanvasRoundedStyle { radius: Float32, strokeWidth: Float32, color: stdlib::gpu::canvas::ColorRgba }
-stdlib.gpu.canvas::CanvasStrokeStyle | record CanvasStrokeStyle { strokeWidth: Float32, color: stdlib::gpu::canvas::ColorRgba }
-stdlib.gpu.canvas::CanvasTextPlacement | record CanvasTextPlacement { origin: stdlib::gpu::canvas::CanvasPoint, text: String }
-stdlib.gpu.canvas::CanvasTextStyle | record CanvasTextStyle { fontSize: Float32, color: stdlib::gpu::canvas::ColorRgba }
-stdlib.gpu.canvas::ColorRgba | record ColorRgba { red: Float32, green: Float32, blue: Float32, alpha: Float32 }
-stdlib.gpu.canvas::GlyphAtlas | record GlyphAtlas { cellWidth: Int, cellHeight: Int, columns: Int, rows: Int, pixelOctets: List<UInt8>, regions: List<stdlib::gpu::canvas::GlyphAtlasRegion> }
-stdlib.gpu.canvas::GlyphAtlasRegion | record GlyphAtlasRegion { codePoint: Int, atlasCell: Int, glyphWidth: Int, glyphHeight: Int, advancePixels: Float32 }
+### stdlib.gfx.cull_gpu
+stdlib.gfx.cull_gpu::cullGpuDefaultPaletteTextures | function cullGpuDefaultPaletteTextures() returns List<stdlib::gfx::cull_gpu::GpuIndirectTexture> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuExtractFrustumPlanes | function cullGpuExtractFrustumPlanes(read viewProjection: Mat4f) returns List<Vec4f> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuMetalComputeEntry | function cullGpuMetalComputeEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalComputeMslSource | function cullGpuMetalComputeMslSource() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalFragmentEntry | function cullGpuMetalFragmentEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalRenderMslSource | function cullGpuMetalRenderMslSource() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalVertexEntry | function cullGpuMetalVertexEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuPackFrustumUniformBytes | function cullGpuPackFrustumUniformBytes(read planes: List<Vec4f>, read sphereCount: UInt32) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuPackIndexBytes | function cullGpuPackIndexBytes(read indices: List<UInt32>) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuPackSceneUniformBytes | function cullGpuPackSceneUniformBytes(read viewProjection: Mat4f) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuPackSpheresBytes | function cullGpuPackSpheresBytes(read spheres: List<stdlib::gfx::cull_gpu::GpuCullSphere>) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuSphereIsVisible | function cullGpuSphereIsVisible(read planes: List<Vec4f>, read sphere: stdlib::gfx::cull_gpu::GpuCullSphere) returns Bool effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanComputeSpirvHex | function cullGpuVulkanComputeSpirvHex() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanEntry | function cullGpuVulkanEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanFragmentSpirvHex | function cullGpuVulkanFragmentSpirvHex() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanVertexSpirvHex | function cullGpuVulkanVertexSpirvHex() returns String effects none
+stdlib.gfx.cull_gpu::gpuCullSceneNew | function gpuCullSceneNew(read camera: stdlib::gfx::camera3d::OrbitCamera, read spheres: List<stdlib::gfx::cull_gpu::GpuCullSphere>, read mesh: stdlib::gfx::mesh3d::MeshBuffer3d) returns stdlib::gfx::cull_gpu::GpuCullScene effects [alloc]
+stdlib.gfx.cull_gpu::gpuCullSceneWithTextures | function gpuCullSceneWithTextures(read scene: stdlib::gfx::cull_gpu::GpuCullScene, read textures: List<stdlib::gfx::cull_gpu::GpuIndirectTexture>) returns stdlib::gfx::cull_gpu::GpuCullScene effects none
+stdlib.gfx.cull_gpu::gpuIndirectRenderCulled | function gpuIndirectRenderCulled(read config: stdlib::gfx::types::GfxWindowConfig, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::cull_gpu::GpuCullScene) returns Result<stdlib::gfx::cull_gpu::GpuIndirectResult, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.cull_gpu::gpuIndirectRenderMetal | function gpuIndirectRenderMetal(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::cull_gpu::GpuCullScene) returns Result<stdlib::gfx::cull_gpu::GpuIndirectResult, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.cull_gpu::gpuIndirectRenderSoftware | function gpuIndirectRenderSoftware(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::cull_gpu::GpuCullScene) returns stdlib::gfx::cull_gpu::GpuIndirectResult effects [alloc]
+stdlib.gfx.cull_gpu::gpuIndirectRenderVulkanOffscreen | function gpuIndirectRenderVulkanOffscreen(read preferSoftware: Bool, read clearColor: stdlib::gfx::types::GfxClearColor, read input: stdlib::gfx::cull_gpu::GpuVulkanIndirectInput) returns Result<stdlib::gfx::cull_gpu::GpuIndirectResult, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.cull_gpu::GpuCullScene | record GpuCullScene { camera: stdlib::gfx::camera3d::OrbitCamera, spheres: List<stdlib::gfx::cull_gpu::GpuCullSphere>, mesh: stdlib::gfx::mesh3d::MeshBuffer3d, textures: List<stdlib::gfx::cull_gpu::GpuIndirectTexture> }
+stdlib.gfx.cull_gpu::GpuCullSphere | record GpuCullSphere { center: Vec3f, radius: Float32, indexCount: UInt32, firstIndex: UInt32, vertexOffset: Int32, textureSlot: UInt32 }
+stdlib.gfx.cull_gpu::GpuIndirectResult | record GpuIndirectResult { visibleCount: Int32, totalCount: Int32, frameBuffer: stdlib::gfx::types::GfxFrameBufferRgba8 }
+stdlib.gfx.cull_gpu::GpuIndirectTexture | record GpuIndirectTexture { width: Int32, height: Int32, pixelsRgba8: List<UInt8> }
+stdlib.gfx.cull_gpu::GpuVulkanIndirectInput | record GpuVulkanIndirectInput { size: stdlib::gfx::types::GfxSurfaceSize, scene: stdlib::gfx::cull_gpu::GpuCullScene }
 
-### stdlib.gpu.compute
-stdlib.gpu.compute::GpuFftDirection | choice GpuFftDirection = FftForward | FftInverse
-stdlib.gpu.compute::GpuScanMode | choice GpuScanMode = ScanExclusive | ScanInclusive
-stdlib.gpu.compute::complexAdd | function complexAdd(read left: stdlib::gpu::compute::ComplexNumber, read right: stdlib::gpu::compute::ComplexNumber) returns stdlib::gpu::compute::ComplexNumber effects none
-stdlib.gpu.compute::complexFromReal | function complexFromReal(read realPart: Float64) returns stdlib::gpu::compute::ComplexNumber effects none
-stdlib.gpu.compute::complexMagnitude | function complexMagnitude(read sample: stdlib::gpu::compute::ComplexNumber) returns Float64 effects none
-stdlib.gpu.compute::complexMultiply | function complexMultiply(read left: stdlib::gpu::compute::ComplexNumber, read right: stdlib::gpu::compute::ComplexNumber) returns stdlib::gpu::compute::ComplexNumber effects none
-stdlib.gpu.compute::complexSubtract | function complexSubtract(read left: stdlib::gpu::compute::ComplexNumber, read right: stdlib::gpu::compute::ComplexNumber) returns stdlib::gpu::compute::ComplexNumber effects none
-stdlib.gpu.compute::gpuDecimalText | function gpuDecimalText(read whole: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuDispatchValidatedCompute | function gpuDispatchValidatedCompute(read shaderSource: String, read workgroups: stdlib::gpu::GpuWorkgroups, read bindings: List<stdlib::gpu::GpuComputeBinding>) returns Result<stdlib::gpu::compute::GpuComputeKernelReport, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuFftRadix2 | function gpuFftRadix2(read samples: List<stdlib::gpu::compute::ComplexNumber>, read direction: stdlib::gpu::compute::GpuFftDirection) returns Result<stdlib::gpu::compute::GpuFftOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuFftRadix2WgslShader | function gpuFftRadix2WgslShader(read direction: stdlib::gpu::compute::GpuFftDirection, read workgroupSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuMap | function gpuMap(read input: List<Float64>, read transform: Fn(Float64) returns Float64) returns Result<stdlib::gpu::compute::GpuFloatComputeOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuMapWgslShader | function gpuMapWgslShader(read workgroupSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuMatmul | function gpuMatmul(read left: stdlib::gpu::compute::GpuMatrixBuffer, read right: stdlib::gpu::compute::GpuMatrixBuffer) returns Result<stdlib::gpu::compute::GpuMatmulOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuMatmulTiled | function gpuMatmulTiled(read left: stdlib::gpu::compute::GpuMatrixBuffer, read right: stdlib::gpu::compute::GpuMatrixBuffer, read tileSize: Int) returns Result<stdlib::gpu::compute::GpuMatmulOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuMatmulWgslShader | function gpuMatmulWgslShader(read tileSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuMatrixEntry | function gpuMatrixEntry(read matrix: stdlib::gpu::compute::GpuMatrixBuffer, read row: Int, read column: Int) returns Result<Float64, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuMatrixFromRowMajor | function gpuMatrixFromRowMajor(read rows: Int, read columns: Int, read values: List<Float64>) returns Result<stdlib::gpu::compute::GpuMatrixBuffer, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuPackFloat64AsFloat32Octets | function gpuPackFloat64AsFloat32Octets(read values: List<Float64>) returns List<UInt8> effects [alloc]
-stdlib.gpu.compute::gpuPackFourUniformWords | function gpuPackFourUniformWords(read firstPair: stdlib::gpu::GpuWorkgroups, read fourthWord: UInt32) returns List<UInt8> effects [alloc]
-stdlib.gpu.compute::gpuPackUInt32Octets | function gpuPackUInt32Octets(read values: List<UInt32>) returns List<UInt8> effects [alloc]
-stdlib.gpu.compute::gpuPrefixScan | function gpuPrefixScan(read input: List<Float64>, read mode: stdlib::gpu::compute::GpuScanMode) returns Result<stdlib::gpu::compute::GpuFloatComputeOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuPrefixScanWgslShader | function gpuPrefixScanWgslShader(read mode: stdlib::gpu::compute::GpuScanMode, read workgroupSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuRadixSort | function gpuRadixSort(read input: List<UInt32>) returns Result<stdlib::gpu::compute::GpuUInt32ComputeOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuRadixSortWgslShader | function gpuRadixSortWgslShader(read bitOffset: Int, read workgroupSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuReduceMaximum | function gpuReduceMaximum(read input: List<Float64>) returns Result<stdlib::gpu::compute::GpuScalarComputeOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuReduceMaximumWgslShader | function gpuReduceMaximumWgslShader(read workgroupSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::gpuReduceSum | function gpuReduceSum(read input: List<Float64>) returns Result<stdlib::gpu::compute::GpuScalarComputeOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.compute::gpuReduceSumWgslShader | function gpuReduceSumWgslShader(read workgroupSize: Int) returns String effects [alloc]
-stdlib.gpu.compute::ComplexNumber | record ComplexNumber { real: Float64, imaginary: Float64 }
-stdlib.gpu.compute::GpuComputeKernelReport | record GpuComputeKernelReport { shaderSource: String, workgroupsDispatched: Int, invocationsEstimate: Int, backendName: String }
-stdlib.gpu.compute::GpuFftOutput | record GpuFftOutput { spectrum: List<stdlib::gpu::compute::ComplexNumber>, direction: stdlib::gpu::compute::GpuFftDirection, report: stdlib::gpu::compute::GpuComputeKernelReport }
-stdlib.gpu.compute::GpuFloatComputeOutput | record GpuFloatComputeOutput { values: List<Float64>, report: stdlib::gpu::compute::GpuComputeKernelReport }
-stdlib.gpu.compute::GpuMatmulOutput | record GpuMatmulOutput { matrix: stdlib::gpu::compute::GpuMatrixBuffer, tileSize: Int, report: stdlib::gpu::compute::GpuComputeKernelReport }
-stdlib.gpu.compute::GpuMatrixBuffer | record GpuMatrixBuffer { rows: Int, columns: Int, values: List<Float64> }
-stdlib.gpu.compute::GpuMatrixDimensions | record GpuMatrixDimensions { rowsLeft: Int, sharedInner: Int, columnsRight: Int }
-stdlib.gpu.compute::GpuScalarComputeOutput | record GpuScalarComputeOutput { scalar: Float64, report: stdlib::gpu::compute::GpuComputeKernelReport }
-stdlib.gpu.compute::GpuUInt32ComputeOutput | record GpuUInt32ComputeOutput { values: List<UInt32>, report: stdlib::gpu::compute::GpuComputeKernelReport }
+### stdlib.gfx.draw2d
+stdlib.gfx.draw2d::camera2dDefault | function camera2dDefault() returns stdlib::gfx::draw2d::Camera2d effects none
+stdlib.gfx.draw2d::camera2dScreenToWorld | function camera2dScreenToWorld(read camera: stdlib::gfx::draw2d::Camera2d, read screenPoint: Vec2f) returns Vec2f effects none
+stdlib.gfx.draw2d::camera2dWorldToScreen | function camera2dWorldToScreen(read camera: stdlib::gfx::draw2d::Camera2d, read worldPoint: Vec2f) returns Vec2f effects none
+stdlib.gfx.draw2d::draw2dBegin | function draw2dBegin(read viewport: stdlib::gfx::types::GfxSurfaceSize) returns stdlib::gfx::draw2d::Draw2dList effects [alloc]
+stdlib.gfx.draw2d::draw2dBeginWithCapacity | function draw2dBeginWithCapacity(read viewport: stdlib::gfx::types::GfxSurfaceSize, read instanceCapacity: Int) returns stdlib::gfx::draw2d::Draw2dList effects [alloc]
+stdlib.gfx.draw2d::draw2dCurrentClipBounds | function draw2dCurrentClipBounds(read list: stdlib::gfx::draw2d::Draw2dList) returns Vec4f effects none
+stdlib.gfx.draw2d::draw2dFillCircle | function draw2dFillCircle(edit list: stdlib::gfx::draw2d::Draw2dList, read center: Vec2f, read style: stdlib::gfx::draw2d::Draw2dCircleStyle) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dFillEllipse | function draw2dFillEllipse(edit list: stdlib::gfx::draw2d::Draw2dList, read bounds: stdlib::math::linalg::Rectf, read fillColor: stdlib::math::linalg::Color) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dFillGradientRect | function draw2dFillGradientRect(edit list: stdlib::gfx::draw2d::Draw2dList, read bounds: stdlib::math::linalg::Rectf, read style: stdlib::gfx::draw2d::Draw2dGradientStyle) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dFillRect | function draw2dFillRect(edit list: stdlib::gfx::draw2d::Draw2dList, read bounds: stdlib::math::linalg::Rectf, read fillColor: stdlib::math::linalg::Color) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dFillRoundedRect | function draw2dFillRoundedRect(edit list: stdlib::gfx::draw2d::Draw2dList, read bounds: stdlib::math::linalg::Rectf, read style: stdlib::gfx::draw2d::Draw2dRoundedStyle) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dFromCanvas | function draw2dFromCanvas(read canvas: stdlib::gpu::canvas::Canvas2d) returns stdlib::gfx::draw2d::Draw2dList effects [alloc]
+stdlib.gfx.draw2d::draw2dFullUv | function draw2dFullUv() returns stdlib::math::linalg::Rectf effects none
+stdlib.gfx.draw2d::draw2dInstanceCount | function draw2dInstanceCount(read list: stdlib::gfx::draw2d::Draw2dList) returns Int effects none
+stdlib.gfx.draw2d::draw2dLine | function draw2dLine(edit list: stdlib::gfx::draw2d::Draw2dList, read startPoint: Vec2f, read style: stdlib::gfx::draw2d::Draw2dLineStyle) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dMetalFragmentEntry | function draw2dMetalFragmentEntry() returns String effects none
+stdlib.gfx.draw2d::draw2dMetalMslSource | function draw2dMetalMslSource() returns String effects none
+stdlib.gfx.draw2d::draw2dMetalVertexEntry | function draw2dMetalVertexEntry() returns String effects none
+stdlib.gfx.draw2d::draw2dPackInstanceBytes | function draw2dPackInstanceBytes(read instances: List<stdlib::gfx::draw2d::Draw2dInstance>) returns List<UInt8> effects [alloc]
+stdlib.gfx.draw2d::draw2dPackUniformBytes | function draw2dPackUniformBytes(read viewport: stdlib::gfx::types::GfxSurfaceSize, read camera: stdlib::gfx::draw2d::Camera2d, read texture: stdlib::gfx::draw2d::Draw2dTexture) returns List<UInt8> effects [alloc]
+stdlib.gfx.draw2d::draw2dPopClip | function draw2dPopClip(edit list: stdlib::gfx::draw2d::Draw2dList) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dPresentWebGpu | function draw2dPresentWebGpu(read surface: stdlib::platform::web_gpu::WebGpuSurface, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<Bool, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw2d::draw2dPresentWebGpuOverlay | function draw2dPresentWebGpuOverlay(read surface: stdlib::platform::web_gpu::WebGpuSurface, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<Bool, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw2d::draw2dPushClip | function draw2dPushClip(edit list: stdlib::gfx::draw2d::Draw2dList, read bounds: stdlib::math::linalg::Rectf) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dRenderOffscreen | function draw2dRenderOffscreen(read config: stdlib::gfx::types::GfxWindowConfig, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.draw2d::draw2dRenderSoftware | function draw2dRenderSoftware(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc]
+stdlib.gfx.draw2d::draw2dRenderVulkanOffscreen | function draw2dRenderVulkanOffscreen(read preferSoftware: Bool, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.draw2d::draw2dResolveBatch | function draw2dResolveBatch(read list: stdlib::gfx::draw2d::Draw2dList) returns stdlib::gfx::draw2d::Draw2dResolvedBatch effects [alloc]
+stdlib.gfx.draw2d::draw2dSetCamera | function draw2dSetCamera(edit list: stdlib::gfx::draw2d::Draw2dList, read camera: stdlib::gfx::draw2d::Camera2d) returns Unit effects none
+stdlib.gfx.draw2d::draw2dSetTexture | function draw2dSetTexture(edit list: stdlib::gfx::draw2d::Draw2dList, read texture: stdlib::gfx::draw2d::Draw2dTexture) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dSprite | function draw2dSprite(edit list: stdlib::gfx::draw2d::Draw2dList, read destination: stdlib::math::linalg::Rectf, read style: stdlib::gfx::draw2d::Draw2dSpriteStyle) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dText | function draw2dText(edit list: stdlib::gfx::draw2d::Draw2dList, read origin: Vec2f, read style: stdlib::gfx::draw2d::Draw2dTextStyle) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dTextureEmpty | function draw2dTextureEmpty() returns stdlib::gfx::draw2d::Draw2dTexture effects [alloc]
+stdlib.gfx.draw2d::draw2dTextureFromFontAtlas | function draw2dTextureFromFontAtlas(read atlas: stdlib::gfx::font::FontAtlas) returns stdlib::gfx::draw2d::Draw2dTexture effects none
+stdlib.gfx.draw2d::draw2dTextureFromPng | function draw2dTextureFromPng(read image: stdlib::gfx::png::PngImage) returns stdlib::gfx::draw2d::Draw2dTexture effects none
+stdlib.gfx.draw2d::draw2dVulkanFragmentEntry | function draw2dVulkanFragmentEntry() returns String effects none
+stdlib.gfx.draw2d::draw2dVulkanFragmentSpirvHex | function draw2dVulkanFragmentSpirvHex() returns String effects none
+stdlib.gfx.draw2d::draw2dVulkanVertexEntry | function draw2dVulkanVertexEntry() returns String effects none
+stdlib.gfx.draw2d::draw2dVulkanVertexSpirvHex | function draw2dVulkanVertexSpirvHex() returns String effects none
+stdlib.gfx.draw2d::draw2dWgslFragmentEntry | function draw2dWgslFragmentEntry() returns String effects none
+stdlib.gfx.draw2d::draw2dWgslShader | function draw2dWgslShader() returns String effects none
+stdlib.gfx.draw2d::draw2dWgslSource | function draw2dWgslSource() returns String effects none
+stdlib.gfx.draw2d::draw2dWgslVertexEntry | function draw2dWgslVertexEntry() returns String effects none
+stdlib.gfx.draw2d::Camera2d | record Camera2d { target: Vec2f, offset: Vec2f, zoom: Float32, rotationRadians: Float32 }
+stdlib.gfx.draw2d::Draw2dCircleStyle | record Draw2dCircleStyle { radius: Float32, fillColor: stdlib::math::linalg::Color }
+stdlib.gfx.draw2d::Draw2dGradientStyle | record Draw2dGradientStyle { topColor: stdlib::math::linalg::Color, bottomColor: stdlib::math::linalg::Color }
+stdlib.gfx.draw2d::Draw2dInstance | record Draw2dInstance { bounds: Vec4f, uvRect: Vec4f, color: Vec4f, clipRect: Vec4f, shapeData: Vec4f, textureSlot: Int32 }
+stdlib.gfx.draw2d::Draw2dLineStyle | record Draw2dLineStyle { endPoint: Vec2f, strokeWidth: Float32, strokeColor: stdlib::math::linalg::Color }
+stdlib.gfx.draw2d::Draw2dList | record Draw2dList { viewport: stdlib::gfx::types::GfxSurfaceSize, camera: stdlib::gfx::draw2d::Camera2d, clipStack: List<stdlib::math::linalg::Rectf>, texture: stdlib::gfx::draw2d::Draw2dTexture, textures: List<stdlib::gfx::draw2d::Draw2dTexture>, activeTextureSlot: Int32, instances: List<stdlib::gfx::draw2d::Draw2dInstance>, instanceCapacity: Int }
+stdlib.gfx.draw2d::Draw2dResolvedBatch | record Draw2dResolvedBatch { texture: stdlib::gfx::draw2d::Draw2dTexture, instances: List<stdlib::gfx::draw2d::Draw2dInstance> }
+stdlib.gfx.draw2d::Draw2dRoundedStyle | record Draw2dRoundedStyle { cornerRadius: Float32, fillColor: stdlib::math::linalg::Color }
+stdlib.gfx.draw2d::Draw2dSpriteStyle | record Draw2dSpriteStyle { uvBounds: stdlib::math::linalg::Rectf, tintColor: stdlib::math::linalg::Color }
+stdlib.gfx.draw2d::Draw2dTextStyle | record Draw2dTextStyle { text: String, fontSize: Float32, color: stdlib::math::linalg::Color, atlas: stdlib::gfx::font::FontAtlas }
+stdlib.gfx.draw2d::Draw2dTexture | record Draw2dTexture { width: Int32, height: Int32, pixelsRgba8: List<UInt8> }
 
-### stdlib.gpu.coopmat
-stdlib.gpu.coopmat::CoopMatBackend | choice CoopMatBackend = CoopMatSpirvVulkan | CoopMatMslApple | CoopMatPortableWgsl
-stdlib.gpu.coopmat::CoopMatPrecision | choice CoopMatPrecision = CoopMatFp16AccumFp32 | CoopMatFp32
-stdlib.gpu.coopmat::coopMatDefaultConfig | function coopMatDefaultConfig(read backend: stdlib::gpu::coopmat::CoopMatBackend) returns stdlib::gpu::coopmat::CoopMatTileConfig effects none
-stdlib.gpu.coopmat::coopMatFlashAttention | function coopMatFlashAttention(read inputs: stdlib::gpu::coopmat::CoopMatAttentionInput, read backend: stdlib::gpu::coopmat::CoopMatBackend) returns Result<stdlib::gpu::coopmat::CoopMatAttentionOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.coopmat::coopMatGemm | function coopMatGemm(read left: stdlib::gpu::coopmat::CoopMatMatrix, read right: stdlib::gpu::coopmat::CoopMatMatrix, read backend: stdlib::gpu::coopmat::CoopMatBackend) returns Result<stdlib::gpu::coopmat::CoopMatGemmOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.coopmat::coopMatGemmConfigured | function coopMatGemmConfigured(read left: stdlib::gpu::coopmat::CoopMatMatrix, read right: stdlib::gpu::coopmat::CoopMatMatrix, read config: stdlib::gpu::coopmat::CoopMatTileConfig) returns Result<stdlib::gpu::coopmat::CoopMatGemmOutput, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.coopmat::coopMatSpirvContainsOpcode | function coopMatSpirvContainsOpcode(read binary: Bytes, read targetOpcode: UInt32) returns Bool effects none
-stdlib.gpu.coopmat::emitCoopMatMslSource | function emitCoopMatMslSource(read entryName: String, read isFlashAttention: Bool) returns String effects [alloc]
-stdlib.gpu.coopmat::emitCoopMatSpirvBinary | function emitCoopMatSpirvBinary(read descriptor: stdlib::gpu::coopmat::CoopMatSpirvDescriptor) returns Bytes effects [alloc]
-stdlib.gpu.coopmat::emitCoopMatWgslSource | function emitCoopMatWgslSource(read tileSize: Int) returns String effects [alloc]
-stdlib.gpu.coopmat::CoopMatAttentionInput | record CoopMatAttentionInput { query: stdlib::gpu::coopmat::CoopMatMatrix, key: stdlib::gpu::coopmat::CoopMatMatrix, value: stdlib::gpu::coopmat::CoopMatMatrix, causal: Bool }
-stdlib.gpu.coopmat::CoopMatAttentionOutput | record CoopMatAttentionOutput { matrix: stdlib::gpu::coopmat::CoopMatMatrix, kernel: stdlib::gpu::coopmat::CoopMatKernelArtifact, rowTileSize: Int, columnTileSize: Int }
-stdlib.gpu.coopmat::CoopMatGemmOutput | record CoopMatGemmOutput { matrix: stdlib::gpu::coopmat::CoopMatMatrix, kernel: stdlib::gpu::coopmat::CoopMatKernelArtifact }
-stdlib.gpu.coopmat::CoopMatKernelArtifact | record CoopMatKernelArtifact { backendName: String, spirvBinary: Bytes, mslSource: String, wgslSource: String, workgroupsWide: Int, workgroupsTall: Int, tileSize: Int }
-stdlib.gpu.coopmat::CoopMatMatrix | record CoopMatMatrix { rows: Int, columns: Int, values: List<Float64> }
-stdlib.gpu.coopmat::CoopMatSpirvDescriptor | record CoopMatSpirvDescriptor { tileRows: UInt32, tileColumns: UInt32, tileInner: UInt32, useFloat16: Bool }
-stdlib.gpu.coopmat::CoopMatTileConfig | record CoopMatTileConfig { tileRows: Int, tileColumns: Int, tileInner: Int, precision: stdlib::gpu::coopmat::CoopMatPrecision, backend: stdlib::gpu::coopmat::CoopMatBackend }
+### stdlib.gfx.draw3d
+stdlib.gfx.draw3d::createWhiteFallbackTexture3d | function createWhiteFallbackTexture3d(read surface: stdlib::platform::web_gpu::WebGpuSurface) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::destroyUploadedItem3d | function destroyUploadedItem3d(read surface: stdlib::platform::web_gpu::WebGpuSurface, read item: stdlib::gfx::draw3d::WebGpuUploadedItem3d) returns Unit effects [alloc, ffi]
+stdlib.gfx.draw3d::destroyWebGpu3dFrameContext | function destroyWebGpu3dFrameContext(read surface: stdlib::platform::web_gpu::WebGpuSurface, edit frame: stdlib::gfx::draw3d::WebGpu3dFrameContext) returns Unit effects [alloc, ffi]
+stdlib.gfx.draw3d::draw3dAddPointLight | function draw3dAddPointLight(edit scene: stdlib::gfx::draw3d::Draw3dScene, read light: stdlib::gfx::draw3d::Draw3dPointLight) returns Unit effects [alloc]
+stdlib.gfx.draw3d::draw3dApplyQuality | function draw3dApplyQuality(edit scene: stdlib::gfx::draw3d::Draw3dScene, read settings: stdlib::gfx::quality::GfxQualitySettings) returns Unit effects none
+stdlib.gfx.draw3d::draw3dBegin | function draw3dBegin(read viewport: stdlib::gfx::types::GfxSurfaceSize) returns stdlib::gfx::draw3d::Draw3dScene effects [alloc]
+stdlib.gfx.draw3d::draw3dCompileRenderGraph | function draw3dCompileRenderGraph(read scene: stdlib::gfx::draw3d::Draw3dScene) returns stdlib::gpu::graph::CompiledRenderGraph effects [alloc]
+stdlib.gfx.draw3d::draw3dComputeLightViewProjection | function draw3dComputeLightViewProjection(read light: stdlib::gfx::draw3d::Draw3dSunLight) returns Mat4f effects none
+stdlib.gfx.draw3d::draw3dDefaultSunLight | function draw3dDefaultSunLight() returns stdlib::gfx::draw3d::Draw3dSunLight effects none
+stdlib.gfx.draw3d::draw3dDrawGlbAsset | function draw3dDrawGlbAsset(edit scene: stdlib::gfx::draw3d::Draw3dScene, read asset: stdlib::gfx::glb::GlbAsset, read rootTransform: Mat4f) returns Unit effects [alloc]
+stdlib.gfx.draw3d::draw3dDrawMesh | function draw3dDrawMesh(edit scene: stdlib::gfx::draw3d::Draw3dScene, read item: stdlib::gfx::draw3d::Draw3dItem) returns Unit effects [alloc]
+stdlib.gfx.draw3d::draw3dMetalMslSource | function draw3dMetalMslSource() returns String effects none
+stdlib.gfx.draw3d::draw3dMetalPbrFragmentEntry | function draw3dMetalPbrFragmentEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dMetalPbrVertexEntry | function draw3dMetalPbrVertexEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dMetalShadowVertexEntry | function draw3dMetalShadowVertexEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dPackIndexBytes | function draw3dPackIndexBytes(read indices: List<UInt32>) returns List<UInt8> effects [alloc]
+stdlib.gfx.draw3d::draw3dPackMaterialBufferBytes | function draw3dPackMaterialBufferBytes(read scene: stdlib::gfx::draw3d::Draw3dScene, read material: stdlib::gfx::mesh3d::MaterialPbr3d) returns List<UInt8> effects [alloc]
+stdlib.gfx.draw3d::draw3dPackSceneUniformBytes | function draw3dPackSceneUniformBytes(read scene: stdlib::gfx::draw3d::Draw3dScene, read item: stdlib::gfx::draw3d::Draw3dItem) returns List<UInt8> effects [alloc]
+stdlib.gfx.draw3d::draw3dPresentWebGpu | function draw3dPresentWebGpu(read surface: stdlib::platform::web_gpu::WebGpuSurface, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<Bool, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::draw3dRenderMetalOffscreen | function draw3dRenderMetalOffscreen(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::draw3dRenderOffscreen | function draw3dRenderOffscreen(read config: stdlib::gfx::types::GfxWindowConfig, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.draw3d::draw3dRenderSoftware | function draw3dRenderSoftware(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc]
+stdlib.gfx.draw3d::draw3dRenderVulkanOffscreen | function draw3dRenderVulkanOffscreen(read preferSoftware: Bool, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.draw3d::draw3dSetFirstPersonCamera | function draw3dSetFirstPersonCamera(edit scene: stdlib::gfx::draw3d::Draw3dScene, read camera: stdlib::gfx::camera3d::FirstPersonCamera) returns Unit effects none
+stdlib.gfx.draw3d::draw3dSetHudOverlay | function draw3dSetHudOverlay(edit scene: stdlib::gfx::draw3d::Draw3dScene, read hud: stdlib::gfx::draw2d::Draw2dList) returns Unit effects none
+stdlib.gfx.draw3d::draw3dSetOrbitCamera | function draw3dSetOrbitCamera(edit scene: stdlib::gfx::draw3d::Draw3dScene, read camera: stdlib::gfx::camera3d::OrbitCamera) returns Unit effects none
+stdlib.gfx.draw3d::draw3dSetSunLight | function draw3dSetSunLight(edit scene: stdlib::gfx::draw3d::Draw3dScene, read light: stdlib::gfx::draw3d::Draw3dSunLight) returns Unit effects none
+stdlib.gfx.draw3d::draw3dShadowWgslSource | function draw3dShadowWgslSource() returns String effects none
+stdlib.gfx.draw3d::draw3dShadowsActive | function draw3dShadowsActive(read scene: stdlib::gfx::draw3d::Draw3dScene) returns Bool effects none
+stdlib.gfx.draw3d::draw3dVulkanEntry | function draw3dVulkanEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dVulkanPbrFragmentSpirvHex | function draw3dVulkanPbrFragmentSpirvHex() returns String effects none
+stdlib.gfx.draw3d::draw3dVulkanPbrVertexSpirvHex | function draw3dVulkanPbrVertexSpirvHex() returns String effects none
+stdlib.gfx.draw3d::draw3dVulkanShadowVertexSpirvHex | function draw3dVulkanShadowVertexSpirvHex() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslPbrFragmentEntry | function draw3dWgslPbrFragmentEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslPbrVertexEntry | function draw3dWgslPbrVertexEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslShadowVertexEntry | function draw3dWgslShadowVertexEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslSource | function draw3dWgslSource() returns String effects none
+stdlib.gfx.draw3d::mapWebGpu3dError | function mapWebGpu3dError(read error: stdlib::gpu::GpuError) returns stdlib::gfx::types::GfxError effects [alloc]
+stdlib.gfx.draw3d::uploadSingleItem3d | function uploadSingleItem3d(read surface: stdlib::platform::web_gpu::WebGpuSurface, read request: stdlib::gfx::draw3d::WebGpuItemUploadRequest) returns Result<stdlib::gfx::draw3d::WebGpuUploadedItem3d, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::uploadWebGpu3dBuffer | function uploadWebGpu3dBuffer(read surface: stdlib::platform::web_gpu::WebGpuSurface, read upload: stdlib::gfx::draw3d::WebGpu3dBufferUpload) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::uploadWebGpuRgba8Texture3d | function uploadWebGpuRgba8Texture3d(read surface: stdlib::platform::web_gpu::WebGpuSurface, read size: stdlib::gfx::types::GfxSurfaceSize, read pixels: List<UInt8>) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::Draw3dItem | record Draw3dItem { mesh: stdlib::gfx::mesh3d::MeshBuffer3d, material: stdlib::gfx::mesh3d::MaterialPbr3d, modelMatrix: Mat4f, castShadow: Bool }
+stdlib.gfx.draw3d::Draw3dPointLight | record Draw3dPointLight { position: Vec3f, color: Vec3f, intensity: Float32, range: Float32 }
+stdlib.gfx.draw3d::Draw3dScene | record Draw3dScene { viewport: stdlib::gfx::types::GfxSurfaceSize, viewProjection: Mat4f, lightViewProjection: Mat4f, cameraPosition: Vec3f, sunLight: stdlib::gfx::draw3d::Draw3dSunLight, pointLights: List<stdlib::gfx::draw3d::Draw3dPointLight>, items: List<stdlib::gfx::draw3d::Draw3dItem>, quality: stdlib::gfx::quality::GfxQualitySettings, hasHud: Bool, hudList: stdlib::gfx::draw2d::Draw2dList, wireframe: Bool }
+stdlib.gfx.draw3d::Draw3dSunLight | record Draw3dSunLight { direction: Vec3f, color: Vec3f, intensity: Float32, ambientStrength: Float32, castShadows: Bool }
+stdlib.gfx.draw3d::WebGpu3dBufferUpload | record WebGpu3dBufferUpload { payload: List<UInt8>, minimumBytes: Int, usageBits: UInt64 }
+stdlib.gfx.draw3d::WebGpu3dFrameContext | record WebGpu3dFrameContext { mainPipeline: stdlib::platform::web_gpu::WebGpuRenderPipeline, shadowPipeline: stdlib::platform::web_gpu::WebGpuRenderPipeline, depthTexture: Int, shadowTexture: Int, whiteTexture: Int, hasShadowPass: Bool, items: List<stdlib::gfx::draw3d::WebGpuUploadedItem3d> }
+stdlib.gfx.draw3d::WebGpuItemUploadRequest | record WebGpuItemUploadRequest { frame: stdlib::gfx::draw3d::WebGpu3dFrameContext, scene: stdlib::gfx::draw3d::Draw3dScene, item: stdlib::gfx::draw3d::Draw3dItem }
+stdlib.gfx.draw3d::WebGpuUploadedItem3d | record WebGpuUploadedItem3d { vertexBuffer: Int, indexBuffer: Int, uniformBuffer: Int, materialBuffer: Int, albedoTexture: Int, ownsAlbedoTexture: Bool, mainBindGroup: Int, shadowBindGroup: Int, indexCount: Int32, castShadow: Bool }
 
-### stdlib.gpu.cuda
-stdlib.gpu.cuda::cuCtxCreate_v2 | function cuCtxCreate_v2(read contextPointer: Int, read flags: UInt32, read device: Int32) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuCtxDestroy_v2 | function cuCtxDestroy_v2(read context: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuCtxSynchronize | function cuCtxSynchronize() returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuDeviceGet | function cuDeviceGet(read devicePointer: Int, read ordinal: Int32) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuDeviceGetCount | function cuDeviceGetCount(read countPointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuDeviceGetName | function cuDeviceGetName(read nameBuffer: Int, read nameCapacity: Int32, read device: Int32) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuInit | function cuInit(read flags: UInt32) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuLaunchKernel | function cuLaunchKernel(read kernelFunction: Int, read gridDimX: UInt32, read gridDimY: UInt32, read gridDimZ: UInt32, read blockDimX: UInt32, read blockDimY: UInt32, read blockDimZ: UInt32, read sharedMemoryBytes: UInt32, read streamHandle: Int, read kernelParameters: Int, read extraParameters: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuMemAlloc_v2 | function cuMemAlloc_v2(read devicePointer: Int, read byteSize: UInt64) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuMemFree_v2 | function cuMemFree_v2(read deviceAddress: UInt64) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuMemcpyDtoH_v2 | function cuMemcpyDtoH_v2(read destinationHost: Int, read sourceDevice: UInt64, read byteCount: UInt64) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuMemcpyHtoD_v2 | function cuMemcpyHtoD_v2(read destinationDevice: UInt64, read sourceHost: Int, read byteCount: UInt64) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuModuleGetFunction | function cuModuleGetFunction(read functionPointer: Int, read moduleHandle: Int, read namePointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuModuleLoadData | function cuModuleLoadData(read modulePointer: Int, read imagePointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuModuleUnload | function cuModuleUnload(read moduleHandle: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuStreamCreate | function cuStreamCreate(read streamPointer: Int, read flags: UInt32) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuStreamDestroy_v2 | function cuStreamDestroy_v2(read streamHandle: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cuStreamSynchronize | function cuStreamSynchronize(read streamHandle: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::cudaStreamNonBlocking | function cudaStreamNonBlocking() returns UInt32 effects none
-stdlib.gpu.cuda::cudaSuccess | function cudaSuccess() returns Int32 effects none
-stdlib.gpu.cuda::nvrtcCompileProgram | function nvrtcCompileProgram(read programHandle: Int, read optionCount: Int32, read optionsPointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcCreateProgram | function nvrtcCreateProgram(read programPointer: Int, read sourcePointer: Int, read namePointer: Int, read headerCount: Int32, read headersPointer: Int, read includeNamesPointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcDestroyProgram | function nvrtcDestroyProgram(read programPointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcGetPTX | function nvrtcGetPTX(read programHandle: Int, read ptxBuffer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcGetPTXSize | function nvrtcGetPTXSize(read programHandle: Int, read ptxSizePointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcGetProgramLog | function nvrtcGetProgramLog(read programHandle: Int, read logBuffer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcGetProgramLogSize | function nvrtcGetProgramLogSize(read programHandle: Int, read logSizePointer: Int) returns Int32 effects [ffi]
-stdlib.gpu.cuda::nvrtcSuccess | function nvrtcSuccess() returns Int32 effects none
+### stdlib.gfx.font
+stdlib.gfx.font::FontError | choice FontError = FontInvalidHeader(reason: String) | FontMissingTable(tableName: String) | FontUnsupportedFormat(reason: String) | FontOutOfBounds(reason: String)
+stdlib.gfx.font::fontBuildDefaultSdfAtlas | function fontBuildDefaultSdfAtlas() returns stdlib::gfx::font::FontAtlas effects [alloc]
+stdlib.gfx.font::fontLookupGlyph | function fontLookupGlyph(read atlas: stdlib::gfx::font::FontAtlas, read codePoint: Int32) returns stdlib::gfx::font::FontGlyphMetric effects none
+stdlib.gfx.font::fontMeasureText | function fontMeasureText(read atlas: stdlib::gfx::font::FontAtlas, read text: String, read fontSize: Float32) returns Vec2f effects none
+stdlib.gfx.font::FontAtlas | record FontAtlas { textureWidth: Int32, textureHeight: Int32, pixelsRgba8: List<UInt8>, pixelHeight: Float32, lineHeight: Float32, ascent: Float32, isSignedDistance: Bool, metrics: List<stdlib::gfx::font::FontGlyphMetric> }
+stdlib.gfx.font::FontGlyphMetric | record FontGlyphMetric { codePoint: Int32, atlasLeft: Float32, atlasTop: Float32, atlasRight: Float32, atlasBottom: Float32, bearingLeft: Float32, bearingTop: Float32, glyphWidth: Float32, glyphHeight: Float32, advanceWidth: Float32 }
 
-### stdlib.gpu.easy
-stdlib.gpu.easy::gpuCompute | function gpuCompute(read shaderSource: String, read workgroups: stdlib::gpu::GpuWorkgroups, read bindings: List<stdlib::gpu::GpuComputeBinding>) returns Result<stdlib::gpu::GpuComputeResult, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.easy::gpuRunShader | function gpuRunShader(read config: stdlib::gpu::GpuWindowConfig, read shaderSource: String) returns Result<Int, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.easy::gpuValidateFragmentShader | function gpuValidateFragmentShader(read shaderSource: String) returns Result<Unit, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.easy::gpuValidateSimulatedCompute | function gpuValidateSimulatedCompute(read shaderSource: String, read workgroups: stdlib::gpu::GpuWorkgroups, read bindings: List<stdlib::gpu::GpuComputeBinding>) returns Result<stdlib::gpu::GpuComputeResult, stdlib::gpu::GpuError> effects [alloc]
-stdlib.gpu.easy::gpuWindow | function gpuWindow(read config: stdlib::gpu::GpuWindowConfig, read onFrame: Fn(stdlib::gpu::GpuFrameInput) returns Bool) returns Result<Int, stdlib::gpu::GpuError> effects [alloc]
+### stdlib.gfx.glb
+stdlib.gfx.glb::GlbError | choice GlbError = GlbInvalidHeader(reason: String) | GlbInvalidChunk(reason: String) | GlbInvalidJson(reason: String) | GlbUnsupportedAccessor(reason: String) | GlbOutOfBounds(reason: String)
+stdlib.gfx.glb::glbBuildMinimalAssetBytes | function glbBuildMinimalAssetBytes(read mesh: stdlib::gfx::mesh3d::MeshBuffer3d, read material: stdlib::gfx::mesh3d::MaterialPbr3d) returns Result<Bytes, stdlib::gfx::glb::GlbError> effects [alloc]
+stdlib.gfx.glb::glbDecodeIndexAccessor | function glbDecodeIndexAccessor(read binaryData: Bytes, read tables: stdlib::gfx::glb::GlbDecodedTables, read accessorIndex: Int) returns Result<List<UInt32>, stdlib::gfx::glb::GlbError> effects [alloc]
+stdlib.gfx.glb::glbDecodeVector2Accessor | function glbDecodeVector2Accessor(read binaryData: Bytes, read tables: stdlib::gfx::glb::GlbDecodedTables, read accessorIndex: Int) returns Result<List<Vec2f>, stdlib::gfx::glb::GlbError> effects [alloc]
+stdlib.gfx.glb::glbDecodeVector3Accessor | function glbDecodeVector3Accessor(read binaryData: Bytes, read tables: stdlib::gfx::glb::GlbDecodedTables, read accessorIndex: Int) returns Result<List<Vec3f>, stdlib::gfx::glb::GlbError> effects [alloc]
+stdlib.gfx.glb::glbJsonFieldArray | function glbJsonFieldArray(read document: stdlib::json::JsonDoc, read objectId: Int, read key: String) returns List<Int> effects [alloc]
+stdlib.gfx.glb::glbJsonFieldFloat32 | function glbJsonFieldFloat32(read document: stdlib::json::JsonDoc, read objectId: Int, read key: String) returns Option<Float32> effects [alloc]
+stdlib.gfx.glb::glbJsonFieldFloat32List | function glbJsonFieldFloat32List(read document: stdlib::json::JsonDoc, read objectId: Int, read key: String) returns List<Float32> effects [alloc]
+stdlib.gfx.glb::glbJsonFieldString | function glbJsonFieldString(read document: stdlib::json::JsonDoc, read objectId: Int, read key: String) returns Option<String> effects [alloc]
+stdlib.gfx.glb::glbJsonFieldWhole | function glbJsonFieldWhole(read document: stdlib::json::JsonDoc, read objectId: Int, read key: String) returns Option<Int> effects none
+stdlib.gfx.glb::glbLoad | function glbLoad(read data: Bytes) returns Result<stdlib::gfx::glb::GlbAsset, stdlib::gfx::glb::GlbError> effects [alloc]
+stdlib.gfx.glb::glbParseFloat32Text | function glbParseFloat32Text(read text: String) returns Float32 effects none
+stdlib.gfx.glb::glbParseTables | function glbParseTables(read document: stdlib::json::JsonDoc, read rootId: Int, read binaryLength: Int) returns Result<stdlib::gfx::glb::GlbDecodedTables, stdlib::gfx::glb::GlbError> effects [alloc]
+stdlib.gfx.glb::glbReadFloat32Le | function glbReadFloat32Le(read data: Bytes, read byteOffset: Int) returns Float32 effects none
+stdlib.gfx.glb::glbReadU16Le | function glbReadU16Le(read data: Bytes, read byteOffset: Int) returns UInt16 effects none
+stdlib.gfx.glb::glbReadU32Le | function glbReadU32Le(read data: Bytes, read byteOffset: Int) returns UInt32 effects none
+stdlib.gfx.glb::GlbAccessor | record GlbAccessor { bufferView: Int, byteOffset: Int, componentType: Int, count: Int, accessorType: String }
+stdlib.gfx.glb::GlbAsset | record GlbAsset { meshes: List<stdlib::gfx::mesh3d::MeshBuffer3d>, materials: List<stdlib::gfx::mesh3d::MaterialPbr3d>, meshMaterialIndices: List<Int32>, nodes: List<stdlib::gfx::glb::GlbNode> }
+stdlib.gfx.glb::GlbBufferView | record GlbBufferView { byteOffset: Int, byteLength: Int, byteStride: Int }
+stdlib.gfx.glb::GlbDecodedTables | record GlbDecodedTables { bufferViews: List<stdlib::gfx::glb::GlbBufferView>, accessors: List<stdlib::gfx::glb::GlbAccessor>, images: List<stdlib::gfx::glb::GlbImageEntry>, textures: List<stdlib::gfx::glb::GlbTextureEntry> }
+stdlib.gfx.glb::GlbImageEntry | record GlbImageEntry { bufferView: Int, mimeType: String }
+stdlib.gfx.glb::GlbNode | record GlbNode { name: String, meshIndex: Int32, parentIndex: Int32, localMatrix: Mat4f }
+stdlib.gfx.glb::GlbTextureEntry | record GlbTextureEntry { sourceIndex: Int }
 
-### stdlib.gpu.graph
-stdlib.gpu.graph::BarrierKind | choice BarrierKind = BarrierReadAfterWrite | BarrierWriteAfterRead | BarrierWriteAfterWrite | BarrierLayoutTransition
-stdlib.gpu.graph::GraphError | choice GraphError = GraphCycleDetected(reason: String) | GraphUnknownResource(resourceId: Int) | GraphUnknownPass(passId: Int) | GraphInvalidDescriptor(reason: String)
-stdlib.gpu.graph::GraphPassKind | choice GraphPassKind = PassGraphics | PassCompute | PassTransfer
-stdlib.gpu.graph::GraphResourceKind | choice GraphResourceKind = GraphTexture | GraphBuffer
-stdlib.gpu.graph::GraphResourceLifetime | choice GraphResourceLifetime = GraphTransient | GraphExternal
-stdlib.gpu.graph::ResourceLayout | choice ResourceLayout = LayoutUndefined | LayoutShaderRead | LayoutColorAttachment | LayoutDepthAttachment | LayoutGeneralStorage | LayoutPresentSource
-stdlib.gpu.graph::ResourceUsage | choice ResourceUsage = ReadSampled | ReadStorage | WriteColor | WriteDepth | WriteStorage | Present
-stdlib.gpu.graph::graphAddPass | function graphAddPass(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read name: String, read kind: stdlib::gpu::graph::GraphPassKind) returns Int effects [alloc]
-stdlib.gpu.graph::graphAddResource | function graphAddResource(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read descriptor: stdlib::gpu::graph::GraphResourceDescriptor) returns Result<Int, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphBarrierKindEquals | function graphBarrierKindEquals(read left: stdlib::gpu::graph::BarrierKind, read right: stdlib::gpu::graph::BarrierKind) returns Bool effects none
-stdlib.gpu.graph::graphBuilderNew | function graphBuilderNew() returns stdlib::gpu::graph::RenderGraphBuilder effects [alloc]
-stdlib.gpu.graph::graphCompile | function graphCompile(read builder: stdlib::gpu::graph::RenderGraphBuilder) returns Result<stdlib::gpu::graph::CompiledRenderGraph, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphComputeTransientLifetimes | function graphComputeTransientLifetimes(read builder: stdlib::gpu::graph::RenderGraphBuilder, read orderedPassIds: List<Int>) returns List<stdlib::gpu::graph::ResourceLifetimeInterval> effects [alloc]
-stdlib.gpu.graph::graphErrorMessage | function graphErrorMessage(read error: stdlib::gpu::graph::GraphError) returns String effects [alloc]
-stdlib.gpu.graph::graphExternalBuffer | function graphExternalBuffer(read name: String, read sizeBytes: Int) returns stdlib::gpu::graph::GraphResourceDescriptor effects none
-stdlib.gpu.graph::graphExternalTexture | function graphExternalTexture(read name: String, read sizeBytes: Int, read isPresented: Bool) returns stdlib::gpu::graph::GraphResourceDescriptor effects none
-stdlib.gpu.graph::graphFindAllocation | function graphFindAllocation(read plan: stdlib::gpu::graph::GraphAliasPlan, read resourceId: Int) returns Option<stdlib::gpu::graph::ResourceHeapAllocation> effects none
-stdlib.gpu.graph::graphLayoutEquals | function graphLayoutEquals(read left: stdlib::gpu::graph::ResourceLayout, read right: stdlib::gpu::graph::ResourceLayout) returns Bool effects none
-stdlib.gpu.graph::graphMarkPassSideEffect | function graphMarkPassSideEffect(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassPresent | function graphPassPresent(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read resourceId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassReadSampled | function graphPassReadSampled(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read resourceId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassReadStorage | function graphPassReadStorage(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read resourceId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassUse | function graphPassUse(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read access: stdlib::gpu::graph::PassAccess) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassWriteColor | function graphPassWriteColor(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read resourceId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassWriteDepth | function graphPassWriteDepth(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read resourceId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPassWriteStorage | function graphPassWriteStorage(edit builder: stdlib::gpu::graph::RenderGraphBuilder, read passId: Int, read resourceId: Int) returns Result<Bool, stdlib::gpu::graph::GraphError> effects [alloc]
-stdlib.gpu.graph::graphPlanTransientAliasing | function graphPlanTransientAliasing(read builder: stdlib::gpu::graph::RenderGraphBuilder, read orderedPassIds: List<Int>) returns stdlib::gpu::graph::GraphAliasPlan effects [alloc]
-stdlib.gpu.graph::graphTransientBuffer | function graphTransientBuffer(read name: String, read sizeBytes: Int, read alignmentBytes: Int) returns stdlib::gpu::graph::GraphResourceDescriptor effects none
-stdlib.gpu.graph::graphTransientTexture | function graphTransientTexture(read name: String, read sizeBytes: Int, read alignmentBytes: Int) returns stdlib::gpu::graph::GraphResourceDescriptor effects none
-stdlib.gpu.graph::graphUsageIsRead | function graphUsageIsRead(read usage: stdlib::gpu::graph::ResourceUsage) returns Bool effects none
-stdlib.gpu.graph::graphUsageIsWrite | function graphUsageIsWrite(read usage: stdlib::gpu::graph::ResourceUsage) returns Bool effects none
-stdlib.gpu.graph::graphUsageLayout | function graphUsageLayout(read usage: stdlib::gpu::graph::ResourceUsage) returns stdlib::gpu::graph::ResourceLayout effects none
-stdlib.gpu.graph::CompiledRenderGraph | record CompiledRenderGraph { orderedPassIds: List<Int>, orderedPassNames: List<String>, culledPassIds: List<Int>, culledPassNames: List<String>, barriers: List<stdlib::gpu::graph::GraphBarrier>, aliasPlan: stdlib::gpu::graph::GraphAliasPlan }
-stdlib.gpu.graph::GraphAliasPlan | record GraphAliasPlan { allocations: List<stdlib::gpu::graph::ResourceHeapAllocation>, unaliasedBytes: Int, aliasedHeapBytes: Int, savedBytes: Int, savingsPercent: Float64 }
-stdlib.gpu.graph::GraphBarrier | record GraphBarrier { beforePassIndex: Int, beforePassId: Int, resourceId: Int, resourceName: String, sourcePassId: Int, sourceUsage: stdlib::gpu::graph::ResourceUsage, targetUsage: stdlib::gpu::graph::ResourceUsage, oldLayout: stdlib::gpu::graph::ResourceLayout, newLayout: stdlib::gpu::graph::ResourceLayout, kind: stdlib::gpu::graph::BarrierKind }
-stdlib.gpu.graph::GraphPass | record GraphPass { passId: Int, name: String, kind: stdlib::gpu::graph::GraphPassKind, accesses: List<stdlib::gpu::graph::PassAccess>, hasSideEffect: Bool }
-stdlib.gpu.graph::GraphResource | record GraphResource { resourceId: Int, name: String, kind: stdlib::gpu::graph::GraphResourceKind, lifetime: stdlib::gpu::graph::GraphResourceLifetime, sizeBytes: Int, alignmentBytes: Int, isPresented: Bool }
-stdlib.gpu.graph::GraphResourceDescriptor | record GraphResourceDescriptor { name: String, kind: stdlib::gpu::graph::GraphResourceKind, lifetime: stdlib::gpu::graph::GraphResourceLifetime, sizeBytes: Int, alignmentBytes: Int, isPresented: Bool }
-stdlib.gpu.graph::PassAccess | record PassAccess { resourceId: Int, usage: stdlib::gpu::graph::ResourceUsage }
-stdlib.gpu.graph::RenderGraphBuilder | record RenderGraphBuilder { resources: List<stdlib::gpu::graph::GraphResource>, passes: List<stdlib::gpu::graph::GraphPass> }
-stdlib.gpu.graph::ResourceHeapAllocation | record ResourceHeapAllocation { resourceId: Int, resourceName: String, offsetBytes: Int, sizeBytes: Int, firstPass: Int, lastPass: Int }
-stdlib.gpu.graph::ResourceLifetimeInterval | record ResourceLifetimeInterval { resourceId: Int, resourceName: String, sizeBytes: Int, alignmentBytes: Int, firstPass: Int, lastPass: Int }
+### stdlib.gfx.mesh3d
+stdlib.gfx.mesh3d::f32FromBits | function f32FromBits(read bits: UInt32) returns Float32 effects none
+stdlib.gfx.mesh3d::f32ToBits | function f32ToBits(read value: Float32) returns UInt32 effects none
+stdlib.gfx.mesh3d::materialPbr3dDefault | function materialPbr3dDefault(read name: String) returns stdlib::gfx::mesh3d::MaterialPbr3d effects [alloc]
+stdlib.gfx.mesh3d::meshBuildFromVertices | function meshBuildFromVertices(read name: String, read vertices: List<stdlib::gfx::mesh3d::Vertex3d>, read indices: List<UInt32>) returns stdlib::gfx::mesh3d::MeshBuffer3d effects [alloc]
+stdlib.gfx.mesh3d::meshBuildMeshlets | function meshBuildMeshlets(read mesh: stdlib::gfx::mesh3d::MeshBuffer3d) returns Result<stdlib::gpu::mesh::MeshletBuildResult, stdlib::gpu::GpuError> effects [alloc]
+stdlib.gfx.mesh3d::meshCube | function meshCube(read size: Float32) returns stdlib::gfx::mesh3d::MeshBuffer3d effects [alloc]
+stdlib.gfx.mesh3d::meshCylinder | function meshCylinder(read radius: Float32, read height: Float32, read segments: Int32) returns stdlib::gfx::mesh3d::MeshBuffer3d effects [alloc]
+stdlib.gfx.mesh3d::meshGrid | function meshGrid(read extent: Float32, read divisions: Int32) returns stdlib::gfx::mesh3d::MeshBuffer3d effects [alloc]
+stdlib.gfx.mesh3d::meshPlane | function meshPlane(read width: Float32, read depth: Float32) returns stdlib::gfx::mesh3d::MeshBuffer3d effects [alloc]
+stdlib.gfx.mesh3d::meshSphere | function meshSphere(read radius: Float32, read segments: Int32, read rings: Int32) returns stdlib::gfx::mesh3d::MeshBuffer3d effects [alloc]
+stdlib.gfx.mesh3d::packVertex3d | function packVertex3d(edit output: List<UInt8>, read vertex: stdlib::gfx::mesh3d::Vertex3d) returns Unit effects [alloc]
+stdlib.gfx.mesh3d::pushFloat32Le | function pushFloat32Le(edit output: List<UInt8>, read value: Float32) returns Unit effects [alloc]
+stdlib.gfx.mesh3d::readFloat32Le | function readFloat32Le(read bytes: List<UInt8>, read byteOffset: Int) returns Float32 effects none
+stdlib.gfx.mesh3d::unpackVertex3d | function unpackVertex3d(read bytes: List<UInt8>, read vertexIndex: Int) returns stdlib::gfx::mesh3d::Vertex3d effects none
+stdlib.gfx.mesh3d::MaterialPbr3d | record MaterialPbr3d { name: String, baseColor: stdlib::math::linalg::Color, metallic: Float32, roughness: Float32, emissive: Vec3f, hasAlbedoTexture: Bool, albedoWidth: Int32, albedoHeight: Int32, albedoPixelsRgba8: List<UInt8> }
+stdlib.gfx.mesh3d::MeshBuffer3d | record MeshBuffer3d { name: String, vertexBytes: List<UInt8>, indices: List<UInt32>, vertexCount: Int32, indexCount: Int32, boundingCenter: Vec3f, boundingRadius: Float32 }
+stdlib.gfx.mesh3d::Vertex3d | record Vertex3d { position: Vec3f, normal: Vec3f, texCoord: Vec2f }
+
+### stdlib.gfx.png
+stdlib.gfx.png::PngError | choice PngError = PngInvalidSignature | PngTruncatedData | PngCorruptChunk(chunkType: String) | PngUnsupportedFormat(reason: String) | PngDecompressFailed(reason: String)
+stdlib.gfx.png::pngAdam7Pass | function pngAdam7Pass(read passIndex: Int, read header: stdlib::gfx::png::PngHeader) returns stdlib::gfx::png::PngPassGeometry effects none
+stdlib.gfx.png::pngBytesPerPixel | function pngBytesPerPixel(read colorType: Int, read bitDepth: Int) returns Int effects none
+stdlib.gfx.png::pngChannelsForColorType | function pngChannelsForColorType(read colorType: Int) returns Int effects none
+stdlib.gfx.png::pngDecode | function pngDecode(read data: Bytes) returns Result<stdlib::gfx::png::PngImage, stdlib::gfx::png::PngError> effects [alloc]
+stdlib.gfx.png::pngEncodeFilteredRow | function pngEncodeFilteredRow(read request: stdlib::gfx::png::PngEncodeRowRequest, read priorRow: List<UInt8>, edit output: Bytes) returns Unit effects [alloc]
+stdlib.gfx.png::pngEncodeRgba8 | function pngEncodeRgba8(read image: stdlib::gfx::png::PngImage) returns Result<Bytes, stdlib::gfx::png::PngError> effects [alloc]
+stdlib.gfx.png::pngExpandScanlineToRgba8 | function pngExpandScanlineToRgba8(read request: stdlib::gfx::png::PngExpandRowRequest, edit pixels: List<UInt8>) returns Result<Unit, stdlib::gfx::png::PngError> effects [alloc]
+stdlib.gfx.png::pngPaethPredictor | function pngPaethPredictor(read neighbors: stdlib::gfx::png::PngPaethNeighbors) returns Int effects none
+stdlib.gfx.png::pngScanlineBytes | function pngScanlineBytes(read passWidth: Int, read header: stdlib::gfx::png::PngHeader) returns Int effects none
+stdlib.gfx.png::pngUnfilterScanline | function pngUnfilterScanline(read request: stdlib::gfx::png::PngFilterRowRequest, read priorRow: List<UInt8>, edit currentRow: List<UInt8>) returns Result<Unit, stdlib::gfx::png::PngError> effects [alloc]
+stdlib.gfx.png::PngColorContext | record PngColorContext { header: stdlib::gfx::png::PngHeader, palette: Bytes, transparency: Bytes }
+stdlib.gfx.png::PngEncodeRowRequest | record PngEncodeRowRequest { pixels: List<UInt8>, rowStart: Int, rowBytes: Int, bytesPerPixel: Int, hasPriorRow: Bool }
+stdlib.gfx.png::PngExpandRowRequest | record PngExpandRowRequest { context: stdlib::gfx::png::PngColorContext, pass: stdlib::gfx::png::PngPassGeometry, passRow: Int, scanline: List<UInt8> }
+stdlib.gfx.png::PngFilterRowRequest | record PngFilterRowRequest { rawData: Bytes, rowStart: Int, rowBytes: Int, bytesPerPixel: Int, filterType: Int }
+stdlib.gfx.png::PngHeader | record PngHeader { width: Int, height: Int, bitDepth: Int, colorType: Int, interlaceMethod: Int }
+stdlib.gfx.png::PngImage | record PngImage { width: Int32, height: Int32, pixels: List<UInt8> }
+stdlib.gfx.png::PngPaethNeighbors | record PngPaethNeighbors { left: Int, above: Int, upperLeft: Int }
+stdlib.gfx.png::PngPassGeometry | record PngPassGeometry { startX: Int, stepX: Int, startY: Int, stepY: Int, passWidth: Int, passHeight: Int }
+
+### stdlib.gfx.quality
+stdlib.gfx.quality::GfxQualityPreset | choice GfxQualityPreset = QualityAuto | QualityBatterySaver | QualityLow | QualityMedium | QualityHigh | QualityUltra | QualityCinema | QualityExtreme
+stdlib.gfx.quality::gfxGovernorCreate | function gfxGovernorCreate(read backend: stdlib::gfx::types::GfxBackendKind, read tier: stdlib::gfx::types::GfxTier, read targetFrameRate: Int32) returns stdlib::gfx::quality::GfxQualityGovernor effects none
+stdlib.gfx.quality::gfxGovernorSetLevel | function gfxGovernorSetLevel(edit governor: stdlib::gfx::quality::GfxQualityGovernor, read level: Int32) returns Unit effects none
+stdlib.gfx.quality::gfxGovernorSetLevelRange | function gfxGovernorSetLevelRange(edit governor: stdlib::gfx::quality::GfxQualityGovernor, read minimumLevel: Int32, read maximumLevel: Int32) returns Unit effects none
+stdlib.gfx.quality::gfxGovernorSetPreset | function gfxGovernorSetPreset(edit governor: stdlib::gfx::quality::GfxQualityGovernor, read preset: stdlib::gfx::quality::GfxQualityPreset) returns Unit effects none
+stdlib.gfx.quality::gfxGovernorUpdate | function gfxGovernorUpdate(edit governor: stdlib::gfx::quality::GfxQualityGovernor, read frameMilliseconds: Float32) returns Bool effects none
+stdlib.gfx.quality::gfxQualityWithExplicitSize | function gfxQualityWithExplicitSize(read settings: stdlib::gfx::quality::GfxQualitySettings, read size: stdlib::gfx::types::GfxSurfaceSize) returns stdlib::gfx::quality::GfxQualitySettings effects none
+stdlib.gfx.quality::gfxQualityWithScale | function gfxQualityWithScale(read settings: stdlib::gfx::quality::GfxQualitySettings, read scale: Float32) returns stdlib::gfx::quality::GfxQualitySettings effects none
+stdlib.gfx.quality::gfxQualityWithShadows | function gfxQualityWithShadows(read settings: stdlib::gfx::quality::GfxQualitySettings, read enabled: Bool, read mapResolution: Int32) returns stdlib::gfx::quality::GfxQualitySettings effects none
+stdlib.gfx.quality::gfxRecommendQuality | function gfxRecommendQuality(read backend: stdlib::gfx::types::GfxBackendKind, read tier: stdlib::gfx::types::GfxTier) returns stdlib::gfx::quality::GfxQualitySettings effects none
+stdlib.gfx.quality::gfxScaledDimensions | function gfxScaledDimensions(read width: Int32, read height: Int32, read settings: stdlib::gfx::quality::GfxQualitySettings) returns stdlib::gfx::types::GfxSurfaceSize effects none
+stdlib.gfx.quality::gfxSettingsForLevel | function gfxSettingsForLevel(read level: Int32) returns stdlib::gfx::quality::GfxQualitySettings effects none
+stdlib.gfx.quality::gfxSettingsForPreset | function gfxSettingsForPreset(read preset: stdlib::gfx::quality::GfxQualityPreset) returns stdlib::gfx::quality::GfxQualitySettings effects none
+stdlib.gfx.quality::GfxQualityGovernor | record GfxQualityGovernor { settings: stdlib::gfx::quality::GfxQualitySettings, lockedPreset: Bool, smoothedFrameMilliseconds: Float32, overBudgetFrames: Int32, underBudgetFrames: Int32, qualityLevel: Int32, minimumLevel: Int32, maximumLevel: Int32 }
+stdlib.gfx.quality::GfxQualitySettings | record GfxQualitySettings { preset: stdlib::gfx::quality::GfxQualityPreset, resolutionScale: Float32, explicitWidth: Int32, explicitHeight: Int32, shadowMapResolution: Int32, shadowsEnabled: Bool, msaaSamples: Int32, maximumPointLights: Int32, maximumInstances: Int32, targetFrameRate: Int32 }
+
+### stdlib.gfx.sw
+stdlib.gfx.sw::swBlendListPixel | function swBlendListPixel(edit pixels: List<UInt8>, read byteOffset: Int, read incoming: stdlib::gfx::types::GfxClearColor) returns Unit effects [alloc]
+stdlib.gfx.sw::swBlendPacked | function swBlendPacked(read existing: UInt32, read incoming: stdlib::gfx::types::GfxClearColor) returns UInt32 effects none
+stdlib.gfx.sw::swClampRange | function swClampRange(read value: Int32, read limit: Int32) returns Int32 effects none
+stdlib.gfx.sw::swClearFrameBuffer | function swClearFrameBuffer(edit pixels: List<UInt8>, read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor) returns Unit effects [alloc]
+stdlib.gfx.sw::swCreateFrameBuffer | function swCreateFrameBuffer(read width: Int32, read height: Int32, read clearColor: stdlib::gfx::types::GfxClearColor) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc]
+stdlib.gfx.sw::swDrawText5x7 | function swDrawText5x7(edit pixels: List<UInt8>, read size: stdlib::gfx::types::GfxSurfaceSize, read style: stdlib::gfx::sw::SwTextStyle) returns Unit effects [alloc]
+stdlib.gfx.sw::swDrawTriangleNdc | function swDrawTriangleNdc(edit pixels: List<UInt8>, read size: stdlib::gfx::types::GfxSurfaceSize, read triangle: stdlib::gfx::types::GfxTriangle) returns Unit effects [alloc]
+stdlib.gfx.sw::swFillCircle | function swFillCircle(edit pixels: List<UInt8>, read size: stdlib::gfx::types::GfxSurfaceSize, read style: stdlib::gfx::sw::SwCircleStyle) returns Unit effects [alloc]
+stdlib.gfx.sw::swFillRect | function swFillRect(edit pixels: List<UInt8>, read size: stdlib::gfx::types::GfxSurfaceSize, read style: stdlib::gfx::sw::SwRectStyle) returns Unit effects [alloc]
+stdlib.gfx.sw::swPackColor | function swPackColor(read color: stdlib::gfx::types::GfxClearColor) returns UInt32 effects none
+stdlib.gfx.sw::swProjectTriangle | function swProjectTriangle(read size: stdlib::gfx::types::GfxSurfaceSize, read triangle: stdlib::gfx::types::GfxTriangle) returns stdlib::gfx::sw::SwScreenTriangle effects none
+stdlib.gfx.sw::swRenderBandBytes | function swRenderBandBytes(read band: stdlib::gfx::sw::SwTileBand) returns Bytes effects [alloc]
+stdlib.gfx.sw::swRenderSolidTriangleHeadless | function swRenderSolidTriangleHeadless(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read fillColor: stdlib::gfx::types::GfxClearColor) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc, concurrent]
+stdlib.gfx.sw::swRenderTriangleMultiCore | function swRenderTriangleMultiCore(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read triangle: stdlib::gfx::types::GfxTriangle) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc, concurrent]
+stdlib.gfx.sw::swSampleTrianglePixel | function swSampleTrianglePixel(read projected: stdlib::gfx::sw::SwScreenTriangle, read triangle: stdlib::gfx::types::GfxTriangle, read sample: Vec2f) returns Option<stdlib::gfx::types::GfxClearColor> effects none
+stdlib.gfx.sw::swStitchBands | function swStitchBands(read orderedBands: List<Bytes>) returns List<UInt8> effects [alloc]
+stdlib.gfx.sw::swWriteListPixel | function swWriteListPixel(edit pixels: List<UInt8>, read byteOffset: Int, read packed: UInt32) returns Unit effects [alloc]
+stdlib.gfx.sw::SwCircleStyle | record SwCircleStyle { centerX: Int32, centerY: Int32, radius: Int32, color: stdlib::gfx::types::GfxClearColor }
+stdlib.gfx.sw::SwRectStyle | record SwRectStyle { left: Int32, top: Int32, width: Int32, height: Int32, color: stdlib::gfx::types::GfxClearColor }
+stdlib.gfx.sw::SwScreenTriangle | record SwScreenTriangle { firstX: Float32, firstY: Float32, secondX: Float32, secondY: Float32, thirdX: Float32, thirdY: Float32, signedArea: Float32, leftPixel: Int32, rightPixel: Int32, topPixel: Int32, bottomPixel: Int32 }
+stdlib.gfx.sw::SwTextStyle | record SwTextStyle { originX: Int32, originY: Int32, scale: Int32, color: stdlib::gfx::types::GfxClearColor, text: String }
+stdlib.gfx.sw::SwTileBand | record SwTileBand { bandIndex: Int, rowStart: Int32, rowEnd: Int32, size: stdlib::gfx::types::GfxSurfaceSize, clearColor: stdlib::gfx::types::GfxClearColor, triangle: stdlib::gfx::types::GfxTriangle }

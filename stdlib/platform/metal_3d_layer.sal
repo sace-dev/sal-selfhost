@@ -1,0 +1,386 @@
+namespace stdlib.platform.metal_core
+  use stdlib::platform::objc
+
+  -- Pure-SAL Metal 3 live CAMetalLayer 3D multi-pass presenter (macOS NSWindow + iOS MTKView):
+  --   Pass 1 (optional): Directional shadow map (Depth32Float, store action Store)
+  --   Pass 2 (required): Main 3D Reversed-Z PBR onto [drawable texture] + depth target
+  --   Pass 3 (optional): Load-preserving 2D instanced HUD overlay onto [drawable texture]
+  --   Presents via [commandBuffer presentDrawable:drawable] and commit.
+
+  private record MetalLayer3dFallbacks
+    whiteTexture: UInt64
+    linearSampler: UInt64
+    shadowTexture: UInt64
+    shadowSampler: UInt64
+  end
+
+  private record MetalLayerHudSlices
+    ringBuffer: UInt64
+    instanceOffset: UInt64
+    hasUniforms: Bool
+    hasInstances: Bool
+  end
+
+  private record MetalLayerDrawableTarget
+    drawable: UInt64
+    texture: UInt64
+    width: Int32
+    height: Int32
+    depthTexture: UInt64
+  end
+
+  private record MetalLayerMainEncode
+    commandBuffer: UInt64
+    target: MetalLayerDrawableTarget
+    pass: MetalScene3dPass
+    fallbacks: MetalLayer3dFallbacks
+  end
+
+  private record MetalLayerHudEncode
+    commandBuffer: UInt64
+    target: MetalLayerDrawableTarget
+    pass: MetalScene3dPass
+    fallbacks: MetalLayer3dFallbacks
+  end
+
+  -- Reversed-Z uses 0.0 clear depth; standard depth uses 1.0.
+  private function layerClearDepth(reversedDepth: Bool) returns Float64
+  do
+    if reversedDepth
+      return 0.0
+    end
+    return 1.0
+  end
+
+  private function writeLayerHudSlices(
+    context: MetalContext,
+    hud: MetalHudOverlayConfig
+  ) returns Result<MetalLayerHudSlices, String>
+    effects [alloc, ffi]
+  do
+    if context.frameSlot < 0 or context.frameSlot >= 3
+      return Err("Metal 3D layer HUD frame slot out of range")
+    end
+    let ringBuffer = arrayGet(context.ringBuffers, context.frameSlot)
+    if ringBuffer == 0
+      return Err("Metal 3D layer HUD ring buffer handle is null")
+    end
+    let uniformLength = listLength(hud.uniformBytes)
+    let instanceLength = listLength(hud.instanceBytes)
+    let instanceOffset = if uniformLength <= 0
+      0
+    else
+      (uniformLength + 255) / 256 * 256
+    end
+    let totalBytes = instanceOffset + instanceLength
+    if totalBytes > context.ringCapacityBytes
+      return Err("Metal 3D layer HUD overlay exceeds ring buffer capacity")
+    end
+    if totalBytes > 0
+      let contentsAddress = objcSendHandle0(ObjcTarget(ringBuffer, objcSelector("contents")))
+      if contentsAddress == 0
+        return Err("Metal 3D layer HUD ring buffer contents returned null")
+      end
+      var destination: Memory<UInt8> = unsafe do
+        memoryFromAddress<UInt8>(contentsAddress, totalBytes as Int64)
+      end
+      for index in 0..uniformLength
+        let byteValue = listGet(hud.uniformBytes, index)
+        memoryWrite(edit destination, index as Int64, take byteValue)
+      end
+      for index in 0..instanceLength
+        let byteValue = listGet(hud.instanceBytes, index)
+        memoryWrite(edit destination, (instanceOffset + index) as Int64, take byteValue)
+      end
+      unsafe do
+        memoryForget(take destination)
+      end
+    end
+    return Ok(MetalLayerHudSlices(ringBuffer, instanceOffset as UInt64, uniformLength > 0, instanceLength > 0))
+  end
+
+  private function encodeLayerShadowPass(commandBuffer: UInt64, shadow: MetalShadowPassConfig) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    if not shadow.enabled
+      return Ok(true)
+    end
+    if shadow.shadowTarget.texture == 0 or shadow.pipeline.pipelineState == 0 or shadow.depthStencilState == 0
+      return Err("Metal 3D layer shadow pass requires valid shadow target, pipeline, and depth-stencil state")
+    end
+    let renderPass = objcSendHandle0(ObjcTarget(objcClass("MTLRenderPassDescriptor"), objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      return Err("Metal 3D layer failed to create shadow render pass descriptor")
+    end
+    let depthAttachment = objcSendHandle0(ObjcTarget(renderPass, objcSelector("depthAttachment")))
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setTexture:")), shadow.shadowTarget.texture)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setStoreAction:")), 1)
+    objcSendVoidFloat64(ObjcTarget(depthAttachment, objcSelector("setClearDepth:")), layerClearDepth(shadow.reversedDepth))
+    let encoder = objcSendHandle1(ObjcTarget(commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      return Err("Metal 3D layer failed to create shadow command encoder")
+    end
+    let viewport = MtlViewport(0.0, 0.0, shadow.shadowTarget.width as Float64, shadow.shadowTarget.height as Float64, 0.0, 1.0)
+    objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), shadow.pipeline.pipelineState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setDepthStencilState:")), shadow.depthStencilState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setCullMode:")), shadow.cullMode)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setFrontFacingWinding:")), 1)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let drawIndexedSelector = objcSelector("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    for index in 0..listLength(shadow.draws)
+      let drawCall = listGet(shadow.draws, index)
+      if drawCall.vertexBuffer != 0 and drawCall.indexBuffer != 0 and drawCall.indexCount > 0
+        objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.vertexBuffer, 0, 0))
+        if drawCall.uniformBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.uniformBuffer, 0, 1))
+        end
+        if drawCall.materialBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.materialBuffer, 0, 2))
+        end
+        objcSendVoid5(ObjcTarget(encoder, drawIndexedSelector), ObjcFiveHandles(3, drawCall.indexCount, metalIndexTypeUInt32(), drawCall.indexBuffer, 0))
+      end
+    end
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  private function encodeLayerMainPass(encode: MetalLayerMainEncode) returns Result<Bool, String> effects [alloc, ffi]
+  do
+    let renderPass = objcSendHandle0(ObjcTarget(objcClass("MTLRenderPassDescriptor"), objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      return Err("Metal 3D layer failed to create main render pass descriptor")
+    end
+    let colorAttachments = objcSendHandle0(ObjcTarget(renderPass, objcSelector("colorAttachments")))
+    let colorZero = objcSendHandle1(ObjcTarget(colorAttachments, objcSelector("objectAtIndexedSubscript:")), 0)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setTexture:")), encode.target.texture)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setStoreAction:")), 1)
+    objcSendVoidClearColor(ObjcTarget(colorZero, objcSelector("setClearColor:")), encode.pass.clearColor)
+    let depthAttachment = objcSendHandle0(ObjcTarget(renderPass, objcSelector("depthAttachment")))
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setTexture:")), encode.target.depthTexture)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setStoreAction:")), 0)
+    objcSendVoidFloat64(ObjcTarget(depthAttachment, objcSelector("setClearDepth:")), layerClearDepth(encode.pass.reversedDepth))
+    let encoder = objcSendHandle1(ObjcTarget(encode.commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      return Err("Metal 3D layer failed to create main command encoder")
+    end
+    let viewport = MtlViewport(0.0, 0.0, encode.target.width as Float64, encode.target.height as Float64, 0.0, 1.0)
+    objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), encode.pass.pipeline.pipelineState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setDepthStencilState:")), encode.pass.depthStencilState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setCullMode:")), encode.pass.cullMode)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setFrontFacingWinding:")), 1)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let fragmentBufferSelector = objcSelector("setFragmentBuffer:offset:atIndex:")
+    let fragmentTextureSelector = objcSelector("setFragmentTexture:atIndex:")
+    let fragmentSamplerSelector = objcSelector("setFragmentSamplerState:atIndex:")
+    let drawIndexedSelector = objcSelector("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    objcSendVoid2(ObjcTarget(encoder, fragmentTextureSelector), encode.fallbacks.shadowTexture, 1)
+    objcSendVoid2(ObjcTarget(encoder, fragmentSamplerSelector), encode.fallbacks.shadowSampler, 1)
+    for index in 0..listLength(encode.pass.draws)
+      let drawCall = listGet(encode.pass.draws, index)
+      if drawCall.vertexBuffer != 0 and drawCall.indexBuffer != 0 and drawCall.indexCount > 0
+        objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.vertexBuffer, 0, 0))
+        if drawCall.uniformBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.uniformBuffer, 0, 1))
+          objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(drawCall.uniformBuffer, 0, 1))
+        end
+        if drawCall.materialBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.materialBuffer, 0, 2))
+          objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(drawCall.materialBuffer, 0, 2))
+        end
+        let albedoTexture = if drawCall.albedoTexture != 0
+          drawCall.albedoTexture
+        else
+          encode.fallbacks.whiteTexture
+        end
+        let albedoSampler = if drawCall.albedoSampler != 0
+          drawCall.albedoSampler
+        else
+          encode.fallbacks.linearSampler
+        end
+        objcSendVoid2(ObjcTarget(encoder, fragmentTextureSelector), albedoTexture, 0)
+        objcSendVoid2(ObjcTarget(encoder, fragmentSamplerSelector), albedoSampler, 0)
+        objcSendVoid5(ObjcTarget(encoder, drawIndexedSelector), ObjcFiveHandles(3, drawCall.indexCount, metalIndexTypeUInt32(), drawCall.indexBuffer, 0))
+      end
+    end
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  private function encodeLayerHudPass(context: MetalContext, encode: MetalLayerHudEncode) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    let hud = encode.pass.hudOverlay
+    if not hud.enabled or hud.instanceCount == 0
+      return Ok(true)
+    end
+    if hud.pipeline.pipelineState == 0
+      return Err("Metal 3D layer HUD overlay requires valid pipeline")
+    end
+    let slices = match writeLayerHudSlices(context, hud)
+      case Ok(written)
+        written
+      case Err(reason)
+        return Err(reason)
+    end
+    let renderPass = objcSendHandle0(ObjcTarget(objcClass("MTLRenderPassDescriptor"), objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      return Err("Metal 3D layer failed to create HUD render pass descriptor")
+    end
+    let colorAttachments = objcSendHandle0(ObjcTarget(renderPass, objcSelector("colorAttachments")))
+    let colorZero = objcSendHandle1(ObjcTarget(colorAttachments, objcSelector("objectAtIndexedSubscript:")), 0)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setTexture:")), encode.target.texture)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setLoadAction:")), 1)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setStoreAction:")), 1)
+    let encoder = objcSendHandle1(ObjcTarget(encode.commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      return Err("Metal 3D layer failed to create HUD command encoder")
+    end
+    let viewport = MtlViewport(0.0, 0.0, encode.target.width as Float64, encode.target.height as Float64, 0.0, 1.0)
+    objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    if hud.scissor.enabled
+      objcSendVoidScissorRect(ObjcTarget(encoder, objcSelector("setScissorRect:")), MtlScissorRect(hud.scissor.originX, hud.scissor.originY, hud.scissor.width, hud.scissor.height))
+    end
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), hud.pipeline.pipelineState)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let fragmentBufferSelector = objcSelector("setFragmentBuffer:offset:atIndex:")
+    if slices.hasUniforms
+      objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(slices.ringBuffer, 0, 0))
+      objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(slices.ringBuffer, 0, 0))
+    end
+    if slices.hasInstances
+      objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(slices.ringBuffer, slices.instanceOffset, 1))
+      objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(slices.ringBuffer, slices.instanceOffset, 1))
+    end
+    let boundTexture = if hud.texture != 0
+      hud.texture
+    else
+      encode.fallbacks.whiteTexture
+    end
+    let boundSampler = if hud.sampler != 0
+      hud.sampler
+    else
+      encode.fallbacks.linearSampler
+    end
+    objcSendVoid2(ObjcTarget(encoder, objcSelector("setFragmentTexture:atIndex:")), boundTexture, 0)
+    objcSendVoid2(ObjcTarget(encoder, objcSelector("setFragmentSamplerState:atIndex:")), boundSampler, 0)
+    objcSendVoid4(ObjcTarget(encoder, objcSelector("drawPrimitives:vertexStart:vertexCount:instanceCount:")), ObjcFourHandles(3, 0, 6, hud.instanceCount))
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  private function submitLayer3dFrame(
+    context: MetalContext,
+    target: MetalLayerDrawableTarget,
+    pass: MetalScene3dPass
+  ) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    let whiteTexture = try metalCreateWhitePixelTexture(context)
+    let linearSampler = match metalCreateLinearSampler(context)
+      case Ok(created)
+        created
+      case Err(reason)
+        objcRelease(whiteTexture)
+        return Err(reason)
+    end
+    let shadowTexture = if pass.shadowPass.enabled and pass.shadowPass.shadowTarget.texture != 0
+      pass.shadowPass.shadowTarget.texture
+    else
+      whiteTexture
+    end
+    let shadowSampler = if pass.shadowSampler != 0
+      pass.shadowSampler
+    else
+      linearSampler
+    end
+    let fallbacks = MetalLayer3dFallbacks(whiteTexture, linearSampler, shadowTexture, shadowSampler)
+    let commandBuffer = objcSendHandle0(ObjcTarget(context.commandQueue, objcSelector("commandBuffer")))
+    let encodeOutcome: Result<Bool, String> = if commandBuffer == 0
+      Err("Metal 3D layer failed to create command buffer")
+    else
+      match encodeLayerShadowPass(commandBuffer, pass.shadowPass)
+        case Err(reason)
+          Err(reason)
+        case Ok(_)
+          match encodeLayerMainPass(MetalLayerMainEncode(commandBuffer, target, pass, fallbacks))
+            case Err(reason)
+              Err(reason)
+            case Ok(_)
+              encodeLayerHudPass(context, MetalLayerHudEncode(commandBuffer, target, pass, fallbacks))
+          end
+      end
+    end
+    match encodeOutcome
+      case Err(reason)
+        objcRelease(linearSampler)
+        objcRelease(whiteTexture)
+        return Err(reason)
+      case Ok(_)
+    end
+    objcSendVoid1(ObjcTarget(commandBuffer, objcSelector("presentDrawable:")), target.drawable)
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("commit")))
+    objcRelease(linearSampler)
+    objcRelease(whiteTexture)
+    return Ok(true)
+  end
+
+  function metalRenderScene3dLayer(
+    edit context: MetalContext,
+    metalLayer: UInt64,
+    pass: MetalScene3dPass
+  ) returns Result<Bool, String>
+    effects [alloc, ffi]
+  default
+    return Err("Metal is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal is only available on Apple platforms")
+    end
+    if context.commandQueue == 0 or metalLayer == 0 or pass.pipeline.pipelineState == 0 or pass.depthStencilState == 0
+      return Err("Metal 3D layer render requires valid context, layer, pipeline, and depth state")
+    end
+    let pool = objcAutoreleasePush()
+    let drawable = objcSendHandle0(ObjcTarget(metalLayer, objcSelector("nextDrawable")))
+    if drawable == 0
+      objcAutoreleasePop(pool)
+      return Ok(false)
+    end
+    let drawableTexture = objcSendHandle0(ObjcTarget(drawable, objcSelector("texture")))
+    if drawableTexture == 0
+      objcAutoreleasePop(pool)
+      return Ok(false)
+    end
+    let width = objcSendHandle0(ObjcTarget(drawableTexture, objcSelector("width"))) as Int32
+    let height = objcSendHandle0(ObjcTarget(drawableTexture, objcSelector("height"))) as Int32
+    var ownedDepthTarget = MetalRenderTarget(0, 0, 0, 0)
+    let depthTexture: UInt64 = if pass.depthTarget.texture != 0 and pass.depthTarget.width == width and pass.depthTarget.height == height
+      pass.depthTarget.texture
+    else
+      match metalCreateDepthTarget(context, MetalDepthTargetRequest(width, height, false))
+        case Ok(created)
+          ownedDepthTarget = created
+          created.texture
+        case Err(reason)
+          objcAutoreleasePop(pool)
+          return Err(reason)
+      end
+    end
+    let target = MetalLayerDrawableTarget(drawable, drawableTexture, width, height, depthTexture)
+    let outcome = submitLayer3dFrame(context, target, pass)
+    metalDestroyTarget(edit ownedDepthTarget)
+    match outcome
+      case Err(reason)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+      case Ok(_)
+        context.frameSlot = (context.frameSlot + 1) % 3
+        objcAutoreleasePop(pool)
+        return Ok(true)
+    end
+  end
+end

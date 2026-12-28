@@ -8,9 +8,9 @@ cd "$(dirname "$0")/../.."
 die() { echo "bootstrap: $*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
-usage: bash tests/bootstrap/bootstrap.sh [--from-sal2 SEED] [--skip-rungs] [--dry-run]
-  --from-sal2 SEED  the sal3 to start from (default: $SAL3_SEED, then sal3 on
-                    PATH, then ~/.local/bin/sal3)
+usage: bash tests/bootstrap/bootstrap.sh [--seed SEED] [--skip-rungs] [--dry-run]
+  --seed SEED       the sal3 seed to start from (default: $SAL3_SEED, then sal3 on
+                    PATH, then ~/.local/bin/sal3; --from-sal2 is kept as a legacy alias)
   --skip-rungs      stop at the fixed point, without the probe and the oracle
   --dry-run         list the sources and stop
 EOF
@@ -22,7 +22,7 @@ dry=false
 while (($#)); do
     case $1 in
         --dry-run) dry=true ;;
-        --from-sal2)
+        --seed|--from-sal2)
             (($# >= 2)) && [[ -n $2 ]] || { usage >&2; exit 2; }
             shift
             seed=$1
@@ -64,7 +64,7 @@ seed=${seed:-$(command -v sal3 || true)}
 if [[ -z $seed && -x ${HOME:-}/.local/bin/sal3 ]]; then
     seed="$HOME/.local/bin/sal3"
 fi
-[[ -n $seed ]] || die "needs a sal3 to start from: install one (docs/INSTALL.md), or pass --from-sal2 or set SAL3_SEED"
+[[ -n $seed ]] || die "needs a sal3 to start from: install one (docs/INSTALL.md), or pass --seed or set SAL3_SEED"
 [[ -f $seed && -x $seed ]] || die "expected an executable sal3: $seed"
 seed=$(cd "$(dirname "$seed")" && pwd)/$(basename "$seed")
 command -v clang >/dev/null || die "clang is required"

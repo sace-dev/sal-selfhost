@@ -1,0 +1,271 @@
+namespace stdlib.platform.metal_core
+  use stdlib::platform::objc
+
+  -- Pure-SAL Apple Metal 3 GPU compute frustum culling pipeline, shared buffer
+  -- helpers, and standalone compute dispatch.
+
+  record MetalComputeCullRequest
+    mslSource: String
+    computeEntry: String
+    sphereBytes: List<UInt8>
+    frustumUniformBytes: List<UInt8>
+    sphereCount: UInt32
+  end
+
+  record MetalCullOutput
+    sphereBuffer: UInt64
+    indirectBuffer: UInt64
+    counterBuffer: UInt64
+    visibleCount: Int32
+    totalCount: Int32
+  end
+
+  record MetalCullEncodeBuffers
+    computePipeline: UInt64
+    sphereBuffer: UInt64
+    frustumBuffer: UInt64
+    indirectBuffer: UInt64
+    counterBuffer: UInt64
+    sphereCount: UInt32
+  end
+
+  function metalDestroyCullOutput(edit output: MetalCullOutput) effects [alloc, ffi]
+  do
+    metalDestroyResource(output.counterBuffer)
+    metalDestroyResource(output.indirectBuffer)
+    metalDestroyResource(output.sphereBuffer)
+    output.sphereBuffer = 0
+    output.indirectBuffer = 0
+    output.counterBuffer = 0
+    output.visibleCount = 0
+    output.totalCount = 0
+  end
+
+  function metalCreateZeroSharedBuffer(context: MetalContext, byteLength: Int) returns Result<UInt64, String>
+    effects [alloc, ffi]
+  do
+    let actualLength = if byteLength > 0
+      byteLength
+    else
+      16
+    end
+    let bufferHandle = objcSendHandle2(ObjcTarget(context.device, objcSelector("newBufferWithLength:options:")), actualLength as UInt64, 0)
+    if bufferHandle == 0
+      return Err("Metal failed to allocate zeroed shared buffer")
+    end
+    let contentsAddress = objcSendHandle0(ObjcTarget(bufferHandle, objcSelector("contents")))
+    if contentsAddress != 0
+      var view: Memory<UInt8> = unsafe do
+        memoryFromAddress<UInt8>(contentsAddress, actualLength as Int64)
+      end
+      for offset in 0..actualLength
+        let zeroByte: UInt8 = 0
+        memoryWrite(edit view, offset as Int64, take zeroByte)
+      end
+      unsafe do
+        memoryForget(take view)
+      end
+    end
+    return Ok(bufferHandle)
+  end
+
+  function metalReadSharedBufferUInt32(bufferHandle: UInt64) returns UInt32 effects [alloc, ffi]
+  do
+    let contentsAddress = objcSendHandle0(ObjcTarget(bufferHandle, objcSelector("contents")))
+    if contentsAddress == 0
+      return 0 as UInt32
+    end
+    let view: Memory<UInt8> = unsafe do
+      memoryFromAddress<UInt8>(contentsAddress, 4 as Int64)
+    end
+    let firstByte = memoryRead(view, 0 as Int64) as UInt32
+    let secondByte = memoryRead(view, 1 as Int64) as UInt32
+    let thirdByte = memoryRead(view, 2 as Int64) as UInt32
+    let fourthByte = memoryRead(view, 3 as Int64) as UInt32
+    unsafe do
+      memoryForget(take view)
+    end
+    return firstByte | secondByte << 8 | thirdByte << 16 | fourthByte << 24
+  end
+
+  private function moveComputeErrorSlot(take slot: Memory<UInt64>) returns Memory<UInt64>
+  do
+    return slot
+  end
+
+  function metalCompileComputePipeline(
+    context: MetalContext,
+    sourceCode: String,
+    entryName: String
+  ) returns Result<UInt64, String>
+    effects [alloc, ffi]
+  do
+    match memoryAllocate<UInt64>(1)
+      case None
+        return Err("failed to allocate Metal compute error slot")
+      case Some(allocatedSlot)
+        var errorSlot = moveComputeErrorSlot(take allocatedSlot)
+        let zeroWord: UInt64 = 0
+        memoryWrite(edit errorSlot, 0, take zeroWord)
+        let errorAddress = unsafe do
+          memoryAsRawPtr(errorSlot)
+        end
+        let library = objcSendHandle3(ObjcTarget(context.device, objcSelector("newLibraryWithSource:options:error:")), ObjcThreeHandles(objcString(sourceCode), 0, errorAddress))
+        if library == 0
+          let errorHandle = memoryRead(errorSlot, 0)
+          let detail = if errorHandle != 0
+            objcStringToSal(objcSendHandle0(ObjcTarget(errorHandle, objcSelector("localizedDescription"))))
+          else
+            "Metal compute library compilation failed"
+          end
+          memoryFree(take errorSlot)
+          return Err("Metal compute MSL compile failed: " + detail)
+        end
+        let computeFunction = objcSendHandle1(ObjcTarget(library, objcSelector("newFunctionWithName:")), objcString(entryName))
+        if computeFunction == 0
+          objcRelease(library)
+          memoryFree(take errorSlot)
+          return Err("Metal compute entry point not found: " + entryName)
+        end
+        let resetWord: UInt64 = 0
+        memoryWrite(edit errorSlot, 0, take resetWord)
+        let pipelineState = objcSendHandle2(ObjcTarget(context.device, objcSelector("newComputePipelineStateWithFunction:error:")), computeFunction, errorAddress)
+        objcRelease(computeFunction)
+        objcRelease(library)
+        if pipelineState == 0
+          let stateError = memoryRead(errorSlot, 0)
+          let reason = if stateError != 0
+            objcStringToSal(objcSendHandle0(ObjcTarget(stateError, objcSelector("localizedDescription"))))
+          else
+            "Metal compute pipeline creation failed"
+          end
+          memoryFree(take errorSlot)
+          return Err("Metal compute pipeline failed: " + reason)
+        end
+        memoryFree(take errorSlot)
+        return Ok(pipelineState)
+    end
+  end
+
+  function metalEncodeComputeCullPass(commandBuffer: UInt64, buffers: MetalCullEncodeBuffers) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    let computeEncoder = objcSendHandle0(ObjcTarget(commandBuffer, objcSelector("computeCommandEncoder")))
+    if computeEncoder == 0
+      return Err("Metal failed to create compute command encoder")
+    end
+    let setBufferSelector = objcSelector("setBuffer:offset:atIndex:")
+    objcSendVoid1(ObjcTarget(computeEncoder, objcSelector("setComputePipelineState:")), buffers.computePipeline)
+    objcSendVoid3(ObjcTarget(computeEncoder, setBufferSelector), ObjcThreeHandles(buffers.sphereBuffer, 0, 0))
+    objcSendVoid3(ObjcTarget(computeEncoder, setBufferSelector), ObjcThreeHandles(buffers.frustumBuffer, 0, 1))
+    objcSendVoid3(ObjcTarget(computeEncoder, setBufferSelector), ObjcThreeHandles(buffers.indirectBuffer, 0, 2))
+    objcSendVoid3(ObjcTarget(computeEncoder, setBufferSelector), ObjcThreeHandles(buffers.counterBuffer, 0, 3))
+    let groupCount: UInt64 = if buffers.sphereCount == 0 as UInt32
+      1
+    else
+      ((buffers.sphereCount as Int + 63) / 64) as UInt64
+    end
+    objcSendComputeDispatch(ObjcTarget(computeEncoder, objcSelector("dispatchThreadgroups:threadsPerThreadgroup:")), MtlSize(groupCount, 1, 1), MtlSize(64, 1, 1))
+    objcSendVoid0(ObjcTarget(computeEncoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  function metalDispatchComputeCull(
+    context: MetalContext,
+    request: MetalComputeCullRequest
+  ) returns Result<MetalCullOutput, String>
+    effects [alloc, ffi]
+  default
+    return Err("Metal compute culling is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal compute culling is only available on Apple platforms")
+    end
+    if context.device == 0 or context.commandQueue == 0
+      return Err("Metal compute cull requires active device and command queue")
+    end
+    let pool = objcAutoreleasePush()
+    let computePipeline = match metalCompileComputePipeline(context, request.mslSource, request.computeEntry)
+      case Ok(created)
+        created
+      case Err(reason)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let sphereBuffer = match metalCreateSharedBuffer(context, request.sphereBytes)
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(computePipeline)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let frustumBuffer = match metalCreateSharedBuffer(context, request.frustumUniformBytes)
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(sphereBuffer)
+        metalDestroyResource(computePipeline)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let indirectBuffer = match metalCreateZeroSharedBuffer(context, request.sphereCount as Int * 20)
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(frustumBuffer)
+        metalDestroyResource(sphereBuffer)
+        metalDestroyResource(computePipeline)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let counterBuffer = match metalCreateZeroSharedBuffer(context, 16)
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(indirectBuffer)
+        metalDestroyResource(frustumBuffer)
+        metalDestroyResource(sphereBuffer)
+        metalDestroyResource(computePipeline)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let commandBuffer = objcSendHandle0(ObjcTarget(context.commandQueue, objcSelector("commandBuffer")))
+    let encodeOutcome: Result<Bool, String> = if commandBuffer == 0
+      Err("Metal failed to create compute cull command buffer")
+    else
+      metalEncodeComputeCullPass(commandBuffer, MetalCullEncodeBuffers(
+        computePipeline: computePipeline,
+        sphereBuffer: sphereBuffer,
+        frustumBuffer: frustumBuffer,
+        indirectBuffer: indirectBuffer,
+        counterBuffer: counterBuffer,
+        sphereCount: request.sphereCount,
+      ))
+    end
+    match encodeOutcome
+      case Err(reason)
+        metalDestroyResource(counterBuffer)
+        metalDestroyResource(indirectBuffer)
+        metalDestroyResource(frustumBuffer)
+        metalDestroyResource(sphereBuffer)
+        metalDestroyResource(computePipeline)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+      case Ok(_)
+    end
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("commit")))
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("waitUntilCompleted")))
+    let visibleCount = metalReadSharedBufferUInt32(counterBuffer) as Int32
+    metalDestroyResource(frustumBuffer)
+    metalDestroyResource(computePipeline)
+    objcAutoreleasePop(pool)
+    return Ok(MetalCullOutput(
+      sphereBuffer: sphereBuffer,
+      indirectBuffer: indirectBuffer,
+      counterBuffer: counterBuffer,
+      visibleCount: visibleCount,
+      totalCount: request.sphereCount as Int32,
+    ))
+  end
+end

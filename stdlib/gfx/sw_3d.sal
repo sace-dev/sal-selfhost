@@ -1,0 +1,351 @@
+namespace stdlib.gfx.sw3d
+  use stdlib::gfx::types
+
+  use stdlib::math::linalg
+
+  -- Tier-3 Pure-SAL CPU Software 3D Rasterizer with Reversed-Z depth buffering,
+  -- homogeneous near-plane clipping, perspective-correct barycentric interpolation,
+  -- back-face culling, wireframe edges, directional shadows, and PBR shading.
+
+  record Sw3dVertex
+    position: Vec3f
+    normal: Vec3f
+    texCoord: Vec2f
+  end
+
+  -- World-space directional light; `direction` is the ray travel vector (surface-to-light is `-normalize(direction)`).
+  record Sw3dLight
+    direction: Vec3f
+    color: Vec3f
+    intensity: Float32
+    ambientStrength: Float32
+  end
+
+  record Sw3dMaterial
+    baseColor: Color
+    metallic: Float32
+    roughness: Float32
+    hasTexture: Bool
+    textureWidth: Int32
+    textureHeight: Int32
+    texturePixelsRgba8: List<UInt8>
+  end
+
+  record Sw3dTarget
+    width: Int32
+    height: Int32
+    colorPixels: List<UInt8>
+    depthBuffer: List<Float32>
+  end
+
+  record Sw3dDrawMesh
+    modelMatrix: Mat4f
+    viewProjection: Mat4f
+    vertices: List<Sw3dVertex>
+    indices: List<UInt32>
+    material: Sw3dMaterial
+    light: Sw3dLight
+    cullBackFaces: Bool
+    wireframe: Bool
+  end
+
+  record Sw3dShadowMap
+    size: Int32
+    lightViewProjection: Mat4f
+    depthBuffer: List<Float32>
+    bias: Float32
+    enabled: Bool
+  end
+
+  private record Sw3dRasterPass
+    mesh: Sw3dDrawMesh
+    shadowMap: Sw3dShadowMap
+  end
+
+  private record Sw3dShadowQuery
+    worldPosition: Vec3f
+    worldNormal: Vec3f
+    lightDirection: Vec3f
+  end
+
+  function sw3dCreateTarget(width: Int32, height: Int32, clearColor: GfxClearColor) returns Sw3dTarget effects [alloc]
+  do
+    var colorPixels: List<UInt8> = listNew()
+    var depthBuffer: List<Float32> = listNew()
+    let packed = sw3dPackClearColor(clearColor)
+    let redByte = (packed & 255) as UInt8
+    let greenByte = (packed >> 8 & 255) as UInt8
+    let blueByte = (packed >> 16 & 255) as UInt8
+    let alphaByte = (packed >> 24 & 255) as UInt8
+    if width > 0 and height > 0
+      let totalPixels = width as Int * height as Int
+      for _ in 0..totalPixels
+        listPush(edit colorPixels, redByte)
+        listPush(edit colorPixels, greenByte)
+        listPush(edit colorPixels, blueByte)
+        listPush(edit colorPixels, alphaByte)
+        listPush(edit depthBuffer, 0.0)
+      end
+    end
+    return Sw3dTarget(width: width, height: height, colorPixels: colorPixels, depthBuffer: depthBuffer)
+  end
+
+  function sw3dClear(edit target: Sw3dTarget, clearColor: GfxClearColor) effects [alloc]
+  do
+    if target.width <= 0 or target.height <= 0
+      return
+    end
+    let packed = sw3dPackClearColor(clearColor)
+    let redByte = (packed & 255) as UInt8
+    let greenByte = (packed >> 8 & 255) as UInt8
+    let blueByte = (packed >> 16 & 255) as UInt8
+    let alphaByte = (packed >> 24 & 255) as UInt8
+    let totalPixels = target.width as Int * target.height as Int
+    let depthCount = listLength(target.depthBuffer)
+    let colorCount = listLength(target.colorPixels)
+    for pixelIndex in 0..totalPixels
+      let byteOffset = pixelIndex * 4
+      if byteOffset + 3 < colorCount
+        listSet(edit target.colorPixels, byteOffset, redByte)
+        listSet(edit target.colorPixels, byteOffset + 1, greenByte)
+        listSet(edit target.colorPixels, byteOffset + 2, blueByte)
+        listSet(edit target.colorPixels, byteOffset + 3, alphaByte)
+      end
+      if pixelIndex < depthCount
+        listSet(edit target.depthBuffer, pixelIndex, 0.0)
+      end
+    end
+  end
+
+  function sw3dIntoFrameBuffer(target: Sw3dTarget) returns GfxFrameBufferRgba8
+  do
+    return GfxFrameBufferRgba8(
+      width: target.width,
+      height: target.height,
+      pixels: target.colorPixels,
+      backend: BackendSoftwareCpu,
+      tier: TierSoftwareCpu,
+    )
+  end
+
+  private function sw3dExtractViewDirection(viewProjection: Mat4f) returns Vec3f
+  do
+    let firstColumn = mat4fCol(viewProjection, 0)
+    let secondColumn = mat4fCol(viewProjection, 1)
+    let thirdColumn = mat4fCol(viewProjection, 2)
+    let rowThree = vec3fNew(vec4fGet(firstColumn, 3), vec4fGet(secondColumn, 3), vec4fGet(thirdColumn, 3))
+    if vec3fLength(rowThree) > 0.0001
+      return sw3dSafeNormalize(vec3fMul(rowThree, vec3fSplat(0.0 - 1.0)), vec3fNew(0.0, 0.0, 1.0))
+    end
+    return vec3fNew(0.0, 0.0, 1.0)
+  end
+
+  function sw3dEmptyShadowMap() returns Sw3dShadowMap effects [alloc]
+  do
+    let emptyDepth: List<Float32> = listNew()
+    return Sw3dShadowMap(size: 0, lightViewProjection: mat4fIdentity(), depthBuffer: emptyDepth, bias: 0.005, enabled: false)
+  end
+
+  private function sw3dSampleShadowFactor(shadowMap: Sw3dShadowMap, query: Sw3dShadowQuery) returns Float32
+  do
+    if not shadowMap.enabled or shadowMap.size <= 0
+      return 1.0
+    end
+    let normal = sw3dSafeNormalize(query.worldNormal, vec3fNew(0.0, 1.0, 0.0))
+    let surfaceToLight = sw3dSafeNormalize(vec3fMul(query.lightDirection, vec3fSplat(0.0 - 1.0)), vec3fNew(0.0, 1.0, 0.0))
+    let normalDotLight = f32Max(vec3fDot(normal, surfaceToLight), 0.0)
+    let slopeFactor: Float32 = 1.0 - normalDotLight
+    let normalOffset: Float32 = 0.03 + 0.05 * slopeFactor
+    let biasedWorld = vec3fAdd(query.worldPosition, vec3fMul(normal, vec3fSplat(normalOffset)))
+    let lightClip = mat4fMulVec4f(shadowMap.lightViewProjection, vec4fNew(vec3fGet(biasedWorld, 0), vec3fGet(biasedWorld, 1), vec3fGet(biasedWorld, 2), 1.0))
+    let clipW = vec4fGet(lightClip, 3)
+    if f32Abs(clipW) <= 0.00001
+      return 1.0
+    end
+    let inverseW: Float32 = 1.0 / clipW
+    let ndcX: Float32 = vec4fGet(lightClip, 0) * inverseW
+    let ndcY: Float32 = vec4fGet(lightClip, 1) * inverseW
+    let ndcZ: Float32 = vec4fGet(lightClip, 2) * inverseW
+    let coordU: Float32 = ndcX * 0.5 + 0.5
+    let coordV: Float32 = 0.5 - ndcY * 0.5
+    if coordU < 0.0 or coordU > 1.0 or coordV < 0.0 or coordV > 1.0 or ndcZ < 0.0 or ndcZ > 1.0
+      return 1.0
+    end
+    let texelX = sw3dClampRange(f32Floor(coordU * shadowMap.size as Float32) as Int32, shadowMap.size - 1)
+    let texelY = sw3dClampRange(f32Floor(coordV * shadowMap.size as Float32) as Int32, shadowMap.size - 1)
+    let sampleIndex = texelY as Int * shadowMap.size as Int + texelX as Int
+    if sampleIndex < 0 or sampleIndex >= listLength(shadowMap.depthBuffer)
+      return 1.0
+    end
+    let effectiveBias: Float32 = shadowMap.bias + slopeFactor * shadowMap.bias * 2.0
+    if ndcZ + effectiveBias < listGet(shadowMap.depthBuffer, sampleIndex)
+      return 0.35
+    end
+    return 1.0
+  end
+
+  private function sw3dWireEdgeBetween(
+    start: Sw3dProjectedVertex,
+    finish: Sw3dProjectedVertex,
+    color: GfxClearColor
+  ) returns Sw3dWireSegment
+  do
+    return Sw3dWireSegment(
+      startX: start.screenX,
+      startY: start.screenY,
+      startDepth: start.depth,
+      endX: finish.screenX,
+      endY: finish.screenY,
+      endDepth: finish.depth,
+      color: color,
+    )
+  end
+
+  private function sw3dRasterizeTriangleFilled(edit target: Sw3dTarget, triangle: Sw3dScreenTriangle, pass: Sw3dRasterPass)
+    effects [alloc]
+  do
+    let firstPoint = vec2fNew(triangle.first.screenX, triangle.first.screenY)
+    let secondPoint = vec2fNew(triangle.second.screenX, triangle.second.screenY)
+    let thirdPoint = vec2fNew(triangle.third.screenX, triangle.third.screenY)
+    let inverseArea: Float32 = 1.0 / triangle.signedArea
+    let surfaceWidth = target.width as Int
+    for rowIndex in triangle.topPixel as Int..triangle.bottomPixel as Int
+      let sampleY: Float32 = rowIndex as Float32 + 0.5
+      let rowOffset = rowIndex * surfaceWidth
+      for columnIndex in triangle.leftPixel as Int..triangle.rightPixel as Int
+        let samplePoint = vec2fNew(columnIndex as Float32 + 0.5, sampleY)
+        let weightFirst: Float32 = sw3dEdgeCross(secondPoint, thirdPoint, samplePoint) * inverseArea
+        let weightSecond: Float32 = sw3dEdgeCross(thirdPoint, firstPoint, samplePoint) * inverseArea
+        let weightThird: Float32 = sw3dEdgeCross(firstPoint, secondPoint, samplePoint) * inverseArea
+        if weightFirst >= 0.0 and weightSecond >= 0.0 and weightThird >= 0.0
+          let depth: Float32 = weightFirst * triangle.first.depth + weightSecond * triangle.second.depth + weightThird * triangle.third.depth
+          if depth >= 0.0 - 0.0001 and depth <= 1.0001
+            let clampedDepth = sw3dClampUnit(depth)
+            let pixelIndex = rowOffset + columnIndex
+            if clampedDepth >= listGet(target.depthBuffer, pixelIndex)
+              let perspFirst: Float32 = weightFirst * triangle.first.reciprocalW
+              let perspSecond: Float32 = weightSecond * triangle.second.reciprocalW
+              let perspThird: Float32 = weightThird * triangle.third.reciprocalW
+              let perspSum: Float32 = perspFirst + perspSecond + perspThird
+              if perspSum > 0.0000001
+                let scaleFactor: Float32 = 1.0 / perspSum
+                let factorFirst: Float32 = perspFirst * scaleFactor
+                let factorSecond: Float32 = perspSecond * scaleFactor
+                let factorThird: Float32 = perspThird * scaleFactor
+                let worldNormal = vec3fAdd(vec3fAdd(vec3fMul(triangle.first.worldNormal, vec3fSplat(factorFirst)), vec3fMul(triangle.second.worldNormal, vec3fSplat(factorSecond))), vec3fMul(triangle.third.worldNormal, vec3fSplat(factorThird)))
+                let texCoord = vec2fAdd(vec2fAdd(vec2fMul(triangle.first.texCoord, vec2fSplat(factorFirst)), vec2fMul(triangle.second.texCoord, vec2fSplat(factorSecond))), vec2fMul(triangle.third.texCoord, vec2fSplat(factorThird)))
+                let shadowFactor: Float32 = if pass.shadowMap.enabled
+                  let worldPosition = vec3fAdd(vec3fAdd(vec3fMul(triangle.first.worldPosition, vec3fSplat(factorFirst)), vec3fMul(triangle.second.worldPosition, vec3fSplat(factorSecond))), vec3fMul(triangle.third.worldPosition, vec3fSplat(factorThird)))
+                  sw3dSampleShadowFactor(pass.shadowMap, Sw3dShadowQuery(worldPosition: worldPosition, worldNormal: worldNormal, lightDirection: pass.mesh.light.direction))
+                else
+                  1.0
+                end
+                let effectiveLight = if shadowFactor < 1.0
+                  Sw3dLight(
+                    direction: pass.mesh.light.direction,
+                    color: pass.mesh.light.color,
+                    intensity: pass.mesh.light.intensity * shadowFactor,
+                    ambientStrength: pass.mesh.light.ambientStrength,
+                  )
+                else
+                  pass.mesh.light
+                end
+                let shaded = sw3dShadeFragment(Sw3dShadeInput(worldNormal: worldNormal, texCoord: texCoord, viewDirection: triangle.viewDirection), pass.mesh.material, effectiveLight)
+                sw3dWriteDepthPixel(edit target, pixelIndex, Sw3dFragmentWrite(depth: clampedDepth, color: shaded))
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  private function sw3dRasterizeTriangle(edit target: Sw3dTarget, triangle: Sw3dScreenTriangle, pass: Sw3dRasterPass)
+    effects [alloc]
+  do
+    if pass.mesh.wireframe
+      let averageTexCoord = vec2fMul(vec2fAdd(vec2fAdd(triangle.first.texCoord, triangle.second.texCoord), triangle.third.texCoord), vec2fSplat(1.0 / 3.0))
+      let wireColor = sw3dWireColor(pass.mesh.material, averageTexCoord)
+      sw3dDrawWireSegment(edit target, sw3dWireEdgeBetween(triangle.first, triangle.second, wireColor))
+      sw3dDrawWireSegment(edit target, sw3dWireEdgeBetween(triangle.second, triangle.third, wireColor))
+      sw3dDrawWireSegment(edit target, sw3dWireEdgeBetween(triangle.third, triangle.first, wireColor))
+      return
+    end
+    sw3dRasterizeTriangleFilled(edit target, triangle, pass)
+  end
+
+  private function sw3dRasterizeClipTriangle(
+    edit target: Sw3dTarget,
+    screenTriangle: Option<Sw3dScreenTriangle>,
+    pass: Sw3dRasterPass
+  )
+    effects [alloc]
+  do
+    match screenTriangle
+      case None
+        return
+      case Some(triangle)
+        let culled = if pass.mesh.cullBackFaces
+          triangle.signedArea <= 0.000001
+        else
+          f32Abs(triangle.signedArea) <= 0.000001
+        end
+        if not culled
+          sw3dRasterizeTriangle(edit target, triangle, pass)
+        end
+    end
+  end
+
+  function sw3dDrawIndexedMeshShadowed(edit target: Sw3dTarget, mesh: Sw3dDrawMesh, shadowMap: Sw3dShadowMap)
+    effects [alloc]
+  do
+    if target.width <= 0 or target.height <= 0
+      return
+    end
+    let vertexCount = listLength(mesh.vertices)
+    let triangleCount = listLength(mesh.indices) / 3
+    if vertexCount <= 0 or triangleCount <= 0
+      return
+    end
+    let context = Sw3dTransformContext(
+      modelMatrix: mesh.modelMatrix,
+      modelViewProjection: mat4fMul(mesh.viewProjection, mesh.modelMatrix),
+      viewDirection: sw3dExtractViewDirection(mesh.viewProjection),
+      viewportWidth: target.width as Float32,
+      viewportHeight: target.height as Float32,
+    )
+    let pass = Sw3dRasterPass(mesh: mesh, shadowMap: shadowMap)
+    for triangleIndex in 0..triangleCount
+      let baseOffset = triangleIndex * 3
+      let firstVertexIndex = listGet(mesh.indices, baseOffset) as Int
+      let secondVertexIndex = listGet(mesh.indices, baseOffset + 1) as Int
+      let thirdVertexIndex = listGet(mesh.indices, baseOffset + 2) as Int
+      if firstVertexIndex >= 0 and firstVertexIndex < vertexCount and secondVertexIndex >= 0 and secondVertexIndex < vertexCount and thirdVertexIndex >= 0 and thirdVertexIndex < vertexCount
+        let firstClip = sw3dTransformClipVertex(context, listGet(mesh.vertices, firstVertexIndex))
+        let secondClip = sw3dTransformClipVertex(context, listGet(mesh.vertices, secondVertexIndex))
+        let thirdClip = sw3dTransformClipVertex(context, listGet(mesh.vertices, thirdVertexIndex))
+        let clipTriangle = Sw3dClipTriangle(first: firstClip, second: secondClip, third: thirdClip)
+        if not sw3dVertexNeedsNearClip(firstClip) and not sw3dVertexNeedsNearClip(secondClip) and not sw3dVertexNeedsNearClip(thirdClip)
+          let screenTriangle = sw3dBuildScreenTriangle(target, context, clipTriangle)
+          sw3dRasterizeClipTriangle(edit target, screenTriangle, pass)
+        else
+          let clipped = sw3dClipTriangleNearPlane(clipTriangle)
+          let clippedCount = listLength(clipped)
+          if clippedCount >= 3
+            let anchor = listGet(clipped, 0)
+            for fanIndex in 1..clippedCount - 1
+              let fanTriangle = Sw3dClipTriangle(first: anchor, second: listGet(clipped, fanIndex), third: listGet(clipped, fanIndex + 1))
+              let screenTriangle = sw3dBuildScreenTriangle(target, context, fanTriangle)
+              sw3dRasterizeClipTriangle(edit target, screenTriangle, pass)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  function sw3dDrawIndexedMesh(edit target: Sw3dTarget, mesh: Sw3dDrawMesh) effects [alloc]
+  do
+    sw3dDrawIndexedMeshShadowed(edit target, mesh, sw3dEmptyShadowMap())
+  end
+end

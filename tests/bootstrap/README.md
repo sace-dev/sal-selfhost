@@ -6,13 +6,13 @@ start from, the seed. Linux also needs lld for ThinLTO.
 ## Self-compilation
 
 ```sh
-bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3
-bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3 --skip-rungs
+bash tests/bootstrap/bootstrap.sh --seed /path/to/sal3
+bash tests/bootstrap/bootstrap.sh --seed /path/to/sal3 --skip-rungs
 bash tests/bootstrap/bootstrap.sh --dry-run
 ```
 
-Without `--from-sal2` the seed is `$SAL3_SEED`, then `sal3` on PATH, then
-`~/.local/bin/sal3`. An installed release and `build/sal3` both work.
+Without `--seed` (legacy alias: `--from-sal2`), the seed is `$SAL3_SEED`, then
+`sal3` on PATH, then `~/.local/bin/sal3`. An installed release and `build/sal3` both work.
 
 A live run
 
@@ -32,7 +32,7 @@ A seed with the literal format from before sharding first builds a temporary
 compiler as one -O0 module with its own literal ABI.
 
 The seed must accept the source of this tree and emit all pure-SAL runtime
-ABIs (use a `seed-v5` release or a current `sal3` binary; the legacy C fallback
+ABIs (use a `seed-v6` release or a current `sal3` binary; the legacy C fallback
 stage has been removed). To use a new language feature in the compiler itself,
 first land the feature, then replace the seed.
 
@@ -48,7 +48,7 @@ and runtime sources, plus the link. They exclude emission and auditing.
 
 ## The seed in CI
 
-`ci.yml` downloads a Linux x86_64 `sal3` from the `seed-v5` release (100% pure-SAL, zero-C runtime) and accepts
+`ci.yml` downloads a Linux x86_64 `sal3` from the `seed-v6` release (100% pure-SAL, zero-C runtime) and accepts
 it only with the SHA-256 written there. The repository variables
 `SAL3_SEED_URL` and `SAL3_SEED_SHA256` override both. `release.yml` starts from
 the same seed. For macOS the seed emits its own LLVM IR on Linux, and the macOS

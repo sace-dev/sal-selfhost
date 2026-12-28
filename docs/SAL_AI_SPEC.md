@@ -43,7 +43,7 @@ Function   ::= [ "gpu" Stage | "export" String ] [ "unsafe" ] "function" Ident [
 Stage      ::= "compute" "(" "workgroup" "=" "(" Int "," Int "," Int ")" ")" | "vertex" | "fragment"
 Param      ::= [ "read" | "edit" | "take" ] Ident ":" Type [ "=" Expr ]
 Effects    ::= "effects" ( "none" | "[" Effect { "," Effect } "]" )
-Effect     ::= "alloc" | "io" | "net" | "fs" | "clock" | "rand" | "concurrent" | "log" | "hw" | "ffi" | "unsafe"
+Effect     ::= "alloc" | "io" | "log" | "net" | "hw" | "ffi" | "concurrent"
 Contract   ::= ( "requires" | "ensures" | "decreases" ) Expr
 TargetDispatch ::= "default" { Stmt } { "target" "(" Ident ")" { Stmt } } "end"
 
@@ -90,7 +90,7 @@ Law        ::= "law" Ident "(" [ Param { "," Param } ] ")" { "requires" Expr } {
 | 5 | Uppercase generics (Rust/TS/Java) | `function id<T>(x: T) returns T` | `function id<item>(value: item) returns item` | Type params MUST be lowercase; uppercase = nominal type |
 | 6 | Fn keyword & arrow (Rust/TS) | `fn add(value: Int) -> Int` | `function add(value: Int) returns Int` | Use `function` + `returns` (`->` is lex error) |
 | 7 | Borrowing & moving (Rust/C++) | `inc(&mut total)` / `drop(lease)` | `inc(edit total)` / `close(take lease)` | `edit`/`take` required at BOTH declaration and call site |
-| 8 | Destructuring records (Rust) | `let Lease(slot) = lease` | `let Lease(slot) = take lease` | Record destructuring requires explicit `take` |
+| 8 | Destructuring `must` records (Rust) | `let Lease(slot) = lease` | `let Lease(slot) = take lease` | Linear `must` destructuring requires explicit `take` (`take` moves ownership; `read`/`edit` borrows cannot be moved) |
 | 9 | Ignoring `Result` (Go/Py/Rust) | `let _ = save()` or `save()` | `let v = try save()` or `ignoreResult(save())` | Unhandled `Result` fails check; `ignoreResult` bans `must` payloads |
 | 10 | Null / exceptions / unwrap (TS/Py/Rust) | `return null` / `x.unwrap()` / `throw` | `Option<T>`, `Result<T, E>`, `match`, `unwrapOr` | No `null`, no exceptions, no `.unwrap()` |
 | 11 | Hidden IO & `async` coloring (TS/Py/Rust) | `async fn fetch() { print(x) }` | `function fetch() effects [io, net]` + `scope`/`spawn`/`select` | Pure by default; undeclared effect fails check; stackful fibers |

@@ -22,7 +22,12 @@ options = parser.parse_args()
 compiler = options.compiler.resolve()
 cache = options.cache / ("dev" if options.dev else "release")
 output = options.output.absolute()
-if output.resolve() in (compiler, Path.home() / ".cache/sal-selfhost/sal2-seed"):
+# Guard against overwriting the seed compiler (keep legacy `sal2-seed` path for cache compatibility).
+if output.resolve() in (
+    compiler,
+    Path.home() / ".cache/sal-selfhost/sal3-seed",
+    Path.home() / ".cache/sal-selfhost/sal2-seed",
+):
     sys.exit("choose a distinct output, never the bootstrap compiler")
 shards = cache / "shards"
 shards.mkdir(parents=True, exist_ok=True)

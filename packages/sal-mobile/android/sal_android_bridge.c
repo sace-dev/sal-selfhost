@@ -30,6 +30,26 @@ typedef struct SalAppState *SalAppHandle;
 /* Compiled SAL program entry point emitted by `sal3 emit llvm`. */
 extern int64_t sal_fn_main(void);
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SAL_MOBILE_WEAK __attribute__((weak))
+#else
+#define SAL_MOBILE_WEAK
+#endif
+
+/* Optional SAL mobile surface callbacks (override by exporting from SAL). */
+SAL_MOBILE_WEAK int64_t sal_mobile_on_init(
+    uint64_t vk_instance, uint64_t vk_surface,
+    int32_t width, int32_t height, float scale_factor) {
+  (void)vk_instance; (void)vk_surface; (void)width; (void)height; (void)scale_factor;
+  return sal_fn_main();
+}
+
+SAL_MOBILE_WEAK int32_t sal_mobile_on_frame(
+    uint64_t vk_instance, uint64_t vk_surface, const SalGpuFrameInput *input) {
+  (void)vk_instance; (void)vk_surface; (void)input;
+  return 0;
+}
+
 struct SalAppState {
   ANativeWindow *native_window;
   VkInstance vk_instance;
@@ -64,7 +84,9 @@ SalAppHandle sal_app_init_android(const SalVulkanAndroidContext *context) {
     state->width = 1;
     state->height = 1;
   }
-  state->entry_status = (int32_t)sal_fn_main();
+  state->entry_status = (int32_t)sal_mobile_on_init(
+      (uint64_t)(uintptr_t)state->vk_instance, (uint64_t)state->vk_surface,
+      state->width, state->height, 1.0f);
   return state;
 }
 
@@ -75,7 +97,9 @@ int32_t sal_app_frame_android(SalAppHandle app, const SalGpuFrameInput *input) {
     if (input->height > 0) app->height = input->height;
   }
   app->frame_count += 1;
-  return app->entry_status;
+  int32_t frame_status = sal_mobile_on_frame(
+      (uint64_t)(uintptr_t)app->vk_instance, (uint64_t)app->vk_surface, input);
+  return frame_status != 0 ? frame_status : app->entry_status;
 }
 
 void sal_app_resize_android(SalAppHandle app, int32_t width, int32_t height) {
@@ -83,15 +107,6 @@ void sal_app_resize_android(SalAppHandle app, int32_t width, int32_t height) {
   if (width > 0) app->width = width;
   if (height > 0) app->height = height;
 }
-
-void sal_app_pause_android(SalAppHandle app) {
-  if (app) app->paused = 1;
-}
-
-void sal_app_resume_android(SalAppHandle app) {
-  if (app) app->paused = 0;
-}
-
-void sal_app_shutdown_android(SalAppHandle app) {
-  free(app);
-}
+void sal_app_pause_android(SalAppHandle app) { if (app) app->paused = 1; }
+void sal_app_resume_android(SalAppHandle app) { if (app) app->paused = 0; }
+void sal_app_shutdown_android(SalAppHandle app) { free(app); }
