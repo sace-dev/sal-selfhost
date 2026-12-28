@@ -1,8 +1,8 @@
-# Deferred to SAL 2 (`sal2`) — Post-Bootstrap Ledger
+# Deferred to SAL v2.0 (SAL 2) — Post-Bootstrap Ledger
 
-> **Bootstrap & Seed Compatibility Rule:** Stage 0 (`sal0`) is retired; `sal3` self-hosts from the pure-SAL, zero-C `seed-v5` CI seed. Compiler source files stay `seed-v5`-compatible until the CI seed rolls forward.
+> **Naming Note:** **SAL 2** means the future **SAL v2.0 language roadmap**, *not* bootstrap stage 2. Stage 0 (`sal0`) is retired; Stage 1 (`sal3`) self-hosts to a byte-identical fixed point (`sha256(sal3) == sha256(sal4)`) from the pure-SAL, zero-C `seed-v6` CI seed. Compiler source files stay seed-compatible until the CI seed rolls forward.
 >
-> **Status Audit:** Phases 2–7 shipped nearly the entire original `D1`–`D16` backlog. This ledger records what is **SHIPPED** in live `sal-selfhost` versus the narrow residual items that remain open for `sal2`. For per-backend runtime support details, see [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md).
+> **Status Audit:** **All 16 original `D1`–`D16` items are SHIPPED** in live `sal-selfhost` (12 fully shipped, 4 shipped with narrow optional residuals). Only the narrow SAL v2.0 residual items listed in the parking lot at the bottom remain open. For per-backend runtime support details, see [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md).
 
 ---
 
@@ -57,7 +57,7 @@
 
 ---
 
-## Remaining Open `sal2` Parking Lot
+## Remaining Open SAL v2.0 Parking Lot
 1. **Non-native extended collections:** Supporting `Set<T>`, `Queue<T>`, and `Pool<T>` on WASM, C11, Rust, JS, Swift, and Kotlin (currently diagnosed cleanly as unsupported; `Map<String, V>` is shipped across all 6; see [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md)).
 2. **Const-generic `Simd<T, N>` & `bv_decide` kernel proofs (residual D9):** Parameterized vector widths and automated Lean `bv_decide` scalar equivalence proofs across `kernels/{utf8,scan,intern,arith,decimal}.sal`.
 3. **Post-regalloc `Secret<T>` spill audit (residual D5):** Machine-code verification of register-allocator spill slots beyond LLVM IR volatile `memset`.

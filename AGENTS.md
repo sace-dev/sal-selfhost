@@ -1,5 +1,7 @@
 # SAL Stage 1 Self-Hosted Compiler (`sal-selfhost`)
 
+> **Doing an audit, QA pass, or architecture review?** Read [`docs/AUDIT_GUIDE.md`](docs/AUDIT_GUIDE.md) **first** (alongside [`docs/TENETS.md`](docs/TENETS.md), [`docs/RUST_BRAIN.md`](docs/RUST_BRAIN.md), and [`docs/spec/SEMANTICS.md`](docs/spec/SEMANTICS.md)) — it covers SAL's non-Rust invariants, bootstrap fixed-point rules, FFI vs internal visibility, secret-scrubbing tiers, proof models vs production code, and mandatory verification hygiene.
+
 **Follow [`docs/TENETS.md`](docs/TENETS.md)** (core philosophy, hard nos, and the 4-question feature gate), **shake off foreign-language muscle memory with the Brain guides ([`RUST_BRAIN.md`](docs/RUST_BRAIN.md), [`C_BRAIN.md`](docs/C_BRAIN.md), [`GO_BRAIN.md`](docs/GO_BRAIN.md), [`PYTHON_BRAIN.md`](docs/PYTHON_BRAIN.md), [`TS_BRAIN.md`](docs/TS_BRAIN.md))**, and **design SAL code with [`docs/THINKING_IN_SAL.md`](docs/THINKING_IN_SAL.md)**. Long-term plans live in [`docs/FEATURE_COMPLETE_PLAN.md`](docs/FEATURE_COMPLETE_PLAN.md) and [`docs/GPU_ARCHITECTURE_PLAN.md`](docs/GPU_ARCHITECTURE_PLAN.md).
 
 ## Workflow & SACE Rules
@@ -53,7 +55,7 @@
 - Monomorphization, `elide_apply` (`f$proved` clones), `Secret<T>` scrubbing, CoW ownership lowering, constant folding/narrowing, and checked-op expansion happen **ONCE** in `ir/`, parameterized by `backends/caps.sal` (`TargetCapabilities`).
 - Backends (`vm`, `llvm`, `wasm`, `text/*`, `hosts/*`, `devices/*`, `formal/*`) must stay thin syntax/encoding emitters with zero duplicated lowering passes.
 
-## Determinism Rule (Required for `sha256(sal2) == sha256(sal3)`)
+## Determinism Rule (Required for `sha256(sal3) == sha256(sal4)`)
 - Never iterate unordered maps when emitting MIR, FIR, bytecode, or LLVM IR—always emit in canonical sorted order.
 - Normalize all source paths to repo-relative strings; never embed timestamps or scratch directories in compiler output.
 

@@ -129,7 +129,7 @@ This wave added a Cranelift backend and its Rust shim. Both have since been dele
 ```bash
 # Builds build/sal3 with the seed-v3 compiler and build/sal4 with build/sal3, fails unless identical,
 # then runs the oracle with build/sal3 in --mode run: check, error, value and trap expectations.
-bash tests/bootstrap/bootstrap.sh --from-sal2 <seed-sal3>
+bash tests/bootstrap/bootstrap.sh --seed <seed-sal3>
 ```
 
 ---

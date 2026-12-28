@@ -90,7 +90,7 @@ sal3 build --release examples/hello_sal.sal -o hello && ./hello
 ```bash
 git clone https://github.com/sace-dev/sal-selfhost.git
 cd sal-selfhost
-bash tests/bootstrap/bootstrap.sh --from-sal2 /path/to/sal3
+bash tests/bootstrap/bootstrap.sh --seed /path/to/sal3
 ```
 
 ## Coming from Another Language? (Rosetta Stone)

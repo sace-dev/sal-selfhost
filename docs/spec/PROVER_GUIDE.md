@@ -42,9 +42,9 @@ Check elision is **fail-closed** (`kernels/elide.sal`, applied in `ir/elide_appl
 1. **Valid Signature & Exact `FIR` Hash:** `ProvedFactSet` must carry a valid HMAC signature and its recorded target-resolved `FIR` hash must match the module being compiled.
 2. **Trust Gate (`FactTrust`):** Only `FactCertified` (Tier 0 intervals/certificates or Lean 4 `kernel`) may elide body checks, variant checks, `f$proved` clones, and contracts. `FactUnproved` and `FactSmtChecked` never elide body sites (`ReasonCertifiedOnly`).
 3. **Contract Elision Rules:** `ensures` clause `i` is elided only when well-definedness and truth sites are proved; `requires` is never elided on exported `--entry` functions, and internal `requires` is elided only when all callers' call-site obligations are proved (or via `f$proved`).
-4. **GPU Storage & Workgroup Bounds Elision (`prove/gpu_elision.sal`, `ir/elide_apply.sal`):**
-   - `proveGpuBounds` / `proveGpuBoundsElision` analyzes `StorageRead<T>`, `StorageReadWrite<T>`, and `Workgroup<T>` indexing inside GPU kernels against workgroup dimensions, loop bounds, and guard conditions.
-   - Certified in-bounds sites are rewritten in `ir/elide_apply.sal` to `$unchecked` intrinsics (e.g. `$gpu.storage_read_at$unchecked`, `$gpu.workgroup_write_at$unchecked`). WGSL, GLSL, SPIR-V 1.6, and Apple MSL 3.1 emit direct unchecked loads/stores for `$unchecked` sites while retaining `sal_fault` bounds checks on unproven accesses.
+4. **GPU Storage & Workgroup Bounds Elision (`prove/gpu_elision.sal`, `ir/elide_apply.sal` — not yet wired into GPU codegen):**
+   - `proveGpuBounds` / `proveGpuBoundsElision` analyzes `StorageRead<T>`, `StorageReadWrite<T>`, and `Workgroup<T>` indexing inside GPU kernels against workgroup dimensions, loop bounds, and guard conditions, and rewrites certified in-bounds MIR sites to `$unchecked` intrinsics (e.g. `$gpu.storage_read_at$unchecked`, `$gpu.workgroup_write_at$unchecked`) via `ir/elide_apply.sal`.
+   - The GPU emitters (WGSL, GLSL, SPIR-V 1.6, Apple MSL 3.1, HLSL SM 6.6, CUDA C) support emitting unchecked loads/stores when given `$unchecked` MIR intrinsics, **but `proveGpuBoundsElision` is not yet wired into the production GPU codegen / `sal emit` pipeline** (currently exercised only in unit and soundness tests). Production GPU codegen retains runtime `sal_fault` bounds checks until wiring lands.
 
 ---
 
