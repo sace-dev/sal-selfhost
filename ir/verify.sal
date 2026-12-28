@@ -19,6 +19,8 @@ namespace ir.verify
 
   use ir::verify_expression
 
+  use ir::verify_ownership
+
   -- Every continuing predecessor must agree on the lifetime of outer bindings.
   -- In particular a loop has a zero-trip edge and a back edge to the same header.
   function requireSameLifetime(edit checks: Verification, expected: LoopEntry, actual: DropState) effects [alloc]
@@ -41,10 +43,12 @@ namespace ir.verify
       if joined.reachable
         let floor = checks.slots.count
         if not sameDrops(joined.dropped, incoming.dropped, floor)
-          requireSameLifetime(edit checks, LoopEntry(floor, forkDrops(joined.dropped)), incoming.dropped)
+          requireSameLifetime(edit checks, LoopEntry(floor, forkDrops(joined.dropped), forkDrops(joined.destroyed)), incoming.dropped)
         end
+        mergeDestroyed(edit joined.destroyed, incoming.destroyed, floor)
       else
         joined.dropped = forkDrops(incoming.dropped)
+        joined.destroyed = forkDrops(incoming.destroyed)
         joined.reachable = true
       end
     end
@@ -91,6 +95,7 @@ namespace ir.verify
 
   function checkReturn(edit checks: Verification, edit path: LivePath, returned: Option<MirExpression>) effects [alloc]
   do
+    flushPendingHooks(edit checks, edit path)
     path.reachable = false
     match returned
       case None
@@ -109,6 +114,7 @@ namespace ir.verify
           else
         end
     end
+    checkEditParametersNotDestroyed(edit checks, path)
     checkLeaving(edit checks, path, 0)
   end
 
@@ -127,6 +133,7 @@ namespace ir.verify
           setDropped(edit path.dropped, found.index, false)
         end
       case PlaceField(_, _, _)
+        checkNotDestroyed(edit checks, path, found)
         checkRootRead(edit checks, found, place)
     end
   end
@@ -135,10 +142,14 @@ namespace ir.verify
   do
     match path.loopEntry
       case Some(entry)
+        flushPendingHooks(edit checks, edit path)
         checkLeaving(edit checks, path, entry.floor)
         requireSameLifetime(edit checks, entry, path.dropped)
+        if enforceOwnership(checks.stage)
+          requireSameDestroyed(edit checks, entry, path.destroyed)
+        end
       case None
-        recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(-1, 0, false, false, false, false)))
+        recordStructural(edit checks, ErrorLoopExitOutsideLoop)
     end
     path.reachable = false
   end
@@ -147,19 +158,27 @@ namespace ir.verify
   do
     let guarded = tracksGuards(checks)
     var remaining = body
-    -- A terminator ends the live path, but dead MIR still needs structural checks.
+    -- A terminator ends the live path; post-CoW stages also reject dead tails.
     while true
       match remaining
         case MirNil
           break
         case MirCons(head, tail)
           checks.statementIndex = checks.statementIndex + 1
-          checkStatement(edit checks, edit path, unbox(head))
+          let statement = unbox(head)
+          if enforceOwnership(checks.stage) and not path.reachable
+            recordStructural(edit checks, ErrorDeadAfterTerminator)
+          end
+          checkPendingHooksBefore(edit checks, edit path, statement)
+          checkStatement(edit checks, edit path, statement)
           if guarded
-            keepGuards(edit path, unbox(head))
+            keepGuards(edit path, statement)
           end
           remaining = unbox(tail)
       end
+    end
+    if path.reachable
+      flushPendingHooks(edit checks, edit path)
     end
   end
 
@@ -260,7 +279,7 @@ namespace ir.verify
     let floor = checks.slots.count
     var inside = forkPath(path)
     inside.excluded = MirNil
-    inside.loopEntry = Some(LoopEntry(floor, forkDrops(path.dropped)))
+    inside.loopEntry = Some(LoopEntry(floor, forkDrops(path.dropped), forkDrops(path.destroyed)))
     match loop.counter
       case Some(counter)
         bindStorage(edit checks, edit inside, counter)
@@ -283,6 +302,7 @@ namespace ir.verify
     match statement
       case MirArraySet(place, index, value)
         let found = lookupRoot(checks.slots, path, place)
+        checkNotDestroyed(edit checks, path, found)
         checkRootRead(edit checks, found, place)
         checkRoot(edit checks, found, place)
         let valid = validPlace(checks, place) and integerType(index.valueType)
@@ -312,10 +332,21 @@ namespace ir.verify
         checkExpression(edit checks, edit path, value)
         checkSite(edit checks, SiteLet, valueType == value.valueType)
         bindStorage(edit checks, edit path, MirParameter(name, valueType, MirModeTake))
+        noteFreshContainer(edit checks, edit path, value)
       case MirAssign(place, value)
         checkExpression(edit checks, edit path, value)
         checkSite(edit checks, SiteAssign, placeHolds(place, value.valueType))
         checkStore(edit checks, edit path, place)
+        if enforceOwnership(checks.stage)
+          match place
+            case PlaceLocal(name, _)
+              let found = lookupSlot(checks.slots, path, name)
+              if found.index >= 0
+                setDropped(edit path.destroyed, found.index, isZeroChoiceAssign(place, value))
+              end
+            case PlaceField(_, _, _)
+          end
+        end
       case MirArraySet(_, _, _)
         checkArraySet(edit checks, edit path, statement)
       case MirIf(condition, _, _)
@@ -329,7 +360,11 @@ namespace ir.verify
         checkExpression(edit checks, edit path, condition)
         checkSite(edit checks, SiteIfCondition, condition.valueType == MirTypeBool)
         checkLoop(edit checks, edit path, LoopBody(None, body))
+        if alwaysTrue(condition) and not loopBodyCanBreak(body)
+          path.reachable = false
+        end
       case MirForRange(name, valueType, lower, upper, body)
+        checkTargetType(edit checks, valueType, false)
         checkExpression(edit checks, edit path, lower)
         checkExpression(edit checks, edit path, upper)
         checkSite(edit checks, SiteLet, integerType(valueType) and valueType == lower.valueType and valueType == upper.valueType)
@@ -345,6 +380,8 @@ namespace ir.verify
       case MirTrapIf(_, _, _)
         checkTrap(edit checks, edit path, statement)
       case MirDrop(place)
+        let found = lookupRoot(checks.slots, path, place)
+        checkNotDestroyed(edit checks, path, found)
         checkRelease(edit checks, edit path, place)
     end
   end

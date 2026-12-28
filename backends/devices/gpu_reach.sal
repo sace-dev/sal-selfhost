@@ -1,0 +1,419 @@
+namespace backends.devices.gpu_reach
+  use types::mir
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use util::text
+
+  -- Exhaustive GPU call-graph, type-reachability, dependency ordering, and usage analysis.
+
+  record GpuReachableTypes
+    recordNames: List<String>
+    choiceNames: List<String>
+  end
+
+  record GpuFunctionUsage
+    calledNames: List<String>
+    reached: GpuReachableTypes
+    usesTrap: Bool
+    usesStorageBounds: Bool
+    usesWorkgroupBounds: Bool
+  end
+
+  function gpuIsHostMain(name: String) returns Bool
+  do
+    return name == "main" or endsWith(name, "::main")
+  end
+
+  private function pushDistinct(edit names: List<String>, candidate: String) effects [alloc]
+  do
+    if candidate != "" and not listHas(names, candidate)
+      listPush(edit names, candidate)
+    end
+  end
+
+  private function mergeDistinct(edit target: List<String>, source: List<String>) effects [alloc]
+  do
+    for index in 0..listLength(source)
+      pushDistinct(edit target, listGet(source, index))
+    end
+  end
+
+  function gpuCollectTypeNames(valueType: MirType, edit reached: GpuReachableTypes) effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(name)
+        pushDistinct(edit reached.recordNames, name)
+      case MirTypeChoice(name)
+        pushDistinct(edit reached.choiceNames, name)
+      case MirTypeArray(element, _)
+        gpuCollectTypeNames(unbox(element), edit reached)
+      case MirTypeOwn(inner)
+        gpuCollectTypeNames(unbox(inner), edit reached)
+      case MirTypeSlice(element)
+        gpuCollectTypeNames(unbox(element), edit reached)
+      case MirTypeSecret(inner)
+        gpuCollectTypeNames(unbox(inner), edit reached)
+      case MirTypeContainer(_, arguments)
+        match arguments
+          case MirNil
+          case MirCons(head, tail)
+            gpuCollectTypeNames(unbox(head), edit reached)
+            gpuCollectTypeNames(MirTypeContainer("", unbox(tail)), edit reached)
+        end
+      else
+    end
+  end
+
+  function gpuCollectFieldTypes(fields: MirSeq<MirField>, edit reached: GpuReachableTypes) effects [alloc]
+  do
+    match fields
+      case MirNil
+      case MirCons(head, tail)
+        gpuCollectTypeNames(unbox(head).valueType, edit reached)
+        gpuCollectFieldTypes(unbox(tail), edit reached)
+    end
+  end
+
+  private function collectPlaceTypes(place: MirPlace, edit reached: GpuReachableTypes) effects [alloc]
+  do
+    match place
+      case PlaceLocal(_, valueType)
+        gpuCollectTypeNames(valueType, edit reached)
+      case PlaceField(baseBox, _, valueType)
+        gpuCollectTypeNames(valueType, edit reached)
+        collectPlaceTypes(unbox(baseBox), edit reached)
+    end
+  end
+
+  private function collectExpressions(items: MirSeq<MirExpression>, edit usage: GpuFunctionUsage) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectExpression(unbox(head), edit usage)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectInitializers(items: MirSeq<MirFieldInitializer>, edit usage: GpuFunctionUsage) effects [alloc]
+  do
+    match items
+      case MirNil
+      case MirCons(head, tail)
+        collectExpression(unbox(head).value, edit usage)
+        collectInitializers(unbox(tail), edit usage)
+    end
+  end
+
+  private function collectArguments(items: MirSeq<MirArgument>, edit usage: GpuFunctionUsage) effects [alloc]
+  do
+    match items
+      case MirNil
+      case MirCons(head, tail)
+        match unbox(head)
+          case MirArgumentValue(argumentValue)
+            collectExpression(argumentValue, edit usage)
+          case MirArgumentPlace(place)
+            collectPlaceTypes(place, edit usage.reached)
+        end
+        collectArguments(unbox(tail), edit usage)
+    end
+  end
+
+  private function collectExpression(expression: MirExpression, edit usage: GpuFunctionUsage) effects [alloc]
+  do
+    gpuCollectTypeNames(expression.valueType, edit usage.reached)
+    match expression.kind
+      case MirExpressionField(baseBox, _)
+        collectExpression(unbox(baseBox), edit usage)
+      case MirExpressionArrayLiteral(elements)
+        collectExpressions(elements, edit usage)
+      case MirExpressionUnary(_, operandBox)
+        collectExpression(unbox(operandBox), edit usage)
+      case MirExpressionBinary(_, leftBox, rightBox)
+        collectExpression(unbox(leftBox), edit usage)
+        collectExpression(unbox(rightBox), edit usage)
+      case MirExpressionCast(operandBox)
+        collectExpression(unbox(operandBox), edit usage)
+      case MirExpressionRotate(_, valueBox, countBox)
+        collectExpression(unbox(valueBox), edit usage)
+        collectExpression(unbox(countBox), edit usage)
+      case MirExpressionBitCount(_, operandBox)
+        collectExpression(unbox(operandBox), edit usage)
+      case MirExpressionWrapping(_, leftBox, rightBox)
+        collectExpression(unbox(leftBox), edit usage)
+        collectExpression(unbox(rightBox), edit usage)
+      case MirExpressionFloatMath(_, arguments)
+        collectExpressions(arguments, edit usage)
+      case MirExpressionRecord(name, fields)
+        pushDistinct(edit usage.reached.recordNames, name)
+        collectInitializers(fields, edit usage)
+      case MirExpressionVariant(choiceName, _, fields)
+        pushDistinct(edit usage.reached.choiceNames, choiceName)
+        collectInitializers(fields, edit usage)
+      case MirExpressionArrayGet(arrayBox, indexBox)
+        collectExpression(unbox(arrayBox), edit usage)
+        collectExpression(unbox(indexBox), edit usage)
+      case MirExpressionView(_, arguments)
+        collectExpressions(arguments, edit usage)
+      case MirExpressionCall(callee, arguments)
+        pushDistinct(edit usage.calledNames, callee)
+        collectArguments(arguments, edit usage)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at"
+          usage.usesStorageBounds = true
+        else if symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
+          usage.usesWorkgroupBounds = true
+        end
+        collectExpressions(arguments, edit usage)
+      case MirExpressionOwnNew(valueBox)
+        collectExpression(unbox(valueBox), edit usage)
+      case MirExpressionUnbox(boxed, _)
+        collectExpression(unbox(boxed), edit usage)
+      case MirExpressionDeepClone(innerBox)
+        collectExpression(unbox(innerBox), edit usage)
+      else
+    end
+  end
+
+  private function collectMatchArms(arms: MirSeq<MirArm>, edit usage: GpuFunctionUsage) effects [alloc]
+  do
+    match arms
+      case MirNil
+      case MirCons(head, tail)
+        collectStatements(unbox(head).body, edit usage)
+        collectMatchArms(unbox(tail), edit usage)
+    end
+  end
+
+  private function collectStatements(items: MirSeq<MirStatement>, edit usage: GpuFunctionUsage) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, valueType, value)
+              gpuCollectTypeNames(valueType, edit usage.reached)
+              collectExpression(value, edit usage)
+            case MirAssign(place, value)
+              collectPlaceTypes(place, edit usage.reached)
+              collectExpression(value, edit usage)
+            case MirArraySet(place, indexExpression, value)
+              collectPlaceTypes(place, edit usage.reached)
+              collectExpression(indexExpression, edit usage)
+              collectExpression(value, edit usage)
+            case MirIf(condition, thenBody, elseBody)
+              collectExpression(condition, edit usage)
+              collectStatements(thenBody, edit usage)
+              collectStatements(elseBody, edit usage)
+            case MirWhile(condition, body)
+              collectExpression(condition, edit usage)
+              collectStatements(body, edit usage)
+            case MirForRange(_, valueType, rangeStart, rangeEnd, body)
+              gpuCollectTypeNames(valueType, edit usage.reached)
+              collectExpression(rangeStart, edit usage)
+              collectExpression(rangeEnd, edit usage)
+              collectStatements(body, edit usage)
+            case MirBreak
+            case MirContinue
+            case MirMatch(scrutinee, arms)
+              collectExpression(scrutinee, edit usage)
+              collectMatchArms(arms, edit usage)
+            case MirReturn(maybeValue)
+              match maybeValue
+                case Some(value)
+                  collectExpression(value, edit usage)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              collectExpression(expression, edit usage)
+            case MirTrapIf(condition, _, _)
+              usage.usesTrap = true
+              collectExpression(condition, edit usage)
+            case MirDrop(place)
+              collectPlaceTypes(place, edit usage.reached)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function gpuScanFunctionUsage(definition: MirFunction) returns GpuFunctionUsage effects [alloc]
+  do
+    var usage = GpuFunctionUsage(listNew(), GpuReachableTypes(listNew(), listNew()), false, false, false)
+    var cursor = definition.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          gpuCollectTypeNames(unbox(head).valueType, edit usage.reached)
+          cursor = unbox(tail)
+      end
+    end
+    gpuCollectTypeNames(definition.returnType, edit usage.reached)
+    collectStatements(definition.body, edit usage)
+    return usage
+  end
+
+  function gpuCollectReachableFunctions(
+    functions: MirSeq<MirFunction>,
+    shaders: MirSeq<GpuShaderDescriptor>
+  ) returns List<String>
+    effects [alloc]
+  do
+    var worklist: List<String> = listNew()
+    var shaderCursor = shaders
+    while true
+      match shaderCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          pushDistinct(edit worklist, unbox(head).name)
+          shaderCursor = unbox(tail)
+      end
+    end
+    var cursorIndex = 0
+    while cursorIndex < listLength(worklist)
+      let currentName = listGet(worklist, cursorIndex)
+      var functionCursor = functions
+      while true
+        match functionCursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            if unbox(head).name == currentName
+              mergeDistinct(edit worklist, gpuScanFunctionUsage(unbox(head)).calledNames)
+            end
+            functionCursor = unbox(tail)
+        end
+      end
+      cursorIndex = cursorIndex + 1
+    end
+    return worklist
+  end
+
+  function gpuCollectReachableTypes(
+    program: MirModule,
+    reachable: List<String>,
+    shaders: MirSeq<GpuShaderDescriptor>
+  ) returns GpuReachableTypes
+    effects [alloc]
+  do
+    var reached = GpuReachableTypes(listNew(), listNew())
+    var shaderCursor = shaders
+    while true
+      match shaderCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let shader = unbox(head)
+          gpuCollectTypeNames(shader.returnType, edit reached)
+          var bindings = shader.bindings
+          while true
+            match bindings
+              case MirNil
+                break
+              case MirCons(item, rest)
+                gpuCollectTypeNames(unbox(item).elementType, edit reached)
+                bindings = unbox(rest)
+            end
+          end
+          var inputs = shader.inputs
+          while true
+            match inputs
+              case MirNil
+                break
+              case MirCons(item, rest)
+                gpuCollectTypeNames(unbox(item).valueType, edit reached)
+                inputs = unbox(rest)
+            end
+          end
+          shaderCursor = unbox(tail)
+      end
+    end
+    var functionCursor = program.functions
+    while true
+      match functionCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if listHas(reachable, unbox(head).name)
+            let usage = gpuScanFunctionUsage(unbox(head))
+            mergeDistinct(edit reached.recordNames, usage.reached.recordNames)
+            mergeDistinct(edit reached.choiceNames, usage.reached.choiceNames)
+          end
+          functionCursor = unbox(tail)
+      end
+    end
+    var recordIndex = 0
+    var choiceIndex = 0
+    while recordIndex < listLength(reached.recordNames) or choiceIndex < listLength(reached.choiceNames)
+      if recordIndex < listLength(reached.recordNames)
+        match findRecordDeclaration(program.records, listGet(reached.recordNames, recordIndex))
+          case Some(declaration)
+            gpuCollectFieldTypes(declaration.fields, edit reached)
+          case None
+        end
+        recordIndex = recordIndex + 1
+      else
+        match findChoiceDeclaration(program.choices, listGet(reached.choiceNames, choiceIndex))
+          case Some(declaration)
+            var variants = declaration.variants
+            while true
+              match variants
+                case MirNil
+                  break
+                case MirCons(item, rest)
+                  gpuCollectFieldTypes(unbox(item).fields, edit reached)
+                  variants = unbox(rest)
+              end
+            end
+          case None
+        end
+        choiceIndex = choiceIndex + 1
+      end
+    end
+    return reached
+  end
+
+  function gpuTopoSortNames(names: List<String>, consumers: List<String>, providers: List<String>) returns List<String>
+    effects [alloc]
+  do
+    let indices = sortIndicesByText(names)
+    var done: List<String> = listNew()
+    var advanced = true
+    while advanced
+      advanced = false
+      for slot in 0..listLength(indices)
+        let candidate = listGet(names, listGet(indices, slot))
+        if not listHas(done, candidate)
+          var blocked = false
+          for edgeIndex in 0..listLength(consumers)
+            let provider = listGet(providers, edgeIndex)
+            if listGet(consumers, edgeIndex) == candidate and listHas(names, provider) and not listHas(done, provider)
+              blocked = true
+              break
+            end
+          end
+          if not blocked
+            listPush(edit done, candidate)
+            advanced = true
+            break
+          end
+        end
+      end
+    end
+    return done
+  end
+end

@@ -1,0 +1,395 @@
+namespace ir.verify_ownership
+  use types::mir
+
+  use kernels::mir_verify
+
+  use ir::mir_util
+
+  use ir::mir_operations
+
+  use ir::slot_table
+
+  use ir::verify_state
+
+  -- Permanent MIR ownership invariants enforced across pass boundaries.
+  function recordStructural(edit checks: Verification, error: MirCheckError) effects [alloc]
+  do
+    recordVerdict(edit checks, verifyStructuralError(error))
+  end
+
+  function hasAnyBit(state: DropState) returns Bool
+  do
+    if state.first != 0
+      return true
+    end
+    for index in 0..listLength(state.others)
+      if listGet(state.others, index) != 0
+        return true
+      end
+    end
+    return false
+  end
+
+  function mergeDestroyed(edit target: DropState, incoming: DropState, count: Int) effects [alloc]
+  do
+    if not hasAnyBit(incoming)
+      return
+    end
+    for index in 0..count
+      if isDropped(incoming, index)
+        setDropped(edit target, index, true)
+      end
+    end
+  end
+
+  function requireSameDestroyed(edit checks: Verification, expected: LoopEntry, actual: DropState) effects [alloc]
+  do
+    let count = expected.floor
+    if sameDrops(expected.destroyed, actual, count)
+      return
+    end
+    for index in 0..count
+      if isDropped(expected.destroyed, index) != isDropped(actual, index)
+        recordStructural(edit checks, ErrorDanglingDestroyedScrutinee)
+      end
+    end
+  end
+
+  function checkNotDestroyed(edit checks: Verification, path: LivePath, found: SlotLookup) effects [alloc]
+  do
+    if enforceOwnership(checks.stage) and found.index >= 0 and isDropped(path.destroyed, found.index)
+      recordStructural(edit checks, ErrorDanglingDestroyedScrutinee)
+    end
+  end
+
+  function checkEditParametersNotDestroyed(edit checks: Verification, path: LivePath) effects [alloc]
+  do
+    if not enforceOwnership(checks.stage) or not hasAnyBit(path.destroyed)
+      return
+    end
+    for index in 0..checks.slots.count
+      if slotMode(listGet(checks.slots.entries, index).marks) == slotEdit() and isDropped(path.destroyed, index)
+        recordStructural(edit checks, ErrorDanglingDestroyedScrutinee)
+      end
+    end
+  end
+
+  function isZeroChoiceAssign(place: MirPlace, value: MirExpression) returns Bool
+  do
+    return match place
+      case PlaceLocal(_, valueType)
+        match valueType
+          case MirTypeChoice(_)
+            value.kind == MirExpressionZero
+          else
+            false
+        end
+      case PlaceField(_, _, _)
+        false
+    end
+  end
+
+  function isContainerCreationSymbol(symbol: String) returns Bool
+  do
+    return ir::ownership_plan::classifyRuntimeOwnership(symbol).allocatesContainer != ir::ownership_plan::ContainerNone
+  end
+
+  function isMutatingContainerSymbol(symbol: String) returns Bool
+  do
+    if symbol == "sal_rt_list_push" or symbol == "sal_rt_list_push_unique" or symbol == "sal_rt_list_set" or symbol == "sal_rt_list_set_unique" or symbol == listPopSymbol() or symbol == listTruncateSymbol()
+      return true
+    end
+    if symbol == "sal_rt_map_set" or symbol == "sal_rt_map_remove" or symbol == "sal_rt_set_insert" or symbol == "sal_rt_set_remove" or symbol == "sal_rt_queue_push" or symbol == "sal_rt_queue_pop"
+      return true
+    end
+    return symbol == "sal_rt_bytes_push" or symbol == "sal_rt_bytes_set" or symbol == "sal_rt_bytes_append" or symbol == "sal_rt_pool_alloc" or symbol == "sal_rt_pool_set" or symbol == "sal_rt_pool_free"
+  end
+
+  function collectionHookPayload(valueType: MirType) returns Option<MirType> effects [alloc]
+  do
+    return ir::ownership_plan::collectionHookPayload(valueType)
+  end
+
+  private record TypeWalkQuery
+    valueType: MirType
+    forHooks: Bool
+    depth: Int
+  end
+
+  private function fieldsMatchOwnership(checks: Verification, fields: MirSeq<MirField>, query: TypeWalkQuery) returns Bool
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if walkOwnershipType(checks, TypeWalkQuery(unbox(head).valueType, query.forHooks, query.depth))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function variantsMatchOwnership(
+    checks: Verification,
+    variants: MirSeq<MirVariantDeclaration>,
+    query: TypeWalkQuery
+  ) returns Bool
+    effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if fieldsMatchOwnership(checks, unbox(head).fields, query)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function walkOwnershipType(checks: Verification, query: TypeWalkQuery) returns Bool effects [alloc]
+  do
+    if query.depth <= 0
+      return false
+    end
+    if query.forHooks
+      if secretStorage(query.valueType)
+        return false
+      end
+      if heapStorage(query.valueType)
+        return true
+      end
+    else
+      match query.valueType
+        case MirTypeContainer(group, _)
+          return group == "List" or group == "Map" or group == "Set" or group == "Queue" or group == "Pool"
+        case MirTypeBytes
+          return true
+        case MirTypeOwn(_)
+          return true
+        else
+      end
+    end
+    let next = TypeWalkQuery(MirTypeUnit, query.forHooks, query.depth - 1)
+    return match query.valueType
+      case MirTypeArray(element, _)
+        walkOwnershipType(checks, TypeWalkQuery(unbox(element), query.forHooks, next.depth))
+      case MirTypeRecord(name)
+        match indexedName(checks.records, name)
+          case Some(declaration)
+            fieldsMatchOwnership(checks, declaration.fields, next)
+          case None
+            false
+        end
+      case MirTypeChoice(name)
+        match indexedName(checks.choices, name)
+          case Some(declaration)
+            variantsMatchOwnership(checks, declaration.variants, next)
+          case None
+            false
+        end
+      else
+        false
+    end
+  end
+
+  function typeNeedsOwnershipHooks(checks: Verification, valueType: MirType) returns Bool effects [alloc]
+  do
+    return ir::ownership_plan::typeNeedsOwnershipHooks(checks.records, checks.choices, valueType)
+  end
+
+  function copiesOnWriteType(checks: Verification, valueType: MirType) returns Bool effects [alloc]
+  do
+    return walkOwnershipType(checks, TypeWalkQuery(valueType, false, 12))
+  end
+
+  private function placeRootName(value: MirExpression) returns Option<String> effects [alloc]
+  do
+    return match value.kind
+      case MirExpressionLocal(name)
+        Some(name)
+      case MirExpressionField(base, _)
+        placeRootName(unbox(base))
+      else
+        None
+    end
+  end
+
+  private function singleArgument(arguments: MirSeq<MirExpression>) returns Option<MirExpression> effects [alloc]
+  do
+    return match arguments
+      case MirCons(head, tail)
+        match unbox(tail)
+          case MirNil
+            Some(unbox(head))
+          else
+            None
+        end
+      case MirNil
+        None
+    end
+  end
+
+  function checkPendingHooksBefore(edit checks: Verification, edit path: LivePath, statement: MirStatement)
+    effects [alloc]
+  do
+    if path.pendingHookSlot < 0
+      return
+    end
+    let matched = match statement
+      case MirExpressionStatement(value)
+        match value.kind
+          case MirExpressionRuntime(symbol, arguments, _)
+            symbol == "$own.install_hooks" and value.valueType == path.pendingHookPayload and (match singleArgument(arguments)
+              case Some(target)
+                match target.kind
+                  case MirExpressionLocal(name)
+                    findSlot(checks.slots, name) == path.pendingHookSlot
+                  else
+                    false
+                end
+              case None
+                false
+            end)
+          else
+            false
+        end
+      else
+        false
+    end
+    if not matched
+      recordStructural(edit checks, ErrorMissingContainerHooks)
+    end
+    path.pendingHookSlot = -1
+    path.pendingHookPayload = MirTypeUnit
+  end
+
+  function flushPendingHooks(edit checks: Verification, edit path: LivePath) effects [alloc]
+  do
+    if path.pendingHookSlot >= 0
+      recordStructural(edit checks, ErrorMissingContainerHooks)
+      path.pendingHookSlot = -1
+      path.pendingHookPayload = MirTypeUnit
+    end
+  end
+
+  function noteFreshContainer(edit checks: Verification, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    if not enforceOwnership(checks.stage) or not checks.target.hasHeap or not checks.requireExplicitHooks
+      return
+    end
+    match value.kind
+      case MirExpressionRuntime(symbol, _, _)
+        if isContainerCreationSymbol(symbol)
+          match collectionHookPayload(value.valueType)
+            case Some(payload)
+              if typeNeedsOwnershipHooks(checks, payload)
+                path.pendingHookSlot = checks.slots.count - 1
+                path.pendingHookPayload = payload
+              end
+            case None
+          end
+        end
+      else
+    end
+  end
+
+  private function checkOwnIntrinsic(edit checks: Verification, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let single = singleArgument(arguments)
+        if symbol == "$own.install_hooks"
+          let valid = match single
+            case Some(target)
+              match target.kind
+                case MirExpressionLocal(name)
+                  let found = lookupSlot(checks.slots, path, name)
+                  let liveSlot = found.index >= 0 and not found.dropped and not isDropped(path.destroyed, found.index)
+                  liveSlot and collectionHookPayload(target.valueType) == Some(value.valueType)
+                else
+                  false
+              end
+            case None
+              false
+          end
+          if not valid
+            recordStructural(edit checks, ErrorMissingContainerHooks)
+          end
+        else if symbol == "$own.detach"
+          let valid = match single
+            case Some(target)
+              match placeRootName(target)
+                case Some(rootName)
+                  let found = lookupSlot(checks.slots, path, rootName)
+                  found.index >= 0 and not found.dropped and not isDropped(path.destroyed, found.index) and slotMode(found.marks) != slotRead() and copiesOnWriteType(checks, target.valueType)
+                case None
+                  false
+              end
+            case None
+              false
+          end
+          if not valid
+            recordStructural(edit checks, ErrorInvalidDetachPlace)
+          end
+        else if symbol == "$own.destroy_scrutinee"
+          match single
+            case Some(target)
+              match target.kind
+                case MirExpressionLocal(name)
+                  let found = lookupSlot(checks.slots, path, name)
+                  let isChoice = match target.valueType
+                    case MirTypeChoice(_)
+                      true
+                    else
+                      false
+                  end
+                  if found.index < 0 or found.dropped or slotMode(found.marks) == slotRead() or not isChoice
+                    recordStructural(edit checks, ErrorDanglingDestroyedScrutinee)
+                  else if enforceOwnership(checks.stage)
+                    setDropped(edit path.destroyed, found.index, true)
+                  end
+                else
+                  recordStructural(edit checks, ErrorDanglingDestroyedScrutinee)
+              end
+            case None
+              recordStructural(edit checks, ErrorDanglingDestroyedScrutinee)
+          end
+        end
+      else
+    end
+  end
+
+  function checkOwnershipRuntime(edit checks: Verification, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "$own.install_hooks" or symbol == "$own.detach" or symbol == "$own.destroy_scrutinee"
+          checkOwnIntrinsic(edit checks, edit path, value)
+        else if isMutatingContainerSymbol(symbol)
+          match arguments
+            case MirCons(head, _)
+              match placeRootName(unbox(head))
+                case Some(rootName)
+                  let found = lookupSlot(checks.slots, path, rootName)
+                  if found.index >= 0 and slotMode(found.marks) == slotRead()
+                    recordAccess(edit checks, found, true)
+                  end
+                case None
+              end
+            case MirNil
+          end
+        end
+      else
+    end
+  end
+end
