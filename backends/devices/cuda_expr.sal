@@ -1,0 +1,401 @@
+namespace backends.devices.cuda_expr
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::literals
+
+  use backends::devices::cuda_types
+
+  use util::text
+
+  -- NVIDIA CUDA C (sm_80+) expression lowering: scalars (incl. FP64/FP16),
+  -- vector/matrix helpers, bounds-checked storage/shared accesses with `$unchecked`
+  -- elision, barriers, warp intrinsics, and record/choice constructors.
+
+  private function cudaFloatMathName(operator: MirFloatOperation) returns String
+  do
+    return match operator
+      case MirFloatSquareRoot
+        "sal_cuda_sqrtf"
+      case MirFloatAbsolute
+        "sal_cuda_fabsf"
+      case MirFloatFloor
+        "sal_cuda_floorf"
+      case MirFloatCeiling
+        "sal_cuda_ceilf"
+      case MirFloatTruncate
+        "sal_cuda_truncf"
+      case MirFloatMinimum
+        "sal_cuda_fminf"
+      case MirFloatMaximum
+        "sal_cuda_fmaxf"
+      case MirFloatSine
+        "sal_cuda_sinf"
+      case MirFloatCosine
+        "sal_cuda_cosf"
+      case MirFloatTangent
+        "sal_cuda_tanf"
+      case MirFloatExponential
+        "sal_cuda_expf"
+      case MirFloatNaturalLog
+        "sal_cuda_logf"
+      case MirFloatArcTangent2
+        "sal_cuda_atan2f"
+      case MirFloatPower
+        "sal_cuda_powf"
+      else
+        ""
+    end
+  end
+
+  function cudaEmitExpressionList(edit writer: CudaWriter, expressions: MirSeq<MirExpression>) returns List<String>
+    effects [alloc]
+  do
+    var texts: List<String> = listNew()
+    var cursor = expressions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit texts, cudaEmitExpression(edit writer, unbox(head)))
+          cursor = unbox(tail)
+      end
+    end
+    return texts
+  end
+
+  private function cudaEmitGpuIntrinsic(edit writer: CudaWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let barriers = ["$gpu.workgroup_barrier", "$gpu.storage_barrier", "$gpu.subgroup_barrier"]
+        let barrierCalls = ["sal_cuda_syncthreads()", "sal_cuda_threadfence()", "sal_cuda_syncwarp()"]
+        for index in 0..3
+          if symbol == arrayGet(barriers, index)
+            return arrayGet(barrierCalls, index)
+          end
+        end
+        if symbol == "$gpu.subgroup_add" or symbol == "$gpu.subgroup_shuffle" or symbol == "$gpu.subgroup_ballot"
+          writer.usesWarpIntrinsics = true
+          let operandTexts = joinText(cudaEmitExpressionList(edit writer, arguments), ", ")
+          if symbol == "$gpu.subgroup_add"
+            return "sal_cuda_warp_sum_f32(" + operandTexts + ")"
+          else if symbol == "$gpu.subgroup_shuffle"
+            return "sal_cuda_warp_shuffle_f32(" + operandTexts + ")"
+          end
+          return "sal_cuda_warp_ballot(" + operandTexts + ")"
+        end
+        let builtinSymbols = ["$gpu.global_invocation_id", "$gpu.local_invocation_id", "$gpu.workgroup_id", "$gpu.num_workgroups", "$gpu.local_invocation_index"]
+        let builtinCalls = ["sal_cuda_gid()", "sal_cuda_lid()", "sal_cuda_wid()", "sal_cuda_nwg()", "sal_cuda_lidx()"]
+        for index in 0..5
+          if symbol == arrayGet(builtinSymbols, index)
+            return arrayGet(builtinCalls, index)
+          end
+        end
+        let plan = gpuClassifyAccessSymbol(symbol)
+        if plan == GpuAccessNone
+          return cudaFail(edit writer, cudaUnsupported("GPU intrinsic `" + symbol + "`"))
+        end
+        match arguments
+          case MirNil
+            return cudaFail(edit writer, cudaUnsupported("GPU buffer access missing binding"))
+          case MirCons(first, rest)
+            let target = match unbox(first).kind
+              case MirExpressionLocal(name)
+                match cudaFindBinding(writer, name)
+                  case Some(entry)
+                    entry
+                  case None
+                    CudaBindingEntry(name, cudaLocalName(name), GpuStorageReadWrite, cudaLocalName(name) + "_len")
+                end
+              else
+                let _ = cudaFail(edit writer, cudaUnsupported("non-local CUDA buffer handle"))
+                CudaBindingEntry("", "0", GpuStorageReadWrite, "0u")
+            end
+            if plan == GpuAccessUniformRead
+              return target.cudaName
+            end
+            let restTexts = cudaEmitExpressionList(edit writer, unbox(rest))
+            if listLength(restTexts) == 0
+              return cudaFail(edit writer, cudaUnsupported("CUDA buffer access missing index"))
+            end
+            let indexText = listGet(restTexts, 0)
+            let isWorkgroup = plan == GpuAccessWorkgroupRead(false) or plan == GpuAccessWorkgroupRead(true) or plan == GpuAccessWorkgroupWrite(false) or plan == GpuAccessWorkgroupWrite(true)
+            let isWrite = plan == GpuAccessStorageWrite(false) or plan == GpuAccessStorageWrite(true) or plan == GpuAccessWorkgroupWrite(false) or plan == GpuAccessWorkgroupWrite(true)
+            let unchecked = plan == GpuAccessStorageRead(true) or plan == GpuAccessStorageWrite(true) or plan == GpuAccessWorkgroupRead(true) or plan == GpuAccessWorkgroupWrite(true)
+            if isWrite and listLength(restTexts) < 2
+              return cudaFail(edit writer, cudaUnsupported("CUDA buffer write missing value"))
+            end
+            if unchecked
+              if isWrite
+                return target.cudaName + "[" + indexText + "] = " + listGet(restTexts, 1)
+              end
+              return target.cudaName + "[" + indexText + "]"
+            end
+            writer.usesFault = true
+            let limitText = if isWorkgroup
+              writer.usesWorkgroupBounds = true
+              integerText(writer.workgroupSlotCount) + "u"
+            else
+              writer.usesStorageBounds = true
+              target.lengthName
+            end
+            let stamp = integerText(listLength(writer.bodyLines))
+            let indexName = "sal_index_" + stamp
+            cudaLine(edit writer, "uint32_t " + indexName + " = static_cast<uint32_t>(" + indexText + ");")
+            if isWrite
+              cudaLine(edit writer, "if (" + indexName + " < " + limitText + ") { " + target.cudaName + "[" + indexName + "] = " + listGet(restTexts, 1) + "; } else { sal_cuda_atomic_or(sal_fault, 3u); }")
+              return ""
+            end
+            let loadName = "sal_load_" + stamp
+            let valueTypeText = cudaTypeText(edit writer, value.valueType)
+            cudaLine(edit writer, valueTypeText + " " + loadName + " = " + valueTypeText + "{};")
+            cudaLine(edit writer, "if (" + indexName + " < " + limitText + ") { " + loadName + " = " + target.cudaName + "[" + indexName + "]; } else { sal_cuda_atomic_or(sal_fault, 3u); }")
+            return loadName
+        end
+      else
+        return cudaFail(edit writer, cudaUnsupported("invalid CUDA GPU intrinsic"))
+    end
+  end
+
+  private function cudaEmitSimdIntrinsic(edit writer: CudaWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let operandTexts = cudaEmitExpressionList(edit writer, arguments)
+        if symbol == "$simd.float16_from_f32"
+          writer.usesHalfMath = true
+          return "static_cast<sal_half>(" + listGet(operandTexts, 0) + ")"
+        else if symbol == "$simd.float16_to_f32"
+          writer.usesHalfMath = true
+          return "static_cast<float>(" + listGet(operandTexts, 0) + ")"
+        end
+        writer.usesVectorMath = true
+        if containsText(symbol, "mat")
+          writer.usesMatrixMath = true
+        end
+        if endsWith(symbol, "_new")
+          return cudaTypeText(edit writer, value.valueType) + "{ " + joinText(operandTexts, ", ") + " }"
+        else if endsWith(symbol, "_splat")
+          return "sal_splat_" + cudaTypeText(edit writer, value.valueType) + "(" + listGet(operandTexts, 0) + ")"
+        else if endsWith(symbol, "_get")
+          let laneText = listGet(operandTexts, 1)
+          let lanes = ["0", "0u", "1", "1u", "2", "2u", "3", "3u"]
+          let fields = [".x", ".x", ".y", ".y", ".z", ".z", ".w", ".w"]
+          for index in 0..8
+            if laneText == arrayGet(lanes, index)
+              return "(" + listGet(operandTexts, 0) + ")" + arrayGet(fields, index)
+            end
+          end
+          return "sal_vec_get(" + listGet(operandTexts, 0) + ", static_cast<uint32_t>(" + laneText + "))"
+        else if endsWith(symbol, "_col")
+          return "(" + listGet(operandTexts, 0) + ").cols[" + listGet(operandTexts, 1) + "]"
+        else if endsWith(symbol, "_sum")
+          let vectorText = listGet(operandTexts, 0)
+          return "(" + vectorText + ".x + " + vectorText + ".y + " + vectorText + ".z + " + vectorText + ".w)"
+        else if containsText(symbol, "_mul_vec")
+          return "sal_mat_mul_vec(" + listGet(operandTexts, 0) + ", " + listGet(operandTexts, 1) + ")"
+        end
+        let binarySuffixes = ["_add", "_sub", "_mul", "_div"]
+        let binaryHelpers = ["sal_vec_add", "sal_vec_sub", "sal_vec_mul", "sal_vec_div"]
+        for index in 0..4
+          if endsWith(symbol, arrayGet(binarySuffixes, index))
+            return arrayGet(binaryHelpers, index) + "(" + listGet(operandTexts, 0) + ", " + listGet(operandTexts, 1) + ")"
+          end
+        end
+        let suffixes = ["_dot", "_cross", "_length", "_normalize", "_fma", "_min", "_max"]
+        let cudaHelpers = ["sal_dot", "sal_cross", "sal_length", "sal_normalize", "sal_fma", "sal_min", "sal_max"]
+        for index in 0..7
+          if endsWith(symbol, arrayGet(suffixes, index))
+            return arrayGet(cudaHelpers, index) + "(" + joinText(operandTexts, ", ") + ")"
+          end
+        end
+        return cudaFail(edit writer, cudaUnsupported("SIMD intrinsic `" + symbol + "`"))
+      else
+        return cudaFail(edit writer, cudaUnsupported("invalid CUDA SIMD expression"))
+    end
+  end
+
+  private function cudaEmitFields(
+    edit writer: CudaWriter,
+    fields: MirSeq<MirFieldInitializer>,
+    fieldPrefix: String
+  ) returns List<String>
+    effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).value.valueType != MirTypeUnit
+            listPush(edit entries, "." + fieldPrefix + cudaIdentifier(unbox(head).name) + " = " + cudaEmitExpression(edit writer, unbox(head).value))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return entries
+  end
+
+  private function cudaEmitVariantOrRecord(edit writer: CudaWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRecord(recordName, fields)
+        return cudaIdentifier(recordName) + "{ " + joinText(cudaEmitFields(edit writer, fields, ""), ", ") + " }"
+      case MirExpressionVariant(choiceName, tag, fields)
+        let resolvedChoice = match expression.valueType
+          case MirTypeChoice(name)
+            name
+          else
+            choiceName
+        end
+        let tagText = cudaVariantTagText(writer, resolvedChoice, tag)
+        if not gpuChoiceLayoutHasPayload(writer.choiceLayouts, resolvedChoice)
+          return tagText
+        end
+        var entries: List<String> = listNew()
+        listPush(edit entries, ".tag = " + tagText)
+        let fieldEntries = cudaEmitFields(edit writer, fields, "variant_" + integerText(tag as Int) + "_")
+        for index in 0..listLength(fieldEntries)
+          listPush(edit entries, listGet(fieldEntries, index))
+        end
+        return cudaIdentifier(resolvedChoice) + "{ " + joinText(entries, ", ") + " }"
+      else
+        return cudaFail(edit writer, cudaUnsupported("invalid CUDA aggregate expression"))
+    end
+  end
+
+  private function cudaEmitCall(edit writer: CudaWriter, callee: String, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    var operandTexts: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(argumentValue)
+              listPush(edit operandTexts, cudaEmitExpression(edit writer, argumentValue))
+            case MirArgumentPlace(place)
+              match place
+                case PlaceLocal(localName, _)
+                  listPush(edit operandTexts, cudaLocalName(localName))
+                case PlaceField(_, fieldName, _)
+                  listPush(edit operandTexts, cudaIdentifier(fieldName))
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return cudaIdentifier(callee) + "(" + joinText(operandTexts, ", ") + ")"
+  end
+
+  function cudaEmitExpression(edit writer: CudaWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(number)
+        match expression.valueType
+          case MirTypeInteger(MirInt64)
+            signedNumber(number) + "ll"
+          case MirTypeInteger(MirUInt64)
+            signedNumber(number) + "ull"
+          case MirTypeInteger(width)
+            if not mirIntegerSigned(width)
+              signedNumber(number) + "u"
+            else
+              signedNumber(number)
+            end
+          case MirTypeChoice(_)
+            signedNumber(number) + "u"
+          else
+            signedNumber(number)
+        end
+      case MirExpressionFloat(number)
+        if expression.valueType == MirTypeFloat64
+          decimalReal(number, true)
+        else
+          decimalReal(number, true) + "f"
+        end
+      case MirExpressionBool(truth)
+        if truth
+          "true"
+        else
+          "false"
+        end
+      case MirExpressionZero
+        cudaTypeText(edit writer, expression.valueType) + "{}"
+      case MirExpressionLocal(name)
+        cudaLocalName(name)
+      case MirExpressionField(baseBox, fieldName)
+        cudaEmitExpression(edit writer, unbox(baseBox)) + "." + cudaIdentifier(fieldName)
+      case MirExpressionArrayLiteral(elements)
+        cudaTypeText(edit writer, expression.valueType) + "{ " + joinText(cudaEmitExpressionList(edit writer, elements), ", ") + " }"
+      case MirExpressionArrayGet(arrayBox, indexBox)
+        cudaEmitExpression(edit writer, unbox(arrayBox)) + "[" + cudaEmitExpression(edit writer, unbox(indexBox)) + "]"
+      case MirExpressionUnary(operator, operandBox)
+        let prefix = match operator
+          case MirOperatorNegate
+            "-"
+          case MirOperatorNot
+            "!"
+          case MirOperatorBitNot
+            "~"
+        end
+        "(" + prefix + cudaEmitExpression(edit writer, unbox(operandBox)) + ")"
+      case MirExpressionBinary(operator, leftBox, rightBox)
+        let leftText = cudaEmitExpression(edit writer, unbox(leftBox))
+        let rightText = cudaEmitExpression(edit writer, unbox(rightBox))
+        if operator == MirOperatorImplies
+          "(!" + leftText + " || " + rightText + ")"
+        else
+          "(" + leftText + cudaBinarySymbol(operator) + rightText + ")"
+        end
+      case MirExpressionWrapping(operator, leftBox, rightBox)
+        let symbol = match operator
+          case MirWrappingAdd
+            " + "
+          case MirWrappingSubtract
+            " - "
+          case MirWrappingMultiply
+            " * "
+        end
+        "(" + cudaEmitExpression(edit writer, unbox(leftBox)) + symbol + cudaEmitExpression(edit writer, unbox(rightBox)) + ")"
+      case MirExpressionCast(operandBox)
+        "static_cast<" + cudaTypeText(edit writer, expression.valueType) + ">(" + cudaEmitExpression(edit writer, unbox(operandBox)) + ")"
+      case MirExpressionFloatMath(operator, arguments)
+        let callee = cudaFloatMathName(operator)
+        if callee == ""
+          cudaFail(edit writer, cudaUnsupported("float math operation"))
+        else
+          writer.usesFloatMath = true
+          callee + "(" + joinText(cudaEmitExpressionList(edit writer, arguments), ", ") + ")"
+        end
+      case MirExpressionRecord(_, _)
+        cudaEmitVariantOrRecord(edit writer, expression)
+      case MirExpressionVariant(_, _, _)
+        cudaEmitVariantOrRecord(edit writer, expression)
+      case MirExpressionCall(callee, arguments)
+        cudaEmitCall(edit writer, callee, arguments)
+      case MirExpressionDeepClone(innerBox)
+        cudaEmitExpression(edit writer, unbox(innerBox))
+      case MirExpressionRuntime(symbol, _, _)
+        if startsWith(symbol, "$simd.")
+          cudaEmitSimdIntrinsic(edit writer, expression)
+        else if startsWith(symbol, "$gpu.")
+          cudaEmitGpuIntrinsic(edit writer, expression)
+        else
+          cudaFail(edit writer, cudaUnsupported("runtime intrinsic `" + symbol + "`"))
+        end
+      else
+        cudaFail(edit writer, cudaUnsupported("expression in CUDA kernel"))
+    end
+  end
+end

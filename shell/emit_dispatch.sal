@@ -1,0 +1,164 @@
+namespace shell.main
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::wasm::loader
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  use shell::fs_io
+
+  use shell::law_tests
+
+  use shell::outcome
+
+  private function resultOutcome(outcome: Result<String, String>, outputJson: Bool) returns ShellOutcome effects [alloc]
+  do
+    return match outcome
+      case Ok(text)
+        shellLine(text, 0)
+      case Err(reason)
+        shellEmission(Emission("", listNew(), splitText(reason, "\n")), outputJson)
+    end
+  end
+
+  private function emitLlvmCommand(module: MirModule, command: ShellCommand) returns ShellOutcome effects [alloc]
+  do
+    let embedded = backends::llvm::embedded_targets::isEmbeddedTarget(command.targetTriple)
+    if command.freestandingMode or embedded
+      let label = if command.targetTriple != ""
+        command.targetTriple
+      else
+        "embedded"
+      end
+      let problems = backends::llvm::embedded_targets::validateEmbeddedModule(module, label)
+      if listLength(problems) > 0
+        return ShellOutcome(1, listNew(), problems)
+      end
+    end
+    let entry = if command.noRuntime or embedded
+      ""
+    else
+      command.entryName
+    end
+    let emitted = emitLlvmShards(module, entry, LlvmOutput(command.targetTriple, command.shardCount, command.callsRuntime, command.emitNoalias))
+    if listLength(emitted.errors) > 0
+      return ShellOutcome(1, listNew(), emitted.errors)
+    end
+    return shellLine(emitted.llvmText, 0)
+  end
+
+  private function emitWasiCommand(module: MirModule, command: ShellCommand) returns ShellOutcome effects [alloc]
+  do
+    if command.targetName == "wit"
+      return shellEmission(emitWitCommand(module, command), command.outputJson)
+    end
+    let mode = if command.targetName == "component"
+      backends::wasm::wasi_p2::WasiComponent
+    else
+      backends::wasm::wasi_p2::WasiCli
+    end
+    let binary = resultOutcome(wasiHex(module, mode, command.entryName), command.outputJson)
+    if command.targetName != "component" or binary.exitCode != 0
+      return binary
+    end
+    let wit = shellEmission(emitWitCommand(module, command), command.outputJson)
+    return if wit.exitCode == 0
+      combineShellOutcomes(binary, wit)
+    else
+      wit
+    end
+  end
+
+  -- Dispatches module emission across LLVM, C11/embedded, WASI/WIT, WASM/JS with `.d.ts`, and remaining targets.
+  -- @sace-calls shellEmission
+  private function dispatchEmitModule(module: MirModule, take command: ShellCommand, target: TargetId) returns ShellOutcome
+    effects [alloc]
+  do
+    if target == TargetLlvm
+      return emitLlvmCommand(module, command)
+    end
+    if command.targetName == "c" or command.targetName == "c11" or command.targetName == "c-header"
+      return match emitC11Command(module, command)
+        case Err(reason)
+          shellEmission(Emission("", listNew(), splitText(reason, "\n")), command.outputJson)
+        case Ok(artifacts)
+          if command.targetName == "c-header"
+            shellLine(artifacts.header, 0)
+          else if command.emitHeader
+            combineShellOutcomes(shellLine(artifacts.source, 0), shellLine(artifacts.header, 0))
+          else
+            shellLine(artifacts.source, 0)
+          end
+      end
+    end
+    if target == TargetWasi
+      return emitWasiCommand(module, command)
+    end
+    var artifact = shellEmission(emitMirTarget(module, target), command.outputJson)
+    if artifact.exitCode != 0
+      return artifact
+    end
+    if target == TargetJavaScript and command.emitDts
+      let declarations = resultOutcome(backends::hosts::ts_dts::emitTypeScriptDeclarations(module), command.outputJson)
+      return if declarations.exitCode == 0
+        combineShellOutcomes(artifact, declarations)
+      else
+        declarations
+      end
+    end
+    if target == TargetWasm
+      if command.kind == CommandBuild
+        artifact = combineShellOutcomes(artifact, shellLine(wasmLoaderSource(module), 0))
+      end
+      if command.emitDts
+        let declarations = resultOutcome(backends::wasm::wasm_dts::emitWasmTypeScriptDeclarations(module), command.outputJson)
+        return if declarations.exitCode == 0
+          combineShellOutcomes(artifact, declarations)
+        else
+          declarations
+        end
+      end
+    end
+    return artifact
+  end
+
+  private function archiveHasGpuShaders(index: frontend::flat_check::table::FlatIndex) returns Bool
+  do
+    for declarationIndex in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declarationIndex)
+      if row.node != 0 and frontend::flat::ast::hasFlag(frontend::flat::ast::nodeAt(index.tree, row.node), frontend::flat::ast::flagGpu())
+        return true
+      end
+    end
+    return false
+  end
+
+  private function emitGpuDeviceCommand(edit archive: SourceArchive, command: ShellCommand) returns Emission effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    if command.entryName != ""
+      listPush(edit entries, command.entryName)
+    end
+    let deviceTarget = unwrapOr(shellTarget(command.targetName), TargetWgsl)
+    let request = LowerRequest(entries, capabilitiesFor(deviceTarget), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit archive.checked.program, take request)
+    if listLength(lowered.errors) > 0
+      return Emission("", listNew(), lowered.errors)
+    end
+    return emitMirNamedTarget(MirEmitRequest(lowered.module, command.targetName, deviceTarget, extractGpuShaders(archive.checked.program.index, lowered.module), command.cudaArch))
+  end
+end

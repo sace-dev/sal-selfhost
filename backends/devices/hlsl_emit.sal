@@ -1,0 +1,413 @@
+namespace backends.devices.hlsl_emit
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::caps
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::hlsl_types
+
+  use backends::devices::hlsl_expr
+
+  use backends::devices::hlsl_rt_mesh
+
+  use util::text
+
+  -- DirectX 12 HLSL SM 6.6 statement, control-flow, and compute/vertex/fragment emitter.
+
+  private function hlslPlaceText(place: MirPlace) returns String effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        hlslLocalName(name)
+      case PlaceField(baseBox, fieldName, _)
+        hlslPlaceText(unbox(baseBox)) + "." + hlslIdentifier(fieldName)
+    end
+  end
+
+  private function hlslEmitStatements(edit writer: HlslWriter, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    writer.depth = writer.depth + 1
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          hlslEmitStatement(edit writer, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+    writer.depth = writer.depth - 1
+  end
+
+  private function hlslEmitMatch(edit writer: HlslWriter, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    let scrutineeName = "sal_match_" + integerText(writer.serial)
+    writer.serial = writer.serial + 1
+    let scrutineeText = hlslEmitExpression(edit writer, scrutinee)
+    let scrutineeDeclared = hlslVariableDeclaration(edit writer, scrutinee.valueType, scrutineeName)
+    hlslLine(edit writer, scrutineeDeclared + " = " + scrutineeText + ";")
+    let plan = gpuBuildMatchPlan(writer.choiceLayouts, scrutinee.valueType, arms)
+    let tagTarget = if plan.hasPayload
+      scrutineeName + ".tag"
+    else
+      scrutineeName
+    end
+    var opened = false
+    var cursor = plan.arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          var variantTag: Int64 = 0
+          let condition = match arm.pattern
+            case MirPatternWildcard
+              ""
+            case MirPatternBool(truth)
+              scrutineeName + " == " + hlslEmitExpression(edit writer, mirExpressionOf(MirExpressionBool(truth), MirTypeBool))
+            case MirPatternInteger(number)
+              scrutineeName + " == " + hlslEmitExpression(edit writer, mirExpressionOf(MirExpressionInteger(number), scrutinee.valueType))
+            case MirPatternVariant(_, tag, _)
+              variantTag = tag
+              tagTarget + " == " + hlslVariantTagText(writer, plan.choiceName, tag)
+          end
+          var branchHeader = if condition == ""
+            "{"
+          else
+            "if (" + condition + ") {"
+          end
+          if opened
+            branchHeader = "} else " + branchHeader
+          end
+          hlslLine(edit writer, branchHeader)
+          opened = true
+          writer.depth = writer.depth + 1
+          var bindings = arm.payloadBindings
+          while true
+            match bindings
+              case MirNil
+                break
+              case MirCons(bindingHead, bindingTail)
+                let binding = unbox(bindingHead)
+                let declared = hlslVariableDeclaration(edit writer, binding.valueType, hlslLocalName(binding.local))
+                hlslLine(edit writer, declared + " = " + scrutineeName + ".variant_" + integerText(variantTag as Int) + "_" + hlslIdentifier(binding.field) + ";")
+                bindings = unbox(bindingTail)
+            end
+          end
+          writer.depth = writer.depth - 1
+          hlslEmitStatements(edit writer, arm.body)
+          if condition == ""
+            break
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if opened
+      hlslLine(edit writer, "}")
+    end
+  end
+
+  private function hlslEmitStatement(edit writer: HlslWriter, statement: MirStatement) effects [alloc]
+  do
+    let emptyStatements: MirSeq<MirStatement> = MirNil
+    match statement
+      case MirLet(name, valueType, value)
+        match value.kind
+          case MirExpressionLocal(sourceName)
+            match hlslFindBinding(writer, sourceName)
+              case Some(entry)
+                listPush(edit writer.bindings, HlslBindingEntry(name, entry.globalName, entry.bindingKind, entry.bindingIndex, entry.workgroupSlots))
+                return
+              case None
+            end
+          else
+        end
+        let expressionText = hlslEmitExpression(edit writer, value)
+        if valueType == MirTypeUnit
+          if expressionText != ""
+            hlslLine(edit writer, expressionText + ";")
+          end
+        else
+          let declared = hlslVariableDeclaration(edit writer, valueType, hlslLocalName(name))
+          hlslLine(edit writer, declared + " = " + expressionText + ";")
+        end
+      case MirAssign(place, value)
+        match value.kind
+          case MirExpressionLocal(sourceName)
+            if hlslFindBinding(writer, sourceName) != None
+              return
+            end
+          else
+        end
+        let valueText = hlslEmitExpression(edit writer, value)
+        hlslLine(edit writer, hlslPlaceText(place) + " = " + valueText + ";")
+      case MirArraySet(place, indexValue, itemValue)
+        let indexText = hlslEmitExpression(edit writer, indexValue)
+        let itemText = hlslEmitExpression(edit writer, itemValue)
+        hlslLine(edit writer, hlslPlaceText(place) + "[" + indexText + "] = " + itemText + ";")
+      case MirIf(condition, thenBody, elseBody)
+        let conditionText = hlslEmitExpression(edit writer, condition)
+        hlslLine(edit writer, "if (" + conditionText + ") {")
+        hlslEmitStatements(edit writer, thenBody)
+        if elseBody != emptyStatements
+          hlslLine(edit writer, "} else {")
+          hlslEmitStatements(edit writer, elseBody)
+        end
+        hlslLine(edit writer, "}")
+      case MirWhile(condition, body)
+        let conditionText = hlslEmitExpression(edit writer, condition)
+        hlslLine(edit writer, "while (" + conditionText + ") {")
+        hlslEmitStatements(edit writer, body)
+        hlslLine(edit writer, "}")
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        let loopName = hlslLocalName(loopVariable)
+        let declared = hlslVariableDeclaration(edit writer, valueType, loopName)
+        let startText = hlslEmitExpression(edit writer, rangeStart)
+        let endText = hlslEmitExpression(edit writer, rangeEnd)
+        hlslLine(edit writer, "for (" + declared + " = " + startText + "; " + loopName + " < " + endText + "; " + loopName + " += 1) {")
+        hlslEmitStatements(edit writer, body)
+        hlslLine(edit writer, "}")
+      case MirBreak
+        hlslLine(edit writer, "break;")
+      case MirContinue
+        hlslLine(edit writer, "continue;")
+      case MirMatch(scrutinee, arms)
+        hlslEmitMatch(edit writer, scrutinee, arms)
+      case MirReturn(maybeValue)
+        match maybeValue
+          case Some(value)
+            let valueText = hlslEmitExpression(edit writer, value)
+            if writer.isVertexReturn
+              let returnStruct = writer.vertexReturnStruct
+              hlslLine(edit writer, returnStruct + " sal_vertex_out = (" + returnStruct + ")0; sal_vertex_out.position = " + valueText + "; return sal_vertex_out;")
+            else
+              hlslLine(edit writer, "return " + valueText + ";")
+            end
+          case None
+            hlslLine(edit writer, "return;")
+        end
+      case MirExpressionStatement(expression)
+        let expressionText = hlslEmitExpression(edit writer, expression)
+        if expressionText != ""
+          hlslLine(edit writer, expressionText + ";")
+        end
+      case MirTrapIf(condition, _, _)
+        writer.usesFault = true
+        let conditionText = hlslEmitExpression(edit writer, condition)
+        hlslLine(edit writer, "if (" + conditionText + ") { InterlockedOr(sal_fault[0], 1u); }")
+      case MirDrop(_)
+    end
+  end
+
+  private function hlslEmitShaderEntry(edit writer: HlslWriter, entry: GpuEntryUnit) returns String effects [alloc]
+  do
+    let definition = entry.definition
+    let shader = entry.shader
+    let functionName = hlslIdentifier(definition.name)
+    writer.bodyLines = listNew()
+    writer.bindings = listNew()
+    writer.builtins = listNew()
+    writer.depth = 1
+    writer.workgroupSlotCount = entry.workgroupSlots as Int
+    writer.isVertexReturn = entry.isVertexPositionReturn
+    writer.vertexReturnStruct = functionName + "_out"
+    writer.currentReturnType = if writer.isVertexReturn
+      writer.vertexReturnStruct
+    else
+      hlslTypeText(edit writer, definition.returnType)
+    end
+    var bindingCursor = entry.bindings
+    while true
+      match bindingCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let binding = unbox(head)
+          let globalName = hlslRegisterResource(edit writer, functionName, binding)
+          listPush(edit writer.bindings, HlslBindingEntry(binding.parameterName, globalName, binding.bindingKind, binding.bindingIndex, binding.workgroupSlots))
+          bindingCursor = unbox(tail)
+      end
+    end
+    var parameters: List<String> = listNew()
+    var inputFields: List<String> = listNew()
+    var inputCursor = entry.stageInputs
+    while true
+      match inputCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let fieldDeclaration = hlslVariableDeclaration(edit writer, item.valueType, hlslIdentifier(item.parameterName))
+          listPush(edit inputFields, "  " + fieldDeclaration + " : TEXCOORD" + integerText(item.locationIndex) + ";\n")
+          inputCursor = unbox(tail)
+      end
+    end
+    var preamble = ""
+    if listLength(inputFields) > 0
+      preamble = "struct " + functionName + "_in {\n" + joinText(inputFields, "") + "};\n\n"
+      listPush(edit parameters, functionName + "_in sal_stage_in")
+      var parameterCursor = definition.parameters
+      while true
+        match parameterCursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let parameter = unbox(head)
+            let shortName = hlslShortName(parameter.name)
+            if hlslFindBinding(writer, shortName) == None
+              let declared = hlslVariableDeclaration(edit writer, parameter.valueType, hlslLocalName(parameter.name))
+              hlslLine(edit writer, declared + " = sal_stage_in." + hlslIdentifier(shortName) + ";")
+            end
+            parameterCursor = unbox(tail)
+        end
+      end
+    end
+    if writer.isVertexReturn
+      preamble = preamble + "struct " + writer.vertexReturnStruct + " {\n  " + hlslTypeText(edit writer, definition.returnType) + " position : SV_Position;\n};\n\n"
+    end
+    writer.depth = 0
+    hlslEmitStatements(edit writer, definition.body)
+    let builtinParameters = hlslBuiltinParameterList(writer.builtins)
+    for index in 0..listLength(builtinParameters)
+      listPush(edit parameters, listGet(builtinParameters, index))
+    end
+    let attributeLine = match shader.stage
+      case GpuCompute(width, height, depth)
+        "[numthreads(" + integerText(width) + ", " + integerText(height) + ", " + integerText(depth) + ")]\n"
+      else
+        ""
+    end
+    var returnSemantic = ""
+    if shader.stage == GpuFragment and definition.returnType != MirTypeUnit
+      returnSemantic = " : SV_Target0"
+    end
+    return preamble + attributeLine + writer.currentReturnType + " " + functionName + "(" + joinText(parameters, ", ") + ")" + returnSemantic + " {\n" + joinText(writer.bodyLines, "") + "}\n\n"
+  end
+
+  private function hlslHelperSignature(edit writer: HlslWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    var parameters: List<String> = listNew()
+    var cursor = definition.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let declared = hlslVariableDeclaration(edit writer, parameter.valueType, hlslLocalName(parameter.name))
+          var qualifier = ""
+          if parameter.mode == MirModeEdit
+            qualifier = "inout "
+          end
+          listPush(edit parameters, qualifier + declared)
+          cursor = unbox(tail)
+      end
+    end
+    return hlslTypeText(edit writer, definition.returnType) + " " + hlslIdentifier(definition.name) + "(" + joinText(parameters, ", ") + ")"
+  end
+
+  private function hlslEmitHelperFunction(edit writer: HlslWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    writer.bodyLines = listNew()
+    writer.bindings = listNew()
+    writer.depth = 0
+    writer.isVertexReturn = false
+    writer.currentReturnType = hlslTypeText(edit writer, definition.returnType)
+    let signature = hlslHelperSignature(edit writer, definition)
+    hlslEmitStatements(edit writer, definition.body)
+    return signature + " {\n" + joinText(writer.bodyLines, "") + "}\n\n"
+  end
+
+  function emitHlslShaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    let lowered = match lowerGpuModule(program, shaders, GpuLowerOptions(TargetHlsl, true, 256, true))
+      case Err(reason)
+        return Err(hlslRewriteDiagnostic(reason))
+      case Ok(module)
+        module
+    end
+    var writer = hlslCreateWriter()
+    writer.records = lowered.records
+    writer.choiceLayouts = lowered.choices
+    var headerSections: List<String> = listNew()
+    listPush(edit headerSections, "// Generated by SAL HLSL DirectX 12 SM 6.6 backend\n\n")
+    listPush(edit headerSections, hlslChoiceDeclarations(lowered.choices))
+    var recordCursor = lowered.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit headerSections, hlslStructDeclaration(edit writer, unbox(head)))
+          recordCursor = unbox(tail)
+      end
+    end
+    listPush(edit headerSections, hlslEmitPayloadChoiceStructs(edit writer, lowered.choices))
+    var prototypeSections: List<String> = listNew()
+    var helperSections: List<String> = listNew()
+    var helperCursor = lowered.helpers
+    while true
+      match helperCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          listPush(edit prototypeSections, hlslHelperSignature(edit writer, definition) + ";\n")
+          listPush(edit helperSections, hlslEmitHelperFunction(edit writer, definition))
+          helperCursor = unbox(tail)
+      end
+    end
+    var entrySections: List<String> = listNew()
+    var entryCursor = lowered.entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit entrySections, hlslEmitShaderEntry(edit writer, unbox(head)))
+          entryCursor = unbox(tail)
+      end
+    end
+    var resourceLines: List<String> = listNew()
+    for index in 0..listLength(writer.resources)
+      listPush(edit resourceLines, listGet(writer.resources, index).declarationText)
+    end
+    if writer.usesWorkgroupGrid
+      var gridSlot = 14
+      if writer.maximumBindingIndex + 1 > gridSlot
+        gridSlot = writer.maximumBindingIndex + 1
+      end
+      listPush(edit resourceLines, "cbuffer sal_dispatch_grid : register(b" + integerText(gridSlot) + ", space0) {\n  uint3 sal_num_workgroups;\n};\n")
+    end
+    if writer.usesFault
+      var faultSlot = 15
+      if writer.maximumBindingIndex + 2 > faultSlot
+        faultSlot = writer.maximumBindingIndex + 2
+      end
+      listPush(edit resourceLines, "RWStructuredBuffer<uint> sal_fault : register(u" + integerText(faultSlot) + ", space0);\n")
+    end
+    if listLength(resourceLines) > 0
+      listPush(edit headerSections, joinText(resourceLines, "") + "\n")
+    end
+    if listLength(prototypeSections) > 0
+      listPush(edit headerSections, joinText(prototypeSections, "") + "\n")
+    end
+    listPush(edit headerSections, joinText(helperSections, "") + joinText(entrySections, ""))
+    return if writer.failure != ""
+      Err(writer.failure)
+    else
+      Ok(joinText(headerSections, ""))
+    end
+  end
+
+  function emitHlslSource(program: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return emitHlslShaders(program, MirNil)
+  end
+end

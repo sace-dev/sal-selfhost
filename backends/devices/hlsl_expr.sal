@@ -1,0 +1,429 @@
+namespace backends.devices.hlsl_expr
+  use types::mir
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::literals
+
+  use backends::devices::hlsl_types
+
+  use util::text
+
+  -- DirectX 12 HLSL SM 6.6 expression lowering: scalars, vector/matrix math (`mul`/`mad`),
+  -- `GetDimensions` bounds guards with `$unchecked` elision, Wave ops, and constructors.
+
+  function hlslEmitExpressionList(edit writer: HlslWriter, expressions: MirSeq<MirExpression>) returns List<String>
+    effects [alloc]
+  do
+    var texts: List<String> = listNew()
+    var cursor = expressions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit texts, hlslEmitExpression(edit writer, unbox(head)))
+          cursor = unbox(tail)
+      end
+    end
+    return texts
+  end
+
+  private function hlslEmitZero(edit writer: HlslWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeBool
+        "false"
+      case MirTypeFloat32
+        "0.0f"
+      case MirTypeInteger(width)
+        let _ = hlslTypeText(edit writer, valueType)
+        if mirIntegerSigned(width)
+          "0"
+        else
+          "0u"
+        end
+      case MirTypeArray(element, length)
+        let elementZero = hlslEmitZero(edit writer, unbox(element))
+        var entries: List<String> = listNew()
+        for _slot in 0..length as Int
+          listPush(edit entries, elementZero)
+        end
+        "{ " + joinText(entries, ", ") + " }"
+      else
+        "(" + hlslTypeText(edit writer, valueType) + ")0"
+    end
+  end
+
+  private function hlslEmitBufferAccess(edit writer: HlslWriter, plan: GpuAccessPlan, value: MirExpression) returns String
+    effects [alloc]
+  do
+    let arguments = match value.kind
+      case MirExpressionRuntime(_, items, _)
+        items
+      else
+        MirNil
+    end
+    match arguments
+      case MirNil
+        return hlslFail(edit writer, hlslUnsupported("GPU intrinsic missing binding"))
+      case MirCons(first, rest)
+        let target = match unbox(first).kind
+          case MirExpressionLocal(name)
+            match hlslFindBinding(writer, name)
+              case Some(entry)
+                entry
+              case None
+                HlslBindingEntry(name, hlslLocalName(name), GpuStorageReadWrite, 0, 256)
+            end
+          else
+            let _ = hlslFail(edit writer, hlslUnsupported("non-local GPU resource handle"))
+            HlslBindingEntry("", "0", GpuStorageReadWrite, 0, 256)
+        end
+        if plan == GpuAccessUniformRead
+          return target.globalName
+        end
+        let restTexts = hlslEmitExpressionList(edit writer, unbox(rest))
+        if listLength(restTexts) == 0
+          return hlslFail(edit writer, hlslUnsupported("buffer access missing index"))
+        end
+        let indexText = listGet(restTexts, 0)
+        let isWrite = plan == GpuAccessStorageWrite(false) or plan == GpuAccessStorageWrite(true) or plan == GpuAccessWorkgroupWrite(false) or plan == GpuAccessWorkgroupWrite(true)
+        let unchecked = plan == GpuAccessStorageRead(true) or plan == GpuAccessStorageWrite(true) or plan == GpuAccessWorkgroupRead(true) or plan == GpuAccessWorkgroupWrite(true)
+        if isWrite and listLength(restTexts) < 2
+          return hlslFail(edit writer, hlslUnsupported("buffer write missing value"))
+        end
+        if unchecked
+          if isWrite
+            return target.globalName + "[" + indexText + "] = " + listGet(restTexts, 1)
+          end
+          return target.globalName + "[" + indexText + "]"
+        end
+        writer.usesFault = true
+        let stamp = integerText(writer.serial)
+        writer.serial = writer.serial + 1
+        var limitText = "sal_length_" + stamp
+        if target.bindingKind == GpuWorkgroup
+          writer.usesWorkgroupBounds = true
+          var limitCount = writer.workgroupSlotCount
+          if target.workgroupSlots > 0
+            limitCount = target.workgroupSlots as Int
+          end
+          limitText = integerText(limitCount) + "u"
+        else
+          writer.usesStorageBounds = true
+          hlslLine(edit writer, "uint sal_length_" + stamp + " = 0u; uint sal_stride_" + stamp + " = 0u;")
+          hlslLine(edit writer, target.globalName + ".GetDimensions(sal_length_" + stamp + ", sal_stride_" + stamp + ");")
+        end
+        let indexName = "sal_index_" + stamp
+        hlslLine(edit writer, "uint " + indexName + " = (uint)(" + indexText + ");")
+        if isWrite
+          hlslLine(edit writer, "if (" + indexName + " < " + limitText + ") { " + target.globalName + "[" + indexName + "] = " + listGet(restTexts, 1) + "; } else { InterlockedOr(sal_fault[0], 3u); }")
+          return ""
+        end
+        let loadName = "sal_load_" + stamp
+        let declared = hlslVariableDeclaration(edit writer, value.valueType, loadName)
+        let zeroText = hlslEmitZero(edit writer, value.valueType)
+        hlslLine(edit writer, declared + " = " + zeroText + ";")
+        hlslLine(edit writer, "if (" + indexName + " < " + limitText + ") { " + loadName + " = " + target.globalName + "[" + indexName + "]; } else { InterlockedOr(sal_fault[0], 3u); }")
+        return loadName
+    end
+  end
+
+  private function hlslEmitGpuIntrinsic(edit writer: HlslWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let barriers = ["$gpu.workgroup_barrier", "$gpu.storage_barrier", "$gpu.subgroup_barrier"]
+        let barrierCalls = ["GroupMemoryBarrierWithGroupSync()", "DeviceMemoryBarrierWithGroupSync()", "AllMemoryBarrier()"]
+        for index in 0..3
+          if symbol == arrayGet(barriers, index)
+            return arrayGet(barrierCalls, index)
+          end
+        end
+        if symbol == "$gpu.num_workgroups"
+          writer.usesWorkgroupGrid = true
+          return "sal_num_workgroups"
+        end
+        let waveSymbols = ["$gpu.subgroup_add", "$gpu.subgroup_shuffle", "$gpu.subgroup_ballot"]
+        let waveCalls = ["WaveActiveSum", "WaveReadLaneAt", "WaveActiveBallot"]
+        for index in 0..3
+          if symbol == arrayGet(waveSymbols, index)
+            return arrayGet(waveCalls, index) + "(" + joinText(hlslEmitExpressionList(edit writer, arguments), ", ") + ")"
+          end
+        end
+        let builtinSymbols = ["$gpu.global_invocation_id", "$gpu.local_invocation_id", "$gpu.workgroup_id", "$gpu.local_invocation_index"]
+        let builtinKeys = ["global_invocation_id", "local_invocation_id", "workgroup_id", "local_invocation_index"]
+        for index in 0..4
+          if symbol == arrayGet(builtinSymbols, index)
+            let key = arrayGet(builtinKeys, index)
+            insertSortedUnique(edit writer.builtins, key)
+            return "sal_" + key
+          end
+        end
+        let plan = gpuClassifyAccessSymbol(symbol)
+        if plan == GpuAccessNone
+          return hlslFail(edit writer, hlslUnsupported("GPU intrinsic `" + symbol + "`"))
+        end
+        return hlslEmitBufferAccess(edit writer, plan, value)
+      else
+        return hlslFail(edit writer, hlslUnsupported("GPU intrinsic expression"))
+    end
+  end
+
+  private function hlslEmitSimdIntrinsic(edit writer: HlslWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let operandTexts = hlslEmitExpressionList(edit writer, arguments)
+        if symbol == "$simd.float16_from_f32"
+          return "((min16float)(" + listGet(operandTexts, 0) + "))"
+        else if symbol == "$simd.float16_to_f32"
+          return "((float)(" + listGet(operandTexts, 0) + "))"
+        else if endsWith(symbol, "_splat")
+          return "((" + hlslTypeText(edit writer, value.valueType) + ")(" + listGet(operandTexts, 0) + "))"
+        else if endsWith(symbol, "_new")
+          return hlslTypeText(edit writer, value.valueType) + "(" + joinText(operandTexts, ", ") + ")"
+        else if endsWith(symbol, "_get") or endsWith(symbol, "_col")
+          return listGet(operandTexts, 0) + "[" + listGet(operandTexts, 1) + "]"
+        else if endsWith(symbol, "_sum")
+          let vectorText = listGet(operandTexts, 0)
+          return "(" + vectorText + ".x + " + vectorText + ".y + " + vectorText + ".z + " + vectorText + ".w)"
+        else if containsText(symbol, "_mul_vec") or startsWith(symbol, "$simd.mat") and endsWith(symbol, "_mul")
+          return "mul(" + listGet(operandTexts, 0) + ", " + listGet(operandTexts, 1) + ")"
+        end
+        let binarySuffixes = ["_add", "_sub", "_mul", "_div"]
+        let binaryOperators = [" + ", " - ", " * ", " / "]
+        for index in 0..4
+          if endsWith(symbol, arrayGet(binarySuffixes, index))
+            return "(" + listGet(operandTexts, 0) + arrayGet(binaryOperators, index) + listGet(operandTexts, 1) + ")"
+          end
+        end
+        let suffixes = ["_dot", "_cross", "_length", "_normalize", "_fma", "_min", "_max"]
+        let hlslNames = ["dot", "cross", "length", "normalize", "mad", "min", "max"]
+        for index in 0..7
+          if endsWith(symbol, arrayGet(suffixes, index))
+            return arrayGet(hlslNames, index) + "(" + joinText(operandTexts, ", ") + ")"
+          end
+        end
+        return hlslFail(edit writer, hlslUnsupported("SIMD intrinsic `" + symbol + "`"))
+      else
+        return hlslFail(edit writer, hlslUnsupported("SIMD expression"))
+    end
+  end
+
+  private function hlslEmitRecordExpression(
+    edit writer: HlslWriter,
+    recordName: String,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns String
+    effects [alloc]
+  do
+    var orderedArguments: List<String> = listNew()
+    match findRecordDeclaration(writer.records, recordName)
+      case Some(declaration)
+        var fieldCursor = declaration.fields
+        while true
+          match fieldCursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let field = unbox(head)
+              var foundText = ""
+              var scan = fields
+              while foundText == ""
+                match scan
+                  case MirNil
+                    break
+                  case MirCons(itemHead, itemTail)
+                    if unbox(itemHead).name == field.name
+                      foundText = hlslEmitExpression(edit writer, unbox(itemHead).value)
+                    end
+                    scan = unbox(itemTail)
+                end
+              end
+              if foundText == ""
+                foundText = hlslEmitZero(edit writer, field.valueType)
+              end
+              listPush(edit orderedArguments, foundText)
+              fieldCursor = unbox(tail)
+          end
+        end
+      case None
+        var cursor = fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              listPush(edit orderedArguments, hlslEmitExpression(edit writer, unbox(head).value))
+              cursor = unbox(tail)
+          end
+        end
+    end
+    return "sal_make_" + hlslIdentifier(recordName) + "(" + joinText(orderedArguments, ", ") + ")"
+  end
+
+  private function hlslEmitVariantExpression(edit writer: HlslWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionVariant(choiceName, tag, fields)
+        let resolvedChoice = match expression.valueType
+          case MirTypeChoice(name)
+            name
+          else
+            choiceName
+        end
+        if not gpuChoiceLayoutHasPayload(writer.choiceLayouts, resolvedChoice)
+          return hlslVariantTagText(writer, resolvedChoice, tag)
+        end
+        var arguments: List<String> = listNew()
+        var cursor = fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if unbox(head).value.valueType != MirTypeUnit
+                listPush(edit arguments, hlslEmitExpression(edit writer, unbox(head).value))
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return "sal_make_" + hlslIdentifier(resolvedChoice) + "_" + integerText(tag as Int) + "(" + joinText(arguments, ", ") + ")"
+      else
+        return hlslFail(edit writer, hlslUnsupported("variant expression"))
+    end
+  end
+
+  private function hlslEmitCallExpression(edit writer: HlslWriter, callee: String, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    var operandTexts: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(argumentValue)
+              listPush(edit operandTexts, hlslEmitExpression(edit writer, argumentValue))
+            case MirArgumentPlace(place)
+              match place
+                case PlaceLocal(localName, _)
+                  listPush(edit operandTexts, hlslLocalName(localName))
+                case PlaceField(_, fieldName, _)
+                  listPush(edit operandTexts, hlslIdentifier(fieldName))
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return hlslIdentifier(callee) + "(" + joinText(operandTexts, ", ") + ")"
+  end
+
+  function hlslEmitExpression(edit writer: HlslWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(number)
+        let _ = hlslTypeText(edit writer, expression.valueType)
+        let signed = match expression.valueType
+          case MirTypeInteger(width)
+            mirIntegerSigned(width)
+          else
+            false
+        end
+        if signed
+          signedNumber(number)
+        else
+          signedNumber(number) + "u"
+        end
+      case MirExpressionFloat(number)
+        let _ = hlslTypeText(edit writer, expression.valueType)
+        decimalReal(number, true) + "f"
+      case MirExpressionBool(truth)
+        if truth
+          "true"
+        else
+          "false"
+        end
+      case MirExpressionZero
+        hlslEmitZero(edit writer, expression.valueType)
+      case MirExpressionLocal(name)
+        hlslLocalName(name)
+      case MirExpressionField(baseBox, fieldName)
+        hlslEmitExpression(edit writer, unbox(baseBox)) + "." + hlslIdentifier(fieldName)
+      case MirExpressionArrayLiteral(elements)
+        "{ " + joinText(hlslEmitExpressionList(edit writer, elements), ", ") + " }"
+      case MirExpressionArrayGet(arrayBox, indexBox)
+        hlslEmitExpression(edit writer, unbox(arrayBox)) + "[" + hlslEmitExpression(edit writer, unbox(indexBox)) + "]"
+      case MirExpressionUnary(operator, operandBox)
+        let prefix = if operator == MirOperatorNegate
+          "-"
+        else if operator == MirOperatorNot
+          "!"
+        else
+          "~"
+        end
+        "(" + prefix + hlslEmitExpression(edit writer, unbox(operandBox)) + ")"
+      case MirExpressionBinary(operator, leftBox, rightBox)
+        let leftText = hlslEmitExpression(edit writer, unbox(leftBox))
+        let rightText = hlslEmitExpression(edit writer, unbox(rightBox))
+        if operator == MirOperatorImplies
+          "(!" + leftText + " || " + rightText + ")"
+        else
+          "(" + leftText + hlslBinaryOperator(operator) + rightText + ")"
+        end
+      case MirExpressionWrapping(operator, leftBox, rightBox)
+        let symbol = if operator == MirWrappingAdd
+          " + "
+        else if operator == MirWrappingSubtract
+          " - "
+        else
+          " * "
+        end
+        "(" + hlslEmitExpression(edit writer, unbox(leftBox)) + symbol + hlslEmitExpression(edit writer, unbox(rightBox)) + ")"
+      case MirExpressionCast(operandBox)
+        "((" + hlslTypeText(edit writer, expression.valueType) + ")(" + hlslEmitExpression(edit writer, unbox(operandBox)) + "))"
+      case MirExpressionBitCount(kind, operandBox)
+        let operandText = hlslEmitExpression(edit writer, unbox(operandBox))
+        if kind == MirBitsOnes
+          "(int)(countbits((uint)(" + operandText + ")))"
+        else if kind == MirBitsLeading
+          "(int)(31u - firstbithigh((uint)(" + operandText + ")))"
+        else
+          "(int)(firstbitlow((uint)(" + operandText + ")))"
+        end
+      case MirExpressionFloatMath(operator, arguments)
+        let callee = hlslFloatMathCallee(operator)
+        if callee == ""
+          hlslFail(edit writer, hlslUnsupported("float math operation"))
+        else
+          callee + "(" + joinText(hlslEmitExpressionList(edit writer, arguments), ", ") + ")"
+        end
+      case MirExpressionRecord(recordName, fields)
+        hlslEmitRecordExpression(edit writer, recordName, fields)
+      case MirExpressionVariant(_, _, _)
+        hlslEmitVariantExpression(edit writer, expression)
+      case MirExpressionCall(callee, arguments)
+        hlslEmitCallExpression(edit writer, callee, arguments)
+      case MirExpressionDeepClone(innerBox)
+        hlslEmitExpression(edit writer, unbox(innerBox))
+      case MirExpressionRuntime(symbol, _, _)
+        if startsWith(symbol, "$simd.")
+          hlslEmitSimdIntrinsic(edit writer, expression)
+        else if startsWith(symbol, "$gpu.")
+          hlslEmitGpuIntrinsic(edit writer, expression)
+        else
+          hlslFail(edit writer, hlslUnsupported("runtime intrinsic `" + symbol + "`"))
+        end
+      else
+        hlslFail(edit writer, hlslUnsupported("expression kind"))
+    end
+  end
+end

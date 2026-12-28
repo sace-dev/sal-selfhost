@@ -1,0 +1,423 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use kernels::effect
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::llvm::abi
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  choice C11FaultMode
+    FaultHosted
+    FaultAbort
+    FaultFlag
+  end
+
+  record C11EmitOptions
+    freestanding: Bool
+    faultMode: C11FaultMode
+    emitHeader: Bool
+    cAbi: Bool
+    headerGuard: String
+  end
+
+  record C11Artifacts
+    source: String
+    header: String
+  end
+
+  function defaultC11Options() returns C11EmitOptions
+  do
+    return C11EmitOptions(false, FaultHosted, false, false, "")
+  end
+
+  function freestandingC11Options(faultMode: C11FaultMode, emitHeader: Bool, cAbi: Bool) returns C11EmitOptions
+  do
+    return C11EmitOptions(true, faultMode, emitHeader, cAbi, "")
+  end
+
+  function isFreestandingC11(options: C11EmitOptions) returns Bool
+  do
+    return options.freestanding or options.faultMode != FaultHosted
+  end
+
+  private function embeddedHeapLabel(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeString
+        "String"
+      case MirTypeBytes
+        "Bytes"
+      case MirTypeDecimal
+        "Decimal"
+      case MirTypeOwn(_)
+        "Own"
+      case MirTypeContainer(name, _)
+        if name == "Memory" or name == "EmptySlot" or name == "InputRegister" or name == "OutputRegister"
+          ""
+        else
+          name
+        end
+      case MirTypeArray(element, _)
+        embeddedHeapLabel(unbox(element))
+      case MirTypeSlice(element)
+        embeddedHeapLabel(unbox(element))
+      case MirTypeSecret(inner)
+        embeddedHeapLabel(unbox(inner))
+      else
+        ""
+    end
+  end
+
+  private function recordEmbeddedFailure(edit errors: List<String>, active: Bool, label: String) effects [alloc]
+  do
+    if active
+      insertSortedUnique(edit errors, unsupportedFeatureDiagnostic(TargetC11, label))
+    end
+  end
+
+  function validateFreestandingC11(module: MirModule, needs: TextRuntimeNeeds) returns List<String> effects [alloc]
+  do
+    var errors: List<String> = listNew()
+    recordEmbeddedFailure(edit errors, needs.runtime, "heap runtime call in freestanding C11 mode")
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let suffix = " in freestanding C11 mode (`" + routine.name + "`)"
+          let mask = routine.effectMask
+          if not effectSubset(mask, effectSingle(EffectHardware))
+            recordEmbeddedFailure(edit errors, mask.allocate, "effect 'alloc'" + suffix)
+            recordEmbeddedFailure(edit errors, mask.io, "effect 'io'" + suffix)
+            recordEmbeddedFailure(edit errors, mask.log, "effect 'log'" + suffix)
+            recordEmbeddedFailure(edit errors, mask.network, "effect 'net'" + suffix)
+            recordEmbeddedFailure(edit errors, mask.ffi, "effect 'ffi'" + suffix)
+            recordEmbeddedFailure(edit errors, mask.concurrent, "effect 'concurrent'" + suffix)
+          end
+          let resultHeap = embeddedHeapLabel(routine.returnType)
+          recordEmbeddedFailure(edit errors, resultHeap != "", "heap type `" + resultHeap + "`" + suffix)
+          var formalCursor = routine.parameters
+          while true
+            match formalCursor
+              case MirNil
+                break
+              case MirCons(formalHead, formalTail)
+                let formalHeap = embeddedHeapLabel(unbox(formalHead).valueType)
+                recordEmbeddedFailure(edit errors, formalHeap != "", "heap type `" + formalHeap + "`" + suffix)
+                formalCursor = unbox(formalTail)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return errors
+  end
+
+  private function zeroReturnForSpelling(spelling: String) returns String effects [alloc]
+  do
+    if spelling == "void"
+      return "return;"
+    end
+    if spelling == "bool"
+      return "return false;"
+    end
+    if startsWith(spelling, "sal_rec_") or startsWith(spelling, "sal_chc_") or startsWith(spelling, "sal_arr") or startsWith(spelling, "sal_slice_") or spelling == "sal_view"
+      return "return (" + spelling + "){0};"
+    end
+    return "return 0;"
+  end
+
+  private function rewriteTrapLine(edit output: List<String>, lineText: String, zeroReturn: String) effects [alloc]
+  do
+    var spaces = 0
+    let total = stringLength(lineText)
+    while spaces < total and stringByteAt(lineText, spaces) == 32
+      spaces = spaces + 1
+    end
+    let trimmed = stringSlice(lineText, spaces, total)
+    if startsWith(trimmed, "sal_trap(") and endsWith(trimmed, ");")
+      let indent = repeatText(" ", spaces)
+      listPush(edit output, indent + "sal_set_fault(" + stringSlice(trimmed, 9, stringLength(trimmed) - 2) + ");")
+      listPush(edit output, indent + zeroReturn)
+    else
+      listPush(edit output, lineText)
+    end
+  end
+
+  function rewriteFaultFlagHelpers(helpersText: String) returns String effects [alloc]
+  do
+    let lines = splitText(helpersText, "\n")
+    var output: List<String> = listNew()
+    var zeroReturn = "return 0;"
+    for index in 0..listLength(lines)
+      let current = listGet(lines, index)
+      if startsWith(current, "static ") and endsWith(current, "{")
+        let tokens = words(listGet(splitText(stringSlice(current, 7, stringLength(current)), "("), 0))
+        var parts: List<String> = listNew()
+        for slot in 0..listLength(tokens) - 1
+          listPush(edit parts, listGet(tokens, slot))
+        end
+        zeroReturn = zeroReturnForSpelling(joinText(parts, " "))
+      end
+      rewriteTrapLine(edit output, current, zeroReturn)
+    end
+    return joinText(output, "\n")
+  end
+
+  private function freestandingSupport(needsTraps: Bool, faultMode: C11FaultMode, shimFlags: Int) returns String effects [alloc]
+  do
+    var text = "typedef enum {\n    SAL_FAULT_NONE = 0,\n    SAL_FAULT_OVERFLOW = 1,\n    SAL_FAULT_DIV_ZERO = 2,\n    SAL_FAULT_CAST = 3,\n    SAL_FAULT_CONTRACT = 4,\n    SAL_FAULT_BOUNDS = 5,\n    SAL_FAULT_ASSERT = 6\n} sal_fault_t;\n\n"
+    if shimFlags & 1 != 0
+      text = text + "static void *sal_memcpy(void *target, const void *source, size_t count) {\n    unsigned char *targetBytes = (unsigned char *)target;\n    const unsigned char *sourceBytes = (const unsigned char *)source;\n    for (size_t index = 0; index < count; ++index) {\n        targetBytes[index] = sourceBytes[index];\n    }\n    return target;\n}\n\n"
+    end
+    if shimFlags & 2 != 0
+      text = text + "static int sal_memcmp(const void *left, const void *right, size_t count) {\n    const unsigned char *leftBytes = (const unsigned char *)left;\n    const unsigned char *rightBytes = (const unsigned char *)right;\n    for (size_t index = 0; index < count; ++index) {\n        if (leftBytes[index] != rightBytes[index]) {\n            return (int)leftBytes[index] - (int)rightBytes[index];\n        }\n    }\n    return 0;\n}\n\n"
+    end
+    if faultMode == FaultFlag
+      text = text + "static volatile uint32_t sal_fault_code = 0u;\nstatic volatile uint32_t *sal_fault_sink = NULL;\n\nuint32_t sal_last_fault(void);\nvoid sal_clear_fault(void);\nvoid sal_set_fault_out(uint32_t *sal_fault_out);\n\nuint32_t sal_last_fault(void) {\n    return sal_fault_code;\n}\n\nvoid sal_clear_fault(void) {\n    sal_fault_code = 0u;\n    if (sal_fault_sink != NULL) {\n        *sal_fault_sink = 0u;\n    }\n}\n\nvoid sal_set_fault_out(uint32_t *sal_fault_out) {\n    sal_fault_sink = sal_fault_out;\n}\n\n"
+      if needsTraps
+        text = text + "static void sal_set_fault(int64_t code) {\n    if (sal_fault_code == 0u) {\n        sal_fault_code = (uint32_t)code;\n    }\n    if (sal_fault_sink != NULL && *sal_fault_sink == 0u) {\n        *sal_fault_sink = (uint32_t)code;\n    }\n}\n\n"
+      end
+      return text
+    end
+    text = text + "void sal_embedded_trap(int32_t code);\n\n__attribute__((weak, noreturn)) void sal_embedded_trap(int32_t code) {\n    (void)code;\n    __builtin_trap();\n}\n\n"
+    if needsTraps
+      text = text + "static _Noreturn void sal_trap(int64_t code) {\n    sal_embedded_trap((int32_t)code);\n}\n\n"
+    end
+    return text
+  end
+
+  function c11ExportName(module: MirModule, routine: MirFunction, cAbi: Bool) returns String effects [alloc]
+  do
+    if not cAbi
+      return functionSymbol(routine.name)
+    end
+    var exports: MirNameIndex<String> = MirNameEmpty
+    indexExports(edit exports, module.externs)
+    match indexedName(exports, routine.name)
+      case Some(exported)
+        let length = stringLength(exported)
+        var valid = length > 0 and not containsText(reservedWords(LanguageC11), " " + exported + " ") and not containsText(" sal_embedded_trap sal_trap sal_last_fault sal_clear_fault sal_set_fault sal_set_fault_out sal_fault_code sal_fault_sink sal_fault_t sal_memcpy sal_memcmp sal_view ", " " + exported + " ") and not (startsWith(exported, "sal_fn_") or startsWith(exported, "sal_id_") or startsWith(exported, "sal_rec_") or startsWith(exported, "sal_chc_") or startsWith(exported, "sal_arr") or startsWith(exported, "sal_slice_") or startsWith(exported, "sal_arg_"))
+        for position in 0..length
+          let byte = stringByteAt(exported, position)
+          valid = valid and identifierByte(byte) and (position > 0 or byte != 95 and not (byte >= 48 and byte <= 57))
+        end
+        if valid
+          return exported
+        end
+      case None
+    end
+    let parts = splitText(routine.name, "::")
+    let tailName = listGet(parts, listLength(parts) - 1)
+    if portableName(LanguageC11, tailName)
+      var matches = 0
+      var cursor = module.functions
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let itemParts = splitText(unbox(head).name, "::")
+            if listGet(itemParts, listLength(itemParts) - 1) == tailName
+              matches = matches + 1
+            end
+            cursor = unbox(tail)
+        end
+      end
+      if matches == 1
+        return tailName
+      end
+    end
+    return functionSymbol(routine.name)
+  end
+
+  function emitC11HeaderText(builder: SourceBuilder, prototypes: List<String>, options: C11EmitOptions) returns String
+    effects [alloc]
+  do
+    var guard = "SAL_EMBEDDED_H"
+    if options.headerGuard != ""
+      guard = options.headerGuard
+    end
+    var text = "/* Generated by the SAL C11 backend. */\n#pragma once\n#ifndef " + guard + "\n#define " + guard + "\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\ntypedef enum {\n    SAL_FAULT_NONE = 0,\n    SAL_FAULT_OVERFLOW = 1,\n    SAL_FAULT_DIV_ZERO = 2,\n    SAL_FAULT_CAST = 3,\n    SAL_FAULT_CONTRACT = 4,\n    SAL_FAULT_BOUNDS = 5,\n    SAL_FAULT_ASSERT = 6\n} sal_fault_t;\n\n" + writtenText(builder.types)
+    if options.faultMode == FaultFlag
+      text = text + "uint32_t sal_last_fault(void);\nvoid sal_clear_fault(void);\nvoid sal_set_fault_out(uint32_t *sal_fault_out);\n\n"
+    else if isFreestandingC11(options)
+      text = text + "void sal_embedded_trap(int32_t code);\n\n"
+    end
+    if listLength(prototypes) > 0
+      text = text + joinText(prototypes, "\n") + "\n\n"
+    end
+    return text + "#ifdef __cplusplus\n}\n#endif\n\n#endif\n"
+  end
+
+  private record EmbeddedAccumulator
+    prototypes: List<String>
+    headerPrototypes: List<String>
+    bodyChunks: List<String>
+    wrapperChunks: List<String>
+  end
+
+  private record RoutineEmitRequest
+    module: MirModule
+    routine: MirFunction
+    options: C11EmitOptions
+  end
+
+  private function emitC11RoutineEntry(edit builder: SourceBuilder, edit state: EmbeddedAccumulator, request: RoutineEmitRequest)
+    effects [alloc]
+  do
+    let routine = request.routine
+    let options = request.options
+    let freestanding = isFreestandingC11(options)
+    let previousOutput = builder.output
+    builder.output = newWriter(0)
+    let prototype = emitRoutine(edit builder, routine)
+    var routineBody = writtenText(builder.output)
+    builder.output = previousOutput
+    let resultSpelling = cResultType(edit builder, routine.returnType)
+    if freestanding and options.faultMode == FaultFlag
+      let lines = splitText(routineBody, "\n")
+      var rewritten: List<String> = listNew()
+      let zeroReturn = zeroReturnForSpelling(resultSpelling)
+      for index in 0..listLength(lines)
+        rewriteTrapLine(edit rewritten, listGet(lines, index), zeroReturn)
+      end
+      routineBody = joinText(rewritten, "\n")
+    end
+    listPush(edit state.prototypes, prototype)
+    listPush(edit state.bodyChunks, routineBody)
+    var formalParts: List<String> = listNew()
+    var callParts: List<String> = listNew()
+    var formalCursor = routine.parameters
+    var slot = 0
+    while true
+      match formalCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let formal = unbox(head)
+          let spelling = cType(edit builder, formal.valueType)
+          let localName = "sal_arg_" + integerText(slot)
+          var formalText = spelling + " " + localName
+          if formal.mode == MirModeEdit
+            formalText = spelling + " *" + localName
+          end
+          listPush(edit formalParts, formalText)
+          listPush(edit callParts, localName)
+          slot = slot + 1
+          formalCursor = unbox(tail)
+      end
+    end
+    var formals = "void"
+    if listLength(formalParts) > 0
+      formals = joinText(formalParts, ", ")
+    end
+    let arguments = joinText(callParts, ", ")
+    let internalName = functionSymbol(routine.name)
+    let exportedName = c11ExportName(request.module, routine, options.cAbi)
+    if options.cAbi and exportedName != internalName
+      let abiLine = resultSpelling + " " + exportedName + "(" + formals + ");"
+      var forward = "    return " + internalName + "(" + arguments + ");\n"
+      if resultSpelling == "void"
+        forward = "    " + internalName + "(" + arguments + ");\n"
+      end
+      listPush(edit state.prototypes, abiLine)
+      listPush(edit state.headerPrototypes, abiLine)
+      listPush(edit state.wrapperChunks, resultSpelling + " " + exportedName + "(" + formals + ") {\n" + forward + "}\n\n")
+    else
+      listPush(edit state.headerPrototypes, prototype)
+    end
+    if freestanding and options.faultMode == FaultFlag
+      var checkedFormals = "uint32_t *sal_fault_out"
+      if formals != "void"
+        checkedFormals = formals + ", uint32_t *sal_fault_out"
+      end
+      let checkedLine = resultSpelling + " " + exportedName + "_checked(" + checkedFormals + ");"
+      var invoke = "    " + resultSpelling + " result = " + internalName + "(" + arguments + ");\n"
+      var finish = "    return result;\n"
+      if resultSpelling == "void"
+        invoke = "    " + internalName + "(" + arguments + ");\n"
+        finish = ""
+      end
+      listPush(edit state.prototypes, checkedLine)
+      listPush(edit state.headerPrototypes, checkedLine)
+      listPush(edit state.wrapperChunks, resultSpelling + " " + exportedName + "_checked(" + checkedFormals + ") {\n    volatile uint32_t *previous_sink = sal_fault_sink;\n    uint32_t saved_fault = sal_fault_code;\n    sal_fault_code = 0u;\n    sal_fault_sink = sal_fault_out;\n    if (sal_fault_out != NULL) {\n        *sal_fault_out = 0u;\n    }\n" + invoke + "    if (sal_fault_out != NULL && *sal_fault_out == 0u) {\n        *sal_fault_out = sal_fault_code;\n    }\n    sal_fault_sink = previous_sink;\n    if (saved_fault != 0u) {\n        sal_fault_code = saved_fault;\n    }\n" + finish + "}\n\n")
+    end
+  end
+
+  function emitC11WithOptions(module: MirModule, options: C11EmitOptions) returns Result<C11Artifacts, String>
+    effects [alloc]
+  do
+    var builder = newBuilder(LanguageC11)
+    loadDeclarations(edit builder, module)
+    var state = EmbeddedAccumulator(listNew(), listNew(), listNew(), listNew())
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          emitC11RoutineEntry(edit builder, edit state, RoutineEmitRequest(module, unbox(head), options))
+          cursor = unbox(tail)
+      end
+    end
+    var bodies = joinText(state.bodyChunks, "") + joinText(state.wrapperChunks, "")
+    var helpers = writtenText(builder.helpers)
+    let needs = collectC11Needs(module, builder, helpers)
+    var header = ""
+    if options.emitHeader
+      header = emitC11HeaderText(builder, state.headerPrototypes, options)
+    end
+    if not isFreestandingC11(options)
+      if listLength(builder.errors) > 0
+        return Err(joinText(builder.errors, "\n"))
+      end
+      return Ok(C11Artifacts(preamble(builder, needs) + joinText(state.prototypes, "\n") + "\n\n" + bodies, header))
+    end
+    let validationErrors = validateFreestandingC11(module, needs)
+    for index in 0..listLength(validationErrors)
+      listPush(edit builder.errors, listGet(validationErrors, index))
+    end
+    if options.faultMode == FaultFlag
+      helpers = rewriteFaultFlagHelpers(helpers)
+    end
+    var shimFlags = 0
+    if containsText(helpers, "memcpy(") or containsText(bodies, "memcpy(")
+      shimFlags = shimFlags | 1
+      helpers = joinText(splitText(helpers, "memcpy("), "sal_memcpy(")
+      bodies = joinText(splitText(bodies, "memcpy("), "sal_memcpy(")
+    end
+    if containsText(helpers, "memcmp(") or containsText(bodies, "memcmp(")
+      shimFlags = shimFlags | 2
+      helpers = joinText(splitText(helpers, "memcmp("), "sal_memcmp(")
+      bodies = joinText(splitText(bodies, "memcmp("), "sal_memcmp(")
+    end
+    let prefix = "/* Generated by the SAL freestanding C11 backend. */\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n#ifdef __clang__\n#pragma STDC FP_CONTRACT OFF\n#endif\n\n" + writtenText(builder.types) + freestandingSupport(needs.traps, options.faultMode, shimFlags) + helpers
+    if listLength(builder.errors) > 0
+      return Err(joinText(builder.errors, "\n"))
+    end
+    return Ok(C11Artifacts(prefix + joinText(state.prototypes, "\n") + "\n\n" + bodies, header))
+  end
+
+  function emitC11HeaderOnly(module: MirModule, options: C11EmitOptions) returns Result<String, String> effects [alloc]
+  do
+    let request = C11EmitOptions(options.freestanding, options.faultMode, true, options.cAbi, options.headerGuard)
+    return match emitC11WithOptions(module, request)
+      case Ok(artifacts)
+        Ok(artifacts.header)
+      case Err(reason)
+        Err(reason)
+    end
+  end
+end

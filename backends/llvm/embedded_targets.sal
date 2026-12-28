@@ -1,0 +1,410 @@
+namespace backends.llvm.embedded_targets
+  use types::mir
+
+  use util::text
+
+  use kernels::effect
+
+  use ir::device_operations
+
+  use ir::memory_operations
+
+  use ir::ownership_plan
+
+  use backends::caps
+
+  -- Named bare-metal LLVM target presets (`cortex-m4`, `riscv32`, `riscv64`).
+  record EmbeddedPreset
+    name: String
+    triple: String
+    dataLayout: String
+    pointerBits: Int
+    cpu: String
+    llvmAttributes: String
+    clangFlags: String
+  end
+
+  function resolveEmbeddedPreset(name: String) returns Option<EmbeddedPreset>
+  do
+    if name == "cortex-m4" or name == "thumbv7em-none-eabihf" or startsWith(name, "thumbv7em-") and containsText(name, "-none")
+      return Some(EmbeddedPreset("cortex-m4", "thumbv7em-none-eabihf", "e-p:32:32-i64:64-i128:128", 32, "cortex-m4", " \"target-cpu\"=\"cortex-m4\" \"target-features\"=\"+armv7e-m,+dsp,+fp-armv8d16sp,+fp16,+hwdiv,+thumb-mode,+vfp2,+vfp2sp,+vfp3d16,+vfp3d16sp,+vfp4d16,+vfp4d16sp\"", "-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard"))
+    end
+    if name == "riscv32" or name == "riscv32-unknown-none-elf" or startsWith(name, "riscv32-") and containsText(name, "-none")
+      return Some(EmbeddedPreset("riscv32", "riscv32-unknown-none-elf", "e-p:32:32-i64:64-i128:128", 32, "generic-rv32", " \"target-cpu\"=\"generic-rv32\" \"target-features\"=\"+c,+m\"", "-march=rv32imc -mabi=ilp32"))
+    end
+    if name == "riscv64" or name == "riscv64-unknown-none-elf" or startsWith(name, "riscv64-") and containsText(name, "-none")
+      return Some(EmbeddedPreset("riscv64", "riscv64-unknown-none-elf", "e-i64:64-i128:128", 64, "generic-rv64", " \"target-cpu\"=\"generic-rv64\" \"target-features\"=\"+a,+c,+d,+f,+m\"", "-march=rv64gc -mabi=lp64d"))
+    end
+    return None
+  end
+
+  function isEmbeddedTarget(name: String) returns Bool
+  do
+    return isSome(resolveEmbeddedPreset(name))
+  end
+
+  -- Bare-metal CPU and feature attributes for LLVM attribute group `#0`.
+  function embeddedTargetFeatures(triple: String) returns String
+  do
+    return match resolveEmbeddedPreset(triple)
+      case Some(preset)
+        preset.llvmAttributes
+      case None
+        ""
+    end
+  end
+
+  function embeddedClangFlags(triple: String) returns String
+  do
+    return match resolveEmbeddedPreset(triple)
+      case Some(preset)
+        preset.clangFlags
+      case None
+        ""
+    end
+  end
+
+  function embeddedDataLayout(triple: String) returns String
+  do
+    match resolveEmbeddedPreset(triple)
+      case Some(preset)
+        return preset.dataLayout
+      case None
+    end
+    if startsWith(triple, "thumb") or startsWith(triple, "arm") or startsWith(triple, "riscv32")
+      return "e-p:32:32-i64:64-i128:128"
+    end
+    return "e-i64:64-i128:128"
+  end
+
+  -- Replace hosted trap declarations with freestanding `@llvm.trap` stubs so
+  -- bare-metal objects carry zero undefined `sal_rt_*` references.
+  function freestandingLlvmDeclarations(declarations: String) returns String effects [alloc]
+  do
+    var text = joinText(splitText(declarations, "declare i64 @sal_rt_set_trap(i64)\n"), "")
+    text = joinText(splitText(text, "declare i64 @sal_rt_has_arith_error() nounwind willreturn memory(read)\n"), "")
+    text = text + "declare void @llvm.trap() cold noreturn nounwind\n"
+    text = text + "define internal i64 @sal_rt_set_trap(i64 %code) alwaysinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n"
+    text = text + "define internal i64 @sal_rt_has_arith_error() alwaysinline #0 {\nentry:\n  ret i64 0\n}\n"
+    return text
+  end
+
+  private record EmbeddedValidationContext
+    targetName: String
+    routineName: String
+  end
+
+  private function pushEmbeddedDiagnostic(edit errors: List<String>, context: EmbeddedValidationContext, feature: String)
+    effects [alloc]
+  do
+    let detail = feature + " on freestanding target `" + context.targetName + "` in `" + context.routineName + "`"
+    insertSortedUnique(edit errors, unsupportedFeatureDiagnostic(TargetLlvm, detail))
+  end
+
+  private function checkRoutineEffects(edit errors: List<String>, context: EmbeddedValidationContext, mask: EffectMask)
+    effects [alloc]
+  do
+    if effectSubset(mask, effectSingle(EffectHardware))
+      return
+    end
+    if mask.allocate
+      pushEmbeddedDiagnostic(edit errors, context, "effect 'alloc'")
+    end
+    if mask.io
+      pushEmbeddedDiagnostic(edit errors, context, "effect 'io'")
+    end
+    if mask.log
+      pushEmbeddedDiagnostic(edit errors, context, "effect 'log'")
+    end
+    if mask.network
+      pushEmbeddedDiagnostic(edit errors, context, "effect 'net'")
+    end
+    if mask.ffi
+      pushEmbeddedDiagnostic(edit errors, context, "effect 'ffi'")
+    end
+    if mask.concurrent
+      pushEmbeddedDiagnostic(edit errors, context, "effect 'concurrent'")
+    end
+  end
+
+  -- Permits only freestanding `effects none` and `effects [hw]`.
+  function validateEmbeddedEffects(module: MirModule, targetName: String) returns List<String> effects [alloc]
+  do
+    var errors: List<String> = listNew()
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          checkRoutineEffects(edit errors, EmbeddedValidationContext(targetName, routine.name), routine.effectMask)
+          cursor = unbox(tail)
+      end
+    end
+    return errors
+  end
+
+  private function heapTypeLabel(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeString
+        "String"
+      case MirTypeBytes
+        "Bytes"
+      case MirTypeDecimal
+        "Decimal"
+      case MirTypeOwn(_)
+        "Own"
+      case MirTypeContainer(name, _)
+        if name == "Memory" or name == "EmptySlot" or name == "InputRegister" or name == "OutputRegister" or ir::simd_operations::simdLlvmType(name) != ""
+          ""
+        else
+          name
+        end
+      case MirTypeArray(element, _)
+        heapTypeLabel(unbox(element))
+      case MirTypeSlice(element)
+        heapTypeLabel(unbox(element))
+      case MirTypeSecret(inner)
+        heapTypeLabel(unbox(inner))
+      else
+        ""
+    end
+  end
+
+  private function isFreestandingRuntimeSymbol(symbol: String) returns Bool
+  do
+    if isDeviceOperation(symbol) or isOwnershipIntrinsic(symbol)
+      return true
+    end
+    if symbol == debugLocationSymbol() or startsWith(symbol, "$raw.") or startsWith(symbol, "$simd.") or startsWith(symbol, "$ghost.")
+      return true
+    end
+    if symbol == memoryAllocateSymbol() or symbol == memoryFreeSymbol()
+      return false
+    end
+    return startsWith(symbol, "$memory.") or startsWith(symbol, "$atomic.")
+  end
+
+  private function checkHeapType(edit errors: List<String>, context: EmbeddedValidationContext, valueType: MirType)
+    effects [alloc]
+  do
+    let disallowed = heapTypeLabel(valueType)
+    if disallowed != ""
+      pushEmbeddedDiagnostic(edit errors, context, "heap type `" + disallowed + "`")
+    end
+  end
+
+  private function scanEmbeddedExpressions(
+    edit errors: List<String>,
+    context: EmbeddedValidationContext,
+    values: MirSeq<MirExpression>
+  )
+    effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanEmbeddedExpression(edit errors, context, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanEmbeddedFields(
+    edit errors: List<String>,
+    context: EmbeddedValidationContext,
+    fields: MirSeq<MirFieldInitializer>
+  )
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanEmbeddedExpression(edit errors, context, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanEmbeddedArguments(
+    edit errors: List<String>,
+    context: EmbeddedValidationContext,
+    arguments: MirSeq<MirArgument>
+  )
+    effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              scanEmbeddedExpression(edit errors, context, value)
+            case MirArgumentPlace(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanEmbeddedExpression(
+    edit errors: List<String>,
+    context: EmbeddedValidationContext,
+    expression: MirExpression
+  )
+    effects [alloc]
+  do
+    checkHeapType(edit errors, context, expression.valueType)
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if not isFreestandingRuntimeSymbol(symbol)
+          pushEmbeddedDiagnostic(edit errors, context, "runtime operation `" + symbol + "`")
+        end
+        scanEmbeddedExpressions(edit errors, context, arguments)
+      case MirExpressionCall(callee, arguments)
+        let parts = splitText(callee, "::")
+        let tailName = listGet(parts, listLength(parts) - 1)
+        if startsWith(tailName, "sal_rt_") or startsWith(callee, "__sal_fiber_")
+          pushEmbeddedDiagnostic(edit errors, context, "runtime call `" + callee + "`")
+        end
+        scanEmbeddedArguments(edit errors, context, arguments)
+      case MirExpressionField(base, _)
+        scanEmbeddedExpression(edit errors, context, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        scanEmbeddedExpressions(edit errors, context, elements)
+      case MirExpressionUnary(_, operand)
+        scanEmbeddedExpression(edit errors, context, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        scanEmbeddedExpression(edit errors, context, unbox(left))
+        scanEmbeddedExpression(edit errors, context, unbox(right))
+      case MirExpressionCast(operand)
+        scanEmbeddedExpression(edit errors, context, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        scanEmbeddedExpression(edit errors, context, unbox(operand))
+        scanEmbeddedExpression(edit errors, context, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        scanEmbeddedExpression(edit errors, context, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        scanEmbeddedExpression(edit errors, context, unbox(left))
+        scanEmbeddedExpression(edit errors, context, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        scanEmbeddedExpressions(edit errors, context, arguments)
+      case MirExpressionRecord(_, fields)
+        scanEmbeddedFields(edit errors, context, fields)
+      case MirExpressionVariant(_, _, fields)
+        scanEmbeddedFields(edit errors, context, fields)
+      case MirExpressionArrayGet(array, index)
+        scanEmbeddedExpression(edit errors, context, unbox(array))
+        scanEmbeddedExpression(edit errors, context, unbox(index))
+      case MirExpressionView(_, arguments)
+        scanEmbeddedExpressions(edit errors, context, arguments)
+      case MirExpressionOwnNew(operand)
+        pushEmbeddedDiagnostic(edit errors, context, "heap allocation `own`")
+        scanEmbeddedExpression(edit errors, context, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        pushEmbeddedDiagnostic(edit errors, context, "heap value `unbox`")
+        scanEmbeddedExpression(edit errors, context, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        scanEmbeddedExpression(edit errors, context, unbox(operand))
+      else
+    end
+  end
+
+  private function scanEmbeddedBlock(edit errors: List<String>, context: EmbeddedValidationContext, body: MirSeq<MirStatement>)
+    effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, valueType, value)
+              checkHeapType(edit errors, context, valueType)
+              scanEmbeddedExpression(edit errors, context, value)
+            case MirAssign(_, value)
+              scanEmbeddedExpression(edit errors, context, value)
+            case MirArraySet(_, index, value)
+              scanEmbeddedExpression(edit errors, context, index)
+              scanEmbeddedExpression(edit errors, context, value)
+            case MirIf(condition, thenBody, elseBody)
+              scanEmbeddedExpression(edit errors, context, condition)
+              scanEmbeddedBlock(edit errors, context, thenBody)
+              scanEmbeddedBlock(edit errors, context, elseBody)
+            case MirWhile(condition, inner)
+              scanEmbeddedExpression(edit errors, context, condition)
+              scanEmbeddedBlock(edit errors, context, inner)
+            case MirForRange(_, _, rangeStart, rangeEnd, inner)
+              scanEmbeddedExpression(edit errors, context, rangeStart)
+              scanEmbeddedExpression(edit errors, context, rangeEnd)
+              scanEmbeddedBlock(edit errors, context, inner)
+            case MirMatch(scrutinee, arms)
+              scanEmbeddedExpression(edit errors, context, scrutinee)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    scanEmbeddedBlock(edit errors, context, unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  scanEmbeddedExpression(edit errors, context, value)
+                case None
+              end
+            case MirExpressionStatement(value)
+              scanEmbeddedExpression(edit errors, context, value)
+            case MirTrapIf(condition, _, _)
+              scanEmbeddedExpression(edit errors, context, condition)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Full freestanding validation: effects, heap/runtime types, and runtime calls.
+  function validateEmbeddedModule(module: MirModule, targetName: String) returns List<String> effects [alloc]
+  do
+    var errors = validateEmbeddedEffects(module, targetName)
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let context = EmbeddedValidationContext(targetName, routine.name)
+          checkHeapType(edit errors, context, routine.returnType)
+          var formalCursor = routine.parameters
+          while true
+            match formalCursor
+              case MirNil
+                break
+              case MirCons(formalHead, formalTail)
+                checkHeapType(edit errors, context, unbox(formalHead).valueType)
+                formalCursor = unbox(formalTail)
+            end
+          end
+          scanEmbeddedBlock(edit errors, context, routine.body)
+          cursor = unbox(tail)
+      end
+    end
+    return errors
+  end
+end

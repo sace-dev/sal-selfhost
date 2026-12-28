@@ -1,0 +1,430 @@
+namespace backends.devices.cuda_emit
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::caps
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::cuda_types
+
+  use backends::devices::cuda_expr
+
+  use util::text
+
+  -- NVIDIA CUDA C (sm_80+) statement, control-flow, helper, and
+  -- `extern "C" __global__` compute kernel emitter riding directly on `gpu_lower`.
+
+  private function cudaPlaceText(place: MirPlace) returns String effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        cudaLocalName(name)
+      case PlaceField(baseBox, fieldName, _)
+        cudaPlaceText(unbox(baseBox)) + "." + cudaIdentifier(fieldName)
+    end
+  end
+
+  private function cudaEmitStatements(edit writer: CudaWriter, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    writer.depth = writer.depth + 1
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          cudaEmitStatement(edit writer, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+    writer.depth = writer.depth - 1
+  end
+
+  private function cudaEmitMatch(edit writer: CudaWriter, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    let scrutineeName = "sal_match_" + integerText(listLength(writer.bodyLines))
+    let scrutineeType = cudaTypeText(edit writer, scrutinee.valueType)
+    let scrutineeText = cudaEmitExpression(edit writer, scrutinee)
+    cudaLine(edit writer, scrutineeType + " " + scrutineeName + " = " + scrutineeText + ";")
+    let plan = gpuBuildMatchPlan(writer.choiceLayouts, scrutinee.valueType, arms)
+    let tagTarget = if plan.hasPayload
+      scrutineeName + ".tag"
+    else
+      scrutineeName
+    end
+    var opened = false
+    var cursor = plan.arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          var variantTag: Int64 = 0
+          let condition = match arm.pattern
+            case MirPatternWildcard
+              ""
+            case MirPatternBool(truth)
+              scrutineeName + " == " + cudaEmitExpression(edit writer, mirExpressionOf(MirExpressionBool(truth), MirTypeBool))
+            case MirPatternInteger(number)
+              scrutineeName + " == " + cudaEmitExpression(edit writer, mirExpressionOf(MirExpressionInteger(number), scrutinee.valueType))
+            case MirPatternVariant(_, tag, _)
+              variantTag = tag
+              tagTarget + " == " + cudaVariantTagText(writer, plan.choiceName, tag)
+          end
+          var branchHeader = if condition == ""
+            "{"
+          else
+            "if (" + condition + ") {"
+          end
+          if opened
+            branchHeader = "} else " + branchHeader
+          end
+          cudaLine(edit writer, branchHeader)
+          opened = true
+          writer.depth = writer.depth + 1
+          var bindings = arm.payloadBindings
+          while true
+            match bindings
+              case MirNil
+                break
+              case MirCons(bindingHead, bindingTail)
+                let binding = unbox(bindingHead)
+                let bindingType = cudaTypeText(edit writer, binding.valueType)
+                cudaLine(edit writer, bindingType + " " + cudaLocalName(binding.local) + " = " + scrutineeName + ".variant_" + integerText(variantTag as Int) + "_" + cudaIdentifier(binding.field) + ";")
+                bindings = unbox(bindingTail)
+            end
+          end
+          writer.depth = writer.depth - 1
+          cudaEmitStatements(edit writer, arm.body)
+          if condition == ""
+            break
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if opened
+      cudaLine(edit writer, "}")
+    end
+  end
+
+  private function cudaEmitStatement(edit writer: CudaWriter, statement: MirStatement) effects [alloc]
+  do
+    let emptyStatements: MirSeq<MirStatement> = MirNil
+    match statement
+      case MirLet(name, valueType, value)
+        match value.kind
+          case MirExpressionLocal(sourceName)
+            match cudaFindBinding(writer, sourceName)
+              case Some(entry)
+                listPush(edit writer.bindings, CudaBindingEntry(name, entry.cudaName, entry.bindingKind, entry.lengthName))
+                return
+              case None
+            end
+          else
+        end
+        let expressionText = cudaEmitExpression(edit writer, value)
+        if valueType == MirTypeUnit
+          if expressionText != ""
+            cudaLine(edit writer, expressionText + ";")
+          end
+        else
+          let declaredType = cudaTypeText(edit writer, valueType)
+          cudaLine(edit writer, declaredType + " " + cudaLocalName(name) + " = " + expressionText + ";")
+        end
+      case MirAssign(place, value)
+        match value.kind
+          case MirExpressionLocal(sourceName)
+            if cudaFindBinding(writer, sourceName) != None
+              return
+            end
+          else
+        end
+        let valueText = cudaEmitExpression(edit writer, value)
+        cudaLine(edit writer, cudaPlaceText(place) + " = " + valueText + ";")
+      case MirArraySet(place, indexExpression, value)
+        let indexText = cudaEmitExpression(edit writer, indexExpression)
+        let valueText = cudaEmitExpression(edit writer, value)
+        cudaLine(edit writer, cudaPlaceText(place) + "[" + indexText + "] = " + valueText + ";")
+      case MirIf(condition, thenBody, elseBody)
+        let conditionText = cudaEmitExpression(edit writer, condition)
+        cudaLine(edit writer, "if (" + conditionText + ") {")
+        cudaEmitStatements(edit writer, thenBody)
+        if elseBody != emptyStatements
+          cudaLine(edit writer, "} else {")
+          cudaEmitStatements(edit writer, elseBody)
+        end
+        cudaLine(edit writer, "}")
+      case MirWhile(condition, body)
+        let conditionText = cudaEmitExpression(edit writer, condition)
+        cudaLine(edit writer, "while (" + conditionText + ") {")
+        cudaEmitStatements(edit writer, body)
+        cudaLine(edit writer, "}")
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        let loopType = cudaTypeText(edit writer, valueType)
+        let loopName = cudaLocalName(loopVariable)
+        let startText = cudaEmitExpression(edit writer, rangeStart)
+        let endText = cudaEmitExpression(edit writer, rangeEnd)
+        cudaLine(edit writer, "for (" + loopType + " " + loopName + " = " + startText + "; " + loopName + " < " + endText + "; " + loopName + " += 1) {")
+        cudaEmitStatements(edit writer, body)
+        cudaLine(edit writer, "}")
+      case MirBreak
+        cudaLine(edit writer, "break;")
+      case MirContinue
+        cudaLine(edit writer, "continue;")
+      case MirMatch(scrutinee, arms)
+        cudaEmitMatch(edit writer, scrutinee, arms)
+      case MirReturn(maybeValue)
+        match maybeValue
+          case Some(value)
+            let valueText = cudaEmitExpression(edit writer, value)
+            cudaLine(edit writer, "return " + valueText + ";")
+          case None
+            cudaLine(edit writer, "return;")
+        end
+      case MirExpressionStatement(expression)
+        let expressionText = cudaEmitExpression(edit writer, expression)
+        if expressionText != ""
+          cudaLine(edit writer, expressionText + ";")
+        end
+      case MirTrapIf(condition, _, _)
+        let conditionText = cudaEmitExpression(edit writer, condition)
+        let helperReturn = writer.currentReturnType
+        if writer.inKernel
+          writer.usesFault = true
+          cudaLine(edit writer, "if (" + conditionText + ") { sal_cuda_atomic_or(sal_fault, 1u); }")
+        else if helperReturn == "void"
+          cudaLine(edit writer, "if (" + conditionText + ") { return; }")
+        else
+          cudaLine(edit writer, "if (" + conditionText + ") { return " + helperReturn + "{}; }")
+        end
+      else
+    end
+  end
+
+  private function cudaEmitPayloadChoiceStructs(edit writer: CudaWriter, choices: MirSeq<GpuChoiceLayout>) returns String
+    effects [alloc]
+  do
+    var sections: List<String> = listNew()
+    var cursor = choices
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let layout = unbox(head)
+          if layout.hasPayload
+            var fields: List<String> = listNew()
+            var variants = layout.declaration.variants
+            while true
+              match variants
+                case MirNil
+                  break
+                case MirCons(variantHead, variantTail)
+                  let variant = unbox(variantHead)
+                  var fieldCursor = variant.fields
+                  while true
+                    match fieldCursor
+                      case MirNil
+                        break
+                      case MirCons(fieldHead, fieldTail)
+                        if unbox(fieldHead).valueType != MirTypeUnit
+                          listPush(edit fields, "  " + cudaTypeText(edit writer, unbox(fieldHead).valueType) + " variant_" + integerText(variant.tag as Int) + "_" + cudaIdentifier(unbox(fieldHead).name) + ";\n")
+                        end
+                        fieldCursor = unbox(fieldTail)
+                    end
+                  end
+                  variants = unbox(variantTail)
+              end
+            end
+            if listLength(fields) > 0
+              listPush(edit sections, "struct " + cudaIdentifier(layout.name) + " {\n  uint32_t tag;\n" + joinText(fields, "") + "};\n\n")
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return joinText(sections, "")
+  end
+
+  private function cudaEmitKernelEntry(edit writer: CudaWriter, entry: GpuEntryUnit) returns String effects [alloc]
+  do
+    let definition = entry.definition
+    match entry.shader.stage
+      case GpuCompute(_, _, _)
+      else
+        let _ = cudaFail(edit writer, cudaUnsupported("shader stage '" + gpuStageLabel(entry.shader.stage) + "'"))
+        return ""
+    end
+    if definition.returnType != MirTypeUnit
+      let _ = cudaFail(edit writer, cudaUnsupported("non-void CUDA compute kernel `" + definition.name + "`"))
+      return ""
+    end
+    writer.bodyLines = listNew()
+    writer.bindings = listNew()
+    writer.depth = 0
+    writer.workgroupSlotCount = entry.workgroupSlots as Int
+    writer.usesFault = entry.usesFault
+    writer.usesStorageBounds = entry.usesStorageBounds
+    writer.usesWorkgroupBounds = entry.usesWorkgroupBounds
+    writer.inKernel = true
+    writer.currentReturnType = "void"
+    var parameters: List<String> = listNew()
+    var sharedDeclarations: List<String> = listNew()
+    var bindingCursor = entry.bindings
+    while true
+      match bindingCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let binding = unbox(head)
+          let cudaName = cudaIdentifier(binding.parameterName)
+          let elementType = cudaTypeText(edit writer, binding.elementType)
+          let lengthName = cudaName + "_len"
+          listPush(edit writer.bindings, CudaBindingEntry(binding.parameterName, cudaName, binding.bindingKind, lengthName))
+          match binding.bindingKind
+            case GpuUniform
+              listPush(edit parameters, "const " + elementType + " " + cudaName)
+            case GpuStorageRead
+              listPush(edit parameters, "const " + elementType + "* __restrict__ " + cudaName)
+              listPush(edit parameters, "uint32_t " + lengthName)
+            case GpuStorageReadWrite
+              listPush(edit parameters, elementType + "* __restrict__ " + cudaName)
+              listPush(edit parameters, "uint32_t " + lengthName)
+            case GpuWorkgroup
+              let slotCount = if binding.workgroupSlots > 0
+                binding.workgroupSlots as Int
+              else
+                writer.workgroupSlotCount
+              end
+              listPush(edit sharedDeclarations, "  __shared__ " + elementType + " " + cudaName + "[" + integerText(slotCount) + "];\n")
+          end
+          bindingCursor = unbox(tail)
+      end
+    end
+    cudaEmitStatements(edit writer, definition.body)
+    if writer.usesFault
+      listPush(edit parameters, "uint32_t* sal_fault")
+    end
+    return "extern \"C\" __global__ __launch_bounds__(" + integerText(entry.workgroupSlots as Int) + ") void " + cudaIdentifier(definition.name) + "(" + joinText(parameters, ", ") + ") {\n" + joinText(sharedDeclarations, "") + joinText(writer.bodyLines, "") + "}\n\n"
+  end
+
+  private function cudaHelperSignatureText(edit writer: CudaWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    var parameters: List<String> = listNew()
+    var cursor = definition.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let typeText = cudaTypeText(edit writer, parameter.valueType)
+          let qualifier = if parameter.mode == MirModeEdit
+            typeText + "& "
+          else
+            typeText + " "
+          end
+          listPush(edit parameters, qualifier + cudaLocalName(parameter.name))
+          cursor = unbox(tail)
+      end
+    end
+    return "__device__ static inline " + cudaTypeText(edit writer, definition.returnType) + " " + cudaIdentifier(definition.name) + "(" + joinText(parameters, ", ") + ")"
+  end
+
+  private function cudaEmitHelperFunction(edit writer: CudaWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    writer.bodyLines = listNew()
+    writer.bindings = listNew()
+    writer.depth = 0
+    writer.inKernel = false
+    writer.currentReturnType = cudaTypeText(edit writer, definition.returnType)
+    let signature = cudaHelperSignatureText(edit writer, definition)
+    cudaEmitStatements(edit writer, definition.body)
+    return signature + " {\n" + joinText(writer.bodyLines, "") + "}\n\n"
+  end
+
+  function emitCudaShadersForArch(
+    program: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    archName: String
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let targetArch = if archName == ""
+      "sm_80"
+    else if archName == "sm_80" or archName == "sm_86" or archName == "sm_89" or archName == "sm_90"
+      archName
+    else
+      return Err(cudaUnsupported("CUDA architecture '" + archName + "' (requires sm_80 or newer)"))
+    end
+    let lowered = match lowerGpuModule(program, shaders, GpuLowerOptions(TargetCuda, true, 0, true))
+      case Err(reason)
+        return Err(reason)
+      case Ok(module)
+        module
+    end
+    var writer = cudaCreateWriter()
+    writer.choiceLayouts = lowered.choices
+    var bodySections: List<String> = listNew()
+    listPush(edit bodySections, cudaChoiceDeclarations(lowered.choices))
+    var recordCursor = lowered.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit bodySections, cudaStructDeclaration(edit writer, unbox(head)))
+          recordCursor = unbox(tail)
+      end
+    end
+    listPush(edit bodySections, cudaEmitPayloadChoiceStructs(edit writer, lowered.choices))
+    var prototypeSections: List<String> = listNew()
+    var helperSections: List<String> = listNew()
+    var helperCursor = lowered.helpers
+    while true
+      match helperCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          listPush(edit prototypeSections, cudaHelperSignatureText(edit writer, definition) + ";\n")
+          listPush(edit helperSections, cudaEmitHelperFunction(edit writer, definition))
+          helperCursor = unbox(tail)
+      end
+    end
+    var entrySections: List<String> = listNew()
+    var entryCursor = lowered.entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit entrySections, cudaEmitKernelEntry(edit writer, unbox(head)))
+          entryCursor = unbox(tail)
+      end
+    end
+    if listLength(prototypeSections) > 0
+      listPush(edit bodySections, joinText(prototypeSections, "") + "\n")
+    end
+    listPush(edit bodySections, joinText(helperSections, "") + joinText(entrySections, ""))
+    if writer.failure != ""
+      return Err(writer.failure)
+    end
+    let flags = CudaPreambleFlags(writer.usesVectorMath, writer.usesMatrixMath, writer.usesFloatMath, writer.usesWarpIntrinsics)
+    return Ok(cudaPreamble(targetArch, flags) + joinText(bodySections, ""))
+  end
+
+  function emitCudaShaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    return emitCudaShadersForArch(program, shaders, "sm_80")
+  end
+
+  function emitCudaSource(program: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return emitCudaShadersForArch(program, MirNil, "sm_80")
+  end
+end
