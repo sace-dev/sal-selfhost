@@ -6,18 +6,19 @@ def mutate(program, name, model):
     rng, choice = program.rng, program.rng.randrange(4)
     if choice == 0:
         value = rng.randrange(32, 127)
-        program.add(f"bytesPush({name}, {value})")
+        program.add(f"bytesPush(edit {name}, {value})")
         model.append(value)
     elif choice == 1 and model:
         index, value = rng.randrange(len(model)), rng.randrange(32, 127)
-        program.add(f"bytesSet({name}, {index}, {value})")
+        program.add(f"bytesSet(edit {name}, {index}, {value})")
         model[index] = value
     elif choice == 2 and len(model) < 200:
-        program.add(f"bytesAppend({name}, {name})")
+        extra = program.fresh("copy")
+        program.add(f"let {extra} = {name}", f"bytesAppend(edit {name}, {extra})")
         model.extend(bytes(model))
     else:
         extra = "".join(rng.choice("pqrs") for _ in range(rng.randrange(9)))
-        program.add(f"bytesAppend({name}, bytesFromString({quote(extra)}))")
+        program.add(f"bytesAppend(edit {name}, bytesFromString({quote(extra)}))")
         model.extend(extra.encode())
 
 
@@ -48,6 +49,6 @@ def buffers(program):
         program.number(f"bytesGet({name}, {len(model)}) as Int", 0)
         program.fault(BOUNDS)
     elif rng.random() < 0.1:
-        program.add(f"bytesPush({name}, {rng.randrange(128, 256)})")   # never the end of valid UTF-8
+        program.add(f"bytesPush(edit {name}, {rng.randrange(128, 256)})")   # never the end of valid UTF-8
         program.number(f"stringLength(bytesToString({name}))", 0)
         program.fault(CAST)

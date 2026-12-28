@@ -238,7 +238,7 @@ zero in `isValidSymbolId` and ran one suite with 11 tests and laws.
 stderr and change neither the exit status nor stdout. `--no-hints` leaves them out.
 
 ```text
-app.sal:8:3 hint: `items` is a copy, so this write is lost. Write through the place itself: `listPush(holder.items, ...)`, or store `items` back.
+app.sal:8:3 hint: `items` is a copy, so this write is lost. Write through the place itself: `listPush(edit holder.items, ...)`, or store `items` back.
 hint: 16 more lost writes
 ```
 

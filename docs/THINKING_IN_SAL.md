@@ -29,8 +29,8 @@ This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact
 The one habit that caused real bugs (`24f1754e5ac3`). `facts` is a value of its own, so a write to it never reaches `checker`:
 ```sal
 var facts = checker.declarations.facts
-listSet(facts, row, 1)                        -- lost (mutates local CoW copy)
-listSet(checker.declarations.facts, row, 1)   -- kept
+listSet(edit facts, row, 1)                        -- lost (mutates local CoW copy)
+listSet(edit checker.declarations.facts, row, 1)   -- kept
 ```
 
 If a helper does the writing, pass it the field: `fill(edit checker.declarations.facts)`. A row from `listGet` is a copy too, so store it back with `listSet`.
@@ -40,7 +40,7 @@ If a helper does the writing, pass it the field: `fill(edit checker.declarations
 The parser rebuilt its token list to move each token (`ccdd34cce6d6`). With `edit` there is no second list, and no caller can forget to store the result. Return a new value when the caller still needs the old one.
 ```sal
 offsets = movedBy(offsets, base)   -- before: builds and returns a new list
-moveBy(edit offsets, base)         -- after: listSet(offsets, index, listGet(offsets, index) + base)
+moveBy(edit offsets, base)         -- after: let next = listGet(offsets, index) + base; listSet(edit offsets, index, next)
 ```
 
 ### Rows instead of a linked list
@@ -61,7 +61,7 @@ function markMoved(edit bindings: List<Binding>, position: Int) effects [alloc]
 do
   var binding = listGet(bindings, position)
   binding.isMoved = true
-  listSet(bindings, position, binding)
+  listSet(edit bindings, position, binding)
 end
 ```
 
@@ -74,9 +74,9 @@ end
 Snapshot creation is O(1) (a refcount increment) and mutating a uniquely owned container (`rc == 1`) is O(1) in place; mutating a shared container (`rc > 1`) triggers an O(n) CoW detach copy of the backing buffer. `check` copied 5.7 GB this way; with one owner it was 15 MB, and 420 ms became 122 ms (`e0bd59c2ed61`):
 ```sal
 var table = listGet(tables, 0)   -- before: `tables` still holds the table
-listPush(table.rows, row)        -- so this copies all its rows
-listSet(tables, 0, table)
-listPush(table.rows, row)        -- after: `table` came in as `edit table: Table`
+listPush(edit table.rows, row)        -- so this copies all its rows
+listSet(edit tables, 0, table)
+listPush(edit table.rows, row)        -- after: `table` came in as `edit table: Table`
 ```
 
 If it has to live in a list, take it out before you change it and push it back afterwards, as `takeOnly` in `shell/native_flat.sal` does.
@@ -90,7 +90,7 @@ do
   var buffer = bytesNew()
   let fragment = bytesFromString(part)
   for _ in 0..count
-    bytesAppend(buffer, fragment)
+    bytesAppend(edit buffer, fragment)
   end
   return bytesToString(buffer)
 end

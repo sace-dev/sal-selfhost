@@ -26,7 +26,7 @@
 - **Idiomatic SAL (Zero Bloat):**
   - Use `+` on strings (never nested `stringConcat`); use built-in `<` on `String` (never hand-rolled `textLess`).
   - Use `break` and `continue` to exit loops (never `going` flag loops or `x = x` filler statements).
-  - Leave an arm or block with nothing to do empty (never `let _ = 0`), and call mutating builtins as statements (`listPush(items, value)`, never `let _ = listPush(...)`). `sal3 fmt --simplify` takes both out; plain `fmt` keeps the syntax tree.
+  - Leave an arm or block with nothing to do empty (never `let _ = 0`), and call mutating builtins as statements (`listPush(edit items, value)`, never `let _ = listPush(...)`). `sal3 fmt --simplify` takes both out; plain `fmt` keeps the syntax tree.
   - Use `unwrapOr` and `Option` `==` directly instead of one-line wrapper functions.
   - Write string→enum / escape tables as compact parallel arrays, not 30-line `if`-chains. `listIndexOf(words(...), name)` builds its list in every call: fine for options, not per token or name (compare directly, or `match` on the length).
   - Keep hint & diagnostic text in a single source of truth (`diag/hints.sal` or one rules module per domain).
@@ -63,7 +63,7 @@
 
 ## SAL Mental Model & Fast-Code Idioms
 - **Core thesis:** Values use Mutable Value Semantics (**MVS**): containers and `Own<T>` are automatic O(1) CoW in native code and the VM, and **effects** are declared, so provers can verify core code and delete runtime checks.
-- **Fast flat writes:** Pass big containers by **`edit`** (`rc == 1`, zero copies). `let snap = xs` is an isolated O(1) snapshot; the next write to either copies the buffer. To change a copy of a `read` parameter, use `listClone`. **Never write through a copy:** after `let items = state.items`, `listPush(items, value)` leaves `state.items` unchanged. Write `listPush(state.items, value)`. A record built from fields copies too.
+- **Fast flat writes:** Pass big containers by **`edit`** (`rc == 1`, zero copies). `let snap = xs` is an isolated O(1) snapshot; the next write to either copies the buffer. To change a copy of a `read` parameter, use `listClone`. **Never write through a copy:** after `var items = state.items`, `listPush(edit items, value)` leaves `state.items` unchanged. Write `listPush(edit state.items, value)`. A record built from fields copies too.
 - **Rows or `Own<T>`:** Use flat `List<record>` rows with index links for large data that is walked often or changed by position (`frontend/flat`), and `Own<T>` for recursive values folded by shape (`Mir`, `Fir`). `List` cannot hold `Own` (`DEFERRED_TO_SAL2.md` D6), so those use `*Seq` cons-lists: never recurse on a tail, build reversed in a `while` loop and reverse (O(1) stack).
 - **Linear & `Secret<T>` idioms:** Consume linear `Result` with `match r` (never `isErr`/`isOk` in place) or apply `try` directly to the producing call (`let v = try f(...)`); never print or branch on `Secret<T>` (use `stdlib::crypto::secretEq`).
 

@@ -18,7 +18,7 @@ def fields(program):
     rng, basket, fill = program.rng, program.fresh("Basket"), program.fresh("fill")
     program.declare(f"record {basket}\n  items: List<Int>\n  table: Map<Int, Int>\n  data: Bytes\nend",
                     f"function {fill}(edit basket: {basket}, key: Int, value: Int) effects [alloc]\n"
-                    "do\n  listPush(basket.items, value)\n  mapSet(basket.table, key, value)\nend")
+                    "do\n  listPush(edit basket.items, value)\n  mapSet(edit basket.table, key, value)\nend")
     copies = [(program.fresh("basket"), ([], {}, bytearray(b"ab")))]
     program.add(f'var {copies[0][0]} = {basket}(listNew(), mapNew(), bytesFromString("ab"))')
     for _ in range(rng.randrange(4, 10)):
@@ -29,13 +29,13 @@ def fields(program):
             program.add(f"var {other} = {name}")
             copies.append((other, (items.copy(), table.copy(), data.copy())))
         elif choice == 1 and items:
-            program.add(f"listSet({name}.items, {len(items) - 1}, {value})")
+            program.add(f"listSet(edit {name}.items, {len(items) - 1}, {value})")
             items[-1] = value
         elif choice == 2:
-            program.flag(f"mapRemove({name}.table, {key})", key in table)
+            program.flag(f"mapRemove(edit {name}.table, {key})", key in table)
             table.pop(key, None)
         elif choice == 3:
-            program.add(f"bytesSet({name}.data, 0, {value % 26 + 97})", f"bytesPush({name}.data, 46)")
+            program.add(f"bytesSet(edit {name}.data, 0, {value % 26 + 97})", f"bytesPush(edit {name}.data, 46)")
             data[0] = value % 26 + 97
             data.append(46)
         else:
@@ -53,13 +53,13 @@ def elements(program):
     program.add(f"var {grid}: List<List<Int>> = listNew()")
     for _ in model:
         row = program.fresh("row")
-        program.add(f"let {row}: List<Int> = listNew()", f"listPush({grid}, {row})")
+        program.add(f"let {row}: List<Int> = listNew()", f"listPush(edit {grid}, {row})")
     program.add(f"let {saved} = {grid}")
     for _ in range(rng.randrange(2, 7)):
         index, value, row = rng.randrange(len(model)), rng.randrange(100), program.fresh("row")
-        program.add(f"var {row} = listGet({grid}, {index})", f"listPush({row}, {value})")
+        program.add(f"var {row} = listGet({grid}, {index})", f"listPush(edit {row}, {value})")
         if rng.random() < 0.6:
-            program.add(f"listSet({grid}, {index}, {row})")
+            program.add(f"listSet(edit {grid}, {index}, {row})")
             model[index].append(value)
         program.number(f"listLength(listGet({grid}, {index}))", len(model[index]))
     for index, row in enumerate(model):

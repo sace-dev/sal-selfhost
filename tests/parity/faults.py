@@ -13,7 +13,7 @@ do
   end
   let boxed = own(text + "x")
   var items: List<String> = listNew()
-  listPush(items, text)
+  listPush(edit items, text)
   return {name}(depth - 1, unbox(boxed) + listGet(items, 0)) + 1
 end""")
     if rng.random() < 0.3:

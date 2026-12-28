@@ -17,10 +17,10 @@ def sets(program):
         if len(copies) < 4 and rng.random() < 0.2:
             new_copy(program, copies, "setClone")
         elif rng.random() < 0.25:
-            program.flag(f"setRemove({name}, {spelling})", value in model)
+            program.flag(f"setRemove(edit {name}, {spelling})", value in model)
             model.pop(value, None)
         else:
-            program.number(f"setInsert({name}, {spelling})", int(value not in model))
+            program.number(f"setInsert(edit {name}, {spelling})", int(value not in model))
             model.setdefault(value, spelling)
     for name, model in copies:
         program.number(f"setLength({name})", len(model))
@@ -47,10 +47,10 @@ def queues(program):
             new_copy(program, copies, "queueClone")
         elif model and rng.random() < 0.45:
             show(program, kind, f"queuePeek({name})", model[0])
-            show(program, kind, f"queuePop({name})", model.pop(0))
+            show(program, kind, f"queuePop(edit {name})", model.pop(0))
         else:
             model.append(value)
-            program.number(f"queuePush({name}, {literal})", len(model))
+            program.number(f"queuePush(edit {name}, {literal})", len(model))
     for name, model in copies:
         program.number(f"queueLength({name})", len(model))
         if model:
@@ -58,7 +58,9 @@ def queues(program):
     empty = [name for name, model in copies if not model]
     if empty and rng.random() < 0.3:
         call = rng.choice(("queuePop", "queuePeek"))
-        show(program, kind, f"{call}({rng.choice(empty)})", 0 if kind == "Int" else "")
+        target = rng.choice(empty)
+        expr = f"queuePop(edit {target})" if call == "queuePop" else f"queuePeek({target})"
+        show(program, kind, expr, 0 if kind == "Int" else "")
         program.fault(OVERFLOW)
 
 
@@ -66,7 +68,7 @@ def list_loops(program):
     """`for` over a List, with an early exit, a skipped item and a nested scan."""
     rng, name = program.rng, program.fresh("lines")
     model = [element(rng, "String")[1] for _ in range(rng.randrange(6))]
-    program.add(f"var {name}: List<String> = listNew()", *(f"listPush({name}, {quote(text)})" for text in model))
+    program.add(f"var {name}: List<String> = listNew()", *(f"listPush(edit {name}, {quote(text)})" for text in model))
     skipped, stopped = (rng.choice(model + [""]) for _ in range(2))
     inner = program.fresh("inner")
     program.add(f"for line in {name}",

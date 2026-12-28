@@ -22,9 +22,9 @@ def stage_test(index, source, case):
     literal = json.dumps(source.read_text(encoding="utf-8"), ensure_ascii=False)
     lines = [f'  test "probe{index}" effects [alloc, io]', "  do",
              f"    let source = {literal}", f'    let entryName = "{case.entry}"',
-             "    let inputs: List<VmValue> = listNew()"]
+             "    var inputs: List<VmValue> = listNew()"]
     for argument in case.arguments:
-        lines.append(f"    listPush(inputs, vmNumber(({argument}) as Int128, BytecodeInt64))")
+        lines.append(f"    listPush(edit inputs, vmNumber(({argument}) as Int128, BytecodeInt64))")
     lines.extend([f'    printText("BEGIN {index}")',
                   '    printText(observe(source, entryName, inputs))',
                   '    printText(generate(source, entryName))',
