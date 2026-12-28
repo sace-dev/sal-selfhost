@@ -1,0 +1,385 @@
+namespace stdlib.gfx.draw2d
+  use stdlib::gfx::types
+
+  use stdlib::math::linalg
+
+  -- Tier-3 Pure-SAL CPU Software 2D Evaluator achieving pixel parity with Metal 3,
+  -- Vulkan 1.3 (NVIDIA hardware + Mesa Lavapipe), and WebGPU for all 7 primitive kinds.
+
+  private record SwQuadBounds
+    left: Float32
+    top: Float32
+    right: Float32
+    bottom: Float32
+  end
+
+  private record SwPixelSpan
+    startX: Int
+    endX: Int
+    startY: Int
+    endY: Int
+  end
+
+  private record SwSampleContext
+    item: Draw2dInstance
+    texture: Draw2dTexture
+    zoom: Float32
+  end
+
+  private function clampUnit(value: Float32) returns Float32
+  do
+    if value < 0.0 as Float32
+      return 0.0 as Float32
+    end
+    if value > 1.0 as Float32
+      return 1.0 as Float32
+    end
+    return value
+  end
+
+  private function clampRange(value: Float32, bounds: Vec2f) returns Float32
+  do
+    let lower = vec2fGet(bounds, 0)
+    let upper = vec2fGet(bounds, 1)
+    if value < lower
+      return lower
+    end
+    if value > upper
+      return upper
+    end
+    return value
+  end
+
+  private function smoothstepFloat(edges: Vec2f, value: Float32) returns Float32
+  do
+    let edgeLower = vec2fGet(edges, 0)
+    let edgeUpper = vec2fGet(edges, 1)
+    let span = edgeUpper - edgeLower
+    if span <= 0.000001 as Float32
+      if value >= edgeUpper
+        return 1.0 as Float32
+      end
+      return 0.0 as Float32
+    end
+    let factor = clampUnit((value - edgeLower) / span)
+    return factor * factor * (3.0 as Float32 - 2.0 as Float32 * factor)
+  end
+
+  private function quantizeChannel(channel: Float32) returns UInt8
+  do
+    let scaled = (clampUnit(channel) * 255.0 as Float32 + 0.5 as Float32) as Int32
+    if scaled <= 0
+      return 0 as UInt8
+    end
+    if scaled >= 255
+      return 255 as UInt8
+    end
+    return scaled as UInt8
+  end
+
+  private function clampNonNegativeBelow(value: Int, upperLimit: Int) returns Int
+  do
+    if value < 0
+      return 0
+    end
+    if value > upperLimit
+      return upperLimit
+    end
+    return value
+  end
+
+  private function readTexelRgba(texture: Draw2dTexture, coordX: Int, coordY: Int) returns Vec4f
+  do
+    let width = texture.width as Int
+    let height = texture.height as Int
+    let clampedX = clampNonNegativeBelow(coordX, width - 1)
+    let clampedY = clampNonNegativeBelow(coordY, height - 1)
+    let offset = (clampedY * width + clampedX) * 4
+    let inverseByte = 1.0 as Float32 / 255.0 as Float32
+    return vec4fNew(listGet(texture.pixelsRgba8, offset) as Int as Float32 * inverseByte, listGet(texture.pixelsRgba8, offset + 1) as Int as Float32 * inverseByte, listGet(texture.pixelsRgba8, offset + 2) as Int as Float32 * inverseByte, listGet(texture.pixelsRgba8, offset + 3) as Int as Float32 * inverseByte)
+  end
+
+  private function blendFourChannels(first: Vec4f, second: Vec4f, factor: Float32) returns Vec4f
+  do
+    return vec4fNew(vec4fGet(first, 0) + (vec4fGet(second, 0) - vec4fGet(first, 0)) * factor, vec4fGet(first, 1) + (vec4fGet(second, 1) - vec4fGet(first, 1)) * factor, vec4fGet(first, 2) + (vec4fGet(second, 2) - vec4fGet(first, 2)) * factor, vec4fGet(first, 3) + (vec4fGet(second, 3) - vec4fGet(first, 3)) * factor)
+  end
+
+  private function sampleTextureBilinear(texture: Draw2dTexture, uvCoord: Vec2f) returns Vec4f
+  do
+    if texture.width <= 0 or texture.height <= 0
+      return vec4fNew(1.0 as Float32, 1.0 as Float32, 1.0 as Float32, 1.0 as Float32)
+    end
+    let expectedBytes = texture.width as Int * texture.height as Int * 4
+    if listLength(texture.pixelsRgba8) < expectedBytes
+      return vec4fNew(1.0 as Float32, 1.0 as Float32, 1.0 as Float32, 1.0 as Float32)
+    end
+    let clampedU = clampUnit(vec2fGet(uvCoord, 0))
+    let clampedV = clampUnit(vec2fGet(uvCoord, 1))
+    let texelX = clampedU * texture.width as Float32 - 0.5 as Float32
+    let texelY = clampedV * texture.height as Float32 - 0.5 as Float32
+    let floorX = f32Floor(texelX)
+    let floorY = f32Floor(texelY)
+    let baseX = floorX as Int
+    let baseY = floorY as Int
+    let fracX = clampUnit(texelX - floorX)
+    let fracY = clampUnit(texelY - floorY)
+    let topLeft = readTexelRgba(texture, baseX, baseY)
+    let topRight = readTexelRgba(texture, baseX + 1, baseY)
+    let bottomLeft = readTexelRgba(texture, baseX, baseY + 1)
+    let bottomRight = readTexelRgba(texture, baseX + 1, baseY + 1)
+    let topRow = blendFourChannels(topLeft, topRight, fracX)
+    let bottomRow = blendFourChannels(bottomLeft, bottomRight, fracX)
+    return blendFourChannels(topRow, bottomRow, fracY)
+  end
+
+  private function computeInstanceWorldQuad(item: Draw2dInstance, inverseZoom: Float32) returns SwQuadBounds
+  do
+    let kind = (vec4fGet(item.shapeData, 0) + 0.5 as Float32) as Int32
+    let boundsX = vec4fGet(item.bounds, 0)
+    let boundsY = vec4fGet(item.bounds, 1)
+    let boundsZ = vec4fGet(item.bounds, 2)
+    let boundsW = vec4fGet(item.bounds, 3)
+    if kind == 3
+      let halfStroke = f32Max(vec4fGet(item.shapeData, 1), 0.5 as Float32) * 0.5 as Float32
+      let padding = halfStroke + inverseZoom
+      return SwQuadBounds(
+        left: f32Min(boundsX, boundsZ) - padding,
+        top: f32Min(boundsY, boundsW) - padding,
+        right: f32Max(boundsX, boundsZ) + padding,
+        bottom: f32Max(boundsY, boundsW) + padding,
+      )
+    end
+    if kind == 1 or kind == 2
+      return SwQuadBounds(
+        left: boundsX - inverseZoom,
+        top: boundsY - inverseZoom,
+        right: boundsX + boundsZ + inverseZoom,
+        bottom: boundsY + boundsW + inverseZoom,
+      )
+    end
+    return SwQuadBounds(left: boundsX, top: boundsY, right: boundsX + boundsZ, bottom: boundsY + boundsW)
+  end
+
+  private record SwClippedQuad
+    quad: SwQuadBounds
+    clipRect: Vec4f
+  end
+
+  private function projectQuadPixelSpan(size: GfxSurfaceSize, camera: Camera2d, clipped: SwClippedQuad) returns SwPixelSpan
+  do
+    let quad = clipped.quad
+    let cornerA = camera2dWorldToScreen(camera, vec2fNew(quad.left, quad.top))
+    let cornerB = camera2dWorldToScreen(camera, vec2fNew(quad.right, quad.top))
+    let cornerC = camera2dWorldToScreen(camera, vec2fNew(quad.right, quad.bottom))
+    let cornerD = camera2dWorldToScreen(camera, vec2fNew(quad.left, quad.bottom))
+    let lowestX = f32Min(f32Min(vec2fGet(cornerA, 0), vec2fGet(cornerB, 0)), f32Min(vec2fGet(cornerC, 0), vec2fGet(cornerD, 0)))
+    let highestX = f32Max(f32Max(vec2fGet(cornerA, 0), vec2fGet(cornerB, 0)), f32Max(vec2fGet(cornerC, 0), vec2fGet(cornerD, 0)))
+    let lowestY = f32Min(f32Min(vec2fGet(cornerA, 1), vec2fGet(cornerB, 1)), f32Min(vec2fGet(cornerC, 1), vec2fGet(cornerD, 1)))
+    let highestY = f32Max(f32Max(vec2fGet(cornerA, 1), vec2fGet(cornerB, 1)), f32Max(vec2fGet(cornerC, 1), vec2fGet(cornerD, 1)))
+    let clippedLeft = f32Max(lowestX, vec4fGet(clipped.clipRect, 0))
+    let clippedTop = f32Max(lowestY, vec4fGet(clipped.clipRect, 1))
+    let clippedRight = f32Min(highestX, vec4fGet(clipped.clipRect, 2))
+    let clippedBottom = f32Min(highestY, vec4fGet(clipped.clipRect, 3))
+    let surfaceWidth = size.width as Int
+    let surfaceHeight = size.height as Int
+    return SwPixelSpan(
+      startX: clampNonNegativeBelow(f32Floor(clippedLeft) as Int, surfaceWidth),
+      endX: clampNonNegativeBelow(f32Ceil(clippedRight) as Int, surfaceWidth),
+      startY: clampNonNegativeBelow(f32Floor(clippedTop) as Int, surfaceHeight),
+      endY: clampNonNegativeBelow(f32Ceil(clippedBottom) as Int, surfaceHeight),
+    )
+  end
+
+  private function evaluateRoundedRectCoverage(item: Draw2dInstance, worldPoint: Vec2f, zoom: Float32) returns Float32
+  do
+    let halfW = f32Max(vec4fGet(item.bounds, 2) * 0.5 as Float32, 0.0001 as Float32)
+    let halfH = f32Max(vec4fGet(item.bounds, 3) * 0.5 as Float32, 0.0001 as Float32)
+    let radius = clampRange(vec4fGet(item.shapeData, 1), vec2fNew(0.0 as Float32, f32Min(halfW, halfH)))
+    let centeredX = vec2fGet(worldPoint, 0) - (vec4fGet(item.bounds, 0) + halfW)
+    let centeredY = vec2fGet(worldPoint, 1) - (vec4fGet(item.bounds, 1) + halfH)
+    let offsetX = f32Abs(centeredX) - (halfW - radius)
+    let offsetY = f32Abs(centeredY) - (halfH - radius)
+    let clampedX = f32Max(offsetX, 0.0 as Float32)
+    let clampedY = f32Max(offsetY, 0.0 as Float32)
+    let outsideDist = f32Sqrt(clampedX * clampedX + clampedY * clampedY)
+    let insideDist = f32Min(f32Max(offsetX, offsetY), 0.0 as Float32)
+    let signedDist = outsideDist + insideDist - radius
+    return 1.0 as Float32 - smoothstepFloat(vec2fNew(0.0 as Float32 - 0.5 as Float32, 0.5 as Float32), signedDist * zoom)
+  end
+
+  private function evaluateCircleCoverage(item: Draw2dInstance, worldPoint: Vec2f, zoom: Float32) returns Float32
+  do
+    let halfW = f32Max(vec4fGet(item.bounds, 2) * 0.5 as Float32, 0.0001 as Float32)
+    let halfH = f32Max(vec4fGet(item.bounds, 3) * 0.5 as Float32, 0.0001 as Float32)
+    let centeredX = vec2fGet(worldPoint, 0) - (vec4fGet(item.bounds, 0) + halfW)
+    let centeredY = vec2fGet(worldPoint, 1) - (vec4fGet(item.bounds, 1) + halfH)
+    let ratioX = centeredX / halfW
+    let ratioY = centeredY / halfH
+    let normZero = f32Sqrt(ratioX * ratioX + ratioY * ratioY)
+    let gradX = centeredX / (halfW * halfW)
+    let gradY = centeredY / (halfH * halfH)
+    let normOne = f32Sqrt(gradX * gradX + gradY * gradY)
+    let signedDist = if normZero > 0.00001 as Float32 and normOne > 0.00001 as Float32
+      normZero * (normZero - 1.0 as Float32) / normOne
+    else
+      0.0 as Float32 - f32Min(halfW, halfH)
+    end
+    return 1.0 as Float32 - smoothstepFloat(vec2fNew(0.0 as Float32 - 0.5 as Float32, 0.5 as Float32), signedDist * zoom)
+  end
+
+  private function evaluateLineCoverage(item: Draw2dInstance, worldPoint: Vec2f, zoom: Float32) returns Float32
+  do
+    let deltaX = vec2fGet(worldPoint, 0) - vec4fGet(item.bounds, 0)
+    let deltaY = vec2fGet(worldPoint, 1) - vec4fGet(item.bounds, 1)
+    let spanX = vec4fGet(item.bounds, 2) - vec4fGet(item.bounds, 0)
+    let spanY = vec4fGet(item.bounds, 3) - vec4fGet(item.bounds, 1)
+    let spanDot = spanX * spanX + spanY * spanY
+    let projection = if spanDot > 0.000001 as Float32
+      clampUnit((deltaX * spanX + deltaY * spanY) / spanDot)
+    else
+      0.0 as Float32
+    end
+    let perpX = deltaX - spanX * projection
+    let perpY = deltaY - spanY * projection
+    let axisDistance = f32Sqrt(perpX * perpX + perpY * perpY)
+    let halfStroke = f32Max(vec4fGet(item.shapeData, 1), 0.5 as Float32) * 0.5 as Float32
+    let signedDist = axisDistance - halfStroke
+    return 1.0 as Float32 - smoothstepFloat(vec2fNew(0.0 as Float32 - 0.5 as Float32, 0.5 as Float32), signedDist * zoom)
+  end
+
+  private function evaluatePrimitiveFragment(context: SwSampleContext, worldPoint: Vec2f) returns Vec4f
+  do
+    let item = context.item
+    let kind = (vec4fGet(item.shapeData, 0) + 0.5 as Float32) as Int32
+    if kind == 1
+      let coverage = evaluateRoundedRectCoverage(item, worldPoint, context.zoom)
+      return vec4fNew(vec4fGet(item.color, 0), vec4fGet(item.color, 1), vec4fGet(item.color, 2), vec4fGet(item.color, 3) * coverage)
+    end
+    if kind == 2
+      let coverage = evaluateCircleCoverage(item, worldPoint, context.zoom)
+      return vec4fNew(vec4fGet(item.color, 0), vec4fGet(item.color, 1), vec4fGet(item.color, 2), vec4fGet(item.color, 3) * coverage)
+    end
+    if kind == 3
+      let coverage = evaluateLineCoverage(item, worldPoint, context.zoom)
+      return vec4fNew(vec4fGet(item.color, 0), vec4fGet(item.color, 1), vec4fGet(item.color, 2), vec4fGet(item.color, 3) * coverage)
+    end
+    if kind == 4 or kind == 5
+      let width = f32Max(vec4fGet(item.bounds, 2), 0.0001 as Float32)
+      let height = f32Max(vec4fGet(item.bounds, 3), 0.0001 as Float32)
+      let fracX = clampUnit((vec2fGet(worldPoint, 0) - vec4fGet(item.bounds, 0)) / width)
+      let fracY = clampUnit((vec2fGet(worldPoint, 1) - vec4fGet(item.bounds, 1)) / height)
+      let sampleU = vec4fGet(item.uvRect, 0) + (vec4fGet(item.uvRect, 2) - vec4fGet(item.uvRect, 0)) * fracX
+      let sampleV = vec4fGet(item.uvRect, 1) + (vec4fGet(item.uvRect, 3) - vec4fGet(item.uvRect, 1)) * fracY
+      let texel = sampleTextureBilinear(context.texture, vec2fNew(sampleU, sampleV))
+      if kind == 4
+        return vec4fNew(vec4fGet(texel, 0) * vec4fGet(item.color, 0), vec4fGet(texel, 1) * vec4fGet(item.color, 1), vec4fGet(texel, 2) * vec4fGet(item.color, 2), vec4fGet(texel, 3) * vec4fGet(item.color, 3))
+      end
+      let edgeWidth = clampRange(vec4fGet(item.shapeData, 1), vec2fNew(0.02 as Float32, 0.25 as Float32))
+      let coverage = smoothstepFloat(vec2fNew(0.5 as Float32 - edgeWidth, 0.5 as Float32 + edgeWidth), vec4fGet(texel, 3))
+      return vec4fNew(vec4fGet(item.color, 0), vec4fGet(item.color, 1), vec4fGet(item.color, 2), vec4fGet(item.color, 3) * coverage)
+    end
+    if kind == 6
+      let height = f32Max(vec4fGet(item.bounds, 3), 0.0001 as Float32)
+      let factor = clampUnit((vec2fGet(worldPoint, 1) - vec4fGet(item.bounds, 1)) / height)
+      return blendFourChannels(item.color, item.uvRect, factor)
+    end
+    return item.color
+  end
+
+  private function blendOverRgba8(edit pixels: List<UInt8>, offset: Int, source: Vec4f) effects [alloc]
+  do
+    let sourceAlpha = clampUnit(vec4fGet(source, 3))
+    if sourceAlpha <= 0.0 as Float32
+      return
+    end
+    let inverseAlpha = 1.0 as Float32 - sourceAlpha
+    let inverseByte = 1.0 as Float32 / 255.0 as Float32
+    let targetRed = listGet(pixels, offset) as Int as Float32 * inverseByte
+    let targetGreen = listGet(pixels, offset + 1) as Int as Float32 * inverseByte
+    let targetBlue = listGet(pixels, offset + 2) as Int as Float32 * inverseByte
+    let targetAlpha = listGet(pixels, offset + 3) as Int as Float32 * inverseByte
+    let outRed = vec4fGet(source, 0) * sourceAlpha + targetRed * inverseAlpha
+    let outGreen = vec4fGet(source, 1) * sourceAlpha + targetGreen * inverseAlpha
+    let outBlue = vec4fGet(source, 2) * sourceAlpha + targetBlue * inverseAlpha
+    let outAlpha = sourceAlpha + targetAlpha * inverseAlpha
+    listSet(edit pixels, offset, quantizeChannel(outRed))
+    listSet(edit pixels, offset + 1, quantizeChannel(outGreen))
+    listSet(edit pixels, offset + 2, quantizeChannel(outBlue))
+    listSet(edit pixels, offset + 3, quantizeChannel(outAlpha))
+  end
+
+  function draw2dRenderSoftware(
+    size: GfxSurfaceSize,
+    clearColor: GfxClearColor,
+    list: Draw2dList
+  ) returns GfxFrameBufferRgba8
+    effects [alloc]
+  do
+    let width = size.width as Int
+    let height = size.height as Int
+    var pixels: List<UInt8> = listNew()
+    if width <= 0 or height <= 0
+      return GfxFrameBufferRgba8(
+        width: size.width,
+        height: size.height,
+        pixels: pixels,
+        backend: BackendSoftwareCpu,
+        tier: TierSoftwareCpu,
+      )
+    end
+    let clearRed = quantizeChannel(clearColor.red)
+    let clearGreen = quantizeChannel(clearColor.green)
+    let clearBlue = quantizeChannel(clearColor.blue)
+    let clearAlpha = quantizeChannel(clearColor.alpha)
+    let pixelCount = width * height
+    for _ in 0..pixelCount
+      listPush(edit pixels, clearRed)
+      listPush(edit pixels, clearGreen)
+      listPush(edit pixels, clearBlue)
+      listPush(edit pixels, clearAlpha)
+    end
+    let resolved = draw2dResolveBatch(list)
+    let safeZoom = if list.camera.zoom > 0.0001 as Float32
+      list.camera.zoom
+    else
+      1.0 as Float32
+    end
+    let inverseZoom = 1.0 as Float32 / safeZoom
+    let instanceCount = listLength(resolved.instances)
+    for index in 0..instanceCount
+      let item = listGet(resolved.instances, index)
+      let quad = computeInstanceWorldQuad(item, inverseZoom)
+      let span = projectQuadPixelSpan(size, list.camera, SwClippedQuad(quad: quad, clipRect: item.clipRect))
+      let sampleContext = SwSampleContext(item: item, texture: resolved.texture, zoom: safeZoom)
+      let clipLeft = vec4fGet(item.clipRect, 0)
+      let clipTop = vec4fGet(item.clipRect, 1)
+      let clipRight = vec4fGet(item.clipRect, 2)
+      let clipBottom = vec4fGet(item.clipRect, 3)
+      for pixelY in span.startY..span.endY
+        let screenY = pixelY as Float32 + 0.5 as Float32
+        if screenY >= clipTop and screenY <= clipBottom
+          let rowBase = pixelY * width
+          for pixelX in span.startX..span.endX
+            let screenX = pixelX as Float32 + 0.5 as Float32
+            if screenX >= clipLeft and screenX <= clipRight
+              let worldPoint = camera2dScreenToWorld(list.camera, vec2fNew(screenX, screenY))
+              let worldX = vec2fGet(worldPoint, 0)
+              let worldY = vec2fGet(worldPoint, 1)
+              if worldX >= quad.left and worldX <= quad.right and worldY >= quad.top and worldY <= quad.bottom
+                let fragmentColor = evaluatePrimitiveFragment(sampleContext, worldPoint)
+                blendOverRgba8(edit pixels, (rowBase + pixelX) * 4, fragmentColor)
+              end
+            end
+          end
+        end
+      end
+    end
+    return GfxFrameBufferRgba8(
+      width: size.width,
+      height: size.height,
+      pixels: pixels,
+      backend: BackendSoftwareCpu,
+      tier: TierSoftwareCpu,
+    )
+  end
+end

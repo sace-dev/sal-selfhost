@@ -1,0 +1,221 @@
+namespace stdlib.gfx.draw3d
+  use stdlib::gfx::types
+
+  use stdlib::gfx::quality
+
+  use stdlib::gfx::mesh3d
+
+  use stdlib::gfx::draw2d
+
+  use stdlib::platform::vulkan_abi
+
+  use stdlib::platform::vulkan_core
+
+  use stdlib::platform::vulkan_offscreen
+
+  use stdlib::platform::vulkan_2d
+
+  use stdlib::platform::vulkan_3d_structs
+
+  use stdlib::platform::vulkan_3d
+
+  -- Cross-tier 3D GPU offscreen dispatch:
+  --   Tier 1: Apple Metal 3 (Shadow -> Reversed-Z PBR -> Load-Preserving 2D HUD)
+  --   Tier 1/2: Vulkan 1.3 HW & Mesa Lavapipe (Shadow + sync2 -> Reversed-Z PBR -> 2D HUD)
+  --   Tier 3: Automatic fallback to pure-SAL CPU sw_3d + draw2dRenderSoftware.
+
+  private function buildVulkanDrawItem(scene: Draw3dScene, item: Draw3dItem) returns VulkanDraw3dItem effects [alloc]
+  do
+    let albedo = if item.material.hasAlbedoTexture and item.material.albedoWidth > 0 and item.material.albedoHeight > 0
+      VulkanTextureUpload(
+        width: item.material.albedoWidth as UInt32,
+        height: item.material.albedoHeight as UInt32,
+        pixels: item.material.albedoPixelsRgba8,
+      )
+    else
+      vulkanEmptyTextureUpload()
+    end
+    return VulkanDraw3dItem(
+      vertexBytes: item.mesh.vertexBytes,
+      indexBytes: draw3dPackIndexBytes(item.mesh.indices),
+      indexCount: item.mesh.indexCount as UInt32,
+      uniformBytes: draw3dPackSceneUniformBytes(scene, item),
+      materialBytes: draw3dPackMaterialBufferBytes(scene, item.material),
+      albedoTexture: albedo,
+    )
+  end
+
+  private function draw3dRenderVulkanWithContext(
+    edit context: VulkanContext,
+    clearColor: GfxClearColor,
+    scene: Draw3dScene
+  ) returns Result<GfxFrameBufferRgba8, GfxError>
+    effects [alloc, ffi, hw]
+  do
+    let size = scene.viewport
+    var mainDraws: List<VulkanDraw3dItem> = listNew()
+    var shadowDraws: List<VulkanDraw3dItem> = listNew()
+    let shadowsWanted = draw3dShadowsActive(scene)
+    for index in 0..listLength(scene.items)
+      let item = listGet(scene.items, index)
+      let vulkanDraw = buildVulkanDrawItem(scene, item)
+      listPush(edit mainDraws, vulkanDraw)
+      if shadowsWanted and item.castShadow
+        listPush(edit shadowDraws, vulkanDraw)
+      end
+    end
+    let shadowPass = if shadowsWanted and listLength(shadowDraws) > 0
+      VulkanShadowPass3d(
+        enabled: true,
+        vertexSpirvHex: draw3dVulkanShadowVertexSpirvHex(),
+        vertexEntry: draw3dVulkanEntry(),
+        width: scene.quality.shadowMapResolution,
+        height: scene.quality.shadowMapResolution,
+        reversedDepth: true,
+        cullMode: vkCullModeNone(),
+        draws: shadowDraws,
+      )
+    else
+      vulkanNoShadowPass3d()
+    end
+    let hudOverlay = if scene.hasHud and draw2dInstanceCount(scene.hudList) > 0
+      let resolved = draw2dResolveBatch(scene.hudList)
+      let hudViewport = if scene.hudList.viewport.width > 0 and scene.hudList.viewport.height > 0
+        scene.hudList.viewport
+      else
+        size
+      end
+      let hudTexture = if resolved.texture.width > 0 and resolved.texture.height > 0
+        VulkanTextureUpload(
+          width: resolved.texture.width as UInt32,
+          height: resolved.texture.height as UInt32,
+          pixels: resolved.texture.pixelsRgba8,
+        )
+      else
+        vulkanEmptyTextureUpload()
+      end
+      VulkanHudOverlay3d(
+        enabled: true,
+        vertexSpirvHex: draw2dVulkanVertexSpirvHex(),
+        fragmentSpirvHex: draw2dVulkanFragmentSpirvHex(),
+        vertexEntry: draw2dVulkanVertexEntry(),
+        fragmentEntry: draw2dVulkanFragmentEntry(),
+        uniformBytes: draw2dPackUniformBytes(hudViewport, scene.hudList.camera, resolved.texture),
+        instanceBytes: draw2dPackInstanceBytes(resolved.instances),
+        instanceCount: listLength(resolved.instances) as UInt32,
+        texture: hudTexture,
+        scissor: vulkanNoScissor(),
+      )
+    else
+      vulkanNoHudOverlay3d()
+    end
+    let request = VulkanScene3dRequest(
+      vertexSpirvHex: draw3dVulkanPbrVertexSpirvHex(),
+      fragmentSpirvHex: draw3dVulkanPbrFragmentSpirvHex(),
+      vertexEntry: draw3dVulkanEntry(),
+      fragmentEntry: draw3dVulkanEntry(),
+      width: size.width,
+      height: size.height,
+      clearColor: VulkanClearColor(red: clearColor.red, green: clearColor.green, blue: clearColor.blue, alpha: clearColor.alpha),
+      reversedDepth: true,
+      cullMode: vkCullModeBackBit(),
+      draws: mainDraws,
+      shadowPass: shadowPass,
+      hudOverlay: hudOverlay,
+    )
+    let readbackOutcome = vulkanRenderScene3dOffscreen(context, request)
+    vulkanDestroyContext(edit context)
+    return match readbackOutcome
+      case Err(reason)
+        Err(GfxReadbackFailed(reason: reason))
+      case Ok(readback)
+        let tier = if readback.isSoftwareLavapipe
+          TierCompatGpu
+        else
+          TierGpuDriven
+        end
+        Ok(GfxFrameBufferRgba8(
+          width: readback.width,
+          height: readback.height,
+          pixels: readback.pixels,
+          backend: BackendVulkan,
+          tier: tier,
+        ))
+    end
+  end
+
+  function draw3dRenderVulkanOffscreen(
+    preferSoftware: Bool,
+    clearColor: GfxClearColor,
+    scene: Draw3dScene
+  ) returns Result<GfxFrameBufferRgba8, GfxError>
+    effects [alloc, ffi, hw]
+  default
+    return Ok(draw3dRenderSoftware(scene.viewport, clearColor, scene))
+  target(native)
+    if scene.viewport.width <= 0 or scene.viewport.height <= 0
+      return Err(GfxOutOfBounds(reason: "draw3d render target requires positive dimensions"))
+    end
+    if targetOs() == "linux" or targetOs() == "android"
+      var context = match vulkanCreateContext(preferSoftware)
+        case Ok(created)
+          created
+        case Err(_)
+          return Ok(draw3dRenderSoftware(scene.viewport, clearColor, scene))
+      end
+      return draw3dRenderVulkanWithContext(edit context, clearColor, scene)
+    else if targetOs() == "windows"
+      let loader = match vulkanLoadLibraryWindows()
+        case Ok(loaded)
+          loaded
+        case Err(_)
+          return Ok(draw3dRenderSoftware(scene.viewport, clearColor, scene))
+      end
+      let options = VulkanContextOptions(preferSoftware: preferSoftware, instanceExtensions: listNew(), deviceExtensions: listNew())
+      var context = match vulkanCreateContextWithOptions(loader, options)
+        case Ok(created)
+          created
+        case Err(_)
+          return Ok(draw3dRenderSoftware(scene.viewport, clearColor, scene))
+      end
+      return draw3dRenderVulkanWithContext(edit context, clearColor, scene)
+    end
+    return Ok(draw3dRenderSoftware(scene.viewport, clearColor, scene))
+  end
+
+  function draw3dRenderOffscreen(
+    config: GfxWindowConfig,
+    clearColor: GfxClearColor,
+    scene: Draw3dScene
+  ) returns Result<GfxFrameBufferRgba8, GfxError>
+    effects [alloc, ffi, hw]
+  default
+    if config.width <= 0 or config.height <= 0
+      return Err(GfxOutOfBounds(reason: "draw3d render target requires positive dimensions"))
+    end
+    let size = gfxScaledDimensions(config.width, config.height, scene.quality)
+    return Ok(draw3dRenderSoftware(size, clearColor, scene))
+  target(wasm)
+    if config.width <= 0 or config.height <= 0
+      return Err(GfxOutOfBounds(reason: "draw3d render target requires positive dimensions"))
+    end
+    let size = gfxScaledDimensions(config.width, config.height, scene.quality)
+    return Ok(draw3dRenderSoftware(size, clearColor, scene))
+  target(native)
+    if config.width <= 0 or config.height <= 0
+      return Err(GfxOutOfBounds(reason: "draw3d render target requires positive dimensions"))
+    end
+    let size = gfxScaledDimensions(config.width, config.height, scene.quality)
+    if config.preferSoftware
+      return Ok(draw3dRenderSoftware(size, clearColor, scene))
+    end
+    var sizedScene = scene
+    sizedScene.viewport = size
+    if targetOs() == "darwin" or targetOs() == "ios"
+      return draw3dRenderMetalOffscreen(size, clearColor, sizedScene)
+    else if targetOs() == "linux" or targetOs() == "windows" or targetOs() == "android"
+      return draw3dRenderVulkanOffscreen(false, clearColor, sizedScene)
+    end
+    return Ok(draw3dRenderSoftware(size, clearColor, sizedScene))
+  end
+end

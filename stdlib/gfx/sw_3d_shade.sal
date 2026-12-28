@@ -1,0 +1,407 @@
+namespace stdlib.gfx.sw3d
+  use stdlib::gfx::types
+
+  use stdlib::math::linalg
+
+  -- Pure-SAL PBR shading, texture sampling, Reversed-Z pixel writes, and depth-aware Bresenham wireframe edges.
+
+  record Sw3dShadeInput
+    worldNormal: Vec3f
+    texCoord: Vec2f
+    viewDirection: Vec3f
+  end
+
+  record Sw3dFragmentWrite
+    depth: Float32
+    color: GfxClearColor
+  end
+
+  record Sw3dWireSegment
+    startX: Float32
+    startY: Float32
+    startDepth: Float32
+    endX: Float32
+    endY: Float32
+    endDepth: Float32
+    color: GfxClearColor
+  end
+
+  private record Sw3dClippedLine
+    startX: Int32
+    startY: Int32
+    startDepth: Float32
+    endX: Int32
+    endY: Int32
+    endDepth: Float32
+    color: GfxClearColor
+  end
+
+  private record Sw3dClipState
+    enterFraction: Float32
+    exitFraction: Float32
+    visible: Bool
+  end
+
+  private record Sw3dClipTest
+    deltaAxis: Float32
+    edgeDistance: Float32
+  end
+
+  function sw3dClampRange(value: Int32, limit: Int32) returns Int32
+  do
+    if value < 0
+      return 0
+    end
+    if value > limit
+      return limit
+    end
+    return value
+  end
+
+  function sw3dClampUnit(value: Float32) returns Float32
+  do
+    if value < 0.0
+      return 0.0
+    end
+    if value > 1.0
+      return 1.0
+    end
+    return value
+  end
+
+  function sw3dSafeNormalize(vector: Vec3f, fallback: Vec3f) returns Vec3f
+  do
+    let magnitude = vec3fLength(vector)
+    if magnitude <= 0.000001
+      return fallback
+    end
+    return vec3fMul(vector, vec3fSplat(1.0 / magnitude))
+  end
+
+  private function sw3dChannelByte(channel: Float32) returns UInt8
+  do
+    let scaled: Float32 = sw3dClampUnit(channel) * 255.0 + 0.5
+    return sw3dClampRange(scaled as Int32, 255) as UInt8
+  end
+
+  function sw3dPackClearColor(color: GfxClearColor) returns UInt32
+  do
+    let redByte = sw3dChannelByte(color.red) as UInt32
+    let greenByte = sw3dChannelByte(color.green) as UInt32
+    let blueByte = sw3dChannelByte(color.blue) as UInt32
+    let alphaByte = sw3dChannelByte(color.alpha) as UInt32
+    return redByte | greenByte << 8 | blueByte << 16 | alphaByte << 24
+  end
+
+  function sw3dBlendPackedColor(existing: UInt32, incoming: GfxClearColor) returns UInt32
+  do
+    let sourceAlpha = sw3dClampUnit(incoming.alpha)
+    if sourceAlpha <= 0.0
+      return existing
+    end
+    if sourceAlpha >= 1.0
+      return sw3dPackClearColor(GfxClearColor(red: incoming.red, green: incoming.green, blue: incoming.blue, alpha: 1.0))
+    end
+    let inverseAlpha: Float32 = 1.0 - sourceAlpha
+    let baseRed: Float32 = (existing & 255) as Int32 as Float32 / 255.0
+    let baseGreen: Float32 = (existing >> 8 & 255) as Int32 as Float32 / 255.0
+    let baseBlue: Float32 = (existing >> 16 & 255) as Int32 as Float32 / 255.0
+    let baseAlpha: Float32 = (existing >> 24 & 255) as Int32 as Float32 / 255.0
+    let outputAlpha: Float32 = sourceAlpha + baseAlpha * inverseAlpha
+    if outputAlpha <= 0.000001
+      return 0
+    end
+    let baseWeight: Float32 = baseAlpha * inverseAlpha
+    let outputRed: Float32 = (sw3dClampUnit(incoming.red) * sourceAlpha + baseRed * baseWeight) / outputAlpha
+    let outputGreen: Float32 = (sw3dClampUnit(incoming.green) * sourceAlpha + baseGreen * baseWeight) / outputAlpha
+    let outputBlue: Float32 = (sw3dClampUnit(incoming.blue) * sourceAlpha + baseBlue * baseWeight) / outputAlpha
+    return sw3dPackClearColor(GfxClearColor(red: outputRed, green: outputGreen, blue: outputBlue, alpha: outputAlpha))
+  end
+
+  private function sw3dWritePackedPixel(edit pixels: List<UInt8>, byteOffset: Int, packed: UInt32) effects [alloc]
+  do
+    if byteOffset < 0 or byteOffset + 3 >= listLength(pixels)
+      return
+    end
+    listSet(edit pixels, byteOffset, (packed & 255) as UInt8)
+    listSet(edit pixels, byteOffset + 1, (packed >> 8 & 255) as UInt8)
+    listSet(edit pixels, byteOffset + 2, (packed >> 16 & 255) as UInt8)
+    listSet(edit pixels, byteOffset + 3, (packed >> 24 & 255) as UInt8)
+  end
+
+  function sw3dWriteDepthPixel(edit target: Sw3dTarget, pixelIndex: Int, fragment: Sw3dFragmentWrite) effects [alloc]
+  do
+    if pixelIndex < 0 or pixelIndex >= listLength(target.depthBuffer) or fragment.color.alpha <= 0.0
+      return
+    end
+    if fragment.depth < 0.0 - 0.0001 or fragment.depth > 1.0001
+      return
+    end
+    let clampedDepth = sw3dClampUnit(fragment.depth)
+    if clampedDepth < listGet(target.depthBuffer, pixelIndex)
+      return
+    end
+    listSet(edit target.depthBuffer, pixelIndex, clampedDepth)
+    let byteOffset = pixelIndex * 4
+    if byteOffset < 0 or byteOffset + 3 >= listLength(target.colorPixels)
+      return
+    end
+    if fragment.color.alpha >= 1.0
+      sw3dWritePackedPixel(edit target.colorPixels, byteOffset, sw3dPackClearColor(fragment.color))
+      return
+    end
+    let redByte = listGet(target.colorPixels, byteOffset) as UInt32
+    let greenByte = listGet(target.colorPixels, byteOffset + 1) as UInt32
+    let blueByte = listGet(target.colorPixels, byteOffset + 2) as UInt32
+    let alphaByte = listGet(target.colorPixels, byteOffset + 3) as UInt32
+    let existing = redByte | greenByte << 8 | blueByte << 16 | alphaByte << 24
+    sw3dWritePackedPixel(edit target.colorPixels, byteOffset, sw3dBlendPackedColor(existing, fragment.color))
+  end
+
+  private function sw3dWrapCoordinate(coordinate: Float32) returns Float32
+  do
+    if coordinate >= 0.0 and coordinate <= 1.0
+      return coordinate
+    end
+    return sw3dClampUnit(coordinate - f32Floor(coordinate))
+  end
+
+  private function sw3dReadTexel(material: Sw3dMaterial, texelX: Int32, texelY: Int32) returns Color
+  do
+    let clampedX = sw3dClampRange(texelX, material.textureWidth - 1)
+    let clampedY = sw3dClampRange(texelY, material.textureHeight - 1)
+    let byteOffset = (clampedY as Int * material.textureWidth as Int + clampedX as Int) * 4
+    if byteOffset < 0 or byteOffset + 3 >= listLength(material.texturePixelsRgba8)
+      return colorWhite()
+    end
+    let red: Float32 = listGet(material.texturePixelsRgba8, byteOffset) as Int32 as Float32 / 255.0
+    let green: Float32 = listGet(material.texturePixelsRgba8, byteOffset + 1) as Int32 as Float32 / 255.0
+    let blue: Float32 = listGet(material.texturePixelsRgba8, byteOffset + 2) as Int32 as Float32 / 255.0
+    let alpha: Float32 = listGet(material.texturePixelsRgba8, byteOffset + 3) as Int32 as Float32 / 255.0
+    return Color(red: red, green: green, blue: blue, alpha: alpha)
+  end
+
+  function sw3dSampleTextureNearest(material: Sw3dMaterial, texCoord: Vec2f) returns Color
+  do
+    if not material.hasTexture or material.textureWidth <= 0 or material.textureHeight <= 0
+      return colorWhite()
+    end
+    let requiredBytes = material.textureWidth as Int * material.textureHeight as Int * 4
+    if listLength(material.texturePixelsRgba8) < requiredBytes
+      return colorWhite()
+    end
+    let coordU = sw3dWrapCoordinate(vec2fGet(texCoord, 0))
+    let coordV = sw3dWrapCoordinate(vec2fGet(texCoord, 1))
+    let texelX = sw3dClampRange(f32Floor(coordU * material.textureWidth as Float32) as Int32, material.textureWidth - 1)
+    let texelY = sw3dClampRange(f32Floor(coordV * material.textureHeight as Float32) as Int32, material.textureHeight - 1)
+    return sw3dReadTexel(material, texelX, texelY)
+  end
+
+  function sw3dSampleTextureBilinear(material: Sw3dMaterial, texCoord: Vec2f) returns Color
+  do
+    if not material.hasTexture or material.textureWidth <= 0 or material.textureHeight <= 0
+      return colorWhite()
+    end
+    let requiredBytes = material.textureWidth as Int * material.textureHeight as Int * 4
+    if listLength(material.texturePixelsRgba8) < requiredBytes
+      return colorWhite()
+    end
+    let coordU = sw3dWrapCoordinate(vec2fGet(texCoord, 0))
+    let coordV = sw3dWrapCoordinate(vec2fGet(texCoord, 1))
+    let sampleU = f32Min(f32Max(coordU * material.textureWidth as Float32 - 0.5, 0.0), (material.textureWidth - 1) as Float32)
+    let sampleV = f32Min(f32Max(coordV * material.textureHeight as Float32 - 0.5, 0.0), (material.textureHeight - 1) as Float32)
+    let floorU = f32Floor(sampleU)
+    let floorV = f32Floor(sampleV)
+    let leftX = floorU as Int32
+    let topY = floorV as Int32
+    let rightX = sw3dClampRange(leftX + 1, material.textureWidth - 1)
+    let bottomY = sw3dClampRange(topY + 1, material.textureHeight - 1)
+    let topBlend = colorLerp(sw3dReadTexel(material, leftX, topY), sw3dReadTexel(material, rightX, topY), sampleU - floorU)
+    let bottomBlend = colorLerp(sw3dReadTexel(material, leftX, bottomY), sw3dReadTexel(material, rightX, bottomY), sampleU - floorU)
+    return colorLerp(topBlend, bottomBlend, sampleV - floorV)
+  end
+
+  private function sw3dDistributionGgx(normalDotHalf: Float32, roughness: Float32) returns Float32
+  do
+    let alphaRough: Float32 = roughness * roughness
+    let alphaSquared: Float32 = alphaRough * alphaRough
+    let denominatorTerm: Float32 = normalDotHalf * normalDotHalf * (alphaSquared - 1.0) + 1.0
+    return alphaSquared / f32Max(3.14159265 * denominatorTerm * denominatorTerm, 0.0001)
+  end
+
+  private function sw3dGeometrySchlick(normalDotVector: Float32, roughness: Float32) returns Float32
+  do
+    let roughPlusOne: Float32 = roughness + 1.0
+    let smithFactor: Float32 = roughPlusOne * roughPlusOne * 0.125
+    return normalDotVector / f32Max(normalDotVector * (1.0 - smithFactor) + smithFactor, 0.0001)
+  end
+
+  private function sw3dFresnelSchlick(cosineTheta: Float32, baseReflectance: Vec3f) returns Vec3f
+  do
+    let complement: Float32 = sw3dClampUnit(1.0 - cosineTheta)
+    let squared: Float32 = complement * complement
+    let fifthPower: Float32 = squared * squared * complement
+    return vec3fAdd(baseReflectance, vec3fMul(vec3fSub(vec3fSplat(1.0), baseReflectance), vec3fSplat(fifthPower)))
+  end
+
+  function sw3dWireColor(material: Sw3dMaterial, texCoord: Vec2f) returns GfxClearColor
+  do
+    let textureSample = sw3dSampleTextureNearest(material, texCoord)
+    return GfxClearColor(
+      red: sw3dClampUnit(material.baseColor.red * textureSample.red),
+      green: sw3dClampUnit(material.baseColor.green * textureSample.green),
+      blue: sw3dClampUnit(material.baseColor.blue * textureSample.blue),
+      alpha: sw3dClampUnit(material.baseColor.alpha * textureSample.alpha),
+    )
+  end
+
+  function sw3dShadeFragment(sample: Sw3dShadeInput, material: Sw3dMaterial, light: Sw3dLight) returns GfxClearColor
+  do
+    let textureSample = sw3dSampleTextureNearest(material, sample.texCoord)
+    let albedo = vec3fNew(sw3dClampUnit(material.baseColor.red * textureSample.red), sw3dClampUnit(material.baseColor.green * textureSample.green), sw3dClampUnit(material.baseColor.blue * textureSample.blue))
+    let metallic = sw3dClampUnit(material.metallic)
+    let roughness = f32Max(sw3dClampUnit(material.roughness), 0.04)
+    let normal = sw3dSafeNormalize(sample.worldNormal, vec3fNew(0.0, 0.0, 1.0))
+    let viewDirection = sw3dSafeNormalize(sample.viewDirection, vec3fNew(0.0, 0.0, 1.0))
+    let lightRay = sw3dSafeNormalize(light.direction, vec3fNew(0.0, 0.0, 0.0 - 1.0))
+    let surfaceToLight = vec3fMul(lightRay, vec3fSplat(0.0 - 1.0))
+    let normalDotLight = f32Max(vec3fDot(normal, surfaceToLight), 0.0)
+    let normalDotView = f32Max(vec3fDot(normal, viewDirection), 0.001)
+    let halfVector = sw3dSafeNormalize(vec3fAdd(viewDirection, surfaceToLight), normal)
+    let normalDotHalf = f32Max(vec3fDot(normal, halfVector), 0.0)
+    let viewDotHalf = f32Max(vec3fDot(viewDirection, halfVector), 0.0)
+    let fresnel = sw3dFresnelSchlick(viewDotHalf, vector3fLerp(vec3fSplat(0.04), albedo, metallic))
+    let diffuseWeight = vec3fMul(vec3fSub(vec3fSplat(1.0), fresnel), vec3fSplat(1.0 - metallic))
+    let radiance = vec3fMul(light.color, vec3fSplat(f32Max(light.intensity, 0.0)))
+    var directLight = vec3fSplat(0.0)
+    if normalDotLight > 0.0
+      let distribution = sw3dDistributionGgx(normalDotHalf, roughness)
+      let geometry = sw3dGeometrySchlick(normalDotView, roughness) * sw3dGeometrySchlick(normalDotLight, roughness)
+      let rawSpecular: Float32 = distribution * geometry / f32Max(4.0 * normalDotView * normalDotLight, 0.0001)
+      let specularScale: Float32 = rawSpecular / (1.0 + rawSpecular)
+      let combined = vec3fAdd(vec3fMul(diffuseWeight, albedo), vec3fMul(fresnel, vec3fSplat(specularScale)))
+      directLight = vec3fMul(vec3fMul(combined, radiance), vec3fSplat(normalDotLight))
+    end
+    let hemisphereWeight: Float32 = 0.4 + 0.6 * sw3dClampUnit(vec3fGet(normal, 1) * 0.5 + 0.5)
+    let ambientLight = vec3fMul(albedo, vec3fSplat(f32Max(light.ambientStrength, 0.0) * hemisphereWeight))
+    let finalColor = vec3fAdd(directLight, ambientLight)
+    return GfxClearColor(
+      red: sw3dClampUnit(vec3fGet(finalColor, 0)),
+      green: sw3dClampUnit(vec3fGet(finalColor, 1)),
+      blue: sw3dClampUnit(vec3fGet(finalColor, 2)),
+      alpha: sw3dClampUnit(material.baseColor.alpha * textureSample.alpha),
+    )
+  end
+
+  private function sw3dClipBound(state: Sw3dClipState, boundTest: Sw3dClipTest) returns Sw3dClipState
+  do
+    if not state.visible
+      return state
+    end
+    if f32Abs(boundTest.deltaAxis) <= 0.000001
+      if boundTest.edgeDistance < 0.0
+        return Sw3dClipState(enterFraction: state.enterFraction, exitFraction: state.exitFraction, visible: false)
+      end
+      return state
+    end
+    let ratio: Float32 = boundTest.edgeDistance / boundTest.deltaAxis
+    if boundTest.deltaAxis < 0.0
+      if ratio > state.exitFraction
+        return Sw3dClipState(enterFraction: state.enterFraction, exitFraction: state.exitFraction, visible: false)
+      end
+      return Sw3dClipState(enterFraction: f32Max(state.enterFraction, ratio), exitFraction: state.exitFraction, visible: true)
+    end
+    if ratio < state.enterFraction
+      return Sw3dClipState(enterFraction: state.enterFraction, exitFraction: state.exitFraction, visible: false)
+    end
+    return Sw3dClipState(enterFraction: state.enterFraction, exitFraction: f32Min(state.exitFraction, ratio), visible: true)
+  end
+
+  private function sw3dClipWireSegment(width: Int32, height: Int32, edge: Sw3dWireSegment) returns Option<Sw3dClippedLine>
+  do
+    let rightLimit = (width - 1) as Float32
+    let bottomLimit = (height - 1) as Float32
+    let deltaX: Float32 = edge.endX - edge.startX
+    let deltaY: Float32 = edge.endY - edge.startY
+    var clipState = Sw3dClipState(enterFraction: 0.0, exitFraction: 1.0, visible: true)
+    clipState = sw3dClipBound(clipState, Sw3dClipTest(deltaAxis: 0.0 - deltaX, edgeDistance: edge.startX))
+    clipState = sw3dClipBound(clipState, Sw3dClipTest(deltaAxis: deltaX, edgeDistance: rightLimit - edge.startX))
+    clipState = sw3dClipBound(clipState, Sw3dClipTest(deltaAxis: 0.0 - deltaY, edgeDistance: edge.startY))
+    clipState = sw3dClipBound(clipState, Sw3dClipTest(deltaAxis: deltaY, edgeDistance: bottomLimit - edge.startY))
+    if not clipState.visible
+      return None
+    end
+    let depthSpan: Float32 = edge.endDepth - edge.startDepth
+    return Some(Sw3dClippedLine(
+      startX: sw3dClampRange(f32Floor(edge.startX + deltaX * clipState.enterFraction + 0.5) as Int32, width - 1),
+      startY: sw3dClampRange(f32Floor(edge.startY + deltaY * clipState.enterFraction + 0.5) as Int32, height - 1),
+      startDepth: edge.startDepth + depthSpan * clipState.enterFraction,
+      endX: sw3dClampRange(f32Floor(edge.startX + deltaX * clipState.exitFraction + 0.5) as Int32, width - 1),
+      endY: sw3dClampRange(f32Floor(edge.startY + deltaY * clipState.exitFraction + 0.5) as Int32, height - 1),
+      endDepth: edge.startDepth + depthSpan * clipState.exitFraction,
+      color: edge.color,
+    ))
+  end
+
+  function sw3dDrawWireSegment(edit target: Sw3dTarget, edge: Sw3dWireSegment) effects [alloc]
+  do
+    match sw3dClipWireSegment(target.width, target.height, edge)
+      case None
+        return
+      case Some(line)
+        let deltaX = if line.endX >= line.startX
+          line.endX - line.startX
+        else
+          line.startX - line.endX
+        end
+        let deltaY = if line.endY >= line.startY
+          line.endY - line.startY
+        else
+          line.startY - line.endY
+        end
+        let stepX: Int32 = if line.startX < line.endX
+          1
+        else
+          0 - 1
+        end
+        let stepY: Int32 = if line.startY < line.endY
+          1
+        else
+          0 - 1
+        end
+        let totalSteps = if deltaX > deltaY
+          deltaX
+        else
+          deltaY
+        end
+        var currentX = line.startX
+        var currentY = line.startY
+        var errorTerm = deltaX - deltaY
+        let surfaceWidth = target.width as Int
+        for stepIndex in 0..totalSteps as Int + 1
+          let progress: Float32 = if totalSteps > 0
+            stepIndex as Float32 / totalSteps as Float32
+          else
+            0.0
+          end
+          let depth: Float32 = line.startDepth + (line.endDepth - line.startDepth) * progress
+          if currentX >= 0 and currentX < target.width and currentY >= 0 and currentY < target.height
+            let pixelIndex = currentY as Int * surfaceWidth + currentX as Int
+            sw3dWriteDepthPixel(edit target, pixelIndex, Sw3dFragmentWrite(depth: depth, color: line.color))
+          end
+          if currentX == line.endX and currentY == line.endY
+            break
+          end
+          let doubleError = errorTerm * 2
+          if doubleError > 0 - deltaY
+            errorTerm = errorTerm - deltaY
+            currentX = currentX + stepX
+          end
+          if doubleError < deltaX
+            errorTerm = errorTerm + deltaX
+            currentY = currentY + stepY
+          end
+        end
+    end
+  end
+end

@@ -3,6 +3,7 @@ import { attachCanvasSurface, createWebGl2FragmentRenderer, detectGpuBackend } f
 import { createInputTracker, packFrameInput, runGpuWindow } from "./gpu_input.mjs";
 import { createSalGpuHost } from "./gpu_host.mjs";
 import { createSalFiberEnv, hasWebAssemblyJspi } from "./fiber_host.mjs";
+import { createSalAudioHost } from "./audio_host.mjs";
 
 export {
   attachCanvasSurface,
@@ -19,6 +20,7 @@ export {
 export function createSalWebHost(getExports, options = {}) {
   const fibers = createSalFiberEnv(getExports);
   const gpuHost = createSalGpuHost(() => getExports()?.memory, options);
+  const audioHost = createSalAudioHost(() => getExports()?.memory, options);
   const decoder = new TextDecoder();
   const gpuImports = {
     ...gpuHost,
@@ -29,6 +31,11 @@ export function createSalWebHost(getExports, options = {}) {
   const namespacedGpuImports = {};
   for (const [name, handler] of Object.entries(gpuImports)) {
     namespacedGpuImports[`stdlib::gpu::${name}`] = handler;
+  }
+  const namespacedAudioImports = {};
+  for (const [name, handler] of Object.entries(audioHost)) {
+    namespacedAudioImports[`stdlib::audio::${name}`] = handler;
+    namespacedAudioImports[`stdlib::platform::web_audio::${name}`] = handler;
   }
   return {
     hasJspi: fibers.hasJspi,
@@ -43,6 +50,8 @@ export function createSalWebHost(getExports, options = {}) {
       ...fibers.env,
       ...gpuImports,
       ...namespacedGpuImports,
+      ...audioHost,
+      ...namespacedAudioImports,
       ...(options.host ?? {}),
     },
   };

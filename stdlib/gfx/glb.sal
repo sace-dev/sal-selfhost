@@ -1,0 +1,398 @@
+namespace stdlib.gfx.glb
+  use stdlib::bytes
+
+  use stdlib::gfx::mesh3d
+
+  use stdlib::gfx::png
+
+  use stdlib::json
+
+  use stdlib::math::linalg
+
+  -- Pure-SAL GLB v2 binary loader: header/chunk validation, JSON/BIN parsing,
+  -- PBR material + embedded PNG baseColorTexture decoding, meshes, and node transforms.
+
+  private record GlbMeshDecodeBundle
+    meshes: List<MeshBuffer3d>
+    meshMaterialIndices: List<Int32>
+  end
+
+  private record GlbPrimitiveTarget
+    meshName: String
+    primitiveId: Int
+  end
+
+  private record PrimitiveDecodeContext
+    document: JsonDoc
+    binaryData: Bytes
+    tables: GlbDecodedTables
+  end
+
+  private function mat4fFromQuatf(rotation: Quatf) returns Mat4f
+  do
+    let normalized = quatfNormalize(rotation)
+    let axisX = normalized.axisX
+    let axisY = normalized.axisY
+    let axisZ = normalized.axisZ
+    let scalarW = normalized.scalarW
+    let xx = axisX * axisX
+    let yy = axisY * axisY
+    let zz = axisZ * axisZ
+    let xy = axisX * axisY
+    let xz = axisX * axisZ
+    let yz = axisY * axisZ
+    let wx = scalarW * axisX
+    let wy = scalarW * axisY
+    let wz = scalarW * axisZ
+    let columnZero = vec4fNew(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 0.0)
+    let columnOne = vec4fNew(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 0.0)
+    let columnTwo = vec4fNew(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), 0.0)
+    let columnThree = vec4fNew(0.0, 0.0, 0.0, 1.0)
+    return mat4fNew(columnZero, columnOne, columnTwo, columnThree)
+  end
+
+  private function decodeEmbeddedPngTexture(
+    binaryData: Bytes,
+    tables: GlbDecodedTables,
+    textureIndex: Int
+  ) returns Result<PngImage, GlbError>
+    effects [alloc]
+  do
+    if textureIndex < 0 or textureIndex >= listLength(tables.textures)
+      return Err(GlbOutOfBounds(reason: "GLB baseColorTexture index out of bounds"))
+    end
+    let sourceIndex = listGet(tables.textures, textureIndex).sourceIndex
+    if sourceIndex < 0 or sourceIndex >= listLength(tables.images)
+      return Err(GlbOutOfBounds(reason: "GLB texture source image index out of bounds"))
+    end
+    let viewIndex = listGet(tables.images, sourceIndex).bufferView
+    if viewIndex < 0 or viewIndex >= listLength(tables.bufferViews)
+      return Err(GlbOutOfBounds(reason: "GLB image bufferView index out of bounds"))
+    end
+    let view = listGet(tables.bufferViews, viewIndex)
+    var imageBytes = bytesSlice(binaryData, view.byteOffset, view.byteOffset + view.byteLength)
+    let decodedResult = pngDecode(imageBytes)
+    let _ = bytesDrop(take imageBytes)
+    return match decodedResult
+      case Ok(image)
+        Ok(image)
+      case Err(_)
+        Err(GlbInvalidChunk(reason: "GLB embedded PNG baseColorTexture failed to decode"))
+    end
+  end
+
+  private function decodeMaterials(
+    document: JsonDoc,
+    binaryData: Bytes,
+    tables: GlbDecodedTables
+  ) returns Result<List<MaterialPbr3d>, GlbError>
+    effects [alloc]
+  do
+    let materialIds = glbJsonFieldArray(document, root(document), "materials")
+    var materials: List<MaterialPbr3d> = listNew()
+    for index in 0..listLength(materialIds)
+      let entryId = listGet(materialIds, index)
+      let materialName = unwrapOr(glbJsonFieldString(document, entryId, "name"), "material")
+      var material = materialPbr3dDefault(materialName)
+      material.metallic = 1.0
+      material.roughness = 1.0
+      let emissiveValues = glbJsonFieldFloat32List(document, entryId, "emissiveFactor")
+      if listLength(emissiveValues) >= 3
+        material.emissive = vec3fNew(listGet(emissiveValues, 0), listGet(emissiveValues, 1), listGet(emissiveValues, 2))
+      end
+      match objectGet(document, entryId, "pbrMetallicRoughness")
+        case None
+          let _ = 0
+        case Some(pbrId)
+          let colorValues = glbJsonFieldFloat32List(document, pbrId, "baseColorFactor")
+          if listLength(colorValues) >= 4
+            material.baseColor = Color(
+              red: listGet(colorValues, 0),
+              green: listGet(colorValues, 1),
+              blue: listGet(colorValues, 2),
+              alpha: listGet(colorValues, 3),
+            )
+          end
+          material.metallic = unwrapOr(glbJsonFieldFloat32(document, pbrId, "metallicFactor"), 1.0)
+          material.roughness = unwrapOr(glbJsonFieldFloat32(document, pbrId, "roughnessFactor"), 1.0)
+          match objectGet(document, pbrId, "baseColorTexture")
+            case None
+              let _ = 0
+            case Some(textureObjectId)
+              let textureIndex = unwrapOr(glbJsonFieldWhole(document, textureObjectId, "index"), -1)
+              if textureIndex >= 0
+                let image = try decodeEmbeddedPngTexture(binaryData, tables, textureIndex)
+                material.hasAlbedoTexture = true
+                material.albedoWidth = image.width
+                material.albedoHeight = image.height
+                material.albedoPixelsRgba8 = image.pixels
+              end
+          end
+      end
+      listPush(edit materials, material)
+    end
+    return Ok(materials)
+  end
+
+  private function glbComputeFallbackNormals(positions: List<Vec3f>, indices: List<UInt32>) returns List<Vec3f> effects [alloc]
+  do
+    let vertexCount = listLength(positions)
+    var accumulated: List<Vec3f> = listNew()
+    for index in 0..vertexCount
+      listPush(edit accumulated, vec3fNew(0.0, 0.0, 0.0))
+    end
+    let triangleCount = listLength(indices) / 3
+    for triangleIndex in 0..triangleCount
+      let firstIndex = listGet(indices, triangleIndex * 3) as Int
+      let secondIndex = listGet(indices, triangleIndex * 3 + 1) as Int
+      let thirdIndex = listGet(indices, triangleIndex * 3 + 2) as Int
+      let firstPoint = listGet(positions, firstIndex)
+      let secondPoint = listGet(positions, secondIndex)
+      let thirdPoint = listGet(positions, thirdIndex)
+      let crossProduct = vec3fCross(vec3fSub(secondPoint, firstPoint), vec3fSub(thirdPoint, firstPoint))
+      if vec3fLength(crossProduct) > 0.0000001
+        let faceNormal = vec3fNormalize(crossProduct)
+        let nextFirst = vec3fAdd(listGet(accumulated, firstIndex), faceNormal)
+        let nextSecond = vec3fAdd(listGet(accumulated, secondIndex), faceNormal)
+        let nextThird = vec3fAdd(listGet(accumulated, thirdIndex), faceNormal)
+        listSet(edit accumulated, firstIndex, nextFirst)
+        listSet(edit accumulated, secondIndex, nextSecond)
+        listSet(edit accumulated, thirdIndex, nextThird)
+      end
+    end
+    var normals: List<Vec3f> = listNew()
+    for index in 0..vertexCount
+      let sum = listGet(accumulated, index)
+      if vec3fLength(sum) > 0.0000001
+        listPush(edit normals, vec3fNormalize(sum))
+      else
+        listPush(edit normals, vec3fNew(0.0, 1.0, 0.0))
+      end
+    end
+    return normals
+  end
+
+  private function decodeOnePrimitive(
+    context: PrimitiveDecodeContext,
+    target: GlbPrimitiveTarget
+  ) returns Result<MeshBuffer3d, GlbError>
+    effects [alloc]
+  do
+    let attributesId = match objectGet(context.document, target.primitiveId, "attributes")
+      case Some(foundId)
+        foundId
+      case None
+        return Err(GlbInvalidJson(reason: "GLB mesh primitive missing attributes object"))
+    end
+    let positionAccessor = match glbJsonFieldWhole(context.document, attributesId, "POSITION")
+      case Some(foundIndex)
+        foundIndex
+      case None
+        return Err(GlbInvalidJson(reason: "GLB mesh primitive missing POSITION accessor"))
+    end
+    let positions = try glbDecodeVector3Accessor(context.binaryData, context.tables, positionAccessor)
+    let vertexCount = listLength(positions)
+    var indices: List<UInt32> = listNew()
+    match glbJsonFieldWhole(context.document, target.primitiveId, "indices")
+      case Some(indexAccessor)
+        indices = try glbDecodeIndexAccessor(context.binaryData, context.tables, indexAccessor)
+      case None
+        for vertexIndex in 0..vertexCount
+          listPush(edit indices, vertexIndex as UInt32)
+        end
+    end
+    for indexStep in 0..listLength(indices)
+      let vertexIndex = listGet(indices, indexStep) as Int
+      if vertexIndex < 0 or vertexIndex >= vertexCount
+        return Err(GlbOutOfBounds(reason: "GLB primitive index exceeds POSITION vertex count"))
+      end
+    end
+    var normals: List<Vec3f> = listNew()
+    match glbJsonFieldWhole(context.document, attributesId, "NORMAL")
+      case Some(normalAccessor)
+        normals = try glbDecodeVector3Accessor(context.binaryData, context.tables, normalAccessor)
+        if listLength(normals) != vertexCount
+          return Err(GlbOutOfBounds(reason: "GLB NORMAL count does not match POSITION count"))
+        end
+      case None
+        normals = glbComputeFallbackNormals(positions, indices)
+    end
+    var texCoords: List<Vec2f> = listNew()
+    match glbJsonFieldWhole(context.document, attributesId, "TEXCOORD_0")
+      case Some(texCoordAccessor)
+        texCoords = try glbDecodeVector2Accessor(context.binaryData, context.tables, texCoordAccessor)
+        if listLength(texCoords) != vertexCount
+          return Err(GlbOutOfBounds(reason: "GLB TEXCOORD_0 count does not match POSITION count"))
+        end
+      case None
+        for vertexIndex in 0..vertexCount
+          listPush(edit texCoords, vec2fNew(0.0, 0.0))
+        end
+    end
+    var vertices: List<Vertex3d> = listNew()
+    for vertexIndex in 0..vertexCount
+      listPush(edit vertices, Vertex3d(
+        position: listGet(positions, vertexIndex),
+        normal: listGet(normals, vertexIndex),
+        texCoord: listGet(texCoords, vertexIndex),
+      ))
+    end
+    return Ok(meshBuildFromVertices(target.meshName, vertices, indices))
+  end
+
+  private function decodeMeshes(
+    document: JsonDoc,
+    binaryData: Bytes,
+    tables: GlbDecodedTables
+  ) returns Result<GlbMeshDecodeBundle, GlbError>
+    effects [alloc]
+  do
+    let context = PrimitiveDecodeContext(document: document, binaryData: binaryData, tables: tables)
+    let meshIds = glbJsonFieldArray(document, root(document), "meshes")
+    var meshes: List<MeshBuffer3d> = listNew()
+    var materialIndices: List<Int32> = listNew()
+    for meshIndex in 0..listLength(meshIds)
+      let meshId = listGet(meshIds, meshIndex)
+      let meshName = unwrapOr(glbJsonFieldString(document, meshId, "name"), "mesh")
+      let primitiveIds = glbJsonFieldArray(document, meshId, "primitives")
+      for primitiveStep in 0..listLength(primitiveIds)
+        let primitiveId = listGet(primitiveIds, primitiveStep)
+        let target = GlbPrimitiveTarget(meshName: meshName, primitiveId: primitiveId)
+        let mesh = try decodeOnePrimitive(context, target)
+        let materialIndex = unwrapOr(glbJsonFieldWhole(document, primitiveId, "material"), -1)
+        listPush(edit meshes, mesh)
+        listPush(edit materialIndices, materialIndex as Int32)
+      end
+    end
+    return Ok(GlbMeshDecodeBundle(meshes: meshes, meshMaterialIndices: materialIndices))
+  end
+
+  private function decodeNodeLocalMatrix(document: JsonDoc, entryId: Int) returns Mat4f effects [alloc]
+  do
+    let matrixValues = glbJsonFieldFloat32List(document, entryId, "matrix")
+    if listLength(matrixValues) >= 16
+      return mat4fNew(vec4fNew(listGet(matrixValues, 0), listGet(matrixValues, 1), listGet(matrixValues, 2), listGet(matrixValues, 3)), vec4fNew(listGet(matrixValues, 4), listGet(matrixValues, 5), listGet(matrixValues, 6), listGet(matrixValues, 7)), vec4fNew(listGet(matrixValues, 8), listGet(matrixValues, 9), listGet(matrixValues, 10), listGet(matrixValues, 11)), vec4fNew(listGet(matrixValues, 12), listGet(matrixValues, 13), listGet(matrixValues, 14), listGet(matrixValues, 15)))
+    end
+    var translation = vec3fNew(0.0, 0.0, 0.0)
+    let translationValues = glbJsonFieldFloat32List(document, entryId, "translation")
+    if listLength(translationValues) >= 3
+      translation = vec3fNew(listGet(translationValues, 0), listGet(translationValues, 1), listGet(translationValues, 2))
+    end
+    var rotation = quatfIdentity()
+    let rotationValues = glbJsonFieldFloat32List(document, entryId, "rotation")
+    if listLength(rotationValues) >= 4
+      rotation = Quatf(
+        axisX: listGet(rotationValues, 0),
+        axisY: listGet(rotationValues, 1),
+        axisZ: listGet(rotationValues, 2),
+        scalarW: listGet(rotationValues, 3),
+      )
+    end
+    var scaleFactors = vec3fNew(1.0, 1.0, 1.0)
+    let scaleValues = glbJsonFieldFloat32List(document, entryId, "scale")
+    if listLength(scaleValues) >= 3
+      scaleFactors = vec3fNew(listGet(scaleValues, 0), listGet(scaleValues, 1), listGet(scaleValues, 2))
+    end
+    return mat4fMul(mat4fTranslation(translation), mat4fMul(mat4fFromQuatf(rotation), mat4fScale(scaleFactors)))
+  end
+
+  private function decodeNodes(document: JsonDoc, rootId: Int) returns List<GlbNode> effects [alloc]
+  do
+    let entryIds = glbJsonFieldArray(document, rootId, "nodes")
+    let nodeCount = listLength(entryIds)
+    var nodes: List<GlbNode> = listNew()
+    for index in 0..nodeCount
+      let entryId = listGet(entryIds, index)
+      listPush(edit nodes, GlbNode(
+        name: unwrapOr(glbJsonFieldString(document, entryId, "name"), ""),
+        meshIndex: unwrapOr(glbJsonFieldWhole(document, entryId, "mesh"), -1) as Int32,
+        parentIndex: -1,
+        localMatrix: decodeNodeLocalMatrix(document, entryId),
+      ))
+    end
+    for parentIndex in 0..nodeCount
+      let childIds = glbJsonFieldArray(document, listGet(entryIds, parentIndex), "children")
+      for childStep in 0..listLength(childIds)
+        match asInt(document, listGet(childIds, childStep))
+          case None
+            let _ = 0
+          case Some(childRaw)
+            let childIndex = childRaw as Int
+            if childIndex >= 0 and childIndex < nodeCount
+              let childNode = listGet(nodes, childIndex)
+              listSet(edit nodes, childIndex, GlbNode(
+                name: childNode.name,
+                meshIndex: childNode.meshIndex,
+                parentIndex: parentIndex as Int32,
+                localMatrix: childNode.localMatrix,
+              ))
+            end
+        end
+      end
+    end
+    return nodes
+  end
+
+  function glbLoad(data: Bytes) returns Result<GlbAsset, GlbError> effects [alloc]
+  do
+    let dataLength = bytesLength(data)
+    if dataLength < 12
+      return Err(GlbInvalidHeader(reason: "GLB buffer shorter than 12-byte header"))
+    end
+    let magic = glbReadU32Le(data, 0)
+    if magic != 1179937895
+      return Err(GlbInvalidHeader(reason: "GLB magic must be 0x46546C67 ('glTF')"))
+    end
+    let version = glbReadU32Le(data, 4)
+    if version != 2
+      return Err(GlbInvalidHeader(reason: "GLB version must be 2"))
+    end
+    let totalLength = glbReadU32Le(data, 8) as Int
+    if totalLength < 20 or totalLength > dataLength
+      return Err(GlbInvalidHeader(reason: "GLB totalLength is out of buffer bounds"))
+    end
+    let jsonChunkLength = glbReadU32Le(data, 12) as Int
+    let jsonChunkType = glbReadU32Le(data, 16)
+    if jsonChunkType != 1313821514
+      return Err(GlbInvalidChunk(reason: "GLB chunk 0 type must be 0x4E4F534A ('JSON')"))
+    end
+    if jsonChunkLength <= 0 or 20 + jsonChunkLength > totalLength
+      return Err(GlbInvalidChunk(reason: "GLB JSON chunk exceeds totalLength"))
+    end
+    let jsonText = bytesIntoString(take bytesSlice(data, 20, 20 + jsonChunkLength))
+    let document = match parse(jsonText)
+      case Ok(parsed)
+        parsed
+      case Err(_)
+        return Err(GlbInvalidJson(reason: "GLB JSON chunk failed to parse"))
+    end
+    let binaryChunkHeaderOffset = 20 + jsonChunkLength
+    var binaryData = bytesNew()
+    if binaryChunkHeaderOffset < totalLength
+      if binaryChunkHeaderOffset + 8 > totalLength
+        return Err(GlbInvalidChunk(reason: "GLB BIN chunk header truncated"))
+      end
+      let binaryChunkLength = glbReadU32Le(data, binaryChunkHeaderOffset) as Int
+      let binaryChunkType = glbReadU32Le(data, binaryChunkHeaderOffset + 4)
+      if binaryChunkType != 5130562
+        return Err(GlbInvalidChunk(reason: "GLB chunk 1 type must be 0x004E4942 ('BIN')"))
+      end
+      let binaryStart = binaryChunkHeaderOffset + 8
+      if binaryChunkLength < 0 or binaryStart + binaryChunkLength > totalLength
+        return Err(GlbInvalidChunk(reason: "GLB BIN chunk payload exceeds totalLength"))
+      end
+      binaryData = bytesSlice(data, binaryStart, binaryStart + binaryChunkLength)
+    end
+    let tables = try glbParseTables(document, root(document), bytesLength(binaryData))
+    let materials = try decodeMaterials(document, binaryData, tables)
+    let meshBundle = try decodeMeshes(document, binaryData, tables)
+    let nodes = decodeNodes(document, root(document))
+    let _ = bytesDrop(take binaryData)
+    return Ok(GlbAsset(
+      meshes: meshBundle.meshes,
+      materials: materials,
+      meshMaterialIndices: meshBundle.meshMaterialIndices,
+      nodes: nodes,
+    ))
+  end
+end

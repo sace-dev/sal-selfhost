@@ -1,0 +1,411 @@
+namespace stdlib.platform.metal_core
+  use stdlib::platform::objc
+
+  -- Pure-SAL Metal 3 instanced, textured, alpha-blended 2D rendering extension.
+  -- Shares `stdlib.platform.metal_core` so callers only need `use stdlib::platform::metal_core`.
+  -- Unified 2D GPU Binding Contract:
+  --   buffer(0): uniform buffer (Draw2dUniform)
+  --   buffer(1): read-only storage buffer of 64-byte Draw2dInstance records
+  --   texture(0) + sampler(0): RGBA8 texture atlas + linear clamp-to-edge sampler
+  --   draw: 6 vertices x instanceCount in ONE single instanced triangle-list draw call.
+
+  record MetalTextureUpload
+    width: Int32
+    height: Int32
+    pixels: List<UInt8>
+  end
+
+  record MetalScissorOption
+    enabled: Bool
+    originX: UInt64
+    originY: UInt64
+    width: UInt64
+    height: UInt64
+  end
+
+  record MetalInstanced2dPass
+    pipeline: MetalPipeline
+    clearColor: MtlClearColor
+    uniformBytes: List<UInt8>
+    instanceBytes: List<UInt8>
+    instanceCount: UInt64
+    texture: UInt64
+    sampler: UInt64
+    scissor: MetalScissorOption
+  end
+
+  private record MetalRingSlices
+    ringBuffer: UInt64
+    instanceOffset: UInt64
+    hasUniforms: Bool
+    hasInstances: Bool
+  end
+
+  private record MetalEncode2dTarget
+    commandQueue: UInt64
+    texture: UInt64
+    width: Int32
+    height: Int32
+    drawable: UInt64
+  end
+
+  function metalNoScissor() returns MetalScissorOption
+  do
+    return MetalScissorOption(false, 0, 0, 0, 0)
+  end
+
+  private function alignUp256(byteCount: Int) returns Int
+  do
+    if byteCount <= 0
+      return 0
+    end
+    return (byteCount + 255) / 256 * 256
+  end
+
+  private function uploadTexturePixels(texture: UInt64, upload: MetalTextureUpload, take staging: Memory<UInt8>)
+    effects [alloc, ffi]
+  do
+    let expectedBytes = upload.width as Int * upload.height as Int * 4
+    let sourceAddress = unsafe do
+      memoryAsRawPtr(staging)
+    end
+    var destination: Memory<UInt8> = unsafe do
+      memoryFromAddress<UInt8>(sourceAddress, expectedBytes as Int64)
+    end
+    for index in 0..expectedBytes
+      let channelByte = listGet(upload.pixels, index)
+      memoryWrite(edit destination, index as Int64, take channelByte)
+    end
+    unsafe do
+      memoryForget(take destination)
+    end
+    let region = MtlRegion(0, 0, 0, upload.width as UInt64, upload.height as UInt64, 1)
+    let replaceRequest = ObjcTextureReplaceRequest(region, 0, sourceAddress, (upload.width as Int * 4) as UInt64)
+    objcSendTextureReplaceRegion(ObjcTarget(texture, objcSelector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")), replaceRequest)
+    memoryFree(take staging)
+  end
+
+  function metalCreateTextureRgba8(context: MetalContext, upload: MetalTextureUpload) returns Result<UInt64, String>
+    effects [alloc, ffi]
+  default
+    return Err("Metal is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal is only available on Apple platforms")
+    end
+    if context.device == 0 or upload.width <= 0 or upload.height <= 0
+      return Err("Metal RGBA8 texture requires active device and positive dimensions")
+    end
+    let expectedBytes = upload.width as Int * upload.height as Int * 4
+    if listLength(upload.pixels) < expectedBytes
+      return Err("Metal RGBA8 texture pixel buffer is smaller than width * height * 4")
+    end
+    let pool = objcAutoreleasePush()
+    let descriptorClass = objcClass("MTLTextureDescriptor")
+    let factorySelector = objcSelector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    let format = metalPixelFormatRgba8Unorm()
+    let textureDescriptor = objcSendTextureCreate2D(ObjcTarget(descriptorClass, factorySelector), ObjcTexture2DRequest(format, upload.width as UInt64, upload.height as UInt64, false))
+    if textureDescriptor == 0
+      objcAutoreleasePop(pool)
+      return Err("Metal failed to create sampled texture descriptor")
+    end
+    objcSendVoid1(ObjcTarget(textureDescriptor, objcSelector("setUsage:")), 1)
+    objcSendVoid1(ObjcTarget(textureDescriptor, objcSelector("setStorageMode:")), 0)
+    let texture = objcSendHandle1(ObjcTarget(context.device, objcSelector("newTextureWithDescriptor:")), textureDescriptor)
+    if texture == 0
+      objcAutoreleasePop(pool)
+      return Err("Metal failed to allocate sampled RGBA8 texture")
+    end
+    match memoryAllocate<UInt8>(expectedBytes as Int64)
+      case None
+        objcRelease(texture)
+        objcAutoreleasePop(pool)
+        return Err("failed to allocate Metal texture staging memory")
+      case Some(staging)
+        uploadTexturePixels(texture, upload, take staging)
+        objcAutoreleasePop(pool)
+        return Ok(texture)
+    end
+  end
+
+  function metalCreateWhitePixelTexture(context: MetalContext) returns Result<UInt64, String> effects [alloc, ffi]
+  do
+    var whitePixels: List<UInt8> = listNew()
+    listPush(edit whitePixels, 255 as UInt8)
+    listPush(edit whitePixels, 255 as UInt8)
+    listPush(edit whitePixels, 255 as UInt8)
+    listPush(edit whitePixels, 255 as UInt8)
+    return metalCreateTextureRgba8(context, MetalTextureUpload(1, 1, whitePixels))
+  end
+
+  function metalCreateLinearSampler(context: MetalContext) returns Result<UInt64, String> effects [alloc, ffi]
+  default
+    return Err("Metal is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal is only available on Apple platforms")
+    end
+    if context.device == 0
+      return Err("Metal linear sampler requires active device")
+    end
+    let pool = objcAutoreleasePush()
+    let samplerClass = objcClass("MTLSamplerDescriptor")
+    let rawSampler = objcSendHandle0(ObjcTarget(samplerClass, objcSelector("alloc")))
+    let samplerDescriptor = objcSendHandle0(ObjcTarget(rawSampler, objcSelector("init")))
+    if samplerDescriptor == 0
+      objcAutoreleasePop(pool)
+      return Err("Metal failed to create sampler descriptor")
+    end
+    objcSendVoid1(ObjcTarget(samplerDescriptor, objcSelector("setMinFilter:")), 1)
+    objcSendVoid1(ObjcTarget(samplerDescriptor, objcSelector("setMagFilter:")), 1)
+    objcSendVoid1(ObjcTarget(samplerDescriptor, objcSelector("setMipFilter:")), 0)
+    objcSendVoid1(ObjcTarget(samplerDescriptor, objcSelector("setSAddressMode:")), 0)
+    objcSendVoid1(ObjcTarget(samplerDescriptor, objcSelector("setTAddressMode:")), 0)
+    let sampler = objcSendHandle1(ObjcTarget(context.device, objcSelector("newSamplerStateWithDescriptor:")), samplerDescriptor)
+    objcRelease(samplerDescriptor)
+    objcAutoreleasePop(pool)
+    if sampler == 0
+      return Err("Metal failed to create linear sampler state")
+    end
+    return Ok(sampler)
+  end
+
+  function metalDestroyResource(handle: UInt64) effects [alloc, ffi]
+  default
+    return
+  target(native)
+    if (targetOs() == "darwin" or targetOs() == "ios") and handle != 0
+      objcRelease(handle)
+    end
+  end
+
+  private function writeRingUniformAndInstances(
+    context: MetalContext,
+    uniformBytes: List<UInt8>,
+    instanceBytes: List<UInt8>
+  ) returns Result<MetalRingSlices, String>
+    effects [alloc, ffi]
+  do
+    if context.frameSlot < 0 or context.frameSlot >= 3
+      return Err("Metal frame slot out of range")
+    end
+    let ringBuffer = arrayGet(context.ringBuffers, context.frameSlot)
+    if ringBuffer == 0
+      return Err("Metal ring buffer handle is null")
+    end
+    let uniformLength = listLength(uniformBytes)
+    let instanceLength = listLength(instanceBytes)
+    let instanceOffset = alignUp256(uniformLength)
+    let totalBytes = instanceOffset + instanceLength
+    if totalBytes > context.ringCapacityBytes
+      return Err("Metal 2D batch exceeds ring buffer capacity")
+    end
+    if totalBytes > 0
+      let contentsAddress = objcSendHandle0(ObjcTarget(ringBuffer, objcSelector("contents")))
+      if contentsAddress == 0
+        return Err("Metal shared ring buffer contents returned null")
+      end
+      var destination: Memory<UInt8> = unsafe do
+        memoryFromAddress<UInt8>(contentsAddress, totalBytes as Int64)
+      end
+      for index in 0..uniformLength
+        let byteValue = listGet(uniformBytes, index)
+        memoryWrite(edit destination, index as Int64, take byteValue)
+      end
+      for index in 0..instanceLength
+        let byteValue = listGet(instanceBytes, index)
+        memoryWrite(edit destination, (instanceOffset + index) as Int64, take byteValue)
+      end
+      unsafe do
+        memoryForget(take destination)
+      end
+    end
+    return Ok(MetalRingSlices(ringBuffer, instanceOffset as UInt64, uniformLength > 0, instanceLength > 0))
+  end
+
+  private function encodeAndSubmitInstanced2d(
+    context: MetalContext,
+    target: MetalEncode2dTarget,
+    pass: MetalInstanced2dPass
+  ) returns Result<UInt64, String>
+    effects [alloc, ffi]
+  do
+    let slices = match writeRingUniformAndInstances(context, pass.uniformBytes, pass.instanceBytes)
+      case Ok(written)
+        written
+      case Err(reason)
+        return Err(reason)
+    end
+    var ownedTexture: UInt64 = 0
+    let boundTexture = if pass.texture != 0
+      pass.texture
+    else
+      match metalCreateWhitePixelTexture(context)
+        case Ok(created)
+          ownedTexture = created
+          created
+        case Err(reason)
+          return Err(reason)
+      end
+    end
+    var ownedSampler: UInt64 = 0
+    let boundSampler = if pass.sampler != 0
+      pass.sampler
+    else
+      match metalCreateLinearSampler(context)
+        case Ok(created)
+          ownedSampler = created
+          created
+        case Err(reason)
+          objcRelease(ownedTexture)
+          return Err(reason)
+      end
+    end
+    let passClass = objcClass("MTLRenderPassDescriptor")
+    let renderPass = objcSendHandle0(ObjcTarget(passClass, objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      objcRelease(ownedSampler)
+      objcRelease(ownedTexture)
+      return Err("Metal failed to create render pass descriptor")
+    end
+    let colorAttachments = objcSendHandle0(ObjcTarget(renderPass, objcSelector("colorAttachments")))
+    let attachmentZero = objcSendHandle1(ObjcTarget(colorAttachments, objcSelector("objectAtIndexedSubscript:")), 0)
+    objcSendVoid1(ObjcTarget(attachmentZero, objcSelector("setTexture:")), target.texture)
+    objcSendVoid1(ObjcTarget(attachmentZero, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(attachmentZero, objcSelector("setStoreAction:")), 1)
+    objcSendVoidClearColor(ObjcTarget(attachmentZero, objcSelector("setClearColor:")), pass.clearColor)
+    let commandBuffer = objcSendHandle0(ObjcTarget(target.commandQueue, objcSelector("commandBuffer")))
+    if commandBuffer == 0
+      objcRelease(ownedSampler)
+      objcRelease(ownedTexture)
+      return Err("Metal failed to create command buffer")
+    end
+    let encoder = objcSendHandle1(ObjcTarget(commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      objcRelease(ownedSampler)
+      objcRelease(ownedTexture)
+      return Err("Metal failed to create render command encoder")
+    end
+    if target.width > 0 and target.height > 0
+      let viewport = MtlViewport(0.0, 0.0, target.width as Float64, target.height as Float64, 0.0, 1.0)
+      objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    end
+    if pass.scissor.enabled
+      let scissorRect = MtlScissorRect(pass.scissor.originX, pass.scissor.originY, pass.scissor.width, pass.scissor.height)
+      objcSendVoidScissorRect(ObjcTarget(encoder, objcSelector("setScissorRect:")), scissorRect)
+    end
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), pass.pipeline.pipelineState)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let fragmentBufferSelector = objcSelector("setFragmentBuffer:offset:atIndex:")
+    if slices.hasUniforms
+      objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(slices.ringBuffer, 0, 0))
+      objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(slices.ringBuffer, 0, 0))
+    end
+    if slices.hasInstances
+      objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(slices.ringBuffer, slices.instanceOffset, 1))
+      objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(slices.ringBuffer, slices.instanceOffset, 1))
+    end
+    objcSendVoid2(ObjcTarget(encoder, objcSelector("setFragmentTexture:atIndex:")), boundTexture, 0)
+    objcSendVoid2(ObjcTarget(encoder, objcSelector("setFragmentSamplerState:atIndex:")), boundSampler, 0)
+    if pass.instanceCount > 0
+      let drawSelector = objcSelector("drawPrimitives:vertexStart:vertexCount:instanceCount:")
+      objcSendVoid4(ObjcTarget(encoder, drawSelector), ObjcFourHandles(3, 0, 6, pass.instanceCount))
+    end
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    if target.drawable != 0
+      objcSendVoid1(ObjcTarget(commandBuffer, objcSelector("presentDrawable:")), target.drawable)
+    end
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("commit")))
+    objcRelease(ownedSampler)
+    objcRelease(ownedTexture)
+    return Ok(commandBuffer)
+  end
+
+  function metalRenderInstanced2dOffscreen(
+    edit context: MetalContext,
+    target: MetalRenderTarget,
+    pass: MetalInstanced2dPass
+  ) returns Result<MetalReadback, String>
+    effects [alloc, ffi]
+  default
+    return Err("Metal is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal is only available on Apple platforms")
+    end
+    if context.commandQueue == 0 or target.texture == 0 or pass.pipeline.pipelineState == 0
+      return Err("Metal 2D offscreen render requires valid context, target, and pipeline")
+    end
+    let pool = objcAutoreleasePush()
+    let encodeTarget = MetalEncode2dTarget(context.commandQueue, target.texture, target.width, target.height, 0)
+    let commandBuffer = match encodeAndSubmitInstanced2d(context, encodeTarget, pass)
+      case Err(reason)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+      case Ok(submitted)
+        submitted
+    end
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("waitUntilCompleted")))
+    let pixelByteCount = target.width as Int * target.height as Int * 4
+    match memoryAllocate<UInt8>(pixelByteCount as Int64)
+      case None
+        objcAutoreleasePop(pool)
+        return Err("failed to allocate Metal 2D readback buffer")
+      case Some(pixelStorage)
+        let destinationAddress = unsafe do
+          memoryAsRawPtr(pixelStorage)
+        end
+        let region = MtlRegion(0, 0, 0, target.width as UInt64, target.height as UInt64, 1)
+        let readRequest = ObjcTextureReadRequest(destinationAddress, (target.width as Int * 4) as UInt64, region, 0)
+        objcSendTextureGetBytes(ObjcTarget(target.texture, objcSelector("getBytes:bytesPerRow:fromRegion:mipmapLevel:")), readRequest)
+        var pixels: List<UInt8> = listNew()
+        for index in 0..pixelByteCount
+          listPush(edit pixels, memoryRead(pixelStorage, index as Int64))
+        end
+        memoryFree(take pixelStorage)
+        context.frameSlot = (context.frameSlot + 1) % 3
+        objcAutoreleasePop(pool)
+        return Ok(MetalReadback(target.width, target.height, pixels))
+    end
+  end
+
+  function metalRenderInstanced2dLayer(
+    edit context: MetalContext,
+    metalLayer: UInt64,
+    pass: MetalInstanced2dPass
+  ) returns Result<Bool, String>
+    effects [alloc, ffi]
+  default
+    return Err("Metal is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal is only available on Apple platforms")
+    end
+    if context.commandQueue == 0 or metalLayer == 0 or pass.pipeline.pipelineState == 0
+      return Err("Metal 2D layer render requires valid context, layer, and pipeline")
+    end
+    let pool = objcAutoreleasePush()
+    let drawable = objcSendHandle0(ObjcTarget(metalLayer, objcSelector("nextDrawable")))
+    if drawable == 0
+      objcAutoreleasePop(pool)
+      return Ok(false)
+    end
+    let drawableTexture = objcSendHandle0(ObjcTarget(drawable, objcSelector("texture")))
+    if drawableTexture == 0
+      objcAutoreleasePop(pool)
+      return Ok(false)
+    end
+    let width = objcSendHandle0(ObjcTarget(drawableTexture, objcSelector("width"))) as Int32
+    let height = objcSendHandle0(ObjcTarget(drawableTexture, objcSelector("height"))) as Int32
+    let encodeTarget = MetalEncode2dTarget(context.commandQueue, drawableTexture, width, height, drawable)
+    match encodeAndSubmitInstanced2d(context, encodeTarget, pass)
+      case Err(reason)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+      case Ok(_)
+        context.frameSlot = (context.frameSlot + 1) % 3
+        objcAutoreleasePop(pool)
+        return Ok(true)
+    end
+  end
+end

@@ -1,0 +1,418 @@
+namespace stdlib.platform.metal_core
+  use stdlib::platform::objc
+
+  -- Pure-SAL Metal 3 multi-pass 3D renderer:
+  --   Pass 1 (optional): Directional shadow map (Depth32Float, store action Store)
+  --   Pass 2 (required): Main 3D PBR + Reversed-Z Depth32Float (32-byte vertices, UInt32 indices)
+  --   Pass 3 (optional): Load-preserving 2D instanced HUD overlay (MTLLoadActionLoad)
+  --   Zero-copy RGBA8 texture readback.
+
+  record MetalDraw3dCall
+    vertexBuffer: UInt64
+    indexBuffer: UInt64
+    indexCount: UInt64
+    uniformBuffer: UInt64
+    materialBuffer: UInt64
+    albedoTexture: UInt64
+    albedoSampler: UInt64
+  end
+
+  record MetalShadowPassConfig
+    enabled: Bool
+    shadowTarget: MetalRenderTarget
+    pipeline: MetalPipeline
+    depthStencilState: UInt64
+    reversedDepth: Bool
+    cullMode: UInt64
+    draws: List<MetalDraw3dCall>
+  end
+
+  record MetalHudOverlayConfig
+    enabled: Bool
+    pipeline: MetalPipeline
+    uniformBytes: List<UInt8>
+    instanceBytes: List<UInt8>
+    instanceCount: UInt64
+    texture: UInt64
+    sampler: UInt64
+    scissor: MetalScissorOption
+  end
+
+  record MetalScene3dPass
+    colorTarget: MetalRenderTarget
+    depthTarget: MetalRenderTarget
+    pipeline: MetalPipeline
+    depthStencilState: UInt64
+    clearColor: MtlClearColor
+    reversedDepth: Bool
+    cullMode: UInt64
+    shadowSampler: UInt64
+    draws: List<MetalDraw3dCall>
+    shadowPass: MetalShadowPassConfig
+    hudOverlay: MetalHudOverlayConfig
+  end
+
+  private record Metal3dFallbacks
+    whiteTexture: UInt64
+    linearSampler: UInt64
+    shadowTexture: UInt64
+    shadowSampler: UInt64
+  end
+
+  private record MetalHudRingSlices
+    ringBuffer: UInt64
+    instanceOffset: UInt64
+    hasUniforms: Bool
+    hasInstances: Bool
+  end
+
+  function metalNoShadowPass() returns MetalShadowPassConfig effects [alloc]
+  do
+    let emptyDraws: List<MetalDraw3dCall> = listNew()
+    return MetalShadowPassConfig(false, MetalRenderTarget(0, 0, 0, 0), MetalPipeline(0, 0, 0), 0, true, metalCullModeNone(), emptyDraws)
+  end
+
+  function metalNoHudOverlay() returns MetalHudOverlayConfig effects [alloc]
+  do
+    let emptyUniforms: List<UInt8> = listNew()
+    let emptyInstances: List<UInt8> = listNew()
+    return MetalHudOverlayConfig(false, MetalPipeline(0, 0, 0), emptyUniforms, emptyInstances, 0, 0, 0, metalNoScissor())
+  end
+
+  private function clearDepthFor(reversedDepth: Bool) returns Float64
+  do
+    if reversedDepth
+      return 0.0
+    end
+    return 1.0
+  end
+
+  private function writeHudRingSlices(
+    context: MetalContext,
+    hud: MetalHudOverlayConfig
+  ) returns Result<MetalHudRingSlices, String>
+    effects [alloc, ffi]
+  do
+    if context.frameSlot < 0 or context.frameSlot >= 3
+      return Err("Metal HUD frame slot out of range")
+    end
+    let ringBuffer = arrayGet(context.ringBuffers, context.frameSlot)
+    if ringBuffer == 0
+      return Err("Metal HUD ring buffer handle is null")
+    end
+    let uniformLength = listLength(hud.uniformBytes)
+    let instanceLength = listLength(hud.instanceBytes)
+    let instanceOffset = if uniformLength <= 0
+      0
+    else
+      (uniformLength + 255) / 256 * 256
+    end
+    let totalBytes = instanceOffset + instanceLength
+    if totalBytes > context.ringCapacityBytes
+      return Err("Metal HUD overlay exceeds ring buffer capacity")
+    end
+    if totalBytes > 0
+      let contentsAddress = objcSendHandle0(ObjcTarget(ringBuffer, objcSelector("contents")))
+      if contentsAddress == 0
+        return Err("Metal HUD ring buffer contents returned null")
+      end
+      var destination: Memory<UInt8> = unsafe do
+        memoryFromAddress<UInt8>(contentsAddress, totalBytes as Int64)
+      end
+      for index in 0..uniformLength
+        let byteValue = listGet(hud.uniformBytes, index)
+        memoryWrite(edit destination, index as Int64, take byteValue)
+      end
+      for index in 0..instanceLength
+        let byteValue = listGet(hud.instanceBytes, index)
+        memoryWrite(edit destination, (instanceOffset + index) as Int64, take byteValue)
+      end
+      unsafe do
+        memoryForget(take destination)
+      end
+    end
+    return Ok(MetalHudRingSlices(ringBuffer, instanceOffset as UInt64, uniformLength > 0, instanceLength > 0))
+  end
+
+  private function encodeShadowPass3d(commandBuffer: UInt64, shadow: MetalShadowPassConfig) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    if not shadow.enabled
+      return Ok(true)
+    end
+    if shadow.shadowTarget.texture == 0 or shadow.pipeline.pipelineState == 0 or shadow.depthStencilState == 0
+      return Err("Metal shadow pass requires valid shadow target, pipeline, and depth-stencil state")
+    end
+    let renderPass = objcSendHandle0(ObjcTarget(objcClass("MTLRenderPassDescriptor"), objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      return Err("Metal failed to create shadow render pass descriptor")
+    end
+    let depthAttachment = objcSendHandle0(ObjcTarget(renderPass, objcSelector("depthAttachment")))
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setTexture:")), shadow.shadowTarget.texture)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setStoreAction:")), 1)
+    objcSendVoidFloat64(ObjcTarget(depthAttachment, objcSelector("setClearDepth:")), clearDepthFor(shadow.reversedDepth))
+    let encoder = objcSendHandle1(ObjcTarget(commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      return Err("Metal failed to create shadow render command encoder")
+    end
+    let viewport = MtlViewport(0.0, 0.0, shadow.shadowTarget.width as Float64, shadow.shadowTarget.height as Float64, 0.0, 1.0)
+    objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), shadow.pipeline.pipelineState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setDepthStencilState:")), shadow.depthStencilState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setCullMode:")), shadow.cullMode)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setFrontFacingWinding:")), 1)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let drawIndexedSelector = objcSelector("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    for index in 0..listLength(shadow.draws)
+      let drawCall = listGet(shadow.draws, index)
+      if drawCall.vertexBuffer != 0 and drawCall.indexBuffer != 0 and drawCall.indexCount > 0
+        objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.vertexBuffer, 0, 0))
+        if drawCall.uniformBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.uniformBuffer, 0, 1))
+        end
+        if drawCall.materialBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.materialBuffer, 0, 2))
+        end
+        objcSendVoid5(ObjcTarget(encoder, drawIndexedSelector), ObjcFiveHandles(3, drawCall.indexCount, metalIndexTypeUInt32(), drawCall.indexBuffer, 0))
+      end
+    end
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  private function encodeMainPass3d(
+    commandBuffer: UInt64,
+    pass: MetalScene3dPass,
+    fallbacks: Metal3dFallbacks
+  ) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    let renderPass = objcSendHandle0(ObjcTarget(objcClass("MTLRenderPassDescriptor"), objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      return Err("Metal failed to create 3D render pass descriptor")
+    end
+    let colorAttachments = objcSendHandle0(ObjcTarget(renderPass, objcSelector("colorAttachments")))
+    let colorZero = objcSendHandle1(ObjcTarget(colorAttachments, objcSelector("objectAtIndexedSubscript:")), 0)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setTexture:")), pass.colorTarget.texture)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setStoreAction:")), 1)
+    objcSendVoidClearColor(ObjcTarget(colorZero, objcSelector("setClearColor:")), pass.clearColor)
+    let depthAttachment = objcSendHandle0(ObjcTarget(renderPass, objcSelector("depthAttachment")))
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setTexture:")), pass.depthTarget.texture)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setLoadAction:")), 2)
+    objcSendVoid1(ObjcTarget(depthAttachment, objcSelector("setStoreAction:")), 0)
+    objcSendVoidFloat64(ObjcTarget(depthAttachment, objcSelector("setClearDepth:")), clearDepthFor(pass.reversedDepth))
+    let encoder = objcSendHandle1(ObjcTarget(commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      return Err("Metal failed to create 3D main render command encoder")
+    end
+    let viewport = MtlViewport(0.0, 0.0, pass.colorTarget.width as Float64, pass.colorTarget.height as Float64, 0.0, 1.0)
+    objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), pass.pipeline.pipelineState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setDepthStencilState:")), pass.depthStencilState)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setCullMode:")), pass.cullMode)
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setFrontFacingWinding:")), 1)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let fragmentBufferSelector = objcSelector("setFragmentBuffer:offset:atIndex:")
+    let fragmentTextureSelector = objcSelector("setFragmentTexture:atIndex:")
+    let fragmentSamplerSelector = objcSelector("setFragmentSamplerState:atIndex:")
+    let drawIndexedSelector = objcSelector("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    objcSendVoid2(ObjcTarget(encoder, fragmentTextureSelector), fallbacks.shadowTexture, 1)
+    objcSendVoid2(ObjcTarget(encoder, fragmentSamplerSelector), fallbacks.shadowSampler, 1)
+    for index in 0..listLength(pass.draws)
+      let drawCall = listGet(pass.draws, index)
+      if drawCall.vertexBuffer != 0 and drawCall.indexBuffer != 0 and drawCall.indexCount > 0
+        objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.vertexBuffer, 0, 0))
+        if drawCall.uniformBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.uniformBuffer, 0, 1))
+          objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(drawCall.uniformBuffer, 0, 1))
+        end
+        if drawCall.materialBuffer != 0
+          objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(drawCall.materialBuffer, 0, 2))
+          objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(drawCall.materialBuffer, 0, 2))
+        end
+        let albedoTexture = if drawCall.albedoTexture != 0
+          drawCall.albedoTexture
+        else
+          fallbacks.whiteTexture
+        end
+        let albedoSampler = if drawCall.albedoSampler != 0
+          drawCall.albedoSampler
+        else
+          fallbacks.linearSampler
+        end
+        objcSendVoid2(ObjcTarget(encoder, fragmentTextureSelector), albedoTexture, 0)
+        objcSendVoid2(ObjcTarget(encoder, fragmentSamplerSelector), albedoSampler, 0)
+        objcSendVoid5(ObjcTarget(encoder, drawIndexedSelector), ObjcFiveHandles(3, drawCall.indexCount, metalIndexTypeUInt32(), drawCall.indexBuffer, 0))
+      end
+    end
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  private record HudEncodeRequest
+    commandBuffer: UInt64
+    pass: MetalScene3dPass
+    fallbacks: Metal3dFallbacks
+  end
+
+  private function encodeHudOverlayPass3d(context: MetalContext, request: HudEncodeRequest) returns Result<Bool, String>
+    effects [alloc, ffi]
+  do
+    let hud = request.pass.hudOverlay
+    if not hud.enabled or hud.instanceCount == 0
+      return Ok(true)
+    end
+    if hud.pipeline.pipelineState == 0
+      return Err("Metal 2D HUD overlay requires valid pipeline")
+    end
+    let slices = match writeHudRingSlices(context, hud)
+      case Ok(written)
+        written
+      case Err(reason)
+        return Err(reason)
+    end
+    let renderPass = objcSendHandle0(ObjcTarget(objcClass("MTLRenderPassDescriptor"), objcSelector("renderPassDescriptor")))
+    if renderPass == 0
+      return Err("Metal failed to create HUD overlay render pass descriptor")
+    end
+    let colorAttachments = objcSendHandle0(ObjcTarget(renderPass, objcSelector("colorAttachments")))
+    let colorZero = objcSendHandle1(ObjcTarget(colorAttachments, objcSelector("objectAtIndexedSubscript:")), 0)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setTexture:")), request.pass.colorTarget.texture)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setLoadAction:")), 1)
+    objcSendVoid1(ObjcTarget(colorZero, objcSelector("setStoreAction:")), 1)
+    let encoder = objcSendHandle1(ObjcTarget(request.commandBuffer, objcSelector("renderCommandEncoderWithDescriptor:")), renderPass)
+    if encoder == 0
+      return Err("Metal failed to create HUD overlay command encoder")
+    end
+    let viewport = MtlViewport(0.0, 0.0, request.pass.colorTarget.width as Float64, request.pass.colorTarget.height as Float64, 0.0, 1.0)
+    objcSendVoidViewport(ObjcTarget(encoder, objcSelector("setViewport:")), viewport)
+    if hud.scissor.enabled
+      objcSendVoidScissorRect(ObjcTarget(encoder, objcSelector("setScissorRect:")), MtlScissorRect(hud.scissor.originX, hud.scissor.originY, hud.scissor.width, hud.scissor.height))
+    end
+    objcSendVoid1(ObjcTarget(encoder, objcSelector("setRenderPipelineState:")), hud.pipeline.pipelineState)
+    let vertexBufferSelector = objcSelector("setVertexBuffer:offset:atIndex:")
+    let fragmentBufferSelector = objcSelector("setFragmentBuffer:offset:atIndex:")
+    if slices.hasUniforms
+      objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(slices.ringBuffer, 0, 0))
+      objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(slices.ringBuffer, 0, 0))
+    end
+    if slices.hasInstances
+      objcSendVoid3(ObjcTarget(encoder, vertexBufferSelector), ObjcThreeHandles(slices.ringBuffer, slices.instanceOffset, 1))
+      objcSendVoid3(ObjcTarget(encoder, fragmentBufferSelector), ObjcThreeHandles(slices.ringBuffer, slices.instanceOffset, 1))
+    end
+    let boundTexture = if hud.texture != 0
+      hud.texture
+    else
+      request.fallbacks.whiteTexture
+    end
+    let boundSampler = if hud.sampler != 0
+      hud.sampler
+    else
+      request.fallbacks.linearSampler
+    end
+    objcSendVoid2(ObjcTarget(encoder, objcSelector("setFragmentTexture:atIndex:")), boundTexture, 0)
+    objcSendVoid2(ObjcTarget(encoder, objcSelector("setFragmentSamplerState:atIndex:")), boundSampler, 0)
+    objcSendVoid4(ObjcTarget(encoder, objcSelector("drawPrimitives:vertexStart:vertexCount:instanceCount:")), ObjcFourHandles(3, 0, 6, hud.instanceCount))
+    objcSendVoid0(ObjcTarget(encoder, objcSelector("endEncoding")))
+    return Ok(true)
+  end
+
+  private function readbackTargetRgba8(target: MetalRenderTarget) returns Result<MetalReadback, String> effects [alloc, ffi]
+  do
+    let pixelByteCount = target.width as Int * target.height as Int * 4
+    match memoryAllocate<UInt8>(pixelByteCount as Int64)
+      case None
+        return Err("failed to allocate Metal 3D readback buffer")
+      case Some(pixelStorage)
+        let destinationAddress = unsafe do
+          memoryAsRawPtr(pixelStorage)
+        end
+        let region = MtlRegion(0, 0, 0, target.width as UInt64, target.height as UInt64, 1)
+        let readRequest = ObjcTextureReadRequest(destinationAddress, (target.width as Int * 4) as UInt64, region, 0)
+        objcSendTextureGetBytes(ObjcTarget(target.texture, objcSelector("getBytes:bytesPerRow:fromRegion:mipmapLevel:")), readRequest)
+        var pixels: List<UInt8> = listNew()
+        for index in 0..pixelByteCount
+          listPush(edit pixels, memoryRead(pixelStorage, index as Int64))
+        end
+        memoryFree(take pixelStorage)
+        return Ok(MetalReadback(target.width, target.height, pixels))
+    end
+  end
+
+  function metalRenderScene3dOffscreen(
+    edit context: MetalContext,
+    pass: MetalScene3dPass
+  ) returns Result<MetalReadback, String>
+    effects [alloc, ffi]
+  default
+    return Err("Metal is only available on Apple platforms")
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Err("Metal is only available on Apple platforms")
+    end
+    if context.commandQueue == 0 or pass.colorTarget.texture == 0 or pass.depthTarget.texture == 0 or pass.pipeline.pipelineState == 0 or pass.depthStencilState == 0
+      return Err("Metal 3D offscreen render requires valid context, color/depth targets, pipeline, and depth state")
+    end
+    let pool = objcAutoreleasePush()
+    let whiteTexture = match metalCreateWhitePixelTexture(context)
+      case Ok(created)
+        created
+      case Err(reason)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let linearSampler = match metalCreateLinearSampler(context)
+      case Ok(created)
+        created
+      case Err(reason)
+        objcRelease(whiteTexture)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+    end
+    let shadowTexture = if pass.shadowPass.enabled and pass.shadowPass.shadowTarget.texture != 0
+      pass.shadowPass.shadowTarget.texture
+    else
+      whiteTexture
+    end
+    let shadowSampler = if pass.shadowSampler != 0
+      pass.shadowSampler
+    else
+      linearSampler
+    end
+    let fallbacks = Metal3dFallbacks(whiteTexture, linearSampler, shadowTexture, shadowSampler)
+    let commandBuffer = objcSendHandle0(ObjcTarget(context.commandQueue, objcSelector("commandBuffer")))
+    let encodeOutcome: Result<Bool, String> = if commandBuffer == 0
+      Err("Metal failed to create 3D command buffer")
+    else
+      match encodeShadowPass3d(commandBuffer, pass.shadowPass)
+        case Err(reason)
+          Err(reason)
+        case Ok(_)
+          match encodeMainPass3d(commandBuffer, pass, fallbacks)
+            case Err(reason)
+              Err(reason)
+            case Ok(_)
+              encodeHudOverlayPass3d(context, HudEncodeRequest(commandBuffer, pass, fallbacks))
+          end
+      end
+    end
+    match encodeOutcome
+      case Err(reason)
+        objcRelease(linearSampler)
+        objcRelease(whiteTexture)
+        objcAutoreleasePop(pool)
+        return Err(reason)
+      case Ok(_)
+    end
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("commit")))
+    objcSendVoid0(ObjcTarget(commandBuffer, objcSelector("waitUntilCompleted")))
+    objcRelease(linearSampler)
+    objcRelease(whiteTexture)
+    let outcome = readbackTargetRgba8(pass.colorTarget)
+    context.frameSlot = (context.frameSlot + 1) % 3
+    objcAutoreleasePop(pool)
+    return outcome
+  end
+end

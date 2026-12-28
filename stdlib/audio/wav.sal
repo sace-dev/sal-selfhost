@@ -1,0 +1,358 @@
+namespace stdlib.audio.wav
+  use stdlib::audio
+
+  -- Pure-SAL audio sample format conversions, Q15 clip rendering, and RIFF/WAVE codec.
+
+  choice AudioSampleFormat
+    Pcm16
+    Float32Pcm
+  end
+
+  record AudioBuffer
+    sampleRate: Int32
+    channels: Int32
+    samplesPcm16: List<Int32>
+  end
+
+  choice WavError
+    WavInvalidHeader
+    WavUnsupportedFormat(reason: String)
+    WavTruncatedData
+  end
+
+  private record WavFormatChunk
+    formatTag: Int
+    channels: Int32
+    sampleRate: Int32
+    bitsPerSample: Int
+  end
+
+  private record WavDataRange
+    startOffset: Int
+    byteLength: Int
+  end
+
+  private record WavDecodedSections
+    hasFormat: Bool
+    hasData: Bool
+    format: WavFormatChunk
+    dataRange: WavDataRange
+  end
+
+  function audioPcm16ToFloat32(sample: Int32) returns Float32
+  do
+    if sample >= 32767
+      return 1.0 as Float32
+    end
+    if sample <= -32767
+      return (0.0 - 1.0) as Float32
+    end
+    return sample as Float32 / 32767.0 as Float32
+  end
+
+  function audioFloat32ToPcm16(sample: Float32) returns Int32
+  do
+    if not (sample == sample)
+      return 0
+    end
+    if sample >= 1.0 as Float32
+      return 32767
+    end
+    if sample <= (0.0 - 1.0) as Float32
+      return -32767
+    end
+    let scaled = sample * 32767.0 as Float32
+    let rounded = if scaled >= 0.0 as Float32
+      (scaled + 0.5 as Float32) as Int32
+    else
+      (scaled - 0.5 as Float32) as Int32
+    end
+    if rounded > 32767
+      return 32767
+    end
+    if rounded < -32767
+      return -32767
+    end
+    return rounded
+  end
+
+  function audioRenderSineClip(frequencyHz: Int32, sampleRate: Int32, sampleCount: Int) returns AudioBuffer
+    effects [alloc]
+  do
+    let effectiveRate = if sampleRate > 0
+      sampleRate
+    else
+      44100
+    end
+    var samples: List<Int32> = listNew()
+    if sampleCount <= 0
+      return AudioBuffer(sampleRate: effectiveRate, channels: 1, samplesPcm16: samples)
+    end
+    let attackSamples = sampleCount / 20
+    let decaySamples = sampleCount / 10
+    let releaseSamples = sampleCount / 5
+    let releaseAt = sampleCount - releaseSamples
+    let envelope = Adsr(
+      attackSamples: attackSamples as Int32,
+      decaySamples: decaySamples as Int32,
+      sustainQ10: 820,
+      releaseSamples: releaseSamples as Int32,
+    )
+    let step = phaseStep(frequencyHz, effectiveRate) as Int64
+    var phaseAccumulator: Int64 = 0
+    for index in 0..sampleCount
+      let phase = (phaseAccumulator / 256 % 1024) as Int32
+      let rawSample = sineOsc(phase)
+      let gainQ10 = adsrGainQ10(envelope, index as Int32, releaseAt as Int32)
+      listPush(edit samples, applyGainQ10(rawSample, gainQ10))
+      phaseAccumulator = (phaseAccumulator + step) % 262144
+    end
+    return AudioBuffer(sampleRate: effectiveRate, channels: 1, samplesPcm16: samples)
+  end
+
+  private function wavClampSigned16(sample: Int32) returns Int
+  do
+    if sample > 32767
+      return 32767
+    end
+    if sample < -32768
+      return -32768
+    end
+    return sample as Int
+  end
+
+  private function wavPushAscii4(edit output: Bytes, tag: String) effects [alloc]
+  do
+    for index in 0..4
+      bytesPush(edit output, stringByteAt(tag, index) as UInt8)
+    end
+  end
+
+  private function wavPushU16Le(edit output: Bytes, value: Int) effects [alloc]
+  do
+    bytesPush(edit output, (value & 255) as UInt8)
+    bytesPush(edit output, (value >> 8 & 255) as UInt8)
+  end
+
+  private function wavPushU32Le(edit output: Bytes, value: Int) effects [alloc]
+  do
+    bytesPush(edit output, (value & 255) as UInt8)
+    bytesPush(edit output, (value >> 8 & 255) as UInt8)
+    bytesPush(edit output, (value >> 16 & 255) as UInt8)
+    bytesPush(edit output, (value >> 24 & 255) as UInt8)
+  end
+
+  private function wavReadU16Le(data: Bytes, byteOffset: Int) returns Int
+  do
+    let lowByte = bytesGet(data, byteOffset) as Int
+    let highByte = bytesGet(data, byteOffset + 1) as Int
+    return lowByte | highByte << 8
+  end
+
+  private function wavReadU32Le(data: Bytes, byteOffset: Int) returns UInt32
+  do
+    let byteZero = bytesGet(data, byteOffset) as UInt32
+    let byteOne = bytesGet(data, byteOffset + 1) as UInt32
+    let byteTwo = bytesGet(data, byteOffset + 2) as UInt32
+    let byteThree = bytesGet(data, byteOffset + 3) as UInt32
+    return byteZero | byteOne << 8 | byteTwo << 16 | byteThree << 24
+  end
+
+  private function wavMatchTag4(data: Bytes, byteOffset: Int, tag: String) returns Bool
+  do
+    if byteOffset < 0 or byteOffset + 4 > bytesLength(data) or stringLength(tag) != 4
+      return false
+    end
+    for index in 0..4
+      if bytesGet(data, byteOffset + index) as Int != stringByteAt(tag, index)
+        return false
+      end
+    end
+    return true
+  end
+
+  private function wavEmptyFormatChunk() returns WavFormatChunk
+  do
+    return WavFormatChunk(formatTag: 0, channels: 0, sampleRate: 0, bitsPerSample: 0)
+  end
+
+  private function wavParseFormatChunk(data: Bytes, payloadStart: Int, chunkLength: Int) returns Result<WavFormatChunk, WavError>
+  do
+    if chunkLength < 16
+      return Err(WavInvalidHeader)
+    end
+    let formatTag = wavReadU16Le(data, payloadStart)
+    let channels = wavReadU16Le(data, payloadStart + 2)
+    let sampleRate = wavReadU32Le(data, payloadStart + 4) as Int
+    let bitsPerSample = wavReadU16Le(data, payloadStart + 14)
+    if channels <= 0 or channels > 8
+      return Err(WavUnsupportedFormat(reason: "channel count must be between 1 and 8"))
+    end
+    if sampleRate <= 0 or sampleRate > 2147483647
+      return Err(WavUnsupportedFormat(reason: "sampleRate must be positive"))
+    end
+    if formatTag == 1
+      if bitsPerSample != 16 and bitsPerSample != 8
+        return Err(WavUnsupportedFormat(reason: "unsupported PCM bit depth"))
+      end
+    else if formatTag == 3
+      if bitsPerSample != 32
+        return Err(WavUnsupportedFormat(reason: "unsupported IEEE float bit depth"))
+      end
+    else
+      return Err(WavUnsupportedFormat(reason: "unsupported WAV audio format tag"))
+    end
+    return Ok(WavFormatChunk(
+      formatTag: formatTag,
+      channels: channels as Int32,
+      sampleRate: sampleRate as Int32,
+      bitsPerSample: bitsPerSample,
+    ))
+  end
+
+  private function wavScanChunks(data: Bytes) returns Result<WavDecodedSections, WavError>
+  do
+    let totalBytes = bytesLength(data)
+    if totalBytes < 12 or not wavMatchTag4(data, 0, "RIFF") or not wavMatchTag4(data, 8, "WAVE")
+      return Err(WavInvalidHeader)
+    end
+    var hasFormat = false
+    var hasData = false
+    var format = wavEmptyFormatChunk()
+    var dataRange = WavDataRange(startOffset: 0, byteLength: 0)
+    var cursor = 12
+    while cursor + 8 <= totalBytes
+      let chunkSize = wavReadU32Le(data, cursor + 4) as Int
+      let payloadStart = cursor + 8
+      let payloadEnd = payloadStart + chunkSize
+      if chunkSize < 0 or payloadEnd > totalBytes
+        return Err(WavTruncatedData)
+      end
+      if wavMatchTag4(data, cursor, "fmt ")
+        match wavParseFormatChunk(data, payloadStart, chunkSize)
+          case Ok(parsedFormat)
+            format = parsedFormat
+            hasFormat = true
+          case Err(failure)
+            return Err(failure)
+        end
+      else if wavMatchTag4(data, cursor, "data")
+        dataRange = WavDataRange(startOffset: payloadStart, byteLength: chunkSize)
+        hasData = true
+      end
+      cursor = payloadEnd + chunkSize % 2
+    end
+    return Ok(WavDecodedSections(hasFormat: hasFormat, hasData: hasData, format: format, dataRange: dataRange))
+  end
+
+  private function wavDecodePcm8Sample(octet: UInt8) returns Int32
+  do
+    let centered = octet as Int32 - 128
+    if centered <= -127
+      return -32767
+    end
+    if centered >= 127
+      return 32767
+    end
+    return (centered as Int64 * 32767 / 127) as Int32
+  end
+
+  private function wavDecodeSamples(
+    data: Bytes,
+    format: WavFormatChunk,
+    range: WavDataRange
+  ) returns Result<List<Int32>, WavError>
+    effects [alloc]
+  do
+    let bytesPerSample = format.bitsPerSample / 8
+    let bytesPerFrame = bytesPerSample * format.channels as Int
+    if bytesPerSample <= 0 or bytesPerFrame <= 0 or range.byteLength % bytesPerFrame != 0
+      return Err(WavTruncatedData)
+    end
+    let sampleCount = range.byteLength / bytesPerSample
+    var samples: List<Int32> = listNew()
+    for index in 0..sampleCount
+      let sampleOffset = range.startOffset + index * bytesPerSample
+      if format.formatTag == 1 and format.bitsPerSample == 16
+        let raw = wavReadU16Le(data, sampleOffset)
+        let signedSample = if raw >= 32768
+          raw - 65536
+        else
+          raw
+        end
+        listPush(edit samples, signedSample as Int32)
+      else if format.formatTag == 1 and format.bitsPerSample == 8
+        listPush(edit samples, wavDecodePcm8Sample(bytesGet(data, sampleOffset)))
+      else
+        let floatSample = float32FromBits(wavReadU32Le(data, sampleOffset))
+        listPush(edit samples, audioFloat32ToPcm16(floatSample))
+      end
+    end
+    return Ok(samples)
+  end
+
+  function wavEncodePcm16(buffer: AudioBuffer) returns Result<Bytes, WavError> effects [alloc]
+  do
+    if buffer.sampleRate <= 0
+      return Err(WavUnsupportedFormat(reason: "sampleRate must be positive"))
+    end
+    if buffer.channels <= 0 or buffer.channels > 8
+      return Err(WavUnsupportedFormat(reason: "channel count must be between 1 and 8"))
+    end
+    let sampleCount = listLength(buffer.samplesPcm16)
+    let channelCount = buffer.channels as Int
+    if sampleCount % channelCount != 0
+      return Err(WavTruncatedData)
+    end
+    let dataByteLength = sampleCount * 2
+    let blockAlign = channelCount * 2
+    let byteRate = buffer.sampleRate as Int * blockAlign
+    var output = bytesNew()
+    wavPushAscii4(edit output, "RIFF")
+    wavPushU32Le(edit output, 36 + dataByteLength)
+    wavPushAscii4(edit output, "WAVE")
+    wavPushAscii4(edit output, "fmt ")
+    wavPushU32Le(edit output, 16)
+    wavPushU16Le(edit output, 1)
+    wavPushU16Le(edit output, channelCount)
+    wavPushU32Le(edit output, buffer.sampleRate as Int)
+    wavPushU32Le(edit output, byteRate)
+    wavPushU16Le(edit output, blockAlign)
+    wavPushU16Le(edit output, 16)
+    wavPushAscii4(edit output, "data")
+    wavPushU32Le(edit output, dataByteLength)
+    for index in 0..sampleCount
+      let clamped = wavClampSigned16(listGet(buffer.samplesPcm16, index))
+      let encoded = if clamped < 0
+        clamped + 65536
+      else
+        clamped
+      end
+      wavPushU16Le(edit output, encoded)
+    end
+    return Ok(output)
+  end
+
+  function wavDecode(data: Bytes) returns Result<AudioBuffer, WavError> effects [alloc]
+  do
+    let sections = match wavScanChunks(data)
+      case Ok(parsed)
+        parsed
+      case Err(failure)
+        return Err(failure)
+    end
+    if not sections.hasFormat
+      return Err(WavInvalidHeader)
+    end
+    if not sections.hasData
+      return Err(WavTruncatedData)
+    end
+    let samples = match wavDecodeSamples(data, sections.format, sections.dataRange)
+      case Ok(decodedSamples)
+        decodedSamples
+      case Err(failure)
+        return Err(failure)
+    end
+    return Ok(AudioBuffer(sampleRate: sections.format.sampleRate, channels: sections.format.channels, samplesPcm16: samples))
+  end
+end

@@ -1,4 +1,4 @@
-// WebGL2 Tier-2 render-pass fallback binding distinct compiled pipeline programs (`clear`, `scissor`, `draw`, `drawIndexed`).
+// WebGL2 Tier-2 render-pass fallback binding distinct compiled pipeline programs (`clear`, `DEPTH_TEST`, `scissor`, `draw`, `drawIndexed`).
 import { compileWebGl2Pipeline, translateShaderToGlsl300 } from "./gpu_wgsl_glsl.mjs";
 export { compileWebGl2Pipeline, translateShaderToGlsl300 };
 
@@ -8,23 +8,36 @@ const GL_FORMAT_INFO = {
   uint32: [1, 0x1405, true], uint32x2: [2, 0x1405, true], uint32x3: [3, 0x1405, true], uint32x4: [4, 0x1405, true],
 };
 
-export function createWebGl2RenderPass(canvas, clearColor) {
+export function createWebGl2RenderPass(canvas, clearColor, depthOpts = null) {
   if (!canvas || typeof canvas.getContext !== "function") return null;
-  const gl = canvas.getContext("webgl2", { alpha: true, antialias: true, powerPreference: "high-performance" });
+  const gl = canvas.getContext("webgl2", { alpha: true, antialias: true, depth: true, powerPreference: "high-performance" });
   if (!gl) return null;
   const width = Math.max(1, Number(canvas.width || 1)), height = Math.max(1, Number(canvas.height || 1));
-  let scissorActive = false, indexType = gl.UNSIGNED_SHORT ?? 0x1403, indexStride = 2, activeRecord = null;
+  const depthEnabled = Boolean(depthOpts?.depthEnabled), loadColor = Boolean(depthOpts?.loadColor), depthOnly = Boolean(depthOpts?.depthOnly);
+  let scissorActive = false, cullActive = false, indexType = gl.UNSIGNED_SHORT ?? 0x1403, indexStride = 2, activeRecord = null;
   gl.viewport?.(0, 0, width, height);
   gl.disable?.(gl.SCISSOR_TEST);
-  gl.clearColor?.(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
-  gl.clear?.(gl.COLOR_BUFFER_BIT ?? 0x4000);
-  gl.enable?.(gl.BLEND);
-  gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  let clearMask = 0;
+  if (!loadColor && !depthOnly) {
+    gl.clearColor?.(clearColor.r, clearColor.g, clearColor.b, clearColor.a);
+    clearMask |= (gl.COLOR_BUFFER_BIT ?? 0x4000);
+  }
+  if (depthEnabled) {
+    gl.enable?.(gl.DEPTH_TEST ?? 0x0B71);
+    gl.depthMask?.(true);
+    gl.depthFunc?.(depthOpts?.reversedDepth ? (gl.GEQUAL ?? 0x0206) : (gl.LEQUAL ?? 0x0203));
+    gl.clearDepth?.(typeof depthOpts?.depthClear === "number" ? depthOpts.depthClear : 0.0);
+    clearMask |= (gl.DEPTH_BUFFER_BIT ?? 0x0100);
+  } else {
+    gl.disable?.(gl.DEPTH_TEST ?? 0x0B71);
+  }
+  if (clearMask !== 0) gl.clear?.(clearMask);
+  if (depthEnabled) { gl.disable?.(gl.BLEND); } else { gl.enable?.(gl.BLEND); gl.blendFunc?.(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
   return {
     backend: "webgl2",
     setPipeline(record) {
       if (!record) return;
-      if (!record.program && !record.glProgram && record.code) {
+      if (!record.program && !record.glProgram && record.code && record.fsEntry) {
         const compiled = compileWebGl2Pipeline(gl, record.code, record.vsEntry, record.fsEntry);
         if (compiled?.program) {
           record.program = compiled.program; record.glProgram = compiled.program;
@@ -32,6 +45,12 @@ export function createWebGl2RenderPass(canvas, clearColor) {
         }
       }
       activeRecord = record;
+      if (record.is3d) {
+        gl.depthMask?.(record.depthWriteEnabled !== false);
+        gl.depthFunc?.(record.reversedDepth ? (gl.GEQUAL ?? 0x0206) : (gl.LEQUAL ?? 0x0203));
+        if (record.cullBack) { gl.enable?.(gl.CULL_FACE ?? 0x0B44); gl.cullFace?.(gl.BACK ?? 0x0405); cullActive = true; }
+        else if (cullActive) { gl.disable?.(gl.CULL_FACE ?? 0x0B44); cullActive = false; }
+      }
       const program = record.program ?? record.glProgram ?? null;
       if (program) gl.useProgram?.(program);
     },
@@ -76,6 +95,6 @@ export function createWebGl2RenderPass(canvas, clearColor) {
       if (instanceCount > 1 && typeof gl.drawElementsInstanced === "function") gl.drawElementsInstanced(mode, indexCount, indexType, byteOffset, instanceCount);
       else gl.drawElements?.(mode, indexCount, indexType, byteOffset);
     },
-    end() { if (scissorActive) gl.disable?.(gl.SCISSOR_TEST); gl.flush?.(); },
+    end() { if (scissorActive) gl.disable?.(gl.SCISSOR_TEST); if (cullActive) gl.disable?.(gl.CULL_FACE ?? 0x0B44); if (depthEnabled) gl.disable?.(gl.DEPTH_TEST ?? 0x0B71); gl.flush?.(); },
   };
 }
