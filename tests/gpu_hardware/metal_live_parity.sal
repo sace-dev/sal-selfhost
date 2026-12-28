@@ -1,0 +1,404 @@
+namespace tests.gpu_hardware.metal_live_parity
+  use util::text
+
+  use backends::devices::msl_mesh_coopmat
+
+  use stdlib::gpu
+
+  use stdlib::gpu::metal
+
+  use stdlib::tensor
+
+  extern function sal_parity_shader_length(slotIndex: Int) returns Int effects [ffi]
+
+  extern function sal_parity_shader_byte(slotIndex: Int, byteIndex: Int) returns Int effects [ffi]
+
+  private function loadEmittedShader(slotIndex: Int) returns String effects [alloc, ffi]
+  do
+    let totalBytes = sal_parity_shader_length(slotIndex)
+    let rawBytes = bytesNew()
+    for position in 0..totalBytes
+      bytesPush(rawBytes, sal_parity_shader_byte(slotIndex, position) as UInt8)
+    end
+    return bytesToString(rawBytes)
+  end
+
+  private function sampleLeftInput(index: Int) returns Float32
+  do
+    let centered = (index - 32) as Float32
+    return centered * 0.375 + 1.25
+  end
+
+  private function sampleRightInput(index: Int) returns Float32
+  do
+    let shifted = (index * 7 % 19 - 9) as Float32
+    return shifted * 0.5 - 0.125
+  end
+
+  private function matrixLeftValue(row: Int, column: Int) returns Float32
+  do
+    let pattern = (row * 3 + column * 5) % 9 - 4
+    return pattern as Float32 * 0.5
+  end
+
+  private function matrixRightValue(row: Int, column: Int) returns Float32
+  do
+    let pattern = (row * 5 + column * 3 + 1) % 7 - 3
+    return pattern as Float32 * 0.25
+  end
+
+  private function readFloat32OrDefault(edit buffer: MetalBuffer, index: Int, fallback: Float32) returns Float32
+    effects [alloc, ffi]
+  do
+    return match metalLiveBufferReadFloat32(edit buffer, index)
+      case Ok(found)
+        found
+      case Err(_)
+        fallback
+    end
+  end
+
+  private function requireSharedBuffer(edit device: MetalDevice, byteLength: Int) returns MetalBuffer effects [alloc, ffi]
+  do
+    return match metalLiveCreateSharedBuffer(edit device, byteLength)
+      case Ok(created)
+        gpuMoved(take created)
+      case Err(_)
+        assert(false)
+        MetalBuffer(
+          handle: 0,
+          byteLength: 0,
+          storageMode: MetalStorageShared,
+          resourceOptions: 0,
+          isUnifiedZeroCopy: false,
+          contentsAddress: 0,
+          isSimulated: true,
+          hostData: bytesNew(),
+        )
+    end
+  end
+
+  private function buildCpuGemmReference(dimension: Int) returns List<Float64> effects [alloc]
+  do
+    var shape: List<Int> = listNew()
+    listPush(shape, dimension)
+    listPush(shape, dimension)
+    var leftValues: List<Float64> = listNew()
+    var rightValues: List<Float64> = listNew()
+    for row in 0..dimension
+      for column in 0..dimension
+        listPush(leftValues, matrixLeftValue(row, column) as Float64)
+        listPush(rightValues, matrixRightValue(row, column) as Float64)
+      end
+    end
+    let leftTensor = match tensorFromList(shape, leftValues)
+      case Ok(built)
+        built
+      case Err(_)
+        assert(false)
+        Tensor(shape: listNew(), strides: listNew(), offset: 0, data: listNew())
+    end
+    let rightTensor = match tensorFromList(shape, rightValues)
+      case Ok(built)
+        built
+      case Err(_)
+        assert(false)
+        Tensor(shape: listNew(), strides: listNew(), offset: 0, data: listNew())
+    end
+    return match matmul(leftTensor, rightTensor)
+      case Ok(product)
+        product.data
+      case Err(_)
+        assert(false)
+        listNew()
+    end
+  end
+
+  private function runVectorAddOnMetal(edit device: MetalDevice) returns Bool effects [alloc, ffi, io]
+  do
+    let descriptor = MetalPipelineDescriptor(
+      shaderName: "vectorAdd",
+      mslSource: loadEmittedShader(0),
+      entryPoint: "sal_ns_4demo9vectorAdd",
+      isCompute: true,
+      expectedBufferSlots: 3,
+      threadgroupMemoryBytes: 0,
+    )
+    var pipeline = match metalLiveCreateComputePipeline(edit device, descriptor)
+      case Ok(created)
+        gpuMoved(take created)
+      case Err(problem)
+        printText("VECTOR_ADD_PIPELINE_ERROR=" + gpuErrorMessage(problem))
+        return false
+    end
+    var leftBuffer = requireSharedBuffer(edit device, 64 * 4)
+    var rightBuffer = requireSharedBuffer(edit device, 64 * 4)
+    var outputBuffer = requireSharedBuffer(edit device, 64 * 4)
+    assert(leftBuffer.isUnifiedZeroCopy)
+    assert(leftBuffer.contentsAddress != 0)
+    for index in 0..64
+      let _ = metalLiveBufferWriteFloat32(edit leftBuffer, index, sampleLeftInput(index))
+      let _ = metalLiveBufferWriteFloat32(edit rightBuffer, index, sampleRightInput(index))
+      let _ = metalLiveBufferWriteFloat32(edit outputBuffer, index, 0.0)
+    end
+    var handles: Array<Int, 3> = [leftBuffer.handle, rightBuffer.handle, outputBuffer.handle]
+    let dispatch = MetalLiveDispatch1D(pipelineHandle: pipeline.handle, gridThreads: 64, threadgroupSize: 64)
+    let dispatched = match metalLiveDispatch1D(edit device, asSlice(handles), dispatch)
+      case Ok(_)
+        true
+      case Err(problem)
+        printText("VECTOR_ADD_DISPATCH_ERROR=" + gpuErrorMessage(problem))
+        false
+    end
+    var bitLine = "METAL_VECTOR_ADD_BITS="
+    for index in 0..64
+      let scalar = readFloat32OrDefault(edit outputBuffer, index, 0.0)
+      let bits = gpuFloat32Bits(scalar)
+      if index > 0
+        bitLine = bitLine + " "
+      end
+      bitLine = bitLine + integerText(index) + ":" + integerText(bits as Int)
+    end
+    printText(bitLine)
+    metalLiveBufferClose(take outputBuffer)
+    metalLiveBufferClose(take rightBuffer)
+    metalLiveBufferClose(take leftBuffer)
+    metalLivePipelineClose(take pipeline)
+    return dispatched
+  end
+
+  private function runCopySecondOnMetal(edit device: MetalDevice) returns Bool effects [alloc, ffi, io]
+  do
+    let descriptor = MetalPipelineDescriptor(
+      shaderName: "copySecond",
+      mslSource: loadEmittedShader(1),
+      entryPoint: "sal_ns_4demo10copySecond",
+      isCompute: true,
+      expectedBufferSlots: 2,
+      threadgroupMemoryBytes: 0,
+    )
+    var pipeline = match metalLiveCreateComputePipeline(edit device, descriptor)
+      case Ok(created)
+        gpuMoved(take created)
+      case Err(problem)
+        printText("COPY_SECOND_PIPELINE_ERROR=" + gpuErrorMessage(problem))
+        return false
+    end
+    var sourceBuffer = requireSharedBuffer(edit device, 2 * 4)
+    var outputBuffer = requireSharedBuffer(edit device, 2 * 4)
+    let _ = metalLiveBufferWriteFloat32(edit sourceBuffer, 0, 11.0)
+    let _ = metalLiveBufferWriteFloat32(edit sourceBuffer, 1, 42.0)
+    let _ = metalLiveBufferWriteFloat32(edit outputBuffer, 0, -1.0)
+    let _ = metalLiveBufferWriteFloat32(edit outputBuffer, 1, -1.0)
+    var handles: Array<Int, 2> = [sourceBuffer.handle, outputBuffer.handle]
+    let dispatch = MetalLiveDispatch1D(pipelineHandle: pipeline.handle, gridThreads: 1, threadgroupSize: 1)
+    let dispatched = match metalLiveDispatch1D(edit device, asSlice(handles), dispatch)
+      case Ok(_)
+        true
+      case Err(problem)
+        printText("COPY_SECOND_DISPATCH_ERROR=" + gpuErrorMessage(problem))
+        false
+    end
+    let firstValue = readFloat32OrDefault(edit outputBuffer, 0, -999.0)
+    let secondValue = readFloat32OrDefault(edit outputBuffer, 1, -999.0)
+    let passed = dispatched and firstValue == 42.0 and secondValue == -1.0
+    let statusText = if passed
+      "PASS"
+    else
+      "FAIL"
+    end
+    printText("METAL_COPY_SECOND=" + statusText + " out0=" + integerText(firstValue as Int) + " out1=" + integerText(secondValue as Int))
+    metalLiveBufferClose(take outputBuffer)
+    metalLiveBufferClose(take sourceBuffer)
+    metalLivePipelineClose(take pipeline)
+    return passed
+  end
+
+  private function runGrid2DOnMetal(edit device: MetalDevice) returns Bool effects [alloc, ffi, io]
+  do
+    let descriptor = MetalPipelineDescriptor(
+      shaderName: "writeGrid2D",
+      mslSource: loadEmittedShader(2),
+      entryPoint: "sal_ns_4demo11writeGrid2D",
+      isCompute: true,
+      expectedBufferSlots: 2,
+      threadgroupMemoryBytes: 0,
+    )
+    var pipeline = match metalLiveCreateComputePipeline(edit device, descriptor)
+      case Ok(created)
+        gpuMoved(take created)
+      case Err(problem)
+        printText("GRID_2D_PIPELINE_ERROR=" + gpuErrorMessage(problem))
+        return false
+    end
+    var sourceBuffer = requireSharedBuffer(edit device, 16 * 4)
+    var outputBuffer = requireSharedBuffer(edit device, 16 * 4)
+    for index in 0..16
+      let _ = metalLiveBufferWriteFloat32(edit sourceBuffer, index, index as Float32)
+      let _ = metalLiveBufferWriteFloat32(edit outputBuffer, index, -1.0)
+    end
+    var handles: Array<Int, 2> = [sourceBuffer.handle, outputBuffer.handle]
+    let dispatch = MetalLiveDispatch2D(pipelineHandle: pipeline.handle, groupsWidth: 2, groupsHeight: 2, threadsWidth: 2, threadsHeight: 2)
+    let dispatched = match metalLiveDispatch2D(edit device, asSlice(handles), dispatch)
+      case Ok(_)
+        true
+      case Err(problem)
+        printText("GRID_2D_DISPATCH_ERROR=" + gpuErrorMessage(problem))
+        false
+    end
+    var matchedCount = 0
+    for index in 0..16
+      if readFloat32OrDefault(edit outputBuffer, index, -999.0) == index as Float32 + 10.0
+        matchedCount = matchedCount + 1
+      end
+    end
+    printText("METAL_GRID_2D_MATCHED=" + integerText(matchedCount) + "/16")
+    metalLiveBufferClose(take outputBuffer)
+    metalLiveBufferClose(take sourceBuffer)
+    metalLivePipelineClose(take pipeline)
+    return dispatched and matchedCount == 16
+  end
+
+  private function populateMatrixInputs(edit leftBuffer: MetalBuffer, edit rightBuffer: MetalBuffer, useHalfInputs: Bool)
+    effects [alloc, ffi]
+  do
+    for row in 0..16
+      for column in 0..16
+        let flat = row * 16 + column
+        let leftScalar = matrixLeftValue(row, column)
+        let rightScalar = matrixRightValue(row, column)
+        if useHalfInputs
+          let _ = metalLiveBufferWriteFloat16(edit leftBuffer, flat, leftScalar)
+          let _ = metalLiveBufferWriteFloat16(edit rightBuffer, flat, rightScalar)
+        else
+          let _ = metalLiveBufferWriteFloat32(edit leftBuffer, flat, leftScalar)
+          let _ = metalLiveBufferWriteFloat32(edit rightBuffer, flat, rightScalar)
+        end
+      end
+    end
+  end
+
+  private function verifyGemmOutput(edit outputBuffer: MetalBuffer, entryName: String, expected: List<Float64>) returns Bool
+    effects [alloc, ffi, io]
+  do
+    let totalElements = 256
+    var matchedCount = 0
+    for index in 0..totalElements
+      let actual = readFloat32OrDefault(edit outputBuffer, index, -999999.0) as Float64
+      let reference = listGet(expected, index)
+      let difference = if actual >= reference
+        actual - reference
+      else
+        reference - actual
+      end
+      if difference <= 0.00001
+        matchedCount = matchedCount + 1
+      end
+    end
+    let sampleZero = gpuFloat32Bits(readFloat32OrDefault(edit outputBuffer, 0, 0.0)) as Int
+    let sampleLast = gpuFloat32Bits(readFloat32OrDefault(edit outputBuffer, totalElements - 1, 0.0)) as Int
+    printText("METAL_" + entryName + "_MATCHED=" + integerText(matchedCount) + "/" + integerText(totalElements) + " c00_bits=" + integerText(sampleZero) + " c15_15_bits=" + integerText(sampleLast))
+    return matchedCount == totalElements
+  end
+
+  private function runSimdgroupGemm(edit device: MetalDevice, useHalfInputs: Bool, expected: List<Float64>) returns Bool
+    effects [alloc, ffi, io]
+  do
+    let entryName = if useHalfInputs
+      "sal_simdgroup_gemm_f16"
+    else
+      "sal_simdgroup_gemm_f32"
+    end
+    let gemmSource = match emitMslSimdgroupGemm(MslSimdgroupGemmConfig(entryName, 8, useHalfInputs, true))
+      case Ok(source)
+        source
+      case Err(reason)
+        printText("GEMM_EMIT_ERROR=" + reason)
+        return false
+    end
+    let descriptor = MetalPipelineDescriptor(
+      shaderName: entryName,
+      mslSource: gemmSource,
+      entryPoint: entryName,
+      isCompute: true,
+      expectedBufferSlots: 4,
+      threadgroupMemoryBytes: 0,
+    )
+    var pipeline = match metalLiveCreateComputePipeline(edit device, descriptor)
+      case Ok(created)
+        gpuMoved(take created)
+      case Err(problem)
+        printText("GEMM_PIPELINE_ERROR=" + gpuErrorMessage(problem))
+        return false
+    end
+    let elementBytes = if useHalfInputs
+      2
+    else
+      4
+    end
+    var dimsBuffer = requireSharedBuffer(edit device, 16)
+    var leftBuffer = requireSharedBuffer(edit device, 256 * elementBytes)
+    var rightBuffer = requireSharedBuffer(edit device, 256 * elementBytes)
+    var outputBuffer = requireSharedBuffer(edit device, 256 * 4)
+    let _ = metalLiveBufferWriteUInt32(edit dimsBuffer, 0, 16)
+    let _ = metalLiveBufferWriteUInt32(edit dimsBuffer, 1, 16)
+    let _ = metalLiveBufferWriteUInt32(edit dimsBuffer, 2, 16)
+    populateMatrixInputs(edit leftBuffer, edit rightBuffer, useHalfInputs)
+    for index in 0..256
+      let _ = metalLiveBufferWriteFloat32(edit outputBuffer, index, 0.0)
+    end
+    var handles: Array<Int, 4> = [dimsBuffer.handle, leftBuffer.handle, rightBuffer.handle, outputBuffer.handle]
+    let dispatch = MetalLiveDispatch2D(
+      pipelineHandle: pipeline.handle,
+      groupsWidth: 2,
+      groupsHeight: 2,
+      threadsWidth: 32,
+      threadsHeight: 1,
+    )
+    let dispatched = match metalLiveDispatch2D(edit device, asSlice(handles), dispatch)
+      case Ok(_)
+        true
+      case Err(problem)
+        printText("GEMM_DISPATCH_ERROR=" + gpuErrorMessage(problem))
+        false
+    end
+    let verified = dispatched and verifyGemmOutput(edit outputBuffer, entryName, expected)
+    metalLiveBufferClose(take outputBuffer)
+    metalLiveBufferClose(take rightBuffer)
+    metalLiveBufferClose(take leftBuffer)
+    metalLiveBufferClose(take dimsBuffer)
+    metalLivePipelineClose(take pipeline)
+    return verified
+  end
+
+  function main() returns Int effects [alloc, ffi, io]
+  do
+    var device = match metalCreateLiveDevice()
+      case Ok(live)
+        gpuMoved(take live)
+      case Err(problem)
+        printText("METAL_DEVICE_ERROR=" + gpuErrorMessage(problem))
+        return 1
+    end
+    printText("METAL_DEVICE=" + device.backendName)
+    let unifiedLabel = if device.profile.hasUnifiedMemory
+      "true"
+    else
+      "false"
+    end
+    printText("METAL_UNIFIED_MEMORY=" + unifiedLabel)
+    let vectorPassed = runVectorAddOnMetal(edit device)
+    let copySecondPassed = runCopySecondOnMetal(edit device)
+    let grid2DPassed = runGrid2DOnMetal(edit device)
+    let expectedGemm = buildCpuGemmReference(16)
+    let gemmFloat32Passed = runSimdgroupGemm(edit device, false, expectedGemm)
+    let gemmFloat16Passed = runSimdgroupGemm(edit device, true, expectedGemm)
+    metalLiveDeviceClose(take device)
+    if vectorPassed and copySecondPassed and grid2DPassed and gemmFloat32Passed and gemmFloat16Passed
+      printText("METAL_LIVE_PARITY=PASS")
+      return 0
+    end
+    printText("METAL_LIVE_PARITY=FAIL")
+    return 2
+  end
+end

@@ -82,7 +82,13 @@ compile_slice() {
     -isysroot "${sdk_path}" \
     "${min_flag}=${MIN_IOS_VERSION}" \
     -O2 -fPIC -c "${ir_file}" -o "${obj_file}"
-  run_cmd xcrun --sdk "${sdk_name}" ar rcs "${lib_file}" "${obj_file}"
+  local bridge_obj="${slice_dir}/sal_ios_bridge.o"
+  run_cmd xcrun --sdk "${sdk_name}" clang \
+    -target "${triple}" \
+    -isysroot "${sdk_path}" \
+    "${min_flag}=${MIN_IOS_VERSION}" \
+    -O2 -fPIC -std=c11 -I"${SCRIPT_DIR}" -c "${SCRIPT_DIR}/sal_ios_bridge.c" -o "${bridge_obj}"
+  run_cmd xcrun --sdk "${sdk_name}" ar rcs "${lib_file}" "${obj_file}" "${bridge_obj}"
 }
 
 compile_metal_shaders() {

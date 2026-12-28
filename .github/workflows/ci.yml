@@ -14,6 +14,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.96.0"
+  LEAN_TOOLCHAIN: "leanprover/lean4:v4.36.0"
+  QUINT_VERSION: "0.35.0"
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
 
 jobs:
   c-runtime-and-style:
@@ -178,6 +181,195 @@ jobs:
             nm -u /tmp/sal_freestanding_thumb.o | grep sal_rt_ >&2
             exit 1
           fi
+      - name: Emit macOS arm64 compiler and runtime IR
+        run: |
+          mkdir -p "$RUNNER_TEMP/macos-sal-ir"
+          mapfile -t sources < <(bash tests/bootstrap/bootstrap.sh --dry-run)
+          triple="arm64-apple-macosx${MACOSX_DEPLOYMENT_TARGET}.0"
+          ./build/sal3 emit llvm --triple "$triple" "${sources[@]}" > "$RUNNER_TEMP/macos-sal-ir/sal3-macos-arm64.ll"
+          for abi in slab glue fiber containers fiber_ctx channel scope reactor values slots; do
+            ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+              "runtime/sal/${abi}_abi.sal" -o "$RUNNER_TEMP/macos-sal-ir/sal_rt_${abi}_sal.ll"
+          done
+          ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+            runtime/sal/rt_core_*.sal -o "$RUNNER_TEMP/macos-sal-ir/sal_rt_group_core.ll"
+          ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+            runtime/sal/rt_collections_*.sal -o "$RUNNER_TEMP/macos-sal-ir/sal_rt_group_collections.ll"
+          ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+            runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$RUNNER_TEMP/macos-sal-ir/sal_rt_group_values.ll"
+          os_files=()
+          for f in runtime/sal/rt_os_*.sal; do
+            [[ $f == *_tests.sal || $f == *poller_epoll.sal || $f == *rt_os_windows*.sal ]] && continue
+            os_files+=("$f")
+          done
+          ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+            "${os_files[@]}" -o "$RUNNER_TEMP/macos-sal-ir/sal_rt_group_os.ll"
+          ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+            runtime/sal/rt_host_*.sal -o "$RUNNER_TEMP/macos-sal-ir/sal_rt_host_sal.ll"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sal3-linux-x86_64
+          path: build/sal3
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-sal-ir
+          path: ${{ runner.temp }}/macos-sal-ir/
+          retention-days: 1
+          if-no-files-found: error
+
+  formal-lean-quint:
+    needs: bootstrap-selfhost
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: sal3-linux-x86_64
+          path: build
+      - name: Mark bootstrapped compiler executable
+        run: chmod +x build/sal3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - id: elan-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ env.LEAN_TOOLCHAIN }}
+      - name: Install Lean 4 toolchain via elan
+        run: |
+          toolchain="${LEAN_TOOLCHAIN}"
+          if [[ -f proofs/lean-toolchain ]]; then
+            toolchain=$(tr -d '[:space:]' < proofs/lean-toolchain)
+          fi
+          if [[ ! -x "$HOME/.elan/bin/elan" ]]; then
+            curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain "$toolchain"
+          else
+            "$HOME/.elan/bin/elan" toolchain install "$toolchain"
+            "$HOME/.elan/bin/elan" default "$toolchain"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build and audit MemoryModel Lean 4 proofs
+        run: |
+          lean --version
+          if grep -rnwE 'sorry|axiom|admit' proofs/MemoryModel*.lean proofs/MemoryModel/*.lean; then
+            echo "FAIL: found sorry/axiom/admit in proofs/" >&2
+            exit 1
+          fi
+          theorems=$(grep -rnE '^theorem ' proofs/MemoryModel*.lean proofs/MemoryModel/*.lean | wc -l)
+          echo "Auditing ${theorems} MemoryModel theorems via lake build"
+          test "$theorems" -ge 42
+          (cd proofs && lake build)
+      - name: Verify emitted Lean 4 kernel proofs (0 sorry, standard axioms only)
+        env:
+          SAL3_BIN: ${{ github.workspace }}/build/sal3
+        run: |
+          bash tests/oracle/check_lean_strict.sh \
+            kernels/cow.sal kernels/pool.sal kernels/effects.sal \
+            kernels/types.sal kernels/mir_verify.sal kernels/elide.sal
+      - name: Install Quint and verify kernel models + planted negative witnesses
+        env:
+          SAL3_BIN: ${{ github.workspace }}/build/sal3
+        run: |
+          npm install -g "@informalsystems/quint@${QUINT_VERSION}"
+          quint --version
+          bash tests/oracle/check_quint_kernel.sh
+
+  macos-verify:
+    needs: bootstrap-selfhost
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-sal-ir
+          path: ${{ runner.temp }}/macos-sal-ir
+      - uses: actions/setup-node@v4
+        with:
+          # Node 24 LTS enables WebAssembly JSPI (Suspending/promising) by default for WASM channels.
+          node-version: "24"
+      - name: Install Rust toolchain for conformance
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Link native macOS arm64 compiler
+        run: |
+          mkdir -p build
+          for ll in "$RUNNER_TEMP"/macos-sal-ir/sal_rt_*.ll; do
+            clang -O1 -x ir -c "$ll" -o "${ll%.ll}.o"
+          done
+          clang -O1 -std=c11 -pthread -DSAL_SELFHOST \
+            "$RUNNER_TEMP/macos-sal-ir/sal3-macos-arm64.ll" \
+            "$RUNNER_TEMP"/macos-sal-ir/sal_rt_*.o \
+            tests/bootstrap/sal1_main.c -lm -o build/sal3
+          chmod +x build/sal3
+      - name: Run macOS arm64 compiler, VM, native, and formatter tests
+        run: |
+          ./build/sal3 check examples/*.sal
+          ./build/sal3 test --vm examples/*.sal
+          ./build/sal3 test --native examples/hello_sal.sal
+          ./build/sal3 build examples/hello_sal.sal -o "$RUNNER_TEMP/hello_dev"
+          (rc=0; "$RUNNER_TEMP/hello_dev" || rc=$?; test "$rc" -eq 188)
+          ./build/sal3 build --release examples/hello_sal.sal -o "$RUNNER_TEMP/hello_rel"
+          (rc=0; "$RUNNER_TEMP/hello_rel" || rc=$?; test "$rc" -eq 188)
+          ./build/sal3 test --vm --filter frontend::fmt \
+            types/span.sal types/diag.sal kernels/scan.sal kernels/utf8.sal \
+            util/*.sal diag/*.sal frontend/flat/*.sal frontend/fmt/*.sal
+      - name: Cross-backend conformance on macOS arm64 (incl. Swift)
+        run: |
+          python3 tests/parity/run_conformance.py \
+            --require-tools \
+            --compiler ./build/sal3 \
+            --targets vm,native-dev,native-release,wasm,c11,rust,js,swift
+      - name: Verify -g DWARF debug info emission with clang
+        run: |
+          ./build/sal3 emit llvm -g examples/hello_sal.sal -o "$RUNNER_TEMP/hello_dbg.ll"
+          grep -q "!DICompileUnit" "$RUNNER_TEMP/hello_dbg.ll"
+          grep -q "!DISubprogram" "$RUNNER_TEMP/hello_dbg.ll"
+          clang -O0 -g -x ir -c "$RUNNER_TEMP/hello_dbg.ll" -o "$RUNNER_TEMP/hello_dbg.o"
+          xcrun dwarfdump --debug-info "$RUNNER_TEMP/hello_dbg.o" | grep -q "DW_TAG_compile_unit"
+
+  perf-and-parity:
+    needs: bootstrap-selfhost
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: sal3-linux-x86_64
+          path: build
+      - name: Mark bootstrapped compiler executable
+        run: chmod +x build/sal3
+      - uses: actions/setup-node@v4
+        with:
+          # Node 24 LTS enables WebAssembly JSPI (Suspending/promising) by default for WASM channels.
+          node-version: "24"
+      - name: Install clang, lld, python3, and Rust toolchain
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld python3
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Executable cross-backend conformance suite
+        run: |
+          python3 tests/parity/run_conformance.py \
+            --require-tools \
+            --compiler ./build/sal3 \
+            --targets vm,native-dev,native-release,wasm,c11,rust,js
+      - name: Seeded multi-backend differential fuzzer
+        run: |
+          python3 tests/parity/diff_fuzz.py \
+            --require-tools \
+            --compiler ./build/sal3 \
+            --seed 42 --cases 20 \
+            --targets vm,native-dev,native-release,wasm,c11,rust,js
+      - name: Compiler speed, peak RSS, and shard determinism regression gate
+        run: python3 tests/ci/check_perf_gate.py --compiler ./build/sal3
 
   windows-check:
     needs: c-runtime-and-style

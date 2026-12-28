@@ -1,0 +1,261 @@
+namespace pkg.cli
+  use util::text
+
+  use stdlib::path
+
+  use pkg::lockfile
+
+  use pkg::semver
+
+  use pkg::toml_manifest
+
+  -- Lockfile-to-manifest consistency checks for `--locked` installs and
+  -- transitive tree formatting helpers.
+  record TreeRenderState
+    packageName: String
+    prefix: String
+    visited: List<String>
+  end
+
+  function findLockedPackageByName(packages: List<LockedPackage>, targetName: String) returns Option<LockedPackage>
+  do
+    for index in 0..listLength(packages)
+      let entry = listGet(packages, index)
+      if entry.name == targetName
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  private function staleLockMessage(detail: String) returns String effects [alloc]
+  do
+    return "sal.lock is out of date with sal.toml (" + detail + "); run 'sal pkg install' without --locked to update"
+  end
+
+  private function verifyDependencyMatchesLocked(
+    dependency: ManifestDependency,
+    locked: LockedPackage
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    if dependency.localPath != ""
+      match locked.source
+        case SourcePath(lockedPath)
+          if pathNormalize(lockedPath) != pathNormalize(dependency.localPath)
+            return Err(staleLockMessage("path dependency `" + dependency.name + "` changed from " + lockedPath + " to " + dependency.localPath))
+          end
+          if dependency.versionRange != ""
+            let lockedVersion = match parseSemver(locked.version)
+              case Err(_)
+                return Err(staleLockMessage("invalid locked version `" + locked.version + "` for `" + dependency.name + "`"))
+              case Ok(parsed)
+                parsed
+            end
+            let range = try parseSemverRange(dependency.versionRange)
+            if not semverMatchesRange(lockedVersion, range)
+              return Err(staleLockMessage("locked " + dependency.name + "@" + locked.version + " does not satisfy " + dependency.versionRange))
+            end
+          end
+          return Ok(0)
+        case SourceRegistry(_)
+          return Err(staleLockMessage("dependency `" + dependency.name + "` source changed from registry to path"))
+        case SourceGit(_, _)
+          return Err(staleLockMessage("dependency `" + dependency.name + "` source changed from git to path"))
+      end
+    end
+    if dependency.gitUrl != ""
+      let parts = splitText(dependency.gitUrl, "#")
+      let expectedUrl = listGet(parts, 0)
+      let expectedRevision = if listLength(parts) > 1
+        listGet(parts, 1)
+      else
+        "main"
+      end
+      match locked.source
+        case SourceGit(lockedUrl, lockedRevision)
+          if lockedUrl != expectedUrl or lockedRevision != expectedRevision
+            return Err(staleLockMessage("git dependency `" + dependency.name + "` changed"))
+          end
+          return Ok(0)
+        case SourceRegistry(_)
+          return Err(staleLockMessage("dependency `" + dependency.name + "` source changed from registry to git"))
+        case SourcePath(_)
+          return Err(staleLockMessage("dependency `" + dependency.name + "` source changed from path to git"))
+      end
+    end
+    match locked.source
+      case SourceRegistry(_)
+        let lockedVersion = match parseSemver(locked.version)
+          case Err(_)
+            return Err(staleLockMessage("invalid locked version `" + locked.version + "` for `" + dependency.name + "`"))
+          case Ok(parsed)
+            parsed
+        end
+        let rangeText = if dependency.versionRange != ""
+          dependency.versionRange
+        else
+          "*"
+        end
+        let range = try parseSemverRange(rangeText)
+        if not semverMatchesRange(lockedVersion, range)
+          return Err(staleLockMessage("locked " + dependency.name + "@" + locked.version + " does not satisfy " + rangeText))
+        end
+        return Ok(0)
+      case SourcePath(_)
+        return Err(staleLockMessage("dependency `" + dependency.name + "` source changed from path to registry"))
+      case SourceGit(_, _)
+        return Err(staleLockMessage("dependency `" + dependency.name + "` source changed from git to registry"))
+    end
+  end
+
+  function validateLockfileAgainstManifest(manifest: SalTomlManifest, lockfile: SalLockfile) returns Result<Int, String>
+    effects [alloc]
+  do
+    for index in 0..listLength(manifest.dependencies)
+      let dependency = listGet(manifest.dependencies, index)
+      let locked = match findLockedPackageByName(lockfile.packages, dependency.name)
+        case None
+          return Err(staleLockMessage("missing dependency `" + dependency.name + "`"))
+        case Some(found)
+          found
+      end
+      let _ = try verifyDependencyMatchesLocked(dependency, locked)
+    end
+    let reachable: List<String> = listNew()
+    let queue: List<String> = listNew()
+    for index in 0..listLength(manifest.dependencies)
+      let dependencyName = listGet(manifest.dependencies, index).name
+      if not listHas(reachable, dependencyName)
+        listPush(reachable, dependencyName)
+        listPush(queue, dependencyName)
+      end
+    end
+    var queueIndex = 0
+    while queueIndex < listLength(queue)
+      let currentName = listGet(queue, queueIndex)
+      queueIndex = queueIndex + 1
+      let entry = match findLockedPackageByName(lockfile.packages, currentName)
+        case None
+          return Err(staleLockMessage("missing transitive dependency `" + currentName + "`"))
+        case Some(found)
+          found
+      end
+      for childIndex in 0..listLength(entry.dependencies)
+        let childName = listGet(entry.dependencies, childIndex)
+        match findLockedPackageByName(lockfile.packages, childName)
+          case None
+            return Err(staleLockMessage("missing transitive dependency `" + childName + "` required by `" + currentName + "`"))
+          case Some(_)
+            if not listHas(reachable, childName)
+              listPush(reachable, childName)
+              listPush(queue, childName)
+            end
+        end
+      end
+    end
+    for index in 0..listLength(lockfile.packages)
+      let entry = listGet(lockfile.packages, index)
+      if not listHas(reachable, entry.name)
+        return Err(staleLockMessage("stale package `" + entry.name + "` is no longer required"))
+      end
+    end
+    return Ok(0)
+  end
+
+  private function appendLockedTreeChildren(edit lines: List<String>, lockfile: SalLockfile, state: TreeRenderState)
+    effects [alloc]
+  do
+    let entry = match findLockedPackageByName(lockfile.packages, state.packageName)
+      case None
+        return
+      case Some(found)
+        found
+    end
+    let childCount = listLength(entry.dependencies)
+    for index in 0..childCount
+      let childName = listGet(entry.dependencies, index)
+      let isLast = index + 1 == childCount
+      let branch = if isLast
+        "└── "
+      else
+        "├── "
+      end
+      let childDetail = match findLockedPackageByName(lockfile.packages, childName)
+        case None
+          "(unresolved)"
+        case Some(childEntry)
+          "v" + childEntry.version
+      end
+      if listHas(state.visited, childName)
+        listPush(lines, state.prefix + branch + childName + " " + childDetail + " (*)")
+      else
+        listPush(lines, state.prefix + branch + childName + " " + childDetail)
+        let nextPrefix = state.prefix + (if isLast
+          "    "
+        else
+          "│   "
+        end)
+        let nextVisited = listClone(state.visited)
+        listPush(nextVisited, childName)
+        appendLockedTreeChildren(edit lines, lockfile, TreeRenderState(childName, nextPrefix, nextVisited))
+      end
+    end
+  end
+
+  function renderPackageTreeLines(manifest: SalTomlManifest, lockfileText: Option<String>) returns List<String>
+    effects [alloc]
+  do
+    let maybeLockfile: Option<SalLockfile> = match lockfileText
+      case None
+        None
+      case Some(lockText)
+        match parseSalLockfile(lockText)
+          case Ok(parsed)
+            Some(parsed)
+          case Err(_)
+            None
+        end
+    end
+    var lines: List<String> = listNew()
+    listPush(lines, manifest.name + " v" + manifest.version)
+    let count = listLength(manifest.dependencies)
+    for index in 0..count
+      let dependency = listGet(manifest.dependencies, index)
+      let isLast = index + 1 == count
+      let branch = if isLast
+        "└── "
+      else
+        "├── "
+      end
+      let detail = if dependency.localPath != ""
+        "path:" + dependency.localPath
+      else if dependency.gitUrl != ""
+        "git:" + dependency.gitUrl
+      else
+        dependency.versionRange
+      end
+      let suffix = if dependency.isDevelopment
+        " (dev)"
+      else
+        ""
+      end
+      listPush(lines, branch + dependency.name + " " + detail + suffix)
+      match maybeLockfile
+        case None
+          let _ = 0
+        case Some(lockfile)
+          let childPrefix = if isLast
+            "    "
+          else
+            "│   "
+          end
+          let visited: List<String> = listNew()
+          listPush(visited, manifest.name)
+          listPush(visited, dependency.name)
+          appendLockedTreeChildren(edit lines, lockfile, TreeRenderState(dependency.name, childPrefix, visited))
+      end
+    end
+    return lines
+  end
+end

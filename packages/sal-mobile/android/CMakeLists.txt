@@ -20,6 +20,7 @@ set_target_properties(sal_app PROPERTIES IMPORTED_LOCATION "${SAL_APP_LIB_PATH}"
 # Shared host library loaded by Android NativeActivity (android.app.lib_name = sal_android_host).
 add_library(sal_android_host SHARED
   sal_android_main.c
+  sal_android_bridge.c
 )
 
 target_compile_definitions(sal_android_host PRIVATE

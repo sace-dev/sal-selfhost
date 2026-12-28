@@ -1,0 +1,166 @@
+namespace tests.gpu_hardware.emit_and_vm_oracle
+  use types::bc
+
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::gpu_stages
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use backends::caps
+
+  use backends::devices::msl_emit
+
+  use backends::devices::msl_mesh_coopmat
+
+  use backends::vm::gpu_vm
+
+  use backends::vm::value
+
+  use stdlib::gpu
+
+  private function vectorAddShaderSource() returns String effects [alloc]
+  do
+    return "namespace demo\n" + "  gpu compute(workgroup = (64, 1, 1)) function vectorAdd(left: StorageRead<Float32>, right: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "  do\n" + "    let lane = vec3uGet(globalInvocationId(), 0)\n" + "    let first = storageReadAt(left, lane)\n" + "    let second = storageReadAt(right, lane)\n" + "    storageWriteAt(edit output, lane, first + second)\n" + "  end\n" + "end\n"
+  end
+
+  private function copySecondShaderSource() returns String effects [alloc]
+  do
+    return "namespace demo\n" + "  gpu compute(workgroup = (1, 1, 1)) function copySecond(source: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "  do\n" + "    let picked = storageReadAt(source, 1)\n" + "    storageWriteAt(edit output, 0, picked)\n" + "  end\n" + "end\n"
+  end
+
+  private function writeGrid2DShaderSource() returns String effects [alloc]
+  do
+    return "namespace demo\n" + "  gpu compute(workgroup = (2, 2, 1)) function writeGrid2D(source: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "  do\n" + "    let position = globalInvocationId()\n" + "    let flat = vec3uGet(position, 1) * 4 + vec3uGet(position, 0)\n" + "    let sample = storageReadAt(source, flat)\n" + "    storageWriteAt(edit output, flat, sample + 10.0)\n" + "  end\n" + "end\n"
+  end
+
+  private function emitShaderBlock(marker: String, source: String) returns Int effects [alloc, io]
+  do
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    match emitMslShaders(lowered.module, shaders)
+      case Err(reason)
+        printText("MSL_EMIT_ERROR=" + reason)
+        return 1
+      case Ok(mslSource)
+        printText("===BEGIN_" + marker + "===")
+        printText(mslSource)
+        printText("===END_" + marker + "===")
+        return 0
+    end
+  end
+
+  private function sampleLeftInput(index: Int) returns Float32
+  do
+    let centered = (index - 32) as Float32
+    return centered * 0.375 + 1.25
+  end
+
+  private function sampleRightInput(index: Int) returns Float32
+  do
+    let shifted = (index * 7 % 19 - 9) as Float32
+    return shifted * 0.5 - 0.125
+  end
+
+  private function float32VmValue(scalar: Float32) returns VmValue
+  do
+    return VmFloat(scalar as Float64, BytecodeFloat32, None)
+  end
+
+  private function extractFloat32(item: VmValue) returns Float32
+  do
+    return match item
+      case VmFloat(number, _, _)
+        number as Float32
+      else
+        0.0
+    end
+  end
+
+  function main() returns Int effects [alloc, io]
+  do
+    let source = vectorAddShaderSource()
+    if emitShaderBlock("VECTOR_ADD_MSL", source) != 0
+      return 1
+    end
+    if emitShaderBlock("COPY_SECOND_MSL", copySecondShaderSource()) != 0
+      return 1
+    end
+    if emitShaderBlock("GRID_2D_MSL", writeGrid2DShaderSource()) != 0
+      return 1
+    end
+
+    var checkedVm = checkFlatSource(source)
+    assertEq(listLength(checkedVm.diagnostics), 0)
+    let vmRequest = LowerRequest(listNew(), capabilitiesFor(TargetVm), ExecutableMir)
+    let loweredVm = lowerFlatCheckedProgram(edit checkedVm, take vmRequest)
+    assertEq(listLength(loweredVm.errors), 0)
+    var leftBuffer: List<VmValue> = listNew()
+    var rightBuffer: List<VmValue> = listNew()
+    var outputBuffer: List<VmValue> = listNew()
+    for index in 0..64
+      listPush(leftBuffer, float32VmValue(sampleLeftInput(index)))
+      listPush(rightBuffer, float32VmValue(sampleRightInput(index)))
+      listPush(outputBuffer, float32VmValue(0.0))
+    end
+    var bindings: List<GpuBufferBinding> = listNew()
+    listPush(bindings, GpuReadBuffer(leftBuffer))
+    listPush(bindings, GpuReadBuffer(rightBuffer))
+    listPush(bindings, GpuReadWriteBuffer(outputBuffer))
+    let dispatch = GpuDispatchRequest(loweredVm.module, "demo::vectorAdd", GpuWorkgroupSize(64, 1, 1, 64, true), GpuGridSize(1, 1, 1), bindings, 42, 400000)
+    match dispatchGpuCompute(dispatch)
+      case GpuDispatchTrapped(fault)
+        printText("GPU_VM_TRAP=" + fault.message)
+        return 2
+      case GpuDispatchSuccess(outcome)
+        match listGet(outcome.bindings, 2)
+          case GpuReadWriteBuffer(values)
+            printText("===BEGIN_GPU_VM_BITS===")
+            for index in 0..64
+              let resultFloat = extractFloat32(listGet(values, index))
+              let bits = gpuFloat32Bits(resultFloat)
+              printText(integerText(index) + ":" + integerText(bits as Int))
+            end
+            printText("===END_GPU_VM_BITS===")
+          else
+            printText("GPU_VM_MISSING_OUTPUT")
+            return 3
+        end
+    end
+
+    let gemmFloat32 = MslSimdgroupGemmConfig("sal_simdgroup_gemm_f32", 8, false, true)
+    match emitMslSimdgroupGemm(gemmFloat32)
+      case Err(reason)
+        printText("GEMM_F32_ERROR=" + reason)
+        return 4
+      case Ok(gemmSource)
+        printText("===BEGIN_GEMM_F32_MSL===")
+        printText(gemmSource)
+        printText("===END_GEMM_F32_MSL===")
+    end
+
+    let gemmFloat16 = MslSimdgroupGemmConfig("sal_simdgroup_gemm_f16", 8, true, true)
+    match emitMslSimdgroupGemm(gemmFloat16)
+      case Err(reason)
+        printText("GEMM_F16_ERROR=" + reason)
+        return 5
+      case Ok(gemmSource)
+        printText("===BEGIN_GEMM_F16_MSL===")
+        printText(gemmSource)
+        printText("===END_GEMM_F16_MSL===")
+    end
+    return 0
+  end
+end

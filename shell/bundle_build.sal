@@ -1,0 +1,404 @@
+namespace shell.bundle_build
+  use types::mir
+
+  use util::text
+
+  use diag::render
+
+  use stdlib::path
+
+  use pkg::manifest_web
+
+  use backends::caps
+
+  use backends::wasm::encode
+
+  use backends::wasm::wasm_emit
+
+  use backends::devices::wgsl
+
+  use backends::devices::glsl
+
+  use backends::devices::msl_emit
+
+  use backends::devices::spirv_emit
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::gpu_mir
+
+  use ir::pipeline
+
+  use packages::sal_web::bundler
+
+  use packages::sal_mobile::manifest
+
+  use packages::sal_mobile::bundler
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  use shell::fs_io
+
+  use shell::outcome
+
+  -- Unified bundle planner for `sal build --target web|ios|android`.
+  record BundleArtifact
+    outputPath: String
+    textContent: String
+    binaryHex: String
+    isBinary: Bool
+  end
+
+  record BundlePlan
+    targetName: String
+    outputFolder: String
+    artifacts: List<BundleArtifact>
+  end
+
+  private function bytesToOctets(data: Bytes) returns List<UInt8> effects [alloc]
+  do
+    let octets: List<UInt8> = listNew()
+    for index in 0..bytesLength(data)
+      listPush(octets, bytesGet(data, index))
+    end
+    return octets
+  end
+
+  private function octetsToHex(octets: List<UInt8>) returns String effects [alloc]
+  do
+    let buffer = bytesNew()
+    for index in 0..listLength(octets)
+      bytesPush(buffer, listGet(octets, index))
+    end
+    return bytesHex(buffer)
+  end
+
+  private function resolveAppName(command: ShellCommand, projectName: String) returns String effects [alloc]
+  do
+    if projectName != ""
+      return projectName
+    end
+    if listLength(command.inputPaths) > 0
+      let stem = pathStem(listGet(command.inputPaths, 0))
+      if stem != ""
+        return stem
+      end
+    end
+    return "sal-app"
+  end
+
+  private function sanitizeBundleSegment(raw: String) returns String effects [alloc]
+  do
+    let lowered = asciiLower(raw)
+    var cleaned = ""
+    for index in 0..stringLength(lowered)
+      let byte = byteAt(lowered, index)
+      if byte >= 97 and byte <= 122 or byte >= 48 and byte <= 57 or byte == 95
+        cleaned = cleaned + stringSlice(lowered, index, index + 1)
+      else if byte == 45
+        cleaned = cleaned + "_"
+      end
+    end
+    if stringLength(cleaned) == 0
+      return "app"
+    end
+    let first = byteAt(cleaned, 0)
+    if not (first >= 97 and first <= 122)
+      return "app_" + cleaned
+    end
+    return cleaned
+  end
+
+  private function resolveBundleOutputFolder(command: ShellCommand) returns String effects [alloc]
+  do
+    if command.outputPath != ""
+      return command.outputPath
+    end
+    if command.targetName == "web"
+      return "dist"
+    end
+    if command.targetName == "ios"
+      return "dist-ios"
+    end
+    return "dist-android"
+  end
+
+  private function requestedEntries(command: ShellCommand) returns List<String> effects [alloc]
+  do
+    let entries: List<String> = listNew()
+    if command.entryName != ""
+      listPush(entries, command.entryName)
+    end
+    return entries
+  end
+
+  private function collectBundleEntries(index: FlatIndex, wantGpu: Bool) returns List<String> effects [alloc]
+  do
+    let entries: List<String> = listNew()
+    for declarationIndex in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declarationIndex)
+      if declarationKind(row) != declaredFunction() or declarationHas(row, declarationDuplicate()) or childListLength(index.tree, row.typeParameters) != 0
+        continue
+      end
+      let isGpu = row.node != 0 and hasFlag(nodeAt(index.tree, row.node), flagGpu())
+      let isSkippedHost = row.node != 0 and (hasFlag(nodeAt(index.tree, row.node), flagGhost()) or hasFlag(nodeAt(index.tree, row.node), flagExtern()))
+      if wantGpu and isGpu or not wantGpu and not isGpu and not isSkippedHost
+        listPush(entries, pathName(index.types, row.path, "::"))
+      end
+    end
+    return entries
+  end
+
+  private function shaderStageForDescriptor(stage: GpuStageKind) returns WebShaderStage
+  do
+    return match stage
+      case GpuCompute(_, _, _)
+        WebStageCompute
+      case GpuVertex
+        WebStageVertex
+      case GpuFragment
+        WebStageFragment
+    end
+  end
+
+  private function uniqueShaderName(edit usedNames: List<String>, qualifiedName: String) returns String effects [alloc]
+  do
+    let parts = splitText(qualifiedName, "::")
+    let tailName = if listLength(parts) > 0
+      listGet(parts, listLength(parts) - 1)
+    else
+      qualifiedName
+    end
+    let shortCandidate = sanitizeBundleSegment(tailName)
+    let chosen = if not listHas(usedNames, shortCandidate)
+      shortCandidate
+    else
+      sanitizeBundleSegment(qualifiedName)
+    end
+    listPush(usedNames, chosen)
+    return chosen
+  end
+
+  private function emitWebShaders(
+    edit archive: SourceArchive,
+    gpuEntries: List<String>
+  ) returns Result<List<WebShaderAsset>, String>
+    effects [alloc]
+  do
+    let shaders: List<WebShaderAsset> = listNew()
+    var usedNames: List<String> = listNew()
+    for index in 0..listLength(gpuEntries)
+      let entryName = listGet(gpuEntries, index)
+      let oneEntry: List<String> = listNew()
+      listPush(oneEntry, entryName)
+      let gpuRequest = LowerRequest(oneEntry, capabilitiesFor(TargetWgsl), ExecutableMir)
+      let gpuLower = lowerFlatCheckedProgram(edit archive.checked.program, take gpuRequest)
+      if listLength(gpuLower.errors) > 0
+        return Err("failed to lower GPU shader `" + entryName + "`: " + joinText(gpuLower.errors, "; "))
+      end
+      let descriptors = extractGpuShaders(archive.checked.program.index, gpuLower.module)
+      let descriptor = match findGpuShader(descriptors, entryName)
+        case Some(found)
+          found
+        case None
+          return Err("missing GPU shader descriptor for `" + entryName + "`")
+      end
+      let wgslText = match emitWgslShaders(gpuLower.module, descriptors)
+        case Ok(source)
+          source
+        case Err(reason)
+          return Err("failed to emit WGSL for shader `" + entryName + "`: " + reason)
+      end
+      let glslText = match emitGlslShaders(gpuLower.module, descriptors)
+        case Ok(source)
+          source
+        case Err(_)
+          ""
+      end
+      let stage = shaderStageForDescriptor(descriptor.stage)
+      listPush(shaders, WebShaderAsset(uniqueShaderName(edit usedNames, descriptor.name), stage, wgslText, glslText))
+    end
+    return Ok(shaders)
+  end
+
+  private function buildWebBundlePlan(
+    command: ShellCommand,
+    edit archive: SourceArchive,
+    appName: String
+  ) returns Result<BundlePlan, String>
+    effects [alloc]
+  do
+    let outputFolder = resolveBundleOutputFolder(command)
+    let hostEntries = if command.entryName != ""
+      requestedEntries(command)
+    else
+      collectBundleEntries(archive.checked.program.index, false)
+    end
+    let wasmModule = if listLength(hostEntries) > 0
+      let wasmRequest = PipelineRequest(listClone(hostEntries), emitCapabilities(TargetWasm), noProvedFacts())
+      match lowerFlatMir(edit archive.checked.program, take wasmRequest)
+        case MirFailed(_, _)
+          return Err("failed to lower SAL program for WebAssembly web bundle")
+        case MirReady(module)
+          module
+      end
+    else
+      MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+    let wasmOctets = bytesToOctets(try emitWasmBytes(wasmModule))
+    let gpuEntries = collectBundleEntries(archive.checked.program.index, true)
+    let shaders = try emitWebShaders(edit archive, gpuEntries)
+    let chunkSource = if listLength(command.inputPaths) > 0
+      listGet(command.inputPaths, 0)
+    else
+      "main.sal"
+    end
+    let chunks: List<WebChunk> = listNew()
+    listPush(chunks, WebChunk(name: sanitizeBundleSegment(appName), source: chunkSource, entries: listNew(), memoryPages: None))
+    let config = WebConfig(Some(appName), None, chunks, listNew(), None, listNew(), None, None, listNew(), false)
+    let request = WebBundleRequest(config, wasmOctets, shaders, "", "")
+    let built = match buildWebBundle(outputFolder, request)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(output)
+        output
+    end
+    let artifacts: List<BundleArtifact> = listNew()
+    for index in 0..listLength(built.files)
+      let file = listGet(built.files, index)
+      let hexDigits = if file.isBinary
+        octetsToHex(file.binaryOctets)
+      else
+        ""
+      end
+      listPush(artifacts, BundleArtifact(file.relativePath, file.contentText, hexDigits, file.isBinary))
+    end
+    return Ok(BundlePlan("web", built.outputDirectory, artifacts))
+  end
+
+  private function buildMobilePlan(
+    command: ShellCommand,
+    edit archive: SourceArchive,
+    appName: String
+  ) returns Result<BundlePlan, String>
+    effects [alloc]
+  do
+    let outputFolder = resolveBundleOutputFolder(command)
+    var config = defaultMobileAppConfig(appName, "org.sallang." + sanitizeBundleSegment(appName))
+    let mslShaders: List<MobileMslShader> = listNew()
+    let spirvShaders: List<MobileSpirvShader> = listNew()
+    let gpuEntries = collectBundleEntries(archive.checked.program.index, true)
+    if listLength(gpuEntries) > 0
+      let gpuRequest = LowerRequest(gpuEntries, capabilitiesFor(TargetWgsl), ExecutableMir)
+      let gpuLower = lowerFlatCheckedProgram(edit archive.checked.program, take gpuRequest)
+      if listLength(gpuLower.errors) > 0
+        return Err("failed to lower GPU shaders for " + command.targetName + " bundle: " + joinText(gpuLower.errors, "; "))
+      end
+      let descriptors = extractGpuShaders(archive.checked.program.index, gpuLower.module)
+      match descriptors
+        case MirNil
+        case MirCons(_, _)
+          if command.targetName == "ios"
+            listPush(mslShaders, MobileMslShader(name: "app", sourceText: try emitMslShaders(gpuLower.module, descriptors)))
+          else
+            listPush(spirvShaders, MobileSpirvShader(name: "app", binaryOctets: bytesToOctets(try emitSpirvShaders(gpuLower.module, descriptors))))
+          end
+      end
+    end
+    config.mslShaders = mslShaders
+    config.spirvShaders = spirvShaders
+    config.usesGpu = listLength(mslShaders) > 0 or listLength(spirvShaders) > 0
+    let mobileResult = if command.targetName == "ios"
+      buildIosBundle(config)
+    else
+      buildAndroidBundle(config)
+    end
+    let mobileFiles = match mobileResult
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(files)
+        files
+    end
+    let artifacts: List<BundleArtifact> = listNew()
+    for index in 0..listLength(mobileFiles)
+      let file = listGet(mobileFiles, index)
+      let hexDigits = if file.isBinary
+        octetsToHex(file.binaryOctets)
+      else
+        ""
+      end
+      listPush(artifacts, BundleArtifact(pathJoin(outputFolder, file.path), file.content, hexDigits, file.isBinary))
+    end
+    return Ok(BundlePlan(command.targetName, outputFolder, artifacts))
+  end
+
+  function buildBundlePlan(
+    command: ShellCommand,
+    edit archive: SourceArchive,
+    projectName: String
+  ) returns Result<BundlePlan, String>
+    effects [alloc]
+  do
+    let appName = resolveAppName(command, projectName)
+    if command.targetName == "web"
+      return buildWebBundlePlan(command, edit archive, appName)
+    end
+    return buildMobilePlan(command, edit archive, appName)
+  end
+
+  function bundleOutcomeSummary(plan: BundlePlan) returns ShellOutcome effects [alloc]
+  do
+    let lines: List<String> = listNew()
+    listPush(lines, "Built " + plan.targetName + " bundle (" + integerText(listLength(plan.artifacts)) + " files) -> " + plan.outputFolder)
+    for index in 0..listLength(plan.artifacts)
+      listPush(lines, listGet(plan.artifacts, index).outputPath)
+    end
+    return ShellOutcome(0, lines, listNew())
+  end
+
+  function emitGpuDeviceProgram(edit archive: SourceArchive, command: ShellCommand) returns Emission effects [alloc]
+  do
+    let request = LowerRequest(listClone(requestedEntries(command)), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit archive.checked.program, take request)
+    if listLength(lowered.errors) > 0
+      return Emission("", listNew(), lowered.errors)
+    end
+    return emitMirNamedTarget(MirEmitRequest(lowered.module, command.targetName, TargetWgsl, extractGpuShaders(archive.checked.program.index, lowered.module)))
+  end
+
+  function executeVirtualBundleBuild(command: ShellCommand, files: List<SourceFile>) returns ShellOutcome effects [alloc]
+  do
+    let strictImports = command.strictImports
+    var archive = loadSourceArchive(listClone(files), listClone(command.inputPaths), strictImports)
+    let diagnostics = archiveProblems(archive)
+    if listLength(diagnostics) > 0
+      let rendered: List<String> = listNew()
+      for index in 0..listLength(diagnostics)
+        listPush(rendered, renderArchiveDiagnostic(files, listGet(diagnostics, index), command.outputJson))
+      end
+      return ShellOutcome(1, listNew(), rendered)
+    end
+    return match buildBundlePlan(command, edit archive, "")
+      case Err(reason)
+        shellLine(reason, 1)
+      case Ok(plan)
+        bundleOutcomeSummary(plan)
+    end
+  end
+end
