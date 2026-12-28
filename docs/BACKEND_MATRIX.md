@@ -1,6 +1,6 @@
 # SAL Backend Capability Matrix (`BACKEND_MATRIX.md`)
 
-> **Audit Policy:** Every cell below is audited directly against live `sal-selfhost` source (`backends/caps.sal`, `backends/llvm/`, `backends/vm/`, `backends/wasm/`, `backends/text/`, `backends/hosts/`, `backends/devices/`, `backends/formal/`, `shell/emit_targets.sal`) and executable parity conformance suites (`tests/parity/conformance/`). Zero extrapolation or roadmap speculation: anything not implemented end-to-end in the live emitter is marked `Partial`, `Simulated / Driver FFI`, or `Explicit Diagnostic / Unsupported`.
+> **Audit Policy (`0.x` Stage 1 WIP):** Every cell below is audited directly against live `sal-selfhost` source (`backends/caps.sal`, `backends/llvm/`, `backends/vm/`, `backends/wasm/`, `backends/text/`, `backends/hosts/`, `backends/devices/`, `backends/formal/`, `shell/emit_targets.sal`) and executable parity conformance suites (`tests/parity/conformance/`). Zero extrapolation or roadmap speculation: anything not implemented end-to-end in the live emitter is marked `Partial`, `Simulated / Driver FFI`, or `Explicit Diagnostic / Unsupported`.
 
 ---
 
@@ -33,7 +33,7 @@
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **WebAssembly (WASM)** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Simulated / Driver FFI** | **Full** | **Full** | **Simulated / Driver FFI** | **Unsupported** |
 | **WASI P2 + WIT** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-| **TypeScript `.d.ts`** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
+| **TypeScript `.d.ts` / `.d.mts`** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
 
 ### 1.3 Embedded Bare-Metal & PLC Targets
 | Backend | `CoW` | `Map<String>` | `Set` | `Queue` | `Pool` | `Own` | `Shared` | `Fibers / Channels` | `Checked Arith` | `Contracts` | `GPU Stages` | `DWARF -g` |
@@ -41,7 +41,7 @@
 | **Embedded Bare-Metal** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Partial** |
 | **Structured Text (PLC)** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
 
-### 1.4 GPU Targets (5-Pack + GLSL)
+### 1.4 GPU Targets (5 Hardware GPU Backends + GLSL; Deterministic GPU-VM in §2.2)
 | Backend | `CoW` | `Map<String>` | `Set` | `Queue` | `Pool` | `Own` | `Shared` | `Fibers / Channels` | `Checked Arith` | `Contracts` | `GPU Stages` | `DWARF -g` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **WGSL** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Full** | **Unsupported** |
@@ -82,39 +82,39 @@
    - **CoW (`Partial`):** O(1) CoW via `RefCell<Rc<...>>` + `Rc::make_mut` (`SalList`, `SalMap`, `SalBytes`, `rust_cow_tests.sal`).
    - **Unsupported:** `rust_runtime.sal` dispatches `list_new`/`map_new`/`map_new_str`/`bytes_new` and `SalOwn<T>`; `Set`, `Queue`, `Pool`, `Shared`, fibers/channels, GPU stages, and `-g` emit explicit diagnostics. (`TrapHardware` panics `sal: <message>`.)
 5. **JavaScript, Swift & Kotlin (`backends/hosts/`):**
-   - **CLI:** `sal emit js` (`javascript`) `[--dts]`, `sal emit swift`, `sal emit kotlin` (`target(js|swift|kotlin)`).
+   - **CLI:** `sal emit js` (`javascript`) `[--dts]` (writes companion `.d.mts` beside `.mjs` ESM outputs and `.d.ts` beside `.js` outputs), `sal emit swift`, `sal emit kotlin` (`target(js|swift|kotlin)`).
    - **Full:** `Map<String, V>` (`sal_rt_map_new_str`), `listPop`, `listTruncate`, IEEE-754 float bit casts (preserving Float32 sNaN bits on JS), and `$"..."` string formatting (all live conformance-verified).
    - **CoW (`Partial`):** O(1) CoW via `SalList`/`SalMap`/`SalBytes` `clone()`/`salCopy()` (`hosts_cow_tests.sal`) for `List`, scalar & string-keyed `Map`, `Bytes`, and nested records.
    - **Extended Collections (`Unsupported`):** `hosts/runtime_calls.sal::runtimeText` explicitly rejects `Set`, `Queue`, `Pool`, `Shared`, and fiber/channel runtime calls.
    - **Own:** `Full` in Swift (`SalOwn<T>` reference box); `Partial` in JS and Kotlin (managed references with `own_clone`/`own_make_unique` forwarded).
    - **Notes:** No `Int128`/`UInt128` on Swift or Kotlin (`hosts/types.sal`, diagnosed via target-named unsupported feature diagnostics); `TrapHardware` raises host exceptions/traps.
 
-### Web / Edge / Type Declaration Targets (`WASM`, `WASI P2 + WIT`, `TypeScript .d.ts`)
+### Web / Edge / Type Declaration Targets (`WASM`, `WASI P2 + WIT`, `TypeScript .d.ts / .d.mts`)
 6. **WebAssembly (`backends/wasm/`):**
-   - **CLI:** `sal build --target wasm [--dts]`, `sal emit wasm [--dts]`, `sal build --target web` (`target(wasm)`).
+   - **CLI:** `sal build --target wasm [--dts]` (writes `.wasm` + ESM loader `.wasm.mjs` exporting `instantiateSal`, plus matching `.wasm.d.mts` with `--dts`), `sal emit wasm [--dts]` (writes `.wasm` + standalone `.wasm.d.ts` with `--dts`), `sal build --target web` (writes browser bundle with `sal_web_runtime.mjs` exporting `bootSalWebApp` + matching `sal_web_runtime.d.mts`) (`target(wasm)`).
    - **Full:** `Map<String, V>` (`sal_rt_map_new_str`), `listPop`, `listTruncate`, IEEE-754 float bit casts, and `$"..."` string interpolation (all live conformance-verified).
    - **CoW (`Partial`):** O(1) CoW isolation (`list_cow`/`map_cow`) for `List`, `Map<scalar>`, `Map<String>`, `Bytes`, and nested records (`wasm_cow_tests.sal`).
    - **Extended Collections (`Unsupported` for `Set`/`Queue`/`Pool`/`Shared`):** `runtime_symbols.sal` & `emit_calls.sal` reject `Set`/`Queue`/`Pool`/`Shared` with `KindUnsupported`.
    - **Own (`Partial`):** `emit_expr.sal` forwards `Own` handles as linear-memory values; nested `Own<T>` drop-hook tables are Native/VM-only.
-   - **Fibers / GPU (`Simulated / Driver FFI`):** `async_fibers.sal` + `emit_async.sal` lower `scope`/`spawn`/`select`/channels to `sal_fiber_run` + an async JSPI host bridge script (`asyncRuntimeHelperScript`), pairing with `sal-web` for WebGPU/WebGL2 (and auto-emitting `<app>.d.ts` in `sal build --target web`).
+   - **Fibers / GPU (`Simulated / Driver FFI`):** `async_fibers.sal` + `emit_async.sal` lower `scope`/`spawn`/`select`/channels to `sal_fiber_run` + an async JSPI host bridge script (`asyncRuntimeHelperScript`), pairing with `sal-web` (`sal_web_runtime.mjs` exporting `bootSalWebApp` + auto-emitted `sal_web_runtime.d.mts`) for WebGPU/WebGL2.
 7. **WASI Preview 2 + WIT (`backends/wasm/wasi_p2.sal`, `backends/wasm/wit_emit.sal`):**
-   - **CLI:** `sal emit wit`, `sal emit wasi`, `sal build --target wasi` (writes `.wasm`), `sal build --target component` (writes `.wasm` + companion `.wit`) (`target(wasi)`).
-   - **Scope:** Standalone zero-JS-glue WASI core binary importing `wasi_snapshot_preview1::fd_write` / `proc_exit` and exporting `memory`, `cabi_realloc`, `_start` (CLI mode), and module functions, paired with Canonical WIT (`package sal:<name>@0.1.0;`, `record`, `enum`, `variant`, `option`, `result`, `list`). Validated by `wasm-tools` and executed directly under `wasmtime run`.
+   - **CLI:** `sal emit wit`, `sal emit wasi`, `sal build --target wasi` (writes standalone WASI CLI core `.wasm`), `sal build --target component` (writes core `.wasm` + companion `.wit`) (`target(wasi)`).
+   - **Scope:** Emits a zero-JS-glue WASI core WebAssembly module importing `wasi_snapshot_preview1::fd_write` / `proc_exit` and exporting `memory`, `cabi_realloc`, module functions, and (in `--target wasi` CLI mode) `_start` runnable directly under `wasmtime run`. In `--target component` mode, `_start` is omitted and a companion Canonical WIT interface (`package sal:<name>@0.1.0;`, `record`, `enum`, `variant`, `option`, `result`, `list`) is emitted alongside the core `.wasm`; compose into a WASI Preview 2 binary component via `wasm-tools component embed app.wit app.wasm -o embedded.wasm && wasm-tools component new embedded.wasm -o app.component.wasm` (adding `--adapt` when WASI Preview 1 imports are used). Validated by `wasm-tools` and `wasmtime`.
    - **Unsupported:** Explicitly rejects `effects [concurrent]` (JSPI fibers), `effects [hw]`, `Int128`/`UInt128` in WIT, and public `Secret<T>` exports.
-8. **TypeScript `.d.ts` (`backends/hosts/ts_dts.sal`, `backends/wasm/wasm_dts.sal`):**
-   - **CLI:** `sal emit ts-dts` / `sal emit dts`, `sal emit js --dts`, `sal emit wasm --dts`, `sal build --target wasm --dts`, and auto-emitted in `sal build --target web` (`target(ts-dts)`).
-   - **Scope:** Exact runtime-matched strict TypeScript declarations (`bigint` for SAL integers, `number` for `Float32`/`Float64`, `$case` discriminated unions for `choice`, `SalRef<T>` for `edit` parameters, `SalList`/`SalMap`/`SalBytes`/`SalDecimal` runtime types, and async `Promise<...>` wrappers for WASM `instantiateSal`). Explicitly rejects public `Secret<T>` exports. Validated with `tsc --noEmit --strict`.
+8. **TypeScript `.d.ts` / `.d.mts` (`backends/hosts/ts_dts.sal`, `backends/wasm/wasm_dts.sal`):**
+   - **CLI:** `sal emit ts-dts` / `sal emit dts` (standalone `.d.ts`), `sal emit js --dts` (companion `.d.mts` for `.mjs` ESM outputs, `.d.ts` for `.js`), `sal emit wasm --dts` (standalone `.wasm.d.ts`), `sal build --target wasm --dts` (companion `.wasm.d.mts` matching `.wasm.mjs`), and auto-emitted `sal_web_runtime.d.mts` in `sal build --target web` (`target(ts-dts)`).
+   - **Scope:** Exact runtime-matched strict TypeScript declarations (`bigint` for SAL integers, `number` for `Float32`/`Float64`, `$case` discriminated unions for `choice`, `SalRef<T>` for `edit` parameters, `SalList`/`SalMap`/`SalBytes`/`SalDecimal` runtime types). Loader exports match each emitted runtime surface: `instantiateSal` for `build --target wasm` (`.wasm.mjs` / `.wasm.d.mts`), and `bootSalWebApp` for `build --target web` (`sal_web_runtime.mjs` / `sal_web_runtime.d.mts`). Explicitly rejects public `Secret<T>` exports. Validated with `tsc --noEmit --strict`.
 
 ### Embedded Bare-Metal & PLC Targets (`Embedded`, `Structured Text`)
 9. **Embedded Bare-Metal (`backends/text/c11_embedded.sal`, `backends/llvm/embedded_targets.sal`):**
    - **CLI:** `sal emit c11 --freestanding [--header] [--fault=abort|flag] [--abi=native|c]`, `sal emit c-header`, `sal emit llvm --target=cortex-m4|riscv32|riscv64`, `sal build --target=cortex-m4|riscv32|riscv64 --no-runtime` (`target(embedded)`).
-   - **Scope:** Zero-heap, zero-libc bare-metal codegen permitting `effects none` and `effects [hw]` only (`8 KiB` stack budget, `ScrubStackOnly`, `TrapOutFlag`). Freestanding C11 emits only `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, weak `sal_embedded_trap` (`--fault=abort`) or ISR-safe non-halting `sal_last_fault`/`sal_clear_fault`/`*_checked` (`--fault=flag`), plus C++20-compatible `.h` headers (`--header`, `--abi=c`). LLVM bare-metal presets configure exact triples, data layouts, and CPU features for Cortex-M4 (`thumbv7em-none-eabihf`), RISC-V 32 (`riscv32-unknown-none-elf`), and RISC-V 64 (`riscv64-unknown-none-elf`) with zero OS/libc/runtime undefined symbols.
+   - **Scope:** Zero-heap, zero-libc bare-metal codegen permitting `effects none` and `effects [hw]` only (`8 KiB` stack budget, `ScrubStackOnly`, `TrapOutFlag`). Freestanding C11 emits only `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, weak `sal_embedded_trap` (`--fault=abort`) or ISR-safe non-halting `sal_last_fault`/`sal_clear_fault`/`*_checked` (`--fault=flag`), plus C/C++20-compatible `.h` headers (`--header`, `--abi=c`). Explicit `export "..."` symbol names are preserved verbatim in emitted freestanding C11 sources and `.h` headers (while `--abi=c` additionally emits unmangled C-ABI wrappers for unique public functions). LLVM bare-metal presets configure exact triples, data layouts, and CPU features for Cortex-M4 (`thumbv7em-none-eabihf`), RISC-V 32 (`riscv32-unknown-none-elf`), and RISC-V 64 (`riscv64-unknown-none-elf`) with zero OS/libc/runtime undefined symbols.
    - **Unsupported:** Explicitly rejects `alloc`, `io`, `net`, `concurrent`, `ffi`, heap containers, and runtime calls.
 10. **Structured Text (`backends/devices/structured_text.sal`, `st_*.sal`):**
     - **CLI:** `sal emit st` (`target(st)`).
     - **Scope:** Zero-heap IEC 61131-3 PLC emitter allowing `effects [hw]` (plus `BoardManifest` located I/O declarations via `emitStructuredTextWithBoard`), `Float64`, `64 KiB` stack, and `VAR_IN_OUT` `SAL_FAULT` / `SAL_FAULT_CODE` propagation for checked arithmetic and contracts. Explicitly rejects heap containers, `Int128`, payload-carrying `choice`, fibers, GPU stages, and `Secret<T>`.
 
-### Verified Zero-Heap GPU Targets (`WGSL`, `GLSL`, `SPIR-V 1.6`, `Apple MSL 3.1`, `HLSL DX12`, `CUDA C`)
+### Verified Zero-Heap GPU Targets (5 Hardware GPU Backends: `Apple MSL 3.1`, `SPIR-V 1.6`, `WGSL`, `HLSL DX12`, `CUDA C` — plus `GLSL`; Deterministic `GPU-VM` in §2.2)
 11. **WGSL (`backends/devices/wgsl*.sal`) & GLSL (`backends/devices/glsl*.sal`):**
     - **CLI:** `sal emit wgsl` (`target(wgsl)`), `sal emit glsl` (`target(glsl)`).
     - **Effects & Types:** `effects none` only (`limits.sal`); rejects heap containers, `Secret<T>`, `Int128`, `Float64`, payload-carrying `choice`, and fibers. Supports G0 `compute`/`vertex`/`fragment` stages, `Uniform`/`Storage`/`Workgroup`, barriers, `Float16`/vectors/matrices, payload-free `choice` (`u32`), `$gpu.sample_*`, and `$unchecked` bounds elision.
@@ -125,9 +125,9 @@
     - **Checked Arith (`Partial`) & Contracts (`Full`):** Both emitters lower `MirTrapIf` statements to `sal_fault` traps, while raw `MirExpressionBinary` nodes emit target arithmetic instructions directly unless pre-lowered.
 13. **HLSL DX12 Shader Model 6.6 (`backends/devices/hlsl_*.sal`):**
     - **CLI:** `sal emit hlsl [--sm=6_6]` (`target(hlsl)`).
-    - **Scope:** Built on shared `gpu_lower.sal` IR; emits SM 6.6 `compute`/`vertex`/`fragment` stages, `ConstantBuffer`/`StructuredBuffer`/`RWStructuredBuffer` (`bN`/`tN`/`uN`), `groupshared` workgroup arrays, `GetDimensions` bounds guards with `InterlockedOr(sal_fault[0], 3u)` (`$unchecked` elision supported), `column_major` matrices + `mul`, Wave intrinsics (`WaveActiveSum`, `WaveReadLaneAt`, `WaveActiveBallot`), payload `MirMatch` lowering, plus DXR 1.1 `RayQuery` and SM 6.5 Amplification/Mesh emitters (`hlsl_rt_mesh.sal`). Validated via `glslangValidator -D -V --target-env vulkan1.2` + `spirv-val`.
+    - **Scope:** Built on shared `gpu_lower.sal` IR; emits SM 6.6 `compute`/`vertex`/`fragment` stages, `ConstantBuffer`/`StructuredBuffer`/`RWStructuredBuffer` (`bN`/`tN`/`uN`), `groupshared` workgroup arrays, non-divergent `GetDimensions` bounds guards (flagging out-of-bounds accesses via `InterlockedOr(sal_fault[0], 3u)` and predicating/skipping the access without early `return` divergence across workgroup barriers; `$unchecked` elision supported), `column_major` matrices + `mul`, Wave intrinsics (`WaveActiveSum`, `WaveReadLaneAt`, `WaveActiveBallot`), payload `MirMatch` lowering, plus DXR 1.1 `RayQuery` and SM 6.5 Amplification/Mesh emitters (`hlsl_rt_mesh.sal`). Validated via `glslangValidator -D -V --target-env vulkan1.2` + `spirv-val`.
     - **Unsupported:** Rejects `Float64`, `Int128`, heap containers, `Secret<T>`, and GPU resource parameters on helper functions via `TargetHlsl` diagnostics.
 14. **CUDA C `sm_80+` (`backends/devices/cuda_*.sal`, `stdlib/gpu/cuda/ffi.sal`):**
     - **CLI:** `sal emit cuda [--arch=sm_80|sm_86|sm_89|sm_90]` (`target(cuda)`).
-    - **Scope:** Built on shared `gpu_lower.sal` IR; emits `extern "C" __global__ __launch_bounds__(...)` compute kernels, `__device__` helpers, `__shared__` workgroup arrays, explicit length-paired bounds checks (`sal_fault` atomic flag with `$unchecked` elision), `Float64` support on `sm_80+`, warp shuffle/ballot intrinsics, Tensor Core `wmma` GEMM/FlashAttention + C-ABI host launcher (`cuda_wmma.sal`), and a guarded freestanding preamble compatible with both NVIDIA `nvcc` and `clang -x cuda --cuda-device-only -nocudalib -nocudainc -S` PTX compilation.
+    - **Scope:** Built on shared `gpu_lower.sal` IR; emits `extern "C" __global__ __launch_bounds__(...)` compute kernels, `__device__` helpers, `__shared__` workgroup arrays, non-divergent length-paired bounds guards (flagging out-of-bounds accesses via atomic `sal_fault` and predicating/skipping the access without early `return` divergence across `__syncthreads()` barriers; `$unchecked` elision supported), `Float64` support on `sm_80+`, warp shuffle/ballot intrinsics, Tensor Core `wmma` GEMM/FlashAttention + C-ABI host launcher (`cuda_wmma.sal`), and a guarded freestanding preamble compatible with both NVIDIA `nvcc` and `clang -x cuda --cuda-device-only -nocudalib -nocudainc -S` PTX compilation.
     - **Unsupported:** Explicitly rejects graphics stages (`vertex`, `fragment`), pre-Ampere architectures (`< sm_80`), heap containers, `Int128`, and `Secret<T>` via `TargetCuda` diagnostics.

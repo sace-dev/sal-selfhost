@@ -54,19 +54,20 @@ Every target shares the same checked IR and rejects unsupported features with ex
 # 1. Native LLVM binary (pure-SAL runtime; proved checks elided on --release)
 sal3 build --release app.sal -o app
 
-# 2. Web / TypeScript + WASM + `.d.ts` declarations
+# 2. Web / JS + WASM + TypeScript declarations (`.d.mts` for `.mjs`, `.d.ts` for `.js` / standalone)
 sal3 build --target web app.sal -o dist
-sal3 emit js app.sal -o app.js            # + TypeScript `.d.ts` bindings
+sal3 emit js --dts -o app.mjs app.sal     # emits app.mjs + app.d.mts (`sal3 emit ts-dts app.sal` for standalone `.d.ts`)
 
 # 3. WASI Preview 2 & WIT component interfaces
-sal3 emit wit app.sal -o app.wit          # + WASI Preview 2 binary component
+sal3 build --target component -o app.wasm app.sal  # emits app.wasm + app.wit (compose via `wasm-tools component embed` / `wasm-tools component new`)
+sal3 build --target wasi -o app.wasm app.sal       # standalone WASI CLI module (`_start`, runnable via `wasmtime run`)
 
 # 4. Freestanding C11 + `.h` header / bare-metal Embedded (Cortex-M4, RISC-V, zero runtime)
 sal3 build --no-runtime --release --target thumbv7em-none-eabihf control.sal -o control.o
-sal3 emit c control.sal -o control.c      # freestanding C11 with `.h` & abort/flag fault modes
+sal3 emit c11 --freestanding --header --fault=flag -o app.c app.sal  # freestanding app.c + C/C++20 app.h (zero libc/runtime dependencies)
 
-# 5. Five zero-heap GPU backends + IEC 61131-3 PLC Structured Text
-sal3 emit msl shader.sal -o shader.metal  # Apple Metal 3.1 (also: spirv, glsl, wgsl, hlsl, cuda)
+# 5. 5 hardware GPU backends (Metal 3, Vulkan SPIR-V, WebGPU WGSL, DX12 HLSL, CUDA C) + deterministic GPU-VM & PLC ST
+sal3 emit msl shader.sal -o shader.metal  # Metal 3 (also: spirv, wgsl, hlsl, cuda; plus GLSL & deterministic GPU-VM)
 sal3 emit st plc_loop.sal -o plc_loop.st  # IEC 61131-3 PLC Structured Text
 ```
 
@@ -120,8 +121,8 @@ SAL ships first-class, low-token machine interfaces designed for coding agents a
 | Self-hosting | Fixed point on Linux `x86_64` and macOS `arm64`; consecutive generations are byte-identical. |
 | CLI commands | `check`, `test`, `run`, `build`, `prove`, `emit`, `fmt`, `bindgen`, `doc`, `lsp`, `pkg`, `repl`, `help`, `version`. |
 | Runtime | 100% pure-SAL runtime in `runtime/sal/` (zero C/assembly; M:N stackful fibers, CoW containers, reactor) + hosted Rust FFI crate (`runtime/stdlib_ffi/`). |
-| Standard library | **231 `.sal` files across 39 subsystems** (`ai`, `archive`, `args`, `audio`, `bytes`, `compress`, `concurrent`, `crypto`, `csv`, `dns`, `encoding`, `fs`, `gfx`, `gpu`, `hash`, `http`, `http2`, `ipc`, `json`, `log`, `math`, `net`, `os`, `path`, `plc`, `proc`, `rand`, `regex`, `sqlite`, `sync`, `tensor`, `text`, `time`, `tls_pq`, `toml`, `url`, `utf8`, `uuid`, `ws`). See [`docs/STDLIB.md`](./docs/STDLIB.md). |
-| Backends | LLVM native (64-shard parallel + freestanding Cortex-M4/RISC-V), Bytecode VM, WASM / WASI P2 / WIT, C11 + `.h`, Rust, JS + `.d.ts`, Swift, Kotlin, 5 GPU targets (MSL 3.1, SPIR-V 1.6, GLSL, WGSL, HLSL SM 6.6, CUDA C sm_80+), PLC ST, plus formal `smt`, `lean`, `quint`. |
+| Standard library | **225 `.sal` files across 39 subsystems** (`ai`, `archive`, `args`, `audio`, `bytes`, `compress`, `concurrent`, `crypto`, `csv`, `dns`, `encoding`, `fs`, `gfx`, `gpu`, `hash`, `http`, `http2`, `ipc`, `json`, `log`, `math`, `net`, `os`, `path`, `plc`, `proc`, `rand`, `regex`, `sqlite`, `sync`, `tensor`, `text`, `time`, `tls_pq`, `toml`, `url`, `utf8`, `uuid`, `ws`). See [`docs/STDLIB.md`](./docs/STDLIB.md). |
+| Backends | LLVM native (64-shard parallel + freestanding Cortex-M4/RISC-V), Bytecode VM, WASM / WASI P2 / WIT, C11 + `.h`, Rust, JS + `.d.mts`/`.d.ts`, Swift, Kotlin, 5 hardware GPU backends (Metal 3, Vulkan SPIR-V, WebGPU WGSL, DX12 HLSL, CUDA C) + deterministic GPU-VM (plus GLSL), PLC ST, plus formal `smt`, `lean`, `quint`. |
 | Verification | Tier-0 interval/refinement prover, Z3/Lean 4 `--solver auto`, 7-rule trusted proof kernel, `--elide-proved`, `--simulate --seed N`, `--fuzz`, `--coverage`, `--audit`. |
 
 - `frontend/`, `diag/`, `pkg/`, `util/`, `types/`: flat lexer, parser, checker, formatter, diagnostics, package resolver
