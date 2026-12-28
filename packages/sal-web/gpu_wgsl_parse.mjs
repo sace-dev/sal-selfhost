@@ -18,8 +18,7 @@ export const normalizeWgslType = (t) => { const c = String(t || "").replace(/\s+
 export const findStageEntryMatch = (clean, stage, entryName) => new RegExp(`@${stage}\\b[^{};]*?\\bfn\\s+${entryName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\(`, "g").exec(clean);
 export function findMatchingDelim(text, start, openCh, closeCh) {
   for (let i = start, d = 0; i < text.length; i++) { if (text[i] === openCh) d++; else if (text[i] === closeCh && --d === 0) return i; }
-  return -1;
-}
+  return -1; }
 export function splitTopLevelCommas(text) {
   const out = []; let a = 0, p = 0, b = 0, s = 0;
   for (let i = 0; i < text.length; i++) {
@@ -77,8 +76,7 @@ function walkStageInputs(params, structs, label, onLoc) {
     return null;
   };
   for (const p of params) { const err = visit(p, new Set()); if (err) return err; }
-  return null;
-}
+  return null; }
 function buildVertexBuffers(vs, structs) {
   const raw = [];
   const err = walkStageInputs(vs.params, structs, "vertex input", (f) => {
@@ -116,5 +114,7 @@ export function validateWgslRenderStages(source, vsEntry = "vs_main", fsEntry = 
   const fsInErr = walkStageInputs(fs.params, structs, "fragment input", (f) => !vsOut.locs.has(f.location) ? `Fragment input @location(${f.location}) has no matching vertex output` : (vsOut.locs.get(f.location) === normalizeWgslType(f.wgslType) ? null : `Inter-stage @location(${f.location}) type mismatch`));
   if (fsInErr) return { ok: false, error: fsInErr };
   const fsOut = collectStageOutputs(fs, structs, "fragment output", false);
-  return fsOut.error ? { ok: false, error: fsOut.error } : { ok: true, buffers: vsIn.buffers };
+  if (fsOut.error) return { ok: false, error: fsOut.error };
+  for (const loc of fsOut.locs.keys()) if (loc > 0) return { ok: false, error: "Fragment output location exceeds single color target 0" };
+  return { ok: true, buffers: vsIn.buffers, hasColorOutput: fsOut.locs.has(0) };
 }

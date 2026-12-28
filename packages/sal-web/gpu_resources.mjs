@@ -25,11 +25,11 @@ export function createSalGpuResourcesHost(state) {
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen) || "fs_main";
       const format = resolveFormat(formatCode), clean = stripWgslComments(code), isGlsl = clean.includes("#version 300 es");
       if (!hasBalancedDelims(clean)) return 0n;
-      let vertexBuffers = [];
+      let vertexBuffers = [], hasColorOutput = true;
       if (!isGlsl) {
         const checked = validateWgslRenderStages(code, vsEntry, fsEntry);
         if (!checked.ok) return 0n;
-        vertexBuffers = checked.buffers;
+        vertexBuffers = checked.buffers; hasColorOutput = checked.hasColorOutput;
       }
       try {
         let pipeline = null, program = null, gl = null, vertexGlsl = null, fragmentGlsl = null;
@@ -38,7 +38,7 @@ export function createSalGpuResourcesHost(state) {
           pipeline = entry.device.createRenderPipeline({
             layout: "auto",
             vertex: { module, entryPoint: vsEntry, buffers: vertexBuffers },
-            fragment: { module, entryPoint: fsEntry, targets: [{ format, blend: ALPHA_BLEND }] },
+            fragment: { module, entryPoint: fsEntry, targets: [hasColorOutput ? { format, blend: ALPHA_BLEND } : { format, writeMask: 0 }] },
             primitive: { topology: "triangle-list" },
           });
           if (!pipeline) return 0n;
