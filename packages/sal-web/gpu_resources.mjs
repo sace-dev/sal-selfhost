@@ -1,7 +1,7 @@
-// Browser WebGPU render pipeline (with WGSL vertex layout inference + WebGL2 compilation), RGBA8 texture, and bind-group host imports.
-import { findStageEntryMatch, hasBalancedDelims, parseWgslVertexLayout, stripWgslComments } from "./gpu_wgsl_parse.mjs";
+// Browser WebGPU render pipeline (with WGSL stage validation + vertex layout inference + WebGL2 compilation), RGBA8 texture, and bind-group host imports.
+import { hasBalancedDelims, parseWgslVertexLayout, stripWgslComments, validateWgslRenderStages } from "./gpu_wgsl_parse.mjs";
 import { compileWebGl2Pipeline } from "./gpu_wgsl_glsl.mjs";
-export { parseWgslVertexLayout };
+export { parseWgslVertexLayout, validateWgslRenderStages };
 
 const ALPHA_BLEND = {
   color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
@@ -23,12 +23,17 @@ export function createSalGpuResourcesHost(state) {
       const key = BigInt(deviceId), entry = devices.get(key), code = readSlice(wgslPtr, wgslLen);
       if (!entry || !code) return 0n;
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen) || "fs_main";
-      const format = resolveFormat(formatCode), vertexBuffers = parseWgslVertexLayout(code, vsEntry);
+      const format = resolveFormat(formatCode), clean = stripWgslComments(code), isGlsl = clean.includes("#version 300 es");
+      if (!hasBalancedDelims(clean)) return 0n;
+      let vertexBuffers = [];
+      if (!isGlsl) {
+        const checked = validateWgslRenderStages(code, vsEntry, fsEntry);
+        if (!checked.ok) return 0n;
+        vertexBuffers = checked.buffers;
+      }
       try {
         let pipeline = null, program = null, gl = null, vertexGlsl = null, fragmentGlsl = null;
         if (entry.device) {
-          const clean = stripWgslComments(code);
-          if (!hasBalancedDelims(clean) || (!clean.includes("#version 300 es") && (!findStageEntryMatch(clean, "vertex", vsEntry) || !findStageEntryMatch(clean, "fragment", fsEntry)))) return 0n;
           const module = entry.device.createShaderModule({ code });
           pipeline = entry.device.createRenderPipeline({
             layout: "auto",
