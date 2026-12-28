@@ -311,7 +311,7 @@ end
 
 function listMatchProbe() returns Int effects [alloc]
 do
-  let items: List<Int> = listNew()
+  var items: List<Int> = listNew()
   listPush(items, 42)
   let selected = selectNumbers(Numbers(items))
   return listGet(selected, 0) - 42

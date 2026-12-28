@@ -84,7 +84,7 @@ end
 
 - **The Symptom:** Wrapping calls in `try / catch` and writing `if (err instanceof Error) ... else String(err)` because literally anything—even a string or `42`—could be thrown from three libraries down.
 - **Why JS/TS trained you to do this:** JS `throw` is completely untyped and invisible in TypeScript function signatures.
-- **The SAL Cure:** **Linear `Result<T, E>` + `try`.** Errors are typed, visible in the signature, propagated in one word (`try`), and impossible to silently forget.
+- **The SAL Cure:** **Mandatory-handle `Result<T, E>` + `try`.** Errors are typed, visible in the signature, propagated in one word (`try`), and impossible to silently ignore, bare-drop, discard with `let _ =`, or overwrite unhandled (handle via `match`, `if let`, `try`, `return`, `unwrapOr`, or explicit `ignoreResult`). This must-handle obligation is independent of `must` structural linearity: copyable `Result<Int, Err>` stays copyable and storable in `List<Result<...>>`, while `Result<MustT, E>` inherits `must` linearity from its linear payload and `ignoreResult` rejects linear payloads.
 
 ### 8. Structural Duck-Typing & Optional-Field Sprawl (`foo?: string`)
 
@@ -122,7 +122,7 @@ end
 | `number` (always `f64`) | `Int`, `UInt64`, `Float32/64`, `Decimal` | Exact IDs and exact money math |
 | `async` / `await` / `Promise.all` | `scope` / `spawn` + `effects [concurrent]` | Zero function coloring, built-in cancellation |
 | `{ ...obj, xs: [...obj.xs, v] }` | `edit obj.xs` + O(1) CoW `let snap = obj` | Value safety *with* O(1) in-place speed |
-| `try { } catch (e: unknown)` | Linear `Result<T, E>` + `try` | Typed errors, visible in signatures |
+| `try { } catch (e: unknown)` | Must-handle `Result<T, E>` + `try` | Mandatory handling (independent of `must` linearity), visible in signatures |
 | `{ kind: "ok", val } \| { kind: "err" }` | `choice` + exhaustive `match` | Native sum types, zero string-tag boilerplate |
 | `eslint` + `prettier` + `vitest` + `tsc` | `sal check` + `sal fmt` + `sal test` | One fast tool, zero config files |
 | `node_modules/` + `postinstall` | Global content-hashed cache, zero scripts | Instant, clean, supply-chain safe |

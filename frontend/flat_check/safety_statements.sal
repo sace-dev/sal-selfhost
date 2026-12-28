@@ -23,6 +23,8 @@ namespace frontend.flat_check.safety_statements
 
   use frontend::flat_check::mvs_views
 
+  use frontend::flat_check::result_handling
+
   use frontend::flat_check::safety_bits
 
   use frontend::flat_check::safety_branches
@@ -88,7 +90,7 @@ namespace frontend.flat_check.safety_statements
       visitTaken(edit walk, rightOf(row), node)
       checkIgnoredFields(edit walk, leftOf(row), source)
       let isTainted = walk.flow.hasTaint and leakIn(walk, rightOf(row)) != 0
-      bindPattern(edit walk, PatternUse(leftOf(row), node, PatternOrigin(isTainted, false)), source)
+      bindPattern(edit walk, PatternUse(leftOf(row), node, PatternOrigin(isTainted)), source)
     else if tag == tagBreak()
       visitLoopExit(edit walk, node, "break")
     else if tag == tagContinue()
@@ -108,6 +110,7 @@ namespace frontend.flat_check.safety_statements
       else
         let discarded = typeOf(walk, node)
         checkDiscard(edit walk, discarded, node)
+        checkDiscardedResultInspection(edit walk, node, node)
       end
     end
   end
@@ -116,8 +119,14 @@ namespace frontend.flat_check.safety_statements
   do
     let row = nodeOf(walk, node)
     let value = boundValue(walk, row)
-    let isForeign = isForeignMemory(walk, value)
-    visitCopied(edit walk, value)
+    let isTake = hasFlag(row, flagTake())
+    let sourceSlot = rootSlot(walk, value)
+    let isForeign = isForeignMemory(walk, value) or isTake and sourceSlot != 0 and slotHas(walk, sourceSlot, bitForeignMemory())
+    if isTake
+      visitTaken(edit walk, value, node)
+    else
+      visitCopied(edit walk, value)
+    end
     let written = declaredType(edit walk, node)
     var valueType = written
     if written != 0
@@ -126,11 +135,14 @@ namespace frontend.flat_check.safety_statements
     else
       valueType = typeOf(walk, value)
     end
-    if leftOf(row) == walk.ignored and nodeTag(row) == tagLet()
+    if leftOf(row) == walk.ignored
       checkDiscard(edit walk, valueType, node)
+      checkDiscardedResultInspection(edit walk, value, node)
+      dischargeResultExpression(edit walk, value)
       return
     end
-    var bits = linearBits(walk, valueType)
+    dischargeResultExpression(edit walk, value)
+    var bits = linearBits(walk, valueType) | resultBits(walk, valueType)
     if nodeTag(row) == tagVariable()
       bits = bits | bitMutable()
     end
@@ -164,10 +176,9 @@ namespace frontend.flat_check.safety_statements
     listSet(walk.innermost, symbol, slot)
   end
 
-  -- What a local has to remember about its value: shared storage, borrows and views.
+  -- What a local has to remember about its value: borrows and views.
   function noteValue(edit walk: SafetyWalk, bound: BoundValue) effects [alloc]
   do
-    noteCopy(edit walk, bound.slot, bound.value)
     noteClosure(edit walk, bound.slot, bound.value)
     if isViewType(walk, slotAt(walk, bound.slot).valueType)
       noteView(edit walk, bound)
@@ -180,7 +191,7 @@ namespace frontend.flat_check.safety_statements
     let place = leftOf(nodeOf(walk, node))
     let value = rightOf(nodeOf(walk, node))
     let isForeign = isForeignMemory(walk, value)
-    if mayHoldFunction(edit walk, value) and assignmentEscapes(edit walk, place, value)
+    if mayHoldFunction(edit walk, value) and assignmentEscapes(walk, place)
       checkEscape(edit walk, value, "is stored in a place that outlives it")
     end
     checkAssignTarget(edit walk, place, place)
@@ -204,19 +215,24 @@ namespace frontend.flat_check.safety_statements
       end
       let valueType = slotAt(walk, slot).valueType
       if not slotHas(walk, slot, bitMoved())
-        checkDiscard(edit walk, valueType, place)
+        if isLinear(walk, valueType)
+          checkDiscard(edit walk, valueType, place)
+        else
+          checkOverwriteResult(edit walk, slot, place)
+        end
       end
+      dischargeResultExpression(edit walk, value)
+      rearmResultSlot(edit walk, slot)
       if not isScalar(walk, valueType)
         noteValue(edit walk, BoundValue(slot, value, place, true))
       end
     else
+      dischargeResultExpression(edit walk, value)
       if not slotHas(walk, slot, bitMoved())
         let placeType = typeOf(walk, place)
-        checkDiscard(edit walk, placeType, place)
-      end
-      let valueType = typeOf(walk, value)
-      if holdsMutable(edit walk, valueType)
-        noteCopy(edit walk, slot, value)
+        if isLinear(walk, placeType)
+          checkDiscard(edit walk, placeType, place)
+        end
       end
     end
   end
@@ -247,25 +263,33 @@ namespace frontend.flat_check.safety_statements
     scope: ScopeStart
     moves: Int
     borrows: Int
+    handled: Int
+    savedLoopBits: List<Int>
   end
 
   -- A loop body may run again or not at all, so what it moved and borrowed does not last.
-  function enterLoop(edit walk: SafetyWalk) returns LoopStart
+  function enterLoop(edit walk: SafetyWalk) returns LoopStart effects [alloc]
   do
     let outer = walk.flow
     let start = openScope(edit walk)
+    let savedLoopBits = beginLoopResultTracking(edit walk)
     walk.flow.loopDepth = walk.depth
     walk.flow.loopMoves = walk.moves.count
     walk.flow.loopSlots = walk.slotCount
     walk.flow.hasReturned = false
-    return LoopStart(outer, start, walk.moves.count, walk.borrows.count)
+    return LoopStart(outer, start, walk.moves.count, walk.borrows.count, walk.handled.count, savedLoopBits)
   end
 
   function leaveLoop(edit walk: SafetyWalk, loop: LoopStart, node: Int) effects [alloc]
   do
     closeScope(edit walk, loop.scope, node)
     checkLoopMoves(edit walk, node, "")
+    if not walk.flow.hasReturned
+      checkLoopResultExit(edit walk, node, "")
+    end
     undoMoves(edit walk, loop.moves)
+    undoHandled(edit walk, loop.handled)
+    endLoopResultTracking(edit walk, loop.savedLoopBits)
     walk.borrows.count = loop.borrows
     walk.flow = loop.outer
   end
@@ -275,10 +299,10 @@ namespace frontend.flat_check.safety_statements
     let row = nodeOf(walk, node)
     let measure = partOf(walk.index.tree, rightOf(row), 1)
     let body = partOf(walk.index.tree, rightOf(row), 2)
+    let loop = enterLoop(edit walk)
     visit(edit walk, leftOf(row))
     checkCondition(edit walk, node, "while")
     visitInvariants(edit walk, node, measure)
-    let loop = enterLoop(edit walk)
     visitBlock(edit walk, body)
     leaveLoop(edit walk, loop, node)
   end
@@ -322,14 +346,13 @@ namespace frontend.flat_check.safety_statements
     let isTainted = walk.flow.hasTaint and leakIn(walk, source) != 0
     let loop = enterLoop(edit walk)
     let valueType = binderType(walk, source, finish)
-    var bits = linearBits(walk, valueType)
+    var bits = linearBits(walk, valueType) | resultBits(walk, valueType)
     if isTainted
       bits = bits | bitTainted()
     end
     let slot = bindSlot(edit walk, Binding(leftOf(row), node, valueType, bits))
     if finish == 0
       showOuter(edit walk, slot)
-      noteCopy(edit walk, slot, source)
       markIterated(edit walk, source)
       showInner(edit walk, slot)
     end
@@ -362,6 +385,7 @@ namespace frontend.flat_check.safety_statements
       checkLoopMoves(edit walk, node, keyword)
       let first = walk.flow.loopSlots
       checkUnconsumed(edit walk, first, node)
+      checkLoopResultExit(edit walk, node, keyword)
     end
     walk.flow.hasReturned = true
   end

@@ -47,7 +47,7 @@ end
   1. Calling `clone` defensively on every variable "just in case ownership complains later."
   2. Writing bizarre index gymnastics because you saw `let copy = bigList` and panicked thinking SAL just `memcpy`'d 100 MB of RAM.
 - **Why Rust trained you to do this:** In Rust, `.clone()` is an eager O(n) deep copy, and forgetting it triggers a borrow error—so you swing between spamming `.clone()` and treating every copy like a performance felony.
-- **The SAL Cure:** In SAL, **`let copy = bigList` is O(1)** (a single reference-count bump). Nothing copies unless someone actually mutates a *shared* value—and when a value has a single owner (`rc == 1`), `edit` mutates it **in place** with zero reallocation. Stop cloning defensively, and stop fearing `let b = a`.
+- **The SAL Cure:** In SAL, **`let copy = bigList` is O(1)** (a single reference-count bump). Nothing copies unless someone actually mutates a *shared* value—and when a value has a single owner (`rc == 1`), `edit` mutates it **in place** without CoW detachment (growing past capacity still reallocates like `Vec::push`, amortized O(1)). Stop cloning defensively, and stop fearing `let b = a`.
 
 ### 3. Smart-Pointer Hoarding (`Arc<Mutex<T>>`, `Rc<RefCell<T>>`, `Pin<Box<T>>`)
 
@@ -143,7 +143,7 @@ end
 
 - **The Symptom:** Writing `x.unwrap()` or `if n == 0 { panic!("unreachable") }` because you *know* `n > 0` or `index < listLength(xs)`, even though the type system doesn't.
 - **Why Rust trained you to do this:** Standard Rust types don't carry arithmetic preconditions, so runtime panics stand in for comments promising *"trust me, bro."*
-- **The SAL Cure:** Tell the compiler the actual rule with `requires` / `ensures` or a refined type! SAL's prover verifies it statically, **`--elide-proved` deletes the runtime check completely**, and real runtime errors use **linear `Result` + `try`** (forgetting to handle an error is a compile error, not a silent drop).
+- **The SAL Cure:** Tell the compiler the actual rule with `requires` / `ensures` or a refined type! SAL's prover verifies it statically, **`--elide-proved` deletes the runtime check completely**, and real runtime errors use **mandatory-handle `Result<T, E>` + `try`** (silently ignoring, bare-dropping, discarding with `let _ =`, or overwriting an unhandled `Result` is a compile error—handle via `match`, `if let`, `try`, `return`, `unwrapOr`, or explicit `ignoreResult`). That must-handle obligation is independent of `must` structural linearity: copyable `Result<Int, Err>` stays copyable and storable in `List<Result<...>>`, while `Result<MustT, E>` inherits `must` linearity from its linear payload and `ignoreResult` rejects linear payloads.
 
 ```sal
 function splitEvenly(total: Int, buckets: Int) returns Int
@@ -209,7 +209,7 @@ end
 | `trait` + `impl` + `Box<dyn>` | `choice`+`match`, or `record` of `Fn`s | Zero trait solver, zero hidden dispatch |
 | `impl Foo { fn bar(&mut self) }` | `namespace foo` + `function bar(edit f: Foo)` | Mutation visible at every call site |
 | `async fn` + `.await` | Stackful fibers + `effects [concurrent]` | One function color; `defer` & `edit` just work |
-| `x?` | `try x` | Explicit prefix keyword, linear `Result` |
+| `x?` | `try x` | Explicit prefix keyword, must-handle `Result` |
 | `.expect("n > 0")` | `requires n > 0` | Proved statically + `--elide-proved` trap removal |
 | `#[derive(PartialEq, Hash)]` | Built-in structural `equals` / `hash` | Zero proc-macro compile tax |
 | `#[cfg(target_os = "...")]` | `target(native)` / `target(wasm)` / `default` | One signature, zero `#ifdef` invisibility |
@@ -223,7 +223,7 @@ end
 If you are an LLM generating SAL code, your training weights contain roughly **100× more Rust than SAL**. You have **Stage 4 Rust Brain** by default. Before you write a single line:
 
 1. **Do NOT invent `trait`, `impl`, `interface`, `fn`, `let mut`, `'a`, `async`, `await`, `Box<dyn>`, or `#[derive(...)]`.** None of them exist here.
-2. **Do NOT put `do` before `default` in a `target(...)` function**, and **do NOT ignore a `Result`** (linear `Result` must be consumed with `try` or `match`).
+2. **Do NOT put `do` before `default` in a `target(...)` function**, **use `var` (not `let`) for any variable or container you mutate**, and **do NOT ignore a `Result`** (every `Result` carries a mandatory must-handle obligation—independent of `must` linearity—and must be handled with `try`, `match`, `if let`, `unwrapOr`, `return`, or explicit `ignoreResult` for non-linear payloads).
 3. **Do NOT add `unsafe` to work around ownership.** If a data structure feels awkward, flatten it into `List<Record>` + integer indices or pass `edit`—almost certainly simpler and faster.
 4. **Do NOT write a comment saying "safe because `i < n`."** Put `requires i < n` on the function and let SAL's prover verify it.
 5. **Read [`docs/TENETS.md`](./TENETS.md) before proposing any new language feature.** If a 3-line `record` or function solves it, write the 3 lines.

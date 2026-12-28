@@ -10,7 +10,7 @@ This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact
 - Values that belong together: one record, not parallel lists that can get out of step.
 
 **2. Who owns it?** Exactly one place holds the current value. Pick the parameter mode from what the function does:
-- It only looks: no mode, which means `read`. Even a copy of such a parameter is read-only until you `listClone` it.
+- It only looks: no mode, which means `read`. Direct `read` parameters and borrowed views (`Slice<T>`, `StrSlice`) stay read-only; if the body needs a mutable local copy, `var copy = items` creates an independently owned mutable value with CoW protecting the caller's borrowed `items` (no `listClone` needed).
 - It changes the caller's value: `edit`, and it returns only what is new.
 - It uses the value up, so that the caller is done with it: `take`.
 
@@ -28,8 +28,8 @@ This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact
 
 The one habit that caused real bugs (`24f1754e5ac3`). `facts` is a value of its own, so a write to it never reaches `checker`:
 ```sal
-let facts = checker.declarations.facts
-listSet(facts, row, 1)                        -- lost
+var facts = checker.declarations.facts
+listSet(facts, row, 1)                        -- lost (mutates local CoW copy)
 listSet(checker.declarations.facts, row, 1)   -- kept
 ```
 
@@ -71,7 +71,7 @@ end
 
 ### One owner while you write
 
-A copy costs nothing until someone writes. Then a second owner makes that write copy the whole buffer. `check` copied 5.7 GB this way; with one owner it was 15 MB, and 420 ms became 122 ms (`e0bd59c2ed61`):
+Snapshot creation is O(1) (a refcount increment) and mutating a uniquely owned container (`rc == 1`) is O(1) in place; mutating a shared container (`rc > 1`) triggers an O(n) CoW detach copy of the backing buffer. `check` copied 5.7 GB this way; with one owner it was 15 MB, and 420 ms became 122 ms (`e0bd59c2ed61`):
 ```sal
 var table = listGet(tables, 0)   -- before: `tables` still holds the table
 listPush(table.rows, row)        -- so this copies all its rows
@@ -87,7 +87,7 @@ If it has to live in a list, take it out before you change it and push it back a
 ```sal
 function repeated(part: String, count: Int) returns String effects [alloc]
 do
-  let buffer = bytesNew()
+  var buffer = bytesNew()
   let fragment = bytesFromString(part)
   for _ in 0..count
     bytesAppend(buffer, fragment)

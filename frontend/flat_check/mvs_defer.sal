@@ -1,6 +1,10 @@
 namespace frontend.flat_check.mvs_defer
   use frontend::flat::ast
 
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
   use frontend::flat_check::linear_joins
 
   use frontend::flat_check::linear_reads
@@ -15,8 +19,10 @@ namespace frontend.flat_check.mvs_defer
 
   use frontend::flat_check::safety_statements
 
+  use frontend::flat_check::types
+
   -- A `defer` runs when its scope ends, so everything it uses has to stay until then, and what it
-  -- takes counts as consumed there.
+  -- unconditionally takes counts as consumed there.
   function visitDefer(edit walk: SafetyWalk, node: Int) effects [alloc]
   do
     if walk.flow.inDefer
@@ -56,23 +62,229 @@ namespace frontend.flat_check.mvs_defer
       else if use.mode == useTry()
         reportPlain(edit walk, use.node, "`try` is not allowed inside `defer`")
       else if use.mode == 2
-        deferTake(edit walk, use.root, use.node)
+        if not seenTakeBefore(walk, position, use.root) and statementConsumes(walk, body, use.root)
+          deferTake(edit walk, use.root, use.node)
+        else if not slotHas(walk, use.root, bitDeferTake())
+          markSlot(edit walk, use.root, bitDeferRead())
+        end
       else
         markSlot(edit walk, use.root, bitDeferRead())
       end
     end
   end
 
-  -- What the body consumed without a `take`, as `match` and `try` do, is held as well.
+  function seenTakeBefore(walk: SafetyWalk, limit: Int, slot: Int) returns Bool
+  do
+    for index in 0..limit
+      let earlier = listGet(walk.uses, index)
+      if earlier.mode == 2 and earlier.root == slot
+        return true
+      end
+    end
+    return false
+  end
+
+  -- What the body unconditionally consumed without a `take`, as `match` does, is held as well.
   function holdMoved(edit walk: SafetyWalk, first: Int, node: Int) effects [alloc]
   do
+    let body = leftOf(nodeOf(walk, node))
     let finish = walk.moves.count
     undoMoves(edit walk, first)
     for position in first..finish
       let slot = listGet(walk.moves.items, position)
-      if slot <= walk.slotCount and not slotHas(walk, slot, bitDeferTake())
+      if slot <= walk.slotCount and not slotHas(walk, slot, bitDeferTake()) and statementConsumes(walk, body, slot)
         deferTake(edit walk, slot, node)
       end
     end
+  end
+
+  -- True only when every normal completion path of `node` unconditionally consumes `slot`.
+  function statementConsumes(walk: SafetyWalk, node: Int, slot: Int) returns Bool
+  do
+    if node == 0
+      return false
+    end
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagGroup()
+      return statementConsumes(walk, leftOf(row), slot)
+    end
+    if tag == tagUnsafeBlock()
+      return blockConsumes(walk, rightOf(row), slot)
+    end
+    if tag == tagLet() or tag == tagVariable()
+      return expressionConsumes(walk, boundValue(walk, row), slot)
+    end
+    if tag == tagLetPattern()
+      return isDirectConsume(walk, rightOf(row), slot) or expressionConsumes(walk, rightOf(row), slot)
+    end
+    if tag == tagAssign()
+      return expressionConsumes(walk, leftOf(row), slot) or expressionConsumes(walk, rightOf(row), slot)
+    end
+    if tag == tagIf() or tag == tagIfLet() or tag == tagMatch()
+      return branchConsumes(walk, node, slot)
+    end
+    if tag == tagWhile() or tag == tagFor() or tag == tagReturn() or tag == tagBreak() or tag == tagContinue() or tag == tagDefer() or tag >= frontend::flat::fiber_tags::tagScope()
+      return false
+    end
+    return expressionConsumes(walk, node, slot)
+  end
+
+  function branchConsumes(walk: SafetyWalk, node: Int, slot: Int) returns Bool
+  do
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    let tree = walk.index.tree
+    let symbol = slotAt(walk, slot).symbol
+    if tag == tagIf()
+      if expressionConsumes(walk, leftOf(row), slot)
+        return true
+      end
+      return blockConsumes(walk, partOf(tree, rightOf(row), 0), slot) and blockConsumes(walk, partOf(tree, rightOf(row), 1), slot)
+    end
+    if tag == tagIfLet()
+      let scrutinee = partOf(tree, rightOf(row), 0)
+      if isLinearConsume(walk, scrutinee, slot) or expressionConsumes(walk, scrutinee, slot)
+        return true
+      end
+      let thenBody = partOf(tree, rightOf(row), 1)
+      let elseBody = partOf(tree, rightOf(row), 2)
+      return not patternBinds(walk, leftOf(row), symbol) and blockConsumes(walk, thenBody, slot) and blockConsumes(walk, elseBody, slot)
+    end
+    if isLinearConsume(walk, leftOf(row), slot) or expressionConsumes(walk, leftOf(row), slot)
+      return true
+    end
+    let arms = rightOf(row)
+    let count = childListLength(tree, arms)
+    if count == 0
+      return false
+    end
+    for position in 0..count
+      let armRow = nodeOf(walk, childAt(tree, arms, position))
+      if patternBinds(walk, leftOf(armRow), symbol) or not blockConsumes(walk, rightOf(armRow), slot)
+        return false
+      end
+    end
+    return true
+  end
+
+  function blockConsumes(walk: SafetyWalk, list: Int, slot: Int) returns Bool
+  do
+    let symbol = slotAt(walk, slot).symbol
+    for position in 0..childListLength(walk.index.tree, list)
+      let statement = childAt(walk.index.tree, list, position)
+      if statementConsumes(walk, statement, slot)
+        return true
+      end
+      if statementShadows(walk, statement, symbol)
+        return false
+      end
+    end
+    return false
+  end
+
+  function statementShadows(walk: SafetyWalk, statement: Int, symbol: Int) returns Bool
+  do
+    let row = nodeOf(walk, statement)
+    let tag = nodeTag(row)
+    if tag == tagLet() or tag == tagVariable()
+      return leftOf(row) == symbol
+    end
+    if tag == tagLetPattern()
+      return patternBinds(walk, leftOf(row), symbol)
+    end
+    return false
+  end
+
+  function patternBinds(walk: SafetyWalk, pattern: Int, symbol: Int) returns Bool
+  do
+    if pattern == 0
+      return false
+    end
+    let row = nodeOf(walk, pattern)
+    let tag = nodeTag(row)
+    if tag == tagPatternGuard()
+      return patternBinds(walk, leftOf(row), symbol)
+    end
+    if tag == tagPatternBind()
+      return rightOf(row) == symbol
+    end
+    if tag == tagPatternField()
+      return patternBinds(walk, rightOf(row), symbol)
+    end
+    if tag == tagPatternVariant() or tag == tagPatternRecord() or tag == tagPatternOr()
+      for position in 0..childListLength(walk.index.tree, leftOf(row))
+        if patternBinds(walk, childAt(walk.index.tree, leftOf(row), position), symbol)
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  function expressionConsumes(walk: SafetyWalk, node: Int, slot: Int) returns Bool
+  do
+    if node == 0
+      return false
+    end
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagArgument()
+      if frontend::flat_check::resolve_types::modeOfNode(row) == 2 and isDirectConsume(walk, leftOf(row), slot)
+        return true
+      end
+      return expressionConsumes(walk, leftOf(row), slot)
+    end
+    if tag == tagCall()
+      let callee = leftOf(row)
+      if localOf(walk, nodeOf(walk, callee)) == slot and rowIsOnce(shapeRow(walk, slotAt(walk, slot).valueType))
+        return true
+      end
+      if expressionConsumes(walk, callee, slot)
+        return true
+      end
+      for position in nodeExtra(row)..childListLength(walk.index.tree, rightOf(row))
+        if expressionConsumes(walk, childAt(walk.index.tree, rightOf(row), position), slot)
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagBinary()
+      let operator = nodeOperator(row)
+      if operator == kindAnd() or operator == kindOr() or operator == frontend::flat::tokens::kindIdentifier()
+        return expressionConsumes(walk, leftOf(row), slot)
+      end
+      return expressionConsumes(walk, leftOf(row), slot) or expressionConsumes(walk, rightOf(row), slot)
+    end
+    if tag == tagIndex()
+      return expressionConsumes(walk, leftOf(row), slot) or expressionConsumes(walk, rightOf(row), slot)
+    end
+    if tag == tagUnary() or tag == tagCast() or tag == tagUnitWrap() or tag == tagGroup() or tag == tagFieldAccess() or tag == tagArrayRepeat()
+      return expressionConsumes(walk, leftOf(row), slot)
+    end
+    if tag == tagArray() or tag == tagInterpolated()
+      for position in 0..childListLength(walk.index.tree, leftOf(row))
+        if expressionConsumes(walk, childAt(walk.index.tree, leftOf(row), position), slot)
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagIf() or tag == tagIfLet() or tag == tagMatch() or tag == tagUnsafeBlock()
+      return statementConsumes(walk, node, slot)
+    end
+    return false
+  end
+
+  function isDirectConsume(walk: SafetyWalk, expression: Int, slot: Int) returns Bool
+  do
+    let root = rootOf(walk, expression)
+    return root != 0 and root == expression and rootSlot(walk, expression) == slot
+  end
+
+  function isLinearConsume(walk: SafetyWalk, expression: Int, slot: Int) returns Bool
+  do
+    return slotHas(walk, slot, bitMust()) and localOf(walk, nodeOf(walk, expression)) == slot
   end
 end

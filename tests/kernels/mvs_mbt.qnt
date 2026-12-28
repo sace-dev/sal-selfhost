@@ -109,4 +109,9 @@ module mvs_mbt {
   val NotYetEdited = not(edited)
   val NotYetConsumed = not(consumed)
   val NotYetBlocked = not(blocked)
+  // Planted negative bugs (expected violations): kernel invariant/guards must reject illegal transitions.
+  val NotYetEditWhileReadCaught = M::kernels__mvs__invariantAll(if (readers0 > 0) state.with("bindState0", M::Kernels__mvs__BindEdit) else state)
+  val NotYetUnconsumedMustExitCaught = not(isMust0 and bindState0 == BindLive and readers0 == 0 and readers1 == 0 and bindState1 != BindEdit and not(isMust1) and not(M::kernels__mvs__canScopeExit(state)))
+  val NotYetUseAfterMoveCaught = not(bindState0 == BindMoved and M::kernels__mvs__accessStep(view(0).bindState, view(0).readers, M::Kernels__mvs__ModeEdit) == M::Kernels__mvs__StepBlock)
+  val NotYetBorrowTransferCaught = not(bindState0 == BindEdit and M::kernels__mvs__accessStep(view(0).bindState, view(0).readers, M::Kernels__mvs__ModeTake) == M::Kernels__mvs__StepBlock)
 }

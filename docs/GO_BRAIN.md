@@ -25,7 +25,7 @@ Let's be honest: **Go nailed simplicity.** Fast compiles, tiny grammar, zero inh
 
 - **The Symptom:** Writing a 60-line function where 38 lines are literally `if err != nil { return ..., err }`, and accidentally returning `(result, nil)` on a path where you forgot to check `err`.
 - **Why Go trained you to do this:** Go returns `(T, error)` as two independent values with no propagation operator and no compiler check that you actually inspected `err`.
-- **The SAL Cure:** **Linear `Result<T, E>` + `try`.** One keyword (`try`) propagates errors cleanly, and if you ever forget to check a `Result`, SAL refuses to compile. You get Go's explicit visible error paths with one-fifth the noise and zero ignored errors.
+- **The SAL Cure:** **Mandatory-handle `Result<T, E>` + `try`.** One keyword (`try`) propagates errors cleanly, and if you ever silently ignore, bare-drop, discard with `let _ =`, or overwrite an unhandled `Result`, SAL refuses to compile (handle via `match`, `if let`, `try`, `return`, `unwrapOr`, or explicit `ignoreResult`). That must-handle obligation is independent of `must` structural linearity: copyable `Result<Int, Err>` stays copyable and storable in `List<Result<...>>`, while `Result<MustT, E>` inherits `must` linearity from its linear payload and `ignoreResult` rejects linear payloads.
 
 ```sal
 -- Explicit at every step, zero boilerplate, impossible to ignore an error:
@@ -99,7 +99,7 @@ end
 
 - **The Symptom:** Allocating tiny throwaway objects in tight inner loops assuming a background GC will sweep them up later—or worrying about `GOGC` / `GOMEMLIMIT` tail-latency pauses in real-time, audio, or game workloads.
 - **Why Go trained you to do this:** Go's GC is impressively low-latency for web services, so idiomatic Go rarely thinks about allocation pauses until p99.9 or embedded/GPU workloads hit.
-- **The SAL Cure:** SAL has **no garbage collector**. Stack values stay on the stack, uniquely owned `List`/`String`/`Map` containers mutate in place at C speed, and deterministic cleanup means flat, predictable p99.99 latency—all the way down to bare-metal `--no-runtime` and real-time audio/GPU frames.
+- **The SAL Cure:** SAL has **no garbage collector**. Stack values stay on the stack, uniquely owned `List`/`Map` containers mutate in place at C speed, and deterministic cleanup means flat, predictable p99.99 latency—all the way down to bare-metal `--no-runtime` and real-time audio/GPU frames.
 
 ---
 
@@ -142,7 +142,7 @@ end
 
 | Go Reflex | SAL Equivalent | Why It's Cleaner |
 |---|---|---|
-| `(T, error)` + `if err != nil` | Linear `Result<T, E>` + `try` | 1 keyword, impossible to ignore an error |
+| `(T, error)` + `if err != nil` | Must-handle `Result<T, E>` + `try` | 1 keyword, mandatory handling (independent of `must` linearity) |
 | `nil` pointer / zero value | `Option<T>` + explicit init | Zero 3 a.m. nil-pointer panics |
 | `go func() { ... }()` | `scope` + `spawn` | Structured: zero leaked fibers, built-in cancel |
 | `ctx context.Context` everywhere | Scoped cancellation on `scope` | Pure functions stay pure |

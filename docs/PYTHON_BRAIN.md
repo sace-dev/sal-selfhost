@@ -55,7 +55,7 @@ end
 
 - **The Symptom:** Calling five functions that might fail—silently unsure which ones can throw—and wrapping the whole block in a giant `except Exception:` blanket.
 - **Why Python trained you to do this:** Any line in Python can raise an arbitrary exception that isn't listed in the function's signature.
-- **The SAL Cure:** **Linear `Result<T, E>` + `try` + explicit `effects [...]`.** A function's signature tells you immediately whether it can fail (`Result`), whether it touches disk/network (`effects [io, net]`), and whether it allocates (`effects [alloc]`). Pure functions are *guaranteed* pure—no surprise network call hiding three calls deep.
+- **The SAL Cure:** **Mandatory-handle `Result<T, E>` + `try` + explicit `effects [...]`.** A function's signature tells you immediately whether it can fail (`Result`), whether it touches disk/network (`effects [io, net]`), and whether it allocates (`effects [alloc]`). Every `Result` carries a mandatory must-handle obligation—never silently ignored, bare-dropped, discarded with `let _ =`, or overwritten unhandled (handle via `match`, `if let`, `try`, `return`, `unwrapOr`, or explicit `ignoreResult`)—independent of `must` structural linearity: copyable `Result<Int, Err>` stays copyable and storable in `List<Result<...>>`, while `Result<MustT, E>` inherits `must` linearity from its linear payload and `ignoreResult` rejects linear payloads. Pure functions are *guaranteed* pure—no surprise network call hiding three calls deep.
 
 ```sal
 function parsePort(raw: String) returns Result<Int, String> effects [alloc]
@@ -123,8 +123,8 @@ end
 |---|---|---|
 | `dict` for structured data | `record` | Compile-time field checks, zero hash lookup |
 | `Optional[T]` / `None` at runtime | `Option<T>` (`Some`/`None`) | Handled at compile time; zero `NoneType` crashes |
-| `try / except` | Linear `Result<T, E>` + `try` | Visible in signatures, impossible to forget |
-| `copy.deepcopy(x)` | `let y = x` (O(1) CoW) | Instant copy; mutates in place when unshared |
+| `try / except` | Must-handle `Result<T, E>` + `try` | Mandatory handling (independent of `must` linearity), visible in signatures |
+| `copy.deepcopy(x)` | `var y = x` (O(1) CoW) | Instant copy; mutates in place when unshared |
 | `unittest.mock.patch` | Pass a `record` of `Fn`s | Explicit, type-checked, zero global magic |
 | `for` loop is slow → write C / NumPy | Just write the SAL `for` loop (+ SIMD) | Compiles to native LLVM at C speed |
 | `multiprocessing` (escape the GIL) | `scope` + `spawn` fibers | True multi-core, zero pickling overhead |
