@@ -20,6 +20,16 @@ export function createSalWebHost(getExports, options = {}) {
   const fibers = createSalFiberEnv(getExports);
   const gpuHost = createSalGpuHost(() => getExports()?.memory, options);
   const decoder = new TextDecoder();
+  const gpuImports = {
+    ...gpuHost,
+    sal_gpu_request_device: fibers.wrapSuspending(gpuHost.sal_gpu_request_device),
+    sal_gpu_read_buffer: fibers.wrapSuspending(gpuHost.sal_gpu_read_buffer),
+    sal_gpu_present_frame: fibers.wrapSuspending(gpuHost.sal_gpu_present_frame),
+  };
+  const namespacedGpuImports = {};
+  for (const [name, handler] of Object.entries(gpuImports)) {
+    namespacedGpuImports[`stdlib::gpu::${name}`] = handler;
+  }
   return {
     hasJspi: fibers.hasJspi,
     wrapPromising: fibers.wrapPromising,
@@ -31,17 +41,8 @@ export function createSalWebHost(getExports, options = {}) {
       },
       print_int: (value) => (options.onPrint ?? console.log)(String(value)),
       ...fibers.env,
-      sal_gpu_request_device: fibers.wrapSuspending(gpuHost.sal_gpu_request_device),
-      sal_gpu_release_device: gpuHost.sal_gpu_release_device,
-      sal_gpu_create_buffer: gpuHost.sal_gpu_create_buffer,
-      sal_gpu_write_buffer: gpuHost.sal_gpu_write_buffer,
-      sal_gpu_read_buffer: fibers.wrapSuspending(gpuHost.sal_gpu_read_buffer),
-      sal_gpu_release_buffer: gpuHost.sal_gpu_release_buffer,
-      sal_gpu_create_compute_pipeline: gpuHost.sal_gpu_create_compute_pipeline,
-      sal_gpu_dispatch_compute: gpuHost.sal_gpu_dispatch_compute,
-      sal_gpu_open_canvas: gpuHost.sal_gpu_open_canvas,
-      sal_gpu_present_frame: fibers.wrapSuspending(gpuHost.sal_gpu_present_frame),
-      sal_gpu_poll_input: gpuHost.sal_gpu_poll_input,
+      ...gpuImports,
+      ...namespacedGpuImports,
       ...(options.host ?? {}),
     },
   };

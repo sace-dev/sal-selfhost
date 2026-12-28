@@ -1,110 +1,112 @@
-// Pointer, keyboard, and gamepad `GpuFrameInput` capture + `requestAnimationFrame` 60fps loop.
+// Pointer, touch, wheel, keyboard, HiDPI, and gamepad `GpuFrameInput` capture + `requestAnimationFrame` 60fps loop.
 const FRAME_INPUT_BYTE_LENGTH = 48;
+const TOUCH_DPI_BYTE_LENGTH = 32;
 
 export function createInputTracker(target, options = {}) {
-  const navigatorLike = options.navigator ?? globalThis.navigator;
+  const navigatorLike = options.navigator ?? globalThis.navigator, windowLike = options.window ?? globalThis.window;
+  const readScale = () => Math.max(1, Number(windowLike?.devicePixelRatio ?? 1));
   const state = {
-    timeSeconds: 0,
-    deltaSeconds: 1 / 60,
-    width: options.width ?? 1280,
-    height: options.height ?? 720,
-    pointerHorizontal: 0.5,
-    pointerVertical: 0.5,
-    pointerDown: false,
-    keyCode: 0,
-    gamepadHorizontal: 0,
-    gamepadVertical: 0,
-    frameIndex: 0,
+    timeSeconds: 0, deltaSeconds: 1 / 60, width: options.width ?? 1280, height: options.height ?? 720,
+    pointerHorizontal: 0.5, pointerVertical: 0.5, pointerDown: false, keyCode: 0,
+    gamepadHorizontal: 0, gamepadVertical: 0, frameIndex: 0,
+    scaleFactor: readScale(), touchCount: 0, primaryTouchHorizontal: 0.5, primaryTouchVertical: 0.5,
+    scrollDeltaHorizontal: 0, scrollDeltaVertical: 0,
   };
-  const onPointerMove = (event) => {
+  const setCoords = (clientX, clientY) => {
     const rect = target?.getBoundingClientRect?.() ?? { left: 0, top: 0, width: state.width, height: state.height };
-    state.pointerHorizontal = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
-    state.pointerVertical = Math.min(1, Math.max(0, (event.clientY - rect.top) / Math.max(1, rect.height)));
+    state.pointerHorizontal = Math.min(1, Math.max(0, (Number(clientX) - rect.left) / Math.max(1, rect.width)));
+    state.pointerVertical = Math.min(1, Math.max(0, (Number(clientY) - rect.top) / Math.max(1, rect.height)));
+    return [state.pointerHorizontal, state.pointerVertical];
   };
-  const onPointerDown = (event) => { onPointerMove(event); state.pointerDown = true; };
+  const syncTouch = (touches, pressed) => {
+    state.touchCount = touches.length;
+    if (touches.length > 0) {
+      const [h, v] = setCoords(touches[0].clientX, touches[0].clientY);
+      state.primaryTouchHorizontal = h; state.primaryTouchVertical = v;
+      if (pressed !== null) state.pointerDown = pressed;
+    } else if (pressed !== null) { state.pointerDown = false; }
+  };
+  const onPointerMove = (e) => { setCoords(e.clientX, e.clientY); };
+  const onPointerDown = (e) => { setCoords(e.clientX, e.clientY); state.pointerDown = true; };
   const onPointerUp = () => { state.pointerDown = false; };
-  const onKeyDown = (event) => { state.keyCode = Number(event.keyCode ?? event.key?.charCodeAt?.(0) ?? 0); };
+  const onTouchStart = (e) => { syncTouch(e?.touches ?? e?.changedTouches ?? [], true); };
+  const onTouchMove = (e) => { syncTouch(e?.touches ?? e?.changedTouches ?? [], null); };
+  const onTouchEnd = (e) => { syncTouch(e?.touches ?? [], (e?.touches?.length ?? 0) > 0); };
+  const onWheel = (e) => { state.scrollDeltaHorizontal += Number(e?.deltaX ?? 0); state.scrollDeltaVertical += Number(e?.deltaY ?? 0); };
+  const onKeyDown = (e) => { state.keyCode = Number(e.keyCode ?? e.key?.charCodeAt?.(0) ?? 0); };
   const onKeyUp = () => { state.keyCode = 0; };
-  target?.addEventListener?.("pointermove", onPointerMove);
-  target?.addEventListener?.("pointerdown", onPointerDown);
-  target?.addEventListener?.("pointerup", onPointerUp);
-  globalThis.window?.addEventListener?.("keydown", onKeyDown);
-  globalThis.window?.addEventListener?.("keyup", onKeyUp);
+  const onResize = () => { state.scaleFactor = readScale(); };
+  const targetEvents = [
+    ["pointermove", onPointerMove], ["pointerdown", onPointerDown], ["pointerup", onPointerUp],
+    ["touchstart", onTouchStart, { passive: true }], ["touchmove", onTouchMove, { passive: true }],
+    ["touchend", onTouchEnd, { passive: true }], ["touchcancel", onTouchEnd, { passive: true }],
+    ["wheel", onWheel, { passive: true }],
+  ];
+  for (const [ev, fn, opt] of targetEvents) target?.addEventListener?.(ev, fn, opt);
+  windowLike?.addEventListener?.("keydown", onKeyDown);
+  windowLike?.addEventListener?.("keyup", onKeyUp);
+  windowLike?.addEventListener?.("resize", onResize);
   return {
     state,
+    refreshScale() { state.scaleFactor = readScale(); },
     pollGamepad() {
       const pads = navigatorLike?.getGamepads?.() ?? [];
       for (const pad of pads) {
         if (pad && pad.connected && Array.isArray(pad.axes)) {
-          state.gamepadHorizontal = Number(pad.axes[0] ?? 0);
-          state.gamepadVertical = Number(pad.axes[1] ?? 0);
-          return;
+          state.gamepadHorizontal = Number(pad.axes[0] ?? 0); state.gamepadVertical = Number(pad.axes[1] ?? 0); return;
         }
       }
-      state.gamepadHorizontal = 0;
-      state.gamepadVertical = 0;
+      state.gamepadHorizontal = 0; state.gamepadVertical = 0;
     },
     dispose() {
-      target?.removeEventListener?.("pointermove", onPointerMove);
-      target?.removeEventListener?.("pointerdown", onPointerDown);
-      target?.removeEventListener?.("pointerup", onPointerUp);
-      globalThis.window?.removeEventListener?.("keydown", onKeyDown);
-      globalThis.window?.removeEventListener?.("keyup", onKeyUp);
+      for (const [ev, fn] of targetEvents) target?.removeEventListener?.(ev, fn);
+      windowLike?.removeEventListener?.("keydown", onKeyDown);
+      windowLike?.removeEventListener?.("keyup", onKeyUp);
+      windowLike?.removeEventListener?.("resize", onResize);
     },
   };
 }
 
 export function packFrameInput(memory, byteOffset, input) {
-  if (!memory || byteOffset < 0 || byteOffset + FRAME_INPUT_BYTE_LENGTH > memory.buffer.byteLength) {
-    return -1;
-  }
+  if (!memory || byteOffset < 0 || byteOffset + FRAME_INPUT_BYTE_LENGTH > memory.buffer.byteLength) return -1;
   const view = new DataView(memory.buffer, byteOffset, FRAME_INPUT_BYTE_LENGTH);
-  view.setFloat32(0, input.timeSeconds, true);
-  view.setFloat32(4, input.deltaSeconds, true);
-  view.setInt32(8, input.width | 0, true);
-  view.setInt32(12, input.height | 0, true);
-  view.setFloat32(16, input.pointerHorizontal, true);
-  view.setFloat32(20, input.pointerVertical, true);
-  view.setUint32(24, input.pointerDown ? 1 : 0, true);
-  view.setInt32(28, input.keyCode | 0, true);
-  view.setFloat32(32, input.gamepadHorizontal, true);
-  view.setFloat32(36, input.gamepadVertical, true);
-  view.setInt32(40, input.frameIndex | 0, true);
-  view.setUint32(44, 0, true);
+  view.setFloat32(0, input.timeSeconds, true); view.setFloat32(4, input.deltaSeconds, true);
+  view.setInt32(8, input.width | 0, true); view.setInt32(12, input.height | 0, true);
+  view.setFloat32(16, input.pointerHorizontal, true); view.setFloat32(20, input.pointerVertical, true);
+  view.setUint32(24, input.pointerDown ? 1 : 0, true); view.setInt32(28, input.keyCode | 0, true);
+  view.setFloat32(32, input.gamepadHorizontal, true); view.setFloat32(36, input.gamepadVertical, true);
+  view.setInt32(40, input.frameIndex | 0, true); view.setUint32(44, 0, true);
+  return 0;
+}
+
+export function packTouchDpiInput(memory, byteOffset, input) {
+  if (!memory || byteOffset < 0 || byteOffset + TOUCH_DPI_BYTE_LENGTH > memory.buffer.byteLength) return -1;
+  const view = new DataView(memory.buffer, byteOffset, TOUCH_DPI_BYTE_LENGTH);
+  view.setFloat32(0, Number(input.scaleFactor ?? 1), true); view.setInt32(4, Number(input.touchCount ?? 0) | 0, true);
+  view.setFloat32(8, Number(input.primaryTouchHorizontal ?? input.pointerHorizontal ?? 0.5), true);
+  view.setFloat32(12, Number(input.primaryTouchVertical ?? input.pointerVertical ?? 0.5), true);
+  view.setFloat32(16, Number(input.scrollDeltaHorizontal ?? 0), true); view.setFloat32(20, Number(input.scrollDeltaVertical ?? 0), true);
+  view.setInt32(24, Number(input.width ?? 0) | 0, true); view.setInt32(28, Number(input.height ?? 0) | 0, true);
   return 0;
 }
 
 export function runGpuWindow(onFrame, options = {}) {
-  const raf = options.requestAnimationFrame ?? globalThis.requestAnimationFrame ?? ((callback) => setTimeout(() => callback(performance.now()), 16));
+  const raf = options.requestAnimationFrame ?? globalThis.requestAnimationFrame ?? ((cb) => setTimeout(() => cb(performance.now()), 16));
   const cancelRaf = options.cancelAnimationFrame ?? globalThis.cancelAnimationFrame ?? clearTimeout;
-  const now = options.now ?? (() => performance.now());
-  const tracker = options.tracker ?? createInputTracker(options.canvas, options);
-  let active = true;
-  let handle = 0;
-  const startMs = now();
-  let previousMs = startMs;
+  const now = options.now ?? (() => performance.now()), tracker = options.tracker ?? createInputTracker(options.canvas, options);
+  let active = true, handle = 0;
+  const startMs = now(); let previousMs = startMs;
   const step = () => {
     if (!active) return;
-    const currentMs = now();
-    tracker.pollGamepad();
+    const currentMs = now(); tracker.pollGamepad();
     tracker.state.timeSeconds = (currentMs - startMs) / 1000;
     tracker.state.deltaSeconds = Math.min(0.1, Math.max(0, (currentMs - previousMs) / 1000));
     previousMs = currentMs;
     const keepRunning = onFrame(tracker.state);
     tracker.state.frameIndex += 1;
-    if (keepRunning === false) {
-      active = false;
-      tracker.dispose();
-      return;
-    }
+    if (keepRunning === false) { active = false; tracker.dispose(); return; }
     handle = raf(step);
   };
   handle = raf(step);
-  return {
-    stop() {
-      active = false;
-      cancelRaf(handle);
-      tracker.dispose();
-    },
-  };
+  return { stop() { active = false; cancelRaf(handle); tracker.dispose(); } };
 }

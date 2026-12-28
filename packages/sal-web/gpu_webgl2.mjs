@@ -1,4 +1,6 @@
-// WebGPU capability detection, automatic WebGL2 fragment fallback, and HiDPI canvas sizing.
+// WebGPU capability detection, automatic WebGL2 fragment/render-pass fallback, and HiDPI canvas sizing.
+export { createWebGl2RenderPass } from "./gpu_webgl2_pass.mjs";
+
 const DEFAULT_WEBGL2_VERTEX = `#version 300 es
 precision highp float;
 const vec2 POSITIONS[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
