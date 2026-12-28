@@ -1,0 +1,414 @@
+namespace stdlib.platform.vulkan_core
+  use stdlib::platform::dynlib
+
+  use stdlib::platform::vulkan_constants
+
+  use stdlib::platform::vulkan_abi
+
+  use stdlib::platform::vulkan_structs
+
+  -- Cross-platform pure-SAL Vulkan 1.3 context & memory lookup (Linux, Windows, Android).
+
+  record VulkanContext
+    loader: VulkanLoader
+    instance: UInt64
+    physicalDevice: UInt64
+    device: UInt64
+    graphicsQueue: UInt64
+    graphicsQueueFamily: UInt32
+    commandPool: UInt64
+    deviceName: String
+    isSoftwareLavapipe: Bool
+  end
+
+  record VulkanReadback
+    width: Int32
+    height: Int32
+    pixels: List<UInt8>
+    deviceName: String
+    isSoftwareLavapipe: Bool
+  end
+
+  record VulkanContextOptions
+    preferSoftware: Bool
+    instanceExtensions: List<String>
+    deviceExtensions: List<String>
+  end
+
+  private record SelectedPhysicalDevice
+    handle: UInt64
+    queueFamily: UInt32
+    deviceName: String
+    isSoftwareLavapipe: Bool
+  end
+
+  private record LogicalDeviceRequest
+    selected: SelectedPhysicalDevice
+    deviceExtensions: List<String>
+  end
+
+  private record ExtensionNameArray
+    pointerArray: NativeBuffer
+    nameBuffers: List<NativeBuffer>
+    count: UInt32
+  end
+
+  private function buildExtensionNameArray(names: List<String>) returns ExtensionNameArray effects [alloc, ffi, hw]
+  do
+    let count = listLength(names)
+    var nameBuffers: List<NativeBuffer> = listNew()
+    if count <= 0
+      return ExtensionNameArray(pointerArray: nativeBufferEmpty(), nameBuffers: nameBuffers, count: 0 as UInt32)
+    end
+    let pointerArray = nativeBufferAllocate(count * 8)
+    for index in 0..count
+      let textBuffer = nativeBufferFromString(listGet(names, index))
+      bytesWriteU64Le(pointerArray, index * 8, textBuffer.address)
+      listPush(edit nameBuffers, textBuffer)
+    end
+    return ExtensionNameArray(pointerArray: pointerArray, nameBuffers: nameBuffers, count: count as UInt32)
+  end
+
+  private function freeExtensionNameArray(edit array: ExtensionNameArray) effects [ffi]
+  do
+    nativeBufferFree(edit array.pointerArray)
+    nativeBufferFreeAll(edit array.nameBuffers)
+  end
+
+  private function createInstance(loader: VulkanLoader, extensions: List<String>) returns Result<UInt64, String>
+    effects [alloc, ffi, hw]
+  do
+    let createProcedure = vkLookupInstanceProcedure(loader, 0 as UInt64, "vkCreateInstance")
+    if createProcedure == 0 as UInt64
+      return Err("vkCreateInstance symbol missing")
+    end
+    var applicationName = nativeBufferFromString("SAL")
+    var engineName = nativeBufferFromString("SAL-Vulkan")
+    var application = vkBuildApplicationDescriptor(applicationName.address, engineName.address)
+    var extensionArray = buildExtensionNameArray(extensions)
+    var createDescriptor = vkBuildInstanceCreateDescriptor(VkInstanceCreateFields(
+      applicationAddress: application.address,
+      extensionCount: extensionArray.count,
+      extensionNamesAddress: extensionArray.pointerArray.address,
+    ))
+    var outInstance = nativeBufferAllocate(8)
+    let status = vkCall3(createProcedure, VulkanCall3(first: createDescriptor.address, second: 0 as UInt64, third: outInstance.address))
+    let instanceHandle = bytesReadU64Le(outInstance, 0)
+    nativeBufferFree(edit outInstance)
+    nativeBufferFree(edit createDescriptor)
+    freeExtensionNameArray(edit extensionArray)
+    nativeBufferFree(edit application)
+    nativeBufferFree(edit engineName)
+    nativeBufferFree(edit applicationName)
+    if not vkStatusSuccess(status) or instanceHandle == 0 as UInt64
+      return Err("vkCreateInstance failed")
+    end
+    return Ok(instanceHandle)
+  end
+
+  private function findGraphicsQueueFamily(loader: VulkanLoader, instance: UInt64, physicalDevice: UInt64) returns Int32
+    effects [alloc, ffi, hw]
+  do
+    let queryProcedure = vkLookupInstanceProcedure(loader, instance, "vkGetPhysicalDeviceQueueFamilyProperties")
+    if queryProcedure == 0 as UInt64
+      return -1 as Int32
+    end
+    var countBuffer = nativeBufferAllocate(4)
+    let _ = vkCall3(queryProcedure, VulkanCall3(first: physicalDevice, second: countBuffer.address, third: 0 as UInt64))
+    let familyCount = bytesReadU32Le(countBuffer, 0) as Int
+    if familyCount <= 0
+      nativeBufferFree(edit countBuffer)
+      return -1 as Int32
+    end
+    var familiesBuffer = nativeBufferAllocate(familyCount * 24)
+    let _ = vkCall3(queryProcedure, VulkanCall3(first: physicalDevice, second: countBuffer.address, third: familiesBuffer.address))
+    var found: Int32 = -1 as Int32
+    for index in 0..familyCount
+      let queueFlags = bytesReadU32Le(familiesBuffer, index * 24)
+      let queueCount = bytesReadU32Le(familiesBuffer, index * 24 + 4)
+      if queueCount > 0 as UInt32 and (queueFlags & vkQueueGraphicsBit()) != 0 as UInt32
+        found = index as Int32
+        break
+      end
+    end
+    nativeBufferFree(edit familiesBuffer)
+    nativeBufferFree(edit countBuffer)
+    return found
+  end
+
+  private function scoreDeviceType(deviceType: UInt32, preferSoftware: Bool) returns Int
+  do
+    if preferSoftware
+      if deviceType == vkPhysicalDeviceTypeCpu()
+        return 100
+      end
+      if deviceType == vkPhysicalDeviceTypeIntegrated()
+        return 40
+      end
+      if deviceType == vkPhysicalDeviceTypeDiscrete()
+        return 20
+      end
+      return 10
+    end
+    if deviceType == vkPhysicalDeviceTypeDiscrete()
+      return 100
+    end
+    if deviceType == vkPhysicalDeviceTypeIntegrated()
+      return 80
+    end
+    if deviceType == vkPhysicalDeviceTypeCpu()
+      return 10
+    end
+    return 50
+  end
+
+  private function selectPhysicalDevice(
+    loader: VulkanLoader,
+    instance: UInt64,
+    preferSoftware: Bool
+  ) returns Result<SelectedPhysicalDevice, String>
+    effects [alloc, ffi, hw]
+  do
+    let enumerateProcedure = vkLookupInstanceProcedure(loader, instance, "vkEnumeratePhysicalDevices")
+    let propertiesProcedure = vkLookupInstanceProcedure(loader, instance, "vkGetPhysicalDeviceProperties")
+    if enumerateProcedure == 0 as UInt64 or propertiesProcedure == 0 as UInt64
+      return Err("Vulkan physical device enumeration symbols missing")
+    end
+    var countBuffer = nativeBufferAllocate(4)
+    let countStatus = vkCall3(enumerateProcedure, VulkanCall3(first: instance, second: countBuffer.address, third: 0 as UInt64))
+    let deviceCount = bytesReadU32Le(countBuffer, 0) as Int
+    if not vkStatusSuccess(countStatus) or deviceCount <= 0
+      nativeBufferFree(edit countBuffer)
+      return Err("No Vulkan physical devices available")
+    end
+    var devicesBuffer = nativeBufferAllocate(deviceCount * 8)
+    let listStatus = vkCall3(enumerateProcedure, VulkanCall3(first: instance, second: countBuffer.address, third: devicesBuffer.address))
+    nativeBufferFree(edit countBuffer)
+    if not vkStatusSuccess(listStatus)
+      nativeBufferFree(edit devicesBuffer)
+      return Err("vkEnumeratePhysicalDevices failed")
+    end
+    var propertiesBuffer = nativeBufferAllocate(1024)
+    var bestScore = -1
+    var bestHandle: UInt64 = 0 as UInt64
+    var bestFamily: UInt32 = 0 as UInt32
+    var bestName = ""
+    var bestIsSoftware = false
+    for index in 0..deviceCount
+      let candidate = bytesReadU64Le(devicesBuffer, index * 8)
+      let queueFamily = findGraphicsQueueFamily(loader, instance, candidate)
+      if queueFamily >= 0 as Int32
+        let _ = vkCall2(propertiesProcedure, VulkanCall2(first: candidate, second: propertiesBuffer.address))
+        let deviceType = bytesReadU32Le(propertiesBuffer, 16)
+        let candidateScore = scoreDeviceType(deviceType, preferSoftware)
+        if candidateScore > bestScore
+          bestScore = candidateScore
+          bestHandle = candidate
+          bestFamily = queueFamily as UInt32
+          bestName = nativeBufferReadCString(wrappingAdd(propertiesBuffer.address, 20 as UInt64), 256)
+          bestIsSoftware = deviceType == vkPhysicalDeviceTypeCpu()
+        end
+      end
+    end
+    nativeBufferFree(edit propertiesBuffer)
+    nativeBufferFree(edit devicesBuffer)
+    if bestHandle == 0 as UInt64
+      return Err("No Vulkan physical device with a graphics queue family found")
+    end
+    return Ok(SelectedPhysicalDevice(handle: bestHandle, queueFamily: bestFamily, deviceName: bestName, isSoftwareLavapipe: bestIsSoftware))
+  end
+
+  private function createLogicalDevice(
+    loader: VulkanLoader,
+    instance: UInt64,
+    request: LogicalDeviceRequest
+  ) returns Result<UInt64, String>
+    effects [alloc, ffi, hw]
+  do
+    let createProcedure = vkLookupInstanceProcedure(loader, instance, "vkCreateDevice")
+    let featuresProcedure = vkLookupInstanceProcedure(loader, instance, "vkGetPhysicalDeviceFeatures")
+    if createProcedure == 0 as UInt64
+      return Err("vkCreateDevice symbol missing")
+    end
+    var enabledFeatures = nativeBufferAllocate(224)
+    if featuresProcedure != 0 as UInt64
+      var supportedFeatures = nativeBufferAllocate(224)
+      let _ = vkCall2(featuresProcedure, VulkanCall2(first: request.selected.handle, second: supportedFeatures.address))
+      bytesWriteU32Le(enabledFeatures, 156, bytesReadU32Le(supportedFeatures, 156))
+      bytesWriteU32Le(enabledFeatures, 160, bytesReadU32Le(supportedFeatures, 160))
+      bytesWriteU32Le(enabledFeatures, 164, bytesReadU32Le(supportedFeatures, 164))
+      nativeBufferFree(edit supportedFeatures)
+    end
+    var priorityBuffer = nativeBufferAllocate(4)
+    bytesWriteF32Le(priorityBuffer, 0, 1.0 as Float32)
+    var queueCreate = vkBuildDeviceQueueCreateDescriptor(request.selected.queueFamily, priorityBuffer.address)
+    var extensionArray = buildExtensionNameArray(request.deviceExtensions)
+    var deviceCreate = vkBuildDeviceCreateDescriptor(VkDeviceCreateFields(
+      queueCreateAddress: queueCreate.address,
+      extensionCount: extensionArray.count,
+      extensionNamesAddress: extensionArray.pointerArray.address,
+      enabledFeaturesAddress: enabledFeatures.address,
+    ))
+    var outDevice = nativeBufferAllocate(8)
+    let status = vkCall4(createProcedure, VulkanCall4(first: request.selected.handle, second: deviceCreate.address, third: 0 as UInt64, fourth: outDevice.address))
+    let deviceHandle = bytesReadU64Le(outDevice, 0)
+    nativeBufferFree(edit outDevice)
+    nativeBufferFree(edit deviceCreate)
+    freeExtensionNameArray(edit extensionArray)
+    nativeBufferFree(edit queueCreate)
+    nativeBufferFree(edit priorityBuffer)
+    nativeBufferFree(edit enabledFeatures)
+    if not vkStatusSuccess(status) or deviceHandle == 0 as UInt64
+      return Err("vkCreateDevice failed")
+    end
+    return Ok(deviceHandle)
+  end
+
+  function vulkanCreateContextWithOptions(loader: VulkanLoader, options: VulkanContextOptions) returns Result<VulkanContext, String>
+    effects [alloc, ffi, hw]
+  do
+    let instance = match createInstance(loader, options.instanceExtensions)
+      case Ok(value)
+        value
+      case Err(reason)
+        return Err(reason)
+    end
+    let destroyInstanceProcedure = vkLookupInstanceProcedure(loader, instance, "vkDestroyInstance")
+    let selected = match selectPhysicalDevice(loader, instance, options.preferSoftware)
+      case Ok(value)
+        value
+      case Err(reason)
+        if destroyInstanceProcedure != 0 as UInt64
+          let _ = vkCall2(destroyInstanceProcedure, VulkanCall2(first: instance, second: 0 as UInt64))
+        end
+        return Err(reason)
+    end
+    let device = match createLogicalDevice(loader, instance, LogicalDeviceRequest(selected: selected, deviceExtensions: options.deviceExtensions))
+      case Ok(value)
+        value
+      case Err(reason)
+        if destroyInstanceProcedure != 0 as UInt64
+          let _ = vkCall2(destroyInstanceProcedure, VulkanCall2(first: instance, second: 0 as UInt64))
+        end
+        return Err(reason)
+    end
+    let getQueueProcedure = vkLookupDeviceProcedure(loader, device, "vkGetDeviceQueue")
+    var outQueue = nativeBufferAllocate(8)
+    let _ = vkCall4(getQueueProcedure, VulkanCall4(first: device, second: selected.queueFamily as UInt64, third: 0 as UInt64, fourth: outQueue.address))
+    let graphicsQueue = bytesReadU64Le(outQueue, 0)
+    nativeBufferFree(edit outQueue)
+
+    let createPoolProcedure = vkLookupDeviceProcedure(loader, device, "vkCreateCommandPool")
+    var poolCreate = vkBuildCommandPoolCreateDescriptor(selected.queueFamily)
+    var outPool = nativeBufferAllocate(8)
+    let poolStatus = vkCall4(createPoolProcedure, VulkanCall4(first: device, second: poolCreate.address, third: 0 as UInt64, fourth: outPool.address))
+    let commandPool = bytesReadU64Le(outPool, 0)
+    nativeBufferFree(edit outPool)
+    nativeBufferFree(edit poolCreate)
+    if not vkStatusSuccess(poolStatus) or commandPool == 0 as UInt64
+      let destroyDeviceProcedure = vkLookupDeviceProcedure(loader, device, "vkDestroyDevice")
+      if destroyDeviceProcedure != 0 as UInt64
+        let _ = vkCall2(destroyDeviceProcedure, VulkanCall2(first: device, second: 0 as UInt64))
+      end
+      if destroyInstanceProcedure != 0 as UInt64
+        let _ = vkCall2(destroyInstanceProcedure, VulkanCall2(first: instance, second: 0 as UInt64))
+      end
+      return Err("vkCreateCommandPool failed")
+    end
+    return Ok(VulkanContext(
+      loader: loader,
+      instance: instance,
+      physicalDevice: selected.handle,
+      device: device,
+      graphicsQueue: graphicsQueue,
+      graphicsQueueFamily: selected.queueFamily,
+      commandPool: commandPool,
+      deviceName: selected.deviceName,
+      isSoftwareLavapipe: selected.isSoftwareLavapipe,
+    ))
+  end
+
+  function vulkanCreateContext(preferSoftware: Bool) returns Result<VulkanContext, String> effects [alloc, ffi, hw]
+  do
+    let loader = match vulkanLoadLibrary()
+      case Ok(value)
+        value
+      case Err(reason)
+        return Err(reason)
+    end
+    let options = VulkanContextOptions(preferSoftware: preferSoftware, instanceExtensions: listNew(), deviceExtensions: listNew())
+    match vulkanCreateContextWithOptions(loader, options)
+      case Ok(context)
+        return Ok(context)
+      case Err(reason)
+        dynClose(loader.libraryHandle)
+        return Err(reason)
+    end
+  end
+
+  function vulkanDestroyContext(edit context: VulkanContext) effects [alloc, ffi, hw]
+  do
+    if context.device != 0 as UInt64
+      let waitIdleProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkDeviceWaitIdle")
+      if waitIdleProcedure != 0 as UInt64
+        let _ = vkCall1(waitIdleProcedure, context.device)
+      end
+      if context.commandPool != 0 as UInt64
+        let destroyPoolProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkDestroyCommandPool")
+        if destroyPoolProcedure != 0 as UInt64
+          let _ = vkCall3(destroyPoolProcedure, VulkanCall3(first: context.device, second: context.commandPool, third: 0 as UInt64))
+        end
+      end
+      let destroyDeviceProcedure = vkLookupDeviceProcedure(context.loader, context.device, "vkDestroyDevice")
+      if destroyDeviceProcedure != 0 as UInt64
+        let _ = vkCall2(destroyDeviceProcedure, VulkanCall2(first: context.device, second: 0 as UInt64))
+      end
+    end
+    if context.instance != 0 as UInt64
+      let destroyInstanceProcedure = vkLookupInstanceProcedure(context.loader, context.instance, "vkDestroyInstance")
+      if destroyInstanceProcedure != 0 as UInt64
+        let _ = vkCall2(destroyInstanceProcedure, VulkanCall2(first: context.instance, second: 0 as UInt64))
+      end
+    end
+    if context.loader.libraryHandle != 0 as UInt64
+      dynClose(context.loader.libraryHandle)
+    end
+    context.commandPool = 0 as UInt64
+    context.device = 0 as UInt64
+    context.instance = 0 as UInt64
+    context.graphicsQueue = 0 as UInt64
+    context.physicalDevice = 0 as UInt64
+  end
+
+  function vulkanFindMemoryType(
+    context: VulkanContext,
+    typeBits: UInt32,
+    requiredFlags: UInt32
+  ) returns Result<UInt32, String>
+    effects [alloc, ffi, hw]
+  do
+    let queryProcedure = vkLookupInstanceProcedure(context.loader, context.instance, "vkGetPhysicalDeviceMemoryProperties")
+    if queryProcedure == 0 as UInt64
+      return Err("vkGetPhysicalDeviceMemoryProperties missing")
+    end
+    var propertiesBuffer = nativeBufferAllocate(600)
+    let _ = vkCall2(queryProcedure, VulkanCall2(first: context.physicalDevice, second: propertiesBuffer.address))
+    let typeCount = bytesReadU32Le(propertiesBuffer, 0) as Int
+    var matched: Int32 = -1 as Int32
+    for index in 0..typeCount
+      let bitMask = 1 as UInt32 << index as UInt32
+      if (typeBits & bitMask) != 0 as UInt32
+        let flags = bytesReadU32Le(propertiesBuffer, 4 + index * 8)
+        if (flags & requiredFlags) == requiredFlags
+          matched = index as Int32
+          break
+        end
+      end
+    end
+    nativeBufferFree(edit propertiesBuffer)
+    if matched < 0 as Int32
+      return Err("No compatible Vulkan memory type found")
+    end
+    return Ok(matched as UInt32)
+  end
+end

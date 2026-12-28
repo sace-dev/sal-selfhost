@@ -1,0 +1,282 @@
+namespace stdlib.platform.linux_vulkan
+  use stdlib::platform::dynlib
+
+  use stdlib::platform::vulkan_constants
+
+  use stdlib::platform::vulkan_abi
+
+  use stdlib::platform::vulkan_core
+
+  -- Pure-SAL dynamic X11 windowing, input polling, and VK_KHR_xlib_surface creation.
+  -- Zero hard link dependency on libX11.so.6; returns clean errors on headless systems.
+
+  record LinuxWindowConfig
+    title: String
+    width: UInt32
+    height: UInt32
+  end
+
+  record LinuxWindow
+    xlibHandle: UInt64
+    display: UInt64
+    window: UInt64
+    deleteWindowAtom: UInt64
+    width: UInt32
+    height: UInt32
+  end
+
+  private record DeleteProtocolTarget
+    xlibHandle: UInt64
+    display: UInt64
+    window: UInt64
+  end
+
+  choice LinuxWindowEvent
+    LinuxEventNone
+    LinuxEventClose
+    LinuxEventKeyPress(keysym: UInt64)
+    LinuxEventKeyRelease(keysym: UInt64)
+    LinuxEventPointerMove(horizontal: Int32, vertical: Int32)
+    LinuxEventButtonPress(button: UInt32, horizontal: Int32, vertical: Int32)
+    LinuxEventResize(width: UInt32, height: UInt32)
+  end
+
+  function linuxRequiredInstanceExtensions() returns List<String> effects [alloc]
+  do
+    var extensions: List<String> = listNew()
+    listPush(edit extensions, "VK_KHR_surface")
+    listPush(edit extensions, "VK_KHR_xlib_surface")
+    return extensions
+  end
+
+  private function attachDeleteProtocol(target: DeleteProtocolTarget) returns UInt64 effects [alloc, ffi, hw]
+  do
+    let internProcedure = dynSymbol(target.xlibHandle, "XInternAtom")
+    let protocolsProcedure = dynSymbol(target.xlibHandle, "XSetWMProtocols")
+    if internProcedure == 0 as UInt64 or protocolsProcedure == 0 as UInt64
+      return 0 as UInt64
+    end
+    var atomName = nativeBufferFromString("WM_DELETE_WINDOW")
+    let deleteAtom = vkCall3(internProcedure, VulkanCall3(first: target.display, second: atomName.address, third: 0 as UInt64))
+    nativeBufferFree(edit atomName)
+    if deleteAtom != 0 as UInt64
+      var atomSlot = nativeBufferAllocate(8)
+      bytesWriteU64Le(atomSlot, 0, deleteAtom)
+      let _ = vkCall4(protocolsProcedure, VulkanCall4(first: target.display, second: target.window, third: atomSlot.address, fourth: 1 as UInt64))
+      nativeBufferFree(edit atomSlot)
+    end
+    return deleteAtom
+  end
+
+  function linuxOpenWindow(config: LinuxWindowConfig) returns Result<LinuxWindow, String> effects [alloc, ffi, hw]
+  do
+    if not dynIsLinuxHost()
+      return Err("Linux X11 windowing requires a Linux host")
+    end
+    let xlibHandle = dynOpen("libX11.so.6")
+    if xlibHandle == 0 as UInt64
+      return Err("libX11.so.6 unavailable")
+    end
+    let openDisplayProcedure = dynSymbol(xlibHandle, "XOpenDisplay")
+    let defaultScreenProcedure = dynSymbol(xlibHandle, "XDefaultScreen")
+    let rootWindowProcedure = dynSymbol(xlibHandle, "XRootWindow")
+    let createWindowProcedure = dynSymbol(xlibHandle, "XCreateSimpleWindow")
+    let selectInputProcedure = dynSymbol(xlibHandle, "XSelectInput")
+    let storeNameProcedure = dynSymbol(xlibHandle, "XStoreName")
+    let mapWindowProcedure = dynSymbol(xlibHandle, "XMapWindow")
+    let flushProcedure = dynSymbol(xlibHandle, "XFlush")
+    let closeDisplayProcedure = dynSymbol(xlibHandle, "XCloseDisplay")
+    if openDisplayProcedure == 0 as UInt64 or createWindowProcedure == 0 as UInt64
+      dynClose(xlibHandle)
+      return Err("libX11.so.6 missing required window procedures")
+    end
+    let display = vkCall1(openDisplayProcedure, 0 as UInt64)
+    if display == 0 as UInt64
+      dynClose(xlibHandle)
+      return Err("XOpenDisplay failed (DISPLAY unset or X11 server unreachable)")
+    end
+    let screen = vkCall1(defaultScreenProcedure, display)
+    let rootWindow = vkCall2(rootWindowProcedure, VulkanCall2(first: display, second: screen))
+    let window = unsafe do
+      callFnPtr9(
+        createWindowProcedure,
+        display,
+        rootWindow,
+        0 as UInt64,
+        0 as UInt64,
+        config.width as UInt64,
+        config.height as UInt64,
+        0 as UInt64,
+        0 as UInt64,
+        0 as UInt64,
+      )
+    end
+    if window == 0 as UInt64
+      let _ = vkCall1(closeDisplayProcedure, display)
+      dynClose(xlibHandle)
+      return Err("XCreateSimpleWindow failed")
+    end
+    if selectInputProcedure != 0 as UInt64
+      let _ = vkCall3(selectInputProcedure, VulkanCall3(first: display, second: window, third: 131143 as UInt64))
+    end
+    if storeNameProcedure != 0 as UInt64
+      var titleBuffer = nativeBufferFromString(config.title)
+      let _ = vkCall3(storeNameProcedure, VulkanCall3(first: display, second: window, third: titleBuffer.address))
+      nativeBufferFree(edit titleBuffer)
+    end
+    let deleteAtom = attachDeleteProtocol(DeleteProtocolTarget(xlibHandle: xlibHandle, display: display, window: window))
+    if mapWindowProcedure != 0 as UInt64
+      let _ = vkCall2(mapWindowProcedure, VulkanCall2(first: display, second: window))
+    end
+    if flushProcedure != 0 as UInt64
+      let _ = vkCall1(flushProcedure, display)
+    end
+    return Ok(LinuxWindow(
+      xlibHandle: xlibHandle,
+      display: display,
+      window: window,
+      deleteWindowAtom: deleteAtom,
+      width: config.width,
+      height: config.height,
+    ))
+  end
+
+  private function decodeX11Event(
+    window: LinuxWindow,
+    eventBuffer: NativeBuffer,
+    lookupKeysymProcedure: UInt64
+  ) returns LinuxWindowEvent
+    effects [hw]
+  do
+    let eventType = bytesReadI32Le(eventBuffer, 0)
+    if eventType == 2 as Int32
+      let keysym = if lookupKeysymProcedure != 0 as UInt64
+        vkCall2(lookupKeysymProcedure, VulkanCall2(first: eventBuffer.address, second: 0 as UInt64))
+      else
+        bytesReadU32Le(eventBuffer, 84) as UInt64
+      end
+      return LinuxEventKeyPress(keysym: keysym)
+    end
+    if eventType == 3 as Int32
+      let keysym = if lookupKeysymProcedure != 0 as UInt64
+        vkCall2(lookupKeysymProcedure, VulkanCall2(first: eventBuffer.address, second: 0 as UInt64))
+      else
+        bytesReadU32Le(eventBuffer, 84) as UInt64
+      end
+      return LinuxEventKeyRelease(keysym: keysym)
+    end
+    if eventType == 4 as Int32
+      return LinuxEventButtonPress(
+        button: bytesReadU32Le(eventBuffer, 84),
+        horizontal: bytesReadI32Le(eventBuffer, 64),
+        vertical: bytesReadI32Le(eventBuffer, 68),
+      )
+    end
+    if eventType == 6 as Int32
+      return LinuxEventPointerMove(
+        horizontal: bytesReadI32Le(eventBuffer, 64),
+        vertical: bytesReadI32Le(eventBuffer, 68),
+      )
+    end
+    if eventType == 22 as Int32
+      return LinuxEventResize(
+        width: bytesReadU32Le(eventBuffer, 56),
+        height: bytesReadU32Le(eventBuffer, 60),
+      )
+    end
+    if eventType == 33 as Int32
+      let atomValue = bytesReadU64Le(eventBuffer, 56)
+      if window.deleteWindowAtom != 0 as UInt64 and atomValue == window.deleteWindowAtom
+        return LinuxEventClose
+      end
+    end
+    return LinuxEventNone
+  end
+
+  function linuxPollEvents(window: LinuxWindow) returns List<LinuxWindowEvent> effects [alloc, ffi, hw]
+  do
+    var events: List<LinuxWindowEvent> = listNew()
+    if window.xlibHandle == 0 as UInt64 or window.display == 0 as UInt64
+      return events
+    end
+    let pendingProcedure = dynSymbol(window.xlibHandle, "XPending")
+    let nextEventProcedure = dynSymbol(window.xlibHandle, "XNextEvent")
+    let lookupKeysymProcedure = dynSymbol(window.xlibHandle, "XLookupKeysym")
+    if pendingProcedure == 0 as UInt64 or nextEventProcedure == 0 as UInt64
+      return events
+    end
+    var eventBuffer = nativeBufferAllocate(192)
+    var remaining = vkStatusCode(vkCall1(pendingProcedure, window.display))
+    while remaining > 0 as Int32
+      let _ = vkCall2(nextEventProcedure, VulkanCall2(first: window.display, second: eventBuffer.address))
+      let decoded = decodeX11Event(window, eventBuffer, lookupKeysymProcedure)
+      if decoded != LinuxEventNone
+        listPush(edit events, decoded)
+      end
+      remaining = vkStatusCode(vkCall1(pendingProcedure, window.display))
+    end
+    nativeBufferFree(edit eventBuffer)
+    return events
+  end
+
+  function linuxCloseWindow(edit window: LinuxWindow) effects [alloc, ffi, hw]
+  do
+    if window.xlibHandle != 0 as UInt64 and window.display != 0 as UInt64
+      if window.window != 0 as UInt64
+        let destroyProcedure = dynSymbol(window.xlibHandle, "XDestroyWindow")
+        if destroyProcedure != 0 as UInt64
+          let _ = vkCall2(destroyProcedure, VulkanCall2(first: window.display, second: window.window))
+        end
+      end
+      let closeDisplayProcedure = dynSymbol(window.xlibHandle, "XCloseDisplay")
+      if closeDisplayProcedure != 0 as UInt64
+        let _ = vkCall1(closeDisplayProcedure, window.display)
+      end
+    end
+    if window.xlibHandle != 0 as UInt64
+      dynClose(window.xlibHandle)
+    end
+    window.window = 0 as UInt64
+    window.display = 0 as UInt64
+    window.xlibHandle = 0 as UInt64
+  end
+
+  function linuxCreateVulkanSurface(context: VulkanContext, window: LinuxWindow) returns Result<UInt64, String>
+    effects [alloc, ffi, hw]
+  do
+    let createSurfaceProcedure = vkLookupInstanceProcedure(context.loader, context.instance, "vkCreateXlibSurfaceKHR")
+    if createSurfaceProcedure == 0 as UInt64
+      return Err("vkCreateXlibSurfaceKHR unavailable (enable VK_KHR_surface and VK_KHR_xlib_surface)")
+    end
+    let types = vkStructureTypes()
+    var createDescriptor = nativeBufferAllocate(40)
+    bytesWriteU32Le(createDescriptor, 0, types.xlibSurfaceCreateKhr)
+    bytesWriteU64Le(createDescriptor, 24, window.display)
+    bytesWriteU64Le(createDescriptor, 32, window.window)
+    var outSurface = nativeBufferAllocate(8)
+    let status = vkCall4(createSurfaceProcedure, VulkanCall4(
+      first: context.instance,
+      second: createDescriptor.address,
+      third: 0 as UInt64,
+      fourth: outSurface.address,
+    ))
+    let surfaceHandle = bytesReadU64Le(outSurface, 0)
+    nativeBufferFree(edit outSurface)
+    nativeBufferFree(edit createDescriptor)
+    if not vkStatusSuccess(status) or surfaceHandle == 0 as UInt64
+      return Err("vkCreateXlibSurfaceKHR failed")
+    end
+    return Ok(surfaceHandle)
+  end
+
+  function linuxDestroyVulkanSurface(context: VulkanContext, surfaceHandle: UInt64) effects [alloc, ffi, hw]
+  do
+    if surfaceHandle == 0 as UInt64
+      return
+    end
+    let destroyProcedure = vkLookupInstanceProcedure(context.loader, context.instance, "vkDestroySurfaceKHR")
+    if destroyProcedure != 0 as UInt64
+      let _ = vkCall3(destroyProcedure, VulkanCall3(first: context.instance, second: surfaceHandle, third: 0 as UInt64))
+    end
+  end
+end

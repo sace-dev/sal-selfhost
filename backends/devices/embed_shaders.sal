@@ -1,0 +1,349 @@
+namespace backends.devices.embed_shaders
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::devices::embed_shaders_support
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::msl_emit
+
+  use backends::devices::spirv_emit
+
+  use backends::devices::wgsl
+
+  private record EmbedContext
+    snapshot: MirModule
+    shaders: MirSeq<GpuShaderDescriptor>
+    cacheKeys: List<String>
+    cacheValues: List<String>
+    errors: List<String>
+  end
+
+  private function lookupCachedShader(context: EmbedContext, cacheKey: String) returns Option<String>
+  do
+    for index in 0..listLength(context.cacheKeys)
+      if listGet(context.cacheKeys, index) == cacheKey
+        return Some(listGet(context.cacheValues, index))
+      end
+    end
+    return None
+  end
+
+  private function extractTargetNames(
+    arguments: MirSeq<MirExpression>,
+    edit errors: List<String>
+  ) returns List<String>
+    effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head).kind
+            case MirExpressionString(targetName)
+              listPush(edit names, targetName)
+            else
+              listPush(edit errors, "embedded GPU shader builtin expects a concrete function name")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  private function emitShaderForSymbol(
+    context: EmbedContext,
+    symbol: String,
+    selected: MirSeq<GpuShaderDescriptor>
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    if symbol == embedMslSymbol()
+      return emitMslShaders(context.snapshot, selected)
+    end
+    if symbol == embedWgslSymbol()
+      let lowered = match lowerGpuModule(context.snapshot, selected, GpuLowerOptions(TargetWgsl, true, 0, true))
+        case Err(reason)
+          return Err(reason)
+        case Ok(module)
+          module
+      end
+      let gpuOnlyModule = gpuLoweredToMirModule(lowered, context.snapshot)
+      return emitWgslShaders(gpuOnlyModule, selected)
+    end
+    if symbol == embedSpirvHexSymbol()
+      return match emitSpirvShaders(context.snapshot, selected)
+        case Ok(binary)
+          Ok(bytesToLowerHex(binary))
+        case Err(reason)
+          Err(reason)
+      end
+    end
+    return Err("unsupported embedded shader intrinsic `" + symbol + "`")
+  end
+
+  private function compileEmbeddedShader(
+    edit context: EmbedContext,
+    symbol: String,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let targetNames = extractTargetNames(arguments, edit context.errors)
+    if listLength(targetNames) == 0
+      return ""
+    end
+    let cacheKey = symbol + "\n" + joinText(targetNames, "\n")
+    match lookupCachedShader(context, cacheKey)
+      case Some(cached)
+        return cached
+      case None
+    end
+    let beforeErrors = listLength(context.errors)
+    let selected = selectShaderDescriptors(context.shaders, targetNames, edit context.errors)
+    if listLength(context.errors) > beforeErrors
+      return ""
+    end
+    let compiled = match emitShaderForSymbol(context, symbol, selected)
+      case Ok(text)
+        text
+      case Err(reason)
+        listPush(edit context.errors, "failed to emit embedded GPU shader (" + joinText(targetNames, ", ") + "): " + reason)
+        ""
+    end
+    listPush(edit context.cacheKeys, cacheKey)
+    listPush(edit context.cacheValues, compiled)
+    return compiled
+  end
+
+  private function rewriteExpressions(
+    edit context: EmbedContext,
+    items: MirSeq<MirExpression>
+  ) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var rewritten: MirSeq<MirExpression> = MirNil
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let nextValue = rewriteExpression(edit context, unbox(head))
+          rewritten = MirCons(own(nextValue), own(rewritten))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(rewritten)
+  end
+
+  private function rewriteFieldInitializers(
+    edit context: EmbedContext,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    var rewritten: MirSeq<MirFieldInitializer> = MirNil
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let nextValue = rewriteExpression(edit context, field.value)
+          rewritten = MirCons(own(MirFieldInitializer(field.name, nextValue)), own(rewritten))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(rewritten)
+  end
+
+  private function rewriteArguments(
+    edit context: EmbedContext,
+    arguments: MirSeq<MirArgument>
+  ) returns MirSeq<MirArgument>
+    effects [alloc]
+  do
+    var rewritten: MirSeq<MirArgument> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let nextArgument = match unbox(head)
+            case MirArgumentValue(argumentValue)
+              MirArgumentValue(rewriteExpression(edit context, argumentValue))
+            case MirArgumentPlace(place)
+              MirArgumentPlace(place)
+          end
+          rewritten = MirCons(own(nextArgument), own(rewritten))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(rewritten)
+  end
+
+  private function rewriteExpression(edit context: EmbedContext, expression: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    let kind = match expression.kind
+      case MirExpressionField(base, field)
+        MirExpressionField(own(rewriteExpression(edit context, unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        MirExpressionArrayLiteral(rewriteExpressions(edit context, elements))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(rewriteExpression(edit context, unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        MirExpressionBinary(operator, own(rewriteExpression(edit context, unbox(left))), own(rewriteExpression(edit context, unbox(right))))
+      case MirExpressionCast(operand)
+        MirExpressionCast(own(rewriteExpression(edit context, unbox(operand))))
+      case MirExpressionRotate(rotateLeft, value, count)
+        MirExpressionRotate(rotateLeft, own(rewriteExpression(edit context, unbox(value))), own(rewriteExpression(edit context, unbox(count))))
+      case MirExpressionBitCount(bitKind, operand)
+        MirExpressionBitCount(bitKind, own(rewriteExpression(edit context, unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        MirExpressionWrapping(operator, own(rewriteExpression(edit context, unbox(left))), own(rewriteExpression(edit context, unbox(right))))
+      case MirExpressionFloatMath(operator, arguments)
+        MirExpressionFloatMath(operator, rewriteExpressions(edit context, arguments))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, rewriteFieldInitializers(edit context, fields))
+      case MirExpressionVariant(choiceName, tag, fields)
+        MirExpressionVariant(choiceName, tag, rewriteFieldInitializers(edit context, fields))
+      case MirExpressionArrayGet(array, index)
+        MirExpressionArrayGet(own(rewriteExpression(edit context, unbox(array))), own(rewriteExpression(edit context, unbox(index))))
+      case MirExpressionView(operator, arguments)
+        MirExpressionView(operator, rewriteExpressions(edit context, arguments))
+      case MirExpressionCall(callee, arguments)
+        MirExpressionCall(callee, rewriteArguments(edit context, arguments))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        if isEmbedShaderSymbol(symbol)
+          MirExpressionString(compileEmbeddedShader(edit context, symbol, arguments))
+        else
+          MirExpressionRuntime(symbol, rewriteExpressions(edit context, arguments), checkError)
+        end
+      case MirExpressionOwnNew(value)
+        MirExpressionOwnNew(own(rewriteExpression(edit context, unbox(value))))
+      case MirExpressionUnbox(boxed, consumeBox)
+        MirExpressionUnbox(own(rewriteExpression(edit context, unbox(boxed))), consumeBox)
+      case MirExpressionDeepClone(value)
+        MirExpressionDeepClone(own(rewriteExpression(edit context, unbox(value))))
+      else
+        expression.kind
+    end
+    return MirExpression(kind, expression.valueType)
+  end
+
+  private function rewriteArms(edit context: EmbedContext, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var rewritten: MirSeq<MirArm> = MirNil
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let nextBody = rewriteStatements(edit context, arm.body)
+          rewritten = MirCons(own(MirArm(arm.pattern, nextBody)), own(rewritten))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(rewritten)
+  end
+
+  private function rewriteStatements(
+    edit context: EmbedContext,
+    statements: MirSeq<MirStatement>
+  ) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var rewritten: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let nextStatement = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, valueType, rewriteExpression(edit context, value))
+            case MirAssign(place, value)
+              MirAssign(place, rewriteExpression(edit context, value))
+            case MirArraySet(place, index, value)
+              MirArraySet(place, rewriteExpression(edit context, index), rewriteExpression(edit context, value))
+            case MirIf(condition, thenBody, elseBody)
+              MirIf(rewriteExpression(edit context, condition), rewriteStatements(edit context, thenBody), rewriteStatements(edit context, elseBody))
+            case MirWhile(condition, body)
+              MirWhile(rewriteExpression(edit context, condition), rewriteStatements(edit context, body))
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+              MirForRange(loopVariable, valueType, rewriteExpression(edit context, rangeStart), rewriteExpression(edit context, rangeEnd), rewriteStatements(edit context, body))
+            case MirMatch(scrutinee, arms)
+              MirMatch(rewriteExpression(edit context, scrutinee), rewriteArms(edit context, arms))
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  MirReturn(Some(rewriteExpression(edit context, returned)))
+                case None
+                  MirReturn(None)
+              end
+            case MirExpressionStatement(expression)
+              MirExpressionStatement(rewriteExpression(edit context, expression))
+            case MirTrapIf(condition, code, origin)
+              MirTrapIf(rewriteExpression(edit context, condition), code, origin)
+            else
+              unbox(head)
+          end
+          rewritten = MirCons(own(nextStatement), own(rewritten))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(rewritten)
+  end
+
+  -- Constant-folds compile-time `gpuShaderMsl*`, `gpuShaderWgsl*`, and `gpuShaderSpirvHex*` calls
+  -- into plain `MirExpressionString` literals, then strips GPU-only shaders from host modules.
+  function foldEmbeddedShaders(
+    request: EmbedShaderRequest,
+    module: MirModule,
+    errors: List<String>
+  ) returns EmbedShaderResult
+    effects [alloc]
+  do
+    if not functionsHaveEmbeddedShaders(module.functions)
+      return EmbedShaderResult(module, errors)
+    end
+    let snapshot = backends::devices::embed_shaders_clean::stripGhostStatementsForSnapshot(module)
+    let shaders = extractGpuShaders(request.index, snapshot)
+    var context = EmbedContext(snapshot, shaders, listNew(), listNew(), errors)
+    var folded: MirSeq<MirFunction> = MirNil
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          let nextBody = rewriteStatements(edit context, definition.body)
+          let updated = MirFunction(definition.name, definition.parameters, definition.returnType, definition.effectMask, nextBody, definition.span)
+          folded = MirCons(own(updated), own(folded))
+          cursor = unbox(tail)
+      end
+    end
+    let stripped = stripEmbeddedGpuFunctions(request, orderedMir(folded), shaders)
+    let updatedModule = MirModule(module.records, module.choices, module.externs, stripped, module.trapSites)
+    return EmbedShaderResult(updatedModule, context.errors)
+  end
+end

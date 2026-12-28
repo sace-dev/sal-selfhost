@@ -3,6 +3,8 @@ namespace backends.devices.spirv_access
 
   use ir::gpu_mir
 
+  use ir::mir_util
+
   use backends::devices::gpu_lower
 
   use backends::devices::spirv_encode
@@ -15,15 +17,144 @@ namespace backends.devices.spirv_access
 
   use util::text
 
-  -- SPIR-V 1.6 bounds-guarded storage and workgroup loads/stores.
-  -- Checked accesses execute `OpAccessChain` and `OpLoad`/`OpStore` strictly inside
-  -- the in-bounds branch of `OpSelectionMerge` + `OpBranchConditional`, setting
-  -- `sal_fault` and returning `OpConstantNull` via `OpPhi` on out-of-bounds.
+  -- SPIR-V 1.6 bounds-guarded storage and workgroup loads/stores, config globals, and
+  -- layout-to-plain composite conversion so `Function` storage never carries `Offset`.
 
   record SpirvAccessRequest
     binding: SpirvBindingEntry
     indexId: UInt32
     unchecked: Bool
+  end
+
+  record SpirvConvertRequest
+    valueId: UInt32
+    valueType: MirType
+    toPlain: Bool
+  end
+
+  function spirvDeclareConfigGlobals(edit emitter: SpirvEmitter) effects [alloc]
+  do
+    if emitter.config.enablePushConstants and emitter.pushConstantVariableId == 0
+      let wordCount = if emitter.config.pushConstantByteSize >= 4
+        (emitter.config.pushConstantByteSize / 4) as UInt32
+      else
+        4
+      end
+      let uintType = spirvTypeInteger(edit emitter, 32, 0)
+      let arrayType = spirvTypeFixedArray(edit emitter, SpirvTernaryOperands(uintType, wordCount, 4))
+      let blockId = spirvNextId(edit emitter)
+      spirvAppendTwo(edit emitter.sections.typesGlobals, 30, SpirvTernaryOperands(blockId, arrayType, 0))
+      spirvDecorate(edit emitter, SpirvDecorationItem(blockId, 2, 0, false))
+      spirvDecorateMember(edit emitter, SpirvMemberDecoration(blockId, 0, 35, 0))
+      let pointerType = spirvTypePointer(edit emitter, 9, blockId)
+      let variableId = spirvNextId(edit emitter)
+      spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 9))
+      spirvRecordName(edit emitter, variableId, "sal_push_constants")
+      emitter.pushConstantVariableId = variableId
+    end
+    if emitter.config.enableBindlessDescriptors and emitter.bindlessVariableId == 0
+      let uintType = spirvTypeInteger(edit emitter, 32, 0)
+      let runtimeArray = spirvTypeRuntimeArray(edit emitter, uintType, 4)
+      let blockId = spirvNextId(edit emitter)
+      spirvAppendTwo(edit emitter.sections.typesGlobals, 30, SpirvTernaryOperands(blockId, runtimeArray, 0))
+      spirvDecorate(edit emitter, SpirvDecorationItem(blockId, 2, 0, false))
+      spirvDecorateMember(edit emitter, SpirvMemberDecoration(blockId, 0, 35, 0))
+      let bindlessArray = spirvTypeRuntimeArray(edit emitter, blockId, 4)
+      let pointerType = spirvTypePointer(edit emitter, 12, bindlessArray)
+      let variableId = spirvNextId(edit emitter)
+      spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 12))
+      spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 34, 1, true))
+      spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 33, 0, true))
+      spirvRecordName(edit emitter, variableId, "sal_bindless_buffers")
+      emitter.bindlessVariableId = variableId
+    end
+  end
+
+  private function convertRecordComposite(
+    edit emitter: SpirvEmitter,
+    request: SpirvConvertRequest,
+    recordName: String
+  ) returns UInt32
+    effects [alloc]
+  do
+    match findRecordDeclaration(emitter.records, recordName)
+      case None
+        return request.valueId
+      case Some(declaration)
+        let targetTypeId = if request.toPlain
+          spirvMirType(edit emitter, request.valueType)
+        else
+          spirvLayoutMirType(edit emitter, request.valueType)
+        end
+        let resultId = spirvNextId(edit emitter)
+        var operands: List<UInt32> = listNew()
+        listPush(edit operands, targetTypeId)
+        listPush(edit operands, resultId)
+        var cursor = declaration.fields
+        var memberIndex: UInt32 = 0
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let field = unbox(head)
+              let sourceMemberType = if request.toPlain
+                spirvLayoutMirType(edit emitter, field.valueType)
+              else
+                spirvMirType(edit emitter, field.valueType)
+              end
+              let extractedId = spirvNextId(edit emitter)
+              spirvAppendBinary(edit emitter.sections.functions, 81, SpirvBinaryTriple(sourceMemberType, extractedId, request.valueId, memberIndex))
+              let convertedId = spirvConvertComposite(edit emitter, SpirvConvertRequest(extractedId, field.valueType, request.toPlain))
+              listPush(edit operands, convertedId)
+              memberIndex = memberIndex + 1
+              cursor = unbox(tail)
+          end
+        end
+        spirvAppendInstruction(edit emitter.sections.functions, 80, operands)
+        return resultId
+    end
+  end
+
+  function spirvConvertComposite(edit emitter: SpirvEmitter, request: SpirvConvertRequest) returns UInt32 effects [alloc]
+  do
+    let plainId = spirvMirType(edit emitter, request.valueType)
+    let layoutId = spirvLayoutMirType(edit emitter, request.valueType)
+    if plainId == layoutId
+      return request.valueId
+    end
+    return match request.valueType
+      case MirTypeRecord(name)
+        convertRecordComposite(edit emitter, request, name)
+      case MirTypeContainer(name, _)
+        convertRecordComposite(edit emitter, request, name)
+      case MirTypeArray(elementBox, length)
+        let elementType = unbox(elementBox)
+        let targetTypeId = if request.toPlain
+          plainId
+        else
+          layoutId
+        end
+        let sourceElementType = if request.toPlain
+          spirvLayoutMirType(edit emitter, elementType)
+        else
+          spirvMirType(edit emitter, elementType)
+        end
+        let resultId = spirvNextId(edit emitter)
+        var operands: List<UInt32> = listNew()
+        listPush(edit operands, targetTypeId)
+        listPush(edit operands, resultId)
+        for index in 0..length as Int
+          let extractedId = spirvNextId(edit emitter)
+          spirvAppendBinary(edit emitter.sections.functions, 81, SpirvBinaryTriple(sourceElementType, extractedId, request.valueId, index as UInt32))
+          let convertedId = spirvConvertComposite(edit emitter, SpirvConvertRequest(extractedId, elementType, request.toPlain))
+          listPush(edit operands, convertedId)
+        end
+        spirvAppendInstruction(edit emitter.sections.functions, 80, operands)
+        resultId
+      else
+        request.valueId
+    end
   end
 
   private function constantNullValue(edit emitter: SpirvEmitter, typeId: UInt32) returns UInt32 effects [alloc]
@@ -103,23 +234,37 @@ namespace backends.devices.spirv_access
 
   function spirvEmitGuardedLoad(edit emitter: SpirvEmitter, request: SpirvAccessRequest) returns UInt32 effects [alloc]
   do
+    let needsConversion = request.binding.storageClass != 4
+    let plainTypeId = if needsConversion
+      spirvMirType(edit emitter, request.binding.elementMirType)
+    else
+      request.binding.elementTypeId
+    end
     if request.unchecked
       let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
       let loadedId = spirvNextId(edit emitter)
       spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(request.binding.elementTypeId, loadedId, pointerId))
+      if needsConversion
+        return spirvConvertComposite(edit emitter, SpirvConvertRequest(loadedId, request.binding.elementMirType, true))
+      end
       return loadedId
     end
     let labels = emitBoundsSelectionHeader(edit emitter, request)
     let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
     let loadedId = spirvNextId(edit emitter)
     spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(request.binding.elementTypeId, loadedId, pointerId))
+    let plainLoadedId = if needsConversion
+      spirvConvertComposite(edit emitter, SpirvConvertRequest(loadedId, request.binding.elementMirType, true))
+    else
+      loadedId
+    end
     emitBoundsFaultBranch(edit emitter, labels.secondId, labels.thirdId)
-    let fallbackId = constantNullValue(edit emitter, request.binding.elementTypeId)
+    let fallbackId = constantNullValue(edit emitter, plainTypeId)
     let resultId = spirvNextId(edit emitter)
     var mergeOperands: List<UInt32> = listNew()
-    listPush(edit mergeOperands, request.binding.elementTypeId)
+    listPush(edit mergeOperands, plainTypeId)
     listPush(edit mergeOperands, resultId)
-    listPush(edit mergeOperands, loadedId)
+    listPush(edit mergeOperands, plainLoadedId)
     listPush(edit mergeOperands, labels.firstId)
     listPush(edit mergeOperands, fallbackId)
     listPush(edit mergeOperands, labels.secondId)
@@ -129,14 +274,19 @@ namespace backends.devices.spirv_access
 
   function spirvEmitGuardedStore(edit emitter: SpirvEmitter, request: SpirvAccessRequest, valueId: UInt32) effects [alloc]
   do
+    let storedId = if request.binding.storageClass != 4
+      spirvConvertComposite(edit emitter, SpirvConvertRequest(valueId, request.binding.elementMirType, false))
+    else
+      valueId
+    end
     if request.unchecked
       let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
-      spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, valueId, 0))
+      spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, storedId, 0))
       return
     end
     let labels = emitBoundsSelectionHeader(edit emitter, request)
     let pointerId = emitElementPointer(edit emitter, request.binding, request.indexId)
-    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, valueId, 0))
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(pointerId, storedId, 0))
     emitBoundsFaultBranch(edit emitter, labels.secondId, labels.thirdId)
   end
 

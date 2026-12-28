@@ -1,0 +1,395 @@
+namespace backends.devices.embed_shaders_support
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::table
+
+  use ir::device_operations
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::gpu_math
+
+  record EmbedShaderRequest
+    index: FlatIndex
+    target: TargetId
+    entries: List<String>
+  end
+
+  record EmbedShaderResult
+    module: MirModule
+    errors: List<String>
+  end
+
+  function embedMslSymbol() returns String
+  do
+    return "$gpu.embed_msl"
+  end
+
+  function embedWgslSymbol() returns String
+  do
+    return "$gpu.embed_wgsl"
+  end
+
+  function embedSpirvHexSymbol() returns String
+  do
+    return "$gpu.embed_spirv_hex"
+  end
+
+  function isEmbedShaderSymbol(symbol: String) returns Bool
+  do
+    return symbol == embedMslSymbol() or symbol == embedWgslSymbol() or symbol == embedSpirvHexSymbol()
+  end
+
+  function isGpuTargetId(target: TargetId) returns Bool
+  do
+    return target == TargetWgsl or target == TargetGlsl or target == TargetSpirv or target == TargetMsl or target == TargetHlsl or target == TargetCuda
+  end
+
+  -- Encodes binary SPIR-V octets as lowercase hexadecimal (8 hex digits per 32-bit word).
+  function bytesToLowerHex(data: Bytes) returns String effects [alloc]
+  do
+    let digits = "0123456789abcdef"
+    var output = bytesNew()
+    for index in 0..bytesLength(data)
+      let octet = bytesGet(data, index) as Int
+      bytesPush(edit output, stringByteAt(digits, octet / 16) as UInt8)
+      bytesPush(edit output, stringByteAt(digits, octet % 16) as UInt8)
+    end
+    return bytesToString(output)
+  end
+
+  -- Assembles a standalone GPU-only MIR module from `lowerGpuModule` so WGSL never inspects host code.
+  function gpuLoweredToMirModule(lowered: GpuLoweredModule, source: MirModule) returns MirModule effects [alloc]
+  do
+    var records = lowered.records
+    var recordCursor = source.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if isGpuBuiltinRecord(unbox(head).name) and isNone(findRecordDeclaration(records, unbox(head).name))
+            records = MirCons(head, own(records))
+          end
+          recordCursor = unbox(tail)
+      end
+    end
+    var choices: MirSeq<MirChoiceDeclaration> = MirNil
+    var choiceCursor = lowered.choices
+    while true
+      match choiceCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          choices = MirCons(own(unbox(head).declaration), own(choices))
+          choiceCursor = unbox(tail)
+      end
+    end
+    var functions = lowered.helpers
+    var entryCursor = lowered.entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          functions = MirCons(own(unbox(head).definition), own(functions))
+          entryCursor = unbox(tail)
+      end
+    end
+    return MirModule(records, orderedMir(choices), MirNil, functions, source.trapSites)
+  end
+
+  -- Selects shader descriptors matching `targetNames` in exact call-argument order.
+  function selectShaderDescriptors(
+    shaders: MirSeq<GpuShaderDescriptor>,
+    targetNames: List<String>,
+    edit errors: List<String>
+  ) returns MirSeq<GpuShaderDescriptor>
+    effects [alloc]
+  do
+    var selected: MirSeq<GpuShaderDescriptor> = MirNil
+    for index in 0..listLength(targetNames)
+      let targetName = listGet(targetNames, index)
+      match findGpuShader(shaders, targetName)
+        case Some(found)
+          selected = MirCons(own(found), own(selected))
+        case None
+          listPush(edit errors, "embedded GPU shader `" + targetName + "` was not found as a `gpu` shader")
+      end
+    end
+    return orderedMir(selected)
+  end
+
+  private function expressionsMatchPrefix(items: MirSeq<MirExpression>, prefix: String) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if expressionMatchesPrefix(unbox(head), prefix)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function fieldsMatchPrefix(items: MirSeq<MirFieldInitializer>, prefix: String) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if expressionMatchesPrefix(unbox(head).value, prefix)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function argumentsMatchPrefix(items: MirSeq<MirArgument>, prefix: String) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let matched = match unbox(head)
+            case MirArgumentValue(argumentValue)
+              expressionMatchesPrefix(argumentValue, prefix)
+            case MirArgumentPlace(_)
+              false
+          end
+          if matched
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function expressionMatchesPrefix(expression: MirExpression, prefix: String) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionField(base, _)
+        expressionMatchesPrefix(unbox(base), prefix)
+      case MirExpressionArrayLiteral(elements)
+        expressionsMatchPrefix(elements, prefix)
+      case MirExpressionUnary(_, operand)
+        expressionMatchesPrefix(unbox(operand), prefix)
+      case MirExpressionBinary(_, left, right)
+        expressionMatchesPrefix(unbox(left), prefix) or expressionMatchesPrefix(unbox(right), prefix)
+      case MirExpressionCast(operand)
+        expressionMatchesPrefix(unbox(operand), prefix)
+      case MirExpressionRotate(_, value, count)
+        expressionMatchesPrefix(unbox(value), prefix) or expressionMatchesPrefix(unbox(count), prefix)
+      case MirExpressionBitCount(_, operand)
+        expressionMatchesPrefix(unbox(operand), prefix)
+      case MirExpressionWrapping(_, left, right)
+        expressionMatchesPrefix(unbox(left), prefix) or expressionMatchesPrefix(unbox(right), prefix)
+      case MirExpressionFloatMath(_, arguments)
+        expressionsMatchPrefix(arguments, prefix)
+      case MirExpressionRecord(_, fields)
+        fieldsMatchPrefix(fields, prefix)
+      case MirExpressionVariant(_, _, fields)
+        fieldsMatchPrefix(fields, prefix)
+      case MirExpressionArrayGet(array, index)
+        expressionMatchesPrefix(unbox(array), prefix) or expressionMatchesPrefix(unbox(index), prefix)
+      case MirExpressionView(_, arguments)
+        expressionsMatchPrefix(arguments, prefix)
+      case MirExpressionCall(_, arguments)
+        argumentsMatchPrefix(arguments, prefix)
+      case MirExpressionRuntime(symbol, arguments, _)
+        startsWith(symbol, prefix) or expressionsMatchPrefix(arguments, prefix)
+      case MirExpressionOwnNew(value)
+        expressionMatchesPrefix(unbox(value), prefix)
+      case MirExpressionUnbox(boxed, _)
+        expressionMatchesPrefix(unbox(boxed), prefix)
+      case MirExpressionDeepClone(value)
+        expressionMatchesPrefix(unbox(value), prefix)
+      else
+        false
+    end
+  end
+
+  private function armsMatchPrefix(arms: MirSeq<MirArm>, prefix: String) returns Bool effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if statementsMatchPrefix(unbox(head).body, prefix)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function statementsMatchPrefix(statements: MirSeq<MirStatement>, prefix: String) returns Bool effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let matched = match unbox(head)
+            case MirLet(_, _, value)
+              expressionMatchesPrefix(value, prefix)
+            case MirAssign(_, value)
+              expressionMatchesPrefix(value, prefix)
+            case MirArraySet(_, index, value)
+              expressionMatchesPrefix(index, prefix) or expressionMatchesPrefix(value, prefix)
+            case MirIf(condition, thenBody, elseBody)
+              expressionMatchesPrefix(condition, prefix) or statementsMatchPrefix(thenBody, prefix) or statementsMatchPrefix(elseBody, prefix)
+            case MirWhile(condition, body)
+              expressionMatchesPrefix(condition, prefix) or statementsMatchPrefix(body, prefix)
+            case MirForRange(_, _, rangeStart, rangeEnd, body)
+              expressionMatchesPrefix(rangeStart, prefix) or expressionMatchesPrefix(rangeEnd, prefix) or statementsMatchPrefix(body, prefix)
+            case MirMatch(scrutinee, arms)
+              expressionMatchesPrefix(scrutinee, prefix) or armsMatchPrefix(arms, prefix)
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  expressionMatchesPrefix(returned, prefix)
+                case None
+                  false
+              end
+            case MirExpressionStatement(expression)
+              expressionMatchesPrefix(expression, prefix)
+            case MirTrapIf(condition, _, _)
+              expressionMatchesPrefix(condition, prefix)
+            else
+              false
+          end
+          if matched
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function functionsHaveEmbeddedShaders(functions: MirSeq<MirFunction>) returns Bool effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if statementsMatchPrefix(unbox(head).body, "$gpu.embed_")
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function listContainsText(items: List<String>, target: String) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function typeUsesGpuAddressSpace(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeContainer(name, _)
+        isGpuAddressSpaceName(name)
+      case MirTypeRecord(name)
+        isGpuAddressSpaceRecordName(name)
+      case MirTypeOwn(inner)
+        typeUsesGpuAddressSpace(unbox(inner))
+      case MirTypeSecret(inner)
+        typeUsesGpuAddressSpace(unbox(inner))
+      else
+        false
+    end
+  end
+
+  private function functionUsesGpuOnlyFeatures(
+    definition: MirFunction,
+    shaders: MirSeq<GpuShaderDescriptor>
+  ) returns Bool
+    effects [alloc]
+  do
+    match findGpuShader(shaders, definition.name)
+      case Some(_)
+        return true
+      case None
+    end
+    if typeUsesGpuAddressSpace(definition.returnType)
+      return true
+    end
+    var parameterCursor = definition.parameters
+    while true
+      match parameterCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if typeUsesGpuAddressSpace(unbox(head).valueType)
+            return true
+          end
+          parameterCursor = unbox(tail)
+      end
+    end
+    return statementsMatchPrefix(definition.body, "$gpu.")
+  end
+
+  -- Removes GPU-only shader functions pulled in solely for compile-time shader embedding on host targets.
+  function stripEmbeddedGpuFunctions(
+    request: EmbedShaderRequest,
+    functions: MirSeq<MirFunction>,
+    shaders: MirSeq<GpuShaderDescriptor>
+  ) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    if isGpuTargetId(request.target)
+      return functions
+    end
+    var kept: MirSeq<MirFunction> = MirNil
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          let isRequestedEntry = listContainsText(request.entries, definition.name)
+          if isRequestedEntry or not functionUsesGpuOnlyFeatures(definition, shaders)
+            kept = MirCons(own(definition), own(kept))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(kept)
+  end
+end
