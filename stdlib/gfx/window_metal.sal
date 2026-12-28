@@ -1,0 +1,333 @@
+namespace stdlib.gfx.window
+  use stdlib::gfx::types
+
+  use stdlib::gfx::draw2d
+
+  use stdlib::gfx::draw3d
+
+  use stdlib::platform::objc
+
+  use stdlib::platform::metal_core
+
+  -- Native Apple Metal 3 CAMetalLayer live 2D and 3D presentation bridge.
+
+  record LivePresent2dRequest
+    width: Int32
+    height: Int32
+    clearColor: GfxClearColor
+    list: Draw2dList
+  end
+
+  record LivePresent3dRequest
+    width: Int32
+    height: Int32
+    clearColor: GfxClearColor
+    scene: Draw3dScene
+  end
+
+  private record MetalLayerHudResources
+    config: MetalHudOverlayConfig
+    pipeline: MetalPipeline
+    textureHandle: UInt64
+    samplerHandle: UInt64
+  end
+
+  private record MetalLayer3dResources
+    depthTarget: MetalRenderTarget
+    shadowTarget: MetalRenderTarget
+    depthState: UInt64
+    mainPipeline: MetalPipeline
+    shadowPipeline: MetalPipeline
+    mainDraws: List<MetalDraw3dCall>
+    shadowDraws: List<MetalDraw3dCall>
+    shadowConfig: MetalShadowPassConfig
+    hud: MetalLayerHudResources
+  end
+
+  private function emptyMetalLayer3dResources() returns MetalLayer3dResources effects [alloc]
+  do
+    let emptyTarget = MetalRenderTarget(0, 0, 0, 0)
+    let emptyPipeline = MetalPipeline(0, 0, 0)
+    let emptyMain: List<MetalDraw3dCall> = listNew()
+    let emptyShadow: List<MetalDraw3dCall> = listNew()
+    return MetalLayer3dResources(
+      depthTarget: emptyTarget,
+      shadowTarget: emptyTarget,
+      depthState: 0,
+      mainPipeline: emptyPipeline,
+      shadowPipeline: emptyPipeline,
+      mainDraws: emptyMain,
+      shadowDraws: emptyShadow,
+      shadowConfig: metalNoShadowPass(),
+      hud: MetalLayerHudResources(metalNoHudOverlay(), emptyPipeline, 0, 0),
+    )
+  end
+
+  private function destroyMetalLayer3dResources(edit resources: MetalLayer3dResources) effects [alloc, ffi]
+  do
+    metalDestroyResource(resources.hud.samplerHandle)
+    metalDestroyResource(resources.hud.textureHandle)
+    metalDestroyPipeline(edit resources.hud.pipeline)
+    metalDestroyPipeline(edit resources.shadowPipeline)
+    metalDestroyTarget(edit resources.shadowTarget)
+    for index in 0..listLength(resources.mainDraws)
+      let drawCall = listGet(resources.mainDraws, index)
+      metalDestroyResource(drawCall.albedoTexture)
+      metalDestroyResource(drawCall.materialBuffer)
+      metalDestroyResource(drawCall.uniformBuffer)
+      metalDestroyResource(drawCall.indexBuffer)
+      metalDestroyResource(drawCall.vertexBuffer)
+    end
+    metalDestroyPipeline(edit resources.mainPipeline)
+    metalDestroyResource(resources.depthState)
+    metalDestroyTarget(edit resources.depthTarget)
+  end
+
+  private function uploadMetalLayerItem3d(
+    context: MetalContext,
+    scene: Draw3dScene,
+    item: Draw3dItem
+  ) returns Result<MetalDraw3dCall, String>
+    effects [alloc, ffi]
+  do
+    let vertexBuffer = try metalCreateSharedBuffer(context, item.mesh.vertexBytes)
+    let indexBuffer = match metalCreateSharedBuffer(context, draw3dPackIndexBytes(item.mesh.indices))
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(vertexBuffer)
+        return Err(reason)
+    end
+    let uniformBuffer = match metalCreateSharedBuffer(context, draw3dPackSceneUniformBytes(scene, item))
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(indexBuffer)
+        metalDestroyResource(vertexBuffer)
+        return Err(reason)
+    end
+    let materialBuffer = match metalCreateSharedBuffer(context, draw3dPackMaterialBufferBytes(scene, item.material))
+      case Ok(created)
+        created
+      case Err(reason)
+        metalDestroyResource(uniformBuffer)
+        metalDestroyResource(indexBuffer)
+        metalDestroyResource(vertexBuffer)
+        return Err(reason)
+    end
+    var albedoTexture: UInt64 = 0
+    if item.material.hasAlbedoTexture and item.material.albedoWidth > 0 and item.material.albedoHeight > 0
+      match metalCreateTextureRgba8(context, MetalTextureUpload(item.material.albedoWidth, item.material.albedoHeight, item.material.albedoPixelsRgba8))
+        case Ok(created)
+          albedoTexture = created
+        case Err(reason)
+          metalDestroyResource(materialBuffer)
+          metalDestroyResource(uniformBuffer)
+          metalDestroyResource(indexBuffer)
+          metalDestroyResource(vertexBuffer)
+          return Err(reason)
+      end
+    end
+    return Ok(MetalDraw3dCall(vertexBuffer, indexBuffer, item.mesh.indexCount as UInt64, uniformBuffer, materialBuffer, albedoTexture, 0))
+  end
+
+  private function prepareMetalLayerHud(
+    context: MetalContext,
+    size: GfxSurfaceSize,
+    scene: Draw3dScene
+  ) returns Result<MetalLayerHudResources, String>
+    effects [alloc, ffi]
+  do
+    if not scene.hasHud or draw2dInstanceCount(scene.hudList) <= 0
+      return Ok(MetalLayerHudResources(metalNoHudOverlay(), MetalPipeline(0, 0, 0), 0, 0))
+    end
+    let pipelineRequest = MetalPipelineRequest(draw2dMetalMslSource(), draw2dMetalVertexEntry(), draw2dMetalFragmentEntry(), metalPixelFormatBgra8Unorm(), metalVertexLayoutNone())
+    var pipeline = try metalCompileBlendedPipeline(context, pipelineRequest)
+    let resolved = draw2dResolveBatch(scene.hudList)
+    let hudViewport = if scene.hudList.viewport.width > 0 and scene.hudList.viewport.height > 0
+      scene.hudList.viewport
+    else
+      size
+    end
+    let uniformBytes = draw2dPackUniformBytes(hudViewport, scene.hudList.camera, resolved.texture)
+    let instanceBytes = draw2dPackInstanceBytes(resolved.instances)
+    var textureHandle: UInt64 = 0
+    var samplerHandle: UInt64 = 0
+    if resolved.texture.width > 0 and resolved.texture.height > 0
+      textureHandle = match metalCreateTextureRgba8(context, MetalTextureUpload(resolved.texture.width, resolved.texture.height, resolved.texture.pixelsRgba8))
+        case Ok(created)
+          created
+        case Err(reason)
+          metalDestroyPipeline(edit pipeline)
+          return Err(reason)
+      end
+      samplerHandle = match metalCreateLinearSampler(context)
+        case Ok(created)
+          created
+        case Err(reason)
+          metalDestroyResource(textureHandle)
+          metalDestroyPipeline(edit pipeline)
+          return Err(reason)
+      end
+    end
+    let overlay = MetalHudOverlayConfig(true, pipeline, uniformBytes, instanceBytes, listLength(resolved.instances) as UInt64, textureHandle, samplerHandle, metalNoScissor())
+    return Ok(MetalLayerHudResources(overlay, pipeline, textureHandle, samplerHandle))
+  end
+
+  private function setupMetalLayer3dResources(
+    context: MetalContext,
+    edit resources: MetalLayer3dResources,
+    request: LivePresent3dRequest
+  ) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  do
+    let size = GfxSurfaceSize(width: request.width, height: request.height)
+    resources.depthTarget = match metalCreateDepthTarget(context, MetalDepthTargetRequest(size.width, size.height, false))
+      case Ok(created)
+        created
+      case Err(reason)
+        return Err(GfxSurfaceFailed(reason: reason))
+    end
+    resources.depthState = match metalCreateDepthStencilState(context, MetalDepthStencilOptions(true, true))
+      case Ok(created)
+        created
+      case Err(reason)
+        return Err(GfxPipelineFailed(reason: reason))
+    end
+    let mslSource = draw3dMetalMslSource()
+    resources.mainPipeline = match metalCompilePipeline3d(context, MetalPipeline3dRequest(mslSource, draw3dMetalPbrVertexEntry(), draw3dMetalPbrFragmentEntry(), metalPixelFormatBgra8Unorm(), metalPixelFormatDepth32Float(), false))
+      case Ok(created)
+        created
+      case Err(reason)
+        return Err(GfxShaderCompileFailed(reason: reason))
+    end
+    let shadowsWanted = draw3dShadowsActive(request.scene)
+    for index in 0..listLength(request.scene.items)
+      let item = listGet(request.scene.items, index)
+      match uploadMetalLayerItem3d(context, request.scene, item)
+        case Ok(drawCall)
+          listPush(edit resources.mainDraws, drawCall)
+          if shadowsWanted and item.castShadow
+            listPush(edit resources.shadowDraws, drawCall)
+          end
+        case Err(reason)
+          return Err(GfxPipelineFailed(reason: reason))
+      end
+    end
+    if shadowsWanted and listLength(resources.shadowDraws) > 0
+      let shadowSide = request.scene.quality.shadowMapResolution
+      resources.shadowTarget = match metalCreateDepthTarget(context, MetalDepthTargetRequest(shadowSide, shadowSide, true))
+        case Ok(created)
+          created
+        case Err(reason)
+          return Err(GfxSurfaceFailed(reason: reason))
+      end
+      resources.shadowPipeline = match metalCompilePipeline3d(context, MetalPipeline3dRequest(mslSource, draw3dMetalShadowVertexEntry(), "", 0, metalPixelFormatDepth32Float(), false))
+        case Ok(created)
+          created
+        case Err(reason)
+          return Err(GfxShaderCompileFailed(reason: reason))
+      end
+      resources.shadowConfig = MetalShadowPassConfig(true, resources.shadowTarget, resources.shadowPipeline, resources.depthState, true, metalCullModeNone(), resources.shadowDraws)
+    end
+    resources.hud = match prepareMetalLayerHud(context, size, request.scene)
+      case Ok(created)
+        created
+      case Err(reason)
+        return Err(GfxPipelineFailed(reason: reason))
+    end
+    return Ok(true)
+  end
+
+  function presentMetalLayer2d(
+    edit context: MetalContext,
+    metalLayer: UInt64,
+    request: LivePresent2dRequest
+  ) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  default
+    let _ = context
+    let _ = metalLayer
+    let _ = request
+    return Err(GfxUnsupported(reason: "Metal layer presentation is only available on native Apple platforms"))
+  target(native)
+    let size = GfxSurfaceSize(width: request.width, height: request.height)
+    let resolved = draw2dResolveBatch(request.list)
+    let viewport = if request.list.viewport.width > 0 and request.list.viewport.height > 0
+      request.list.viewport
+    else
+      size
+    end
+    let uniformBytes = draw2dPackUniformBytes(viewport, request.list.camera, resolved.texture)
+    let instanceBytes = draw2dPackInstanceBytes(resolved.instances)
+    let pipelineRequest = MetalPipelineRequest(draw2dMetalMslSource(), draw2dMetalVertexEntry(), draw2dMetalFragmentEntry(), metalPixelFormatBgra8Unorm(), metalVertexLayoutNone())
+    var pipeline = match metalCompileBlendedPipeline(context, pipelineRequest)
+      case Ok(compiled)
+        compiled
+      case Err(reason)
+        return Err(GfxShaderCompileFailed(reason: reason))
+    end
+    var textureHandle: UInt64 = 0
+    var samplerHandle: UInt64 = 0
+    if resolved.texture.width > 0 and resolved.texture.height > 0
+      textureHandle = match metalCreateTextureRgba8(context, MetalTextureUpload(resolved.texture.width, resolved.texture.height, resolved.texture.pixelsRgba8))
+        case Ok(created)
+          created
+        case Err(reason)
+          metalDestroyPipeline(edit pipeline)
+          return Err(GfxPipelineFailed(reason: reason))
+      end
+      samplerHandle = match metalCreateLinearSampler(context)
+        case Ok(created)
+          created
+        case Err(reason)
+          metalDestroyResource(textureHandle)
+          metalDestroyPipeline(edit pipeline)
+          return Err(GfxPipelineFailed(reason: reason))
+      end
+    end
+    let clear = MtlClearColor(request.clearColor.red as Float64, request.clearColor.green as Float64, request.clearColor.blue as Float64, request.clearColor.alpha as Float64)
+    let pass = MetalInstanced2dPass(pipeline, clear, uniformBytes, instanceBytes, listLength(resolved.instances) as UInt64, textureHandle, samplerHandle, metalNoScissor())
+    let outcome = metalRenderInstanced2dLayer(edit context, metalLayer, pass)
+    metalDestroyResource(samplerHandle)
+    metalDestroyResource(textureHandle)
+    metalDestroyPipeline(edit pipeline)
+    return match outcome
+      case Ok(presented)
+        Ok(presented)
+      case Err(reason)
+        Err(GfxSurfaceFailed(reason: reason))
+    end
+  end
+
+  function presentMetalLayer3d(
+    edit context: MetalContext,
+    metalLayer: UInt64,
+    request: LivePresent3dRequest
+  ) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  default
+    let _ = context
+    let _ = metalLayer
+    let _ = request
+    return Err(GfxUnsupported(reason: "Metal layer presentation is only available on native Apple platforms"))
+  target(native)
+    let size = GfxSurfaceSize(width: request.width, height: request.height)
+    var resources = emptyMetalLayer3dResources()
+    let presentOutcome: Result<Bool, GfxError> = match setupMetalLayer3dResources(context, edit resources, request)
+      case Err(error)
+        Err(error)
+      case Ok(_)
+        let clear = MtlClearColor(request.clearColor.red as Float64, request.clearColor.green as Float64, request.clearColor.blue as Float64, request.clearColor.alpha as Float64)
+        let pass = MetalScene3dPass(MetalRenderTarget(0, size.width, size.height, 0), resources.depthTarget, resources.mainPipeline, resources.depthState, clear, true, metalCullModeBack(), 0, resources.mainDraws, resources.shadowConfig, resources.hud.config)
+        match metalRenderScene3dLayer(edit context, metalLayer, pass)
+          case Ok(presented)
+            Ok(presented)
+          case Err(reason)
+            Err(GfxSurfaceFailed(reason: reason))
+        end
+    end
+    destroyMetalLayer3dResources(edit resources)
+    return presentOutcome
+  end
+end

@@ -111,7 +111,7 @@ SAL ships first-class, low-token machine interfaces designed for coding agents a
 
 - **[`llms.txt`](./llms.txt)** — Root agent entrypoint routing to the spec, stdlib index, 13 CI-checked patterns, and the 3-command check/fmt/test loop.
 - **[`docs/SAL_AI_SPEC.md`](./docs/SAL_AI_SPEC.md)** — ~2.5k-token self-contained reference card: compact EBNF grammar, 35 reserved keywords, Top 15 Rust/Python/TS/Go/C pitfalls, and the `sal3 check --json` self-healing loop.
-- **[`docs/SAL_STDLIB_INDEX.md`](./docs/SAL_STDLIB_INDEX.md)** — Auto-generated 1-line-per-public-symbol index of all **3,114 public symbols across 120 stdlib modules** (`docs/stdlib_index/part_01.md`–`part_10.md`), emitted by `sal3 doc --ai-index --exclude-tests -o docs stdlib`.
+- **[`docs/SAL_STDLIB_INDEX.md`](./docs/SAL_STDLIB_INDEX.md)** — Auto-generated 1-line-per-public-symbol index of all **3,259 public symbols across 125 stdlib modules** (`docs/stdlib_index/part_01.md`–`part_11.md`), emitted by `sal3 doc --ai-index --exclude-tests -o docs stdlib`.
 - **Structured diagnostics & IDE:** `sal3 check --json --no-hints` emits compact JSONL diagnostics on stderr (`[]` on exit 0), paired with `sal3 lsp` and `sal3 fmt --check`.
 
 ## Status & Repository Layout
@@ -121,14 +121,14 @@ SAL ships first-class, low-token machine interfaces designed for coding agents a
 | Self-hosting | Fixed point on Linux `x86_64` and macOS `arm64`; consecutive generations are byte-identical. |
 | CLI commands | `check`, `test`, `run`, `build`, `prove`, `emit`, `fmt`, `bindgen`, `doc`, `lsp`, `pkg`, `repl`, `help`, `version`. |
 | Runtime | 100% pure-SAL runtime in `runtime/sal/` (zero C/assembly; M:N stackful fibers, CoW containers, reactor) + hosted Rust FFI crate (`runtime/stdlib_ffi/`). |
-| Standard library | **314 `.sal` files (228 production + 86 test/leak) across 40 subsystems** (`ai`, `archive`, `args`, `audio`, `bytes`, `compress`, `concurrent`, `crypto`, `csv`, `dns`, `encoding`, `fs`, `gfx`, `gpu`, `hash`, `http`, `http2`, `ipc`, `json`, `log`, `math`, `net`, `os`, `path`, `platform`, `plc`, `proc`, `rand`, `regex`, `sqlite`, `sync`, `tensor`, `text`, `time`, `tls_pq`, `toml`, `url`, `utf8`, `uuid`, `ws`), including a pure-SAL 2D/3D graphics stack (PNG, TTF SDF fonts, GLB v2, Cook-Torrance PBR + shadow maps, adaptive quality governor, fixed timestep), pure-SAL WAV/Audio, and Metal 3 / Vulkan 1.3 / WebGPU / iOS / Android / CPU runtime bridges. See [`docs/STDLIB.md`](./docs/STDLIB.md). |
+| Standard library | **334 `.sal` files (246 production + 88 test/leak) across 40 subsystems** (`ai`, `archive`, `args`, `audio`, `bytes`, `compress`, `concurrent`, `crypto`, `csv`, `dns`, `encoding`, `fs`, `gfx`, `gpu`, `hash`, `http`, `http2`, `ipc`, `json`, `log`, `math`, `net`, `os`, `path`, `platform`, `plc`, `proc`, `rand`, `regex`, `sqlite`, `sync`, `tensor`, `text`, `time`, `tls_pq`, `toml`, `url`, `utf8`, `uuid`, `ws`), including a pure-SAL 2D/3D graphics stack (PNG, TTF SDF fonts, GLB v2, Cook-Torrance PBR + shadow maps, live `GfxLiveWindow`, GPU compute frustum culling + `drawIndexedIndirect`, `Texture2d`/`Sampler`/`textureSample` in `@gpu`, adaptive quality governor, fixed timestep), pure-SAL WAV/Audio, and Metal 3 / Vulkan 1.3 / Dawn & Browser WebGPU / iOS / Android / CPU runtime bridges. See [`docs/STDLIB.md`](./docs/STDLIB.md). |
 | Backends | LLVM native (64-shard parallel + freestanding Cortex-M4/RISC-V), Bytecode VM, WASM / WASI P2 / WIT, C11 + `.h`, Rust, JS + `.d.mts`/`.d.ts`, Swift, Kotlin, 5 hardware GPU backends (Metal 3, Vulkan SPIR-V, WebGPU WGSL, DX12 HLSL, CUDA C) + deterministic GPU-VM (plus GLSL), PLC ST, plus formal `smt`, `lean`, `quint`. |
 | Verification | Tier-0 interval/refinement prover, Z3/Lean 4 `--solver auto`, 7-rule trusted proof kernel, `--elide-proved`, `--simulate --seed N`, `--fuzz`, `--coverage`, `--audit`. |
 
 - `frontend/`, `diag/`, `pkg/`, `util/`, `types/`: flat lexer, parser, checker, formatter, diagnostics, package resolver
 - `ir/`, `prove/`, `backends/`, `shell/`, `docgen/`, `bindgen/`: MIR lowering/verify/opt, prover, 15+ codegen/formal targets, CLI, doc generator, C header bindgen
 - `kernels/`, `proofs/`: 17 proved microkernels (1,815 Lean obligations, 6 Quint models) and 44-theorem Lean 4 `Memory<item>` soundness/erasure proofs
-- `stdlib/`, `runtime/`: 40-subsystem standard library (314 `.sal` files), pure-SAL runtime (`runtime/sal/`), and hosted FFI (`runtime/stdlib_ffi/`)
+- `stdlib/`, `runtime/`: 40-subsystem standard library (334 `.sal` files), pure-SAL runtime (`runtime/sal/`), and hosted FFI (`runtime/stdlib_ffi/`)
 - `docs/`, `examples/`, `tests/`, `benchmarks/`: specs, AI docs, 13 CI patterns ([`12_live_2d_canvas.sal`](./docs/patterns/12_live_2d_canvas.sal), [`13_live_3d_pbr_scene.sal`](./docs/patterns/13_live_3d_pbr_scene.sal)), bootstrap/oracle/parity/hardware suites, benchmarks
 
 ## What Is Proved vs. What Is Tested

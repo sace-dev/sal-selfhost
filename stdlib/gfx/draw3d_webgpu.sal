@@ -1,0 +1,331 @@
+namespace stdlib.gfx.draw3d
+  use stdlib::gfx::types
+
+  use stdlib::gfx::draw2d
+
+  use stdlib::gpu
+
+  use stdlib::platform::web_gpu
+
+  -- Real Browser WebGPU live 3D Reversed-Z PBR submission (NO CPU fallback):
+  --   Pass 1 (optional): Directional shadow map (depth32float, depthOnly, storeDepth)
+  --   Pass 2 (required): Main 3D PBR onto canvas + depth32float (Reversed-Z greater-equal)
+  --   Pass 3 (optional): Load-preserving 2D HUD overlay on top (loadColor = true)
+  --   Presents via sal_gpu_present_frame.
+
+  private function resolveWebGpu3dBackingSize(surface: WebGpuSurface) returns GfxSurfaceSize effects [ffi]
+  do
+    let polledWidth = webGpuPollInputField(surface, 0) as Int32
+    let polledHeight = webGpuPollInputField(surface, 1) as Int32
+    let width = if polledWidth > 0
+      polledWidth
+    else
+      surface.width as Int32
+    end
+    let height = if polledHeight > 0
+      polledHeight
+    else
+      surface.height as Int32
+    end
+    return GfxSurfaceSize(width: width, height: height)
+  end
+
+  private function hasShadowCasters(scene: Draw3dScene) returns Bool
+  do
+    if not draw3dShadowsActive(scene)
+      return false
+    end
+    for index in 0..listLength(scene.items)
+      if listGet(scene.items, index).castShadow
+        return true
+      end
+    end
+    return false
+  end
+
+  private function buildWebGpu3dFrameContext(
+    surface: WebGpuSurface,
+    scene: Draw3dScene
+  ) returns Result<WebGpu3dFrameContext, GfxError>
+    effects [alloc, ffi]
+  do
+    let backing = resolveWebGpu3dBackingSize(surface)
+    let emptyPipeline = WebGpuRenderPipeline(surface.deviceHandle, 0, surface.format, false)
+    let emptyItems: List<WebGpuUploadedItem3d> = listNew()
+    var frame = WebGpu3dFrameContext(
+      mainPipeline: emptyPipeline,
+      shadowPipeline: emptyPipeline,
+      depthTexture: 0,
+      shadowTexture: 0,
+      whiteTexture: 0,
+      hasShadowPass: hasShadowCasters(scene),
+      items: emptyItems,
+    )
+    frame.depthTexture = match webGpuCreateDepthTexture(surface, WebGpuDepthTextureConfig(width: backing.width, height: backing.height, shaderReadable: false))
+      case Ok(handle)
+        handle
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+    end
+    let shadowSize = if frame.hasShadowPass and scene.quality.shadowMapResolution > 0
+      scene.quality.shadowMapResolution
+    else
+      1 as Int32
+    end
+    frame.shadowTexture = match webGpuCreateDepthTexture(surface, WebGpuDepthTextureConfig(width: shadowSize, height: shadowSize, shaderReadable: true))
+      case Ok(handle)
+        handle
+      case Err(error)
+        destroyWebGpu3dFrameContext(surface, edit frame)
+        return Err(mapWebGpu3dError(error))
+    end
+    frame.whiteTexture = match createWhiteFallbackTexture3d(surface)
+      case Ok(handle)
+        handle
+      case Err(error)
+        destroyWebGpu3dFrameContext(surface, edit frame)
+        return Err(error)
+    end
+    frame.mainPipeline = match webGpuCreatePipeline3d(surface, WebGpuPipeline3dConfig(
+      shaderSource: draw3dWgslSource(),
+      vertexEntry: draw3dWgslPbrVertexEntry(),
+      fragmentEntry: draw3dWgslPbrFragmentEntry(),
+      format: surface.format,
+      depthWriteEnabled: true,
+      reversedDepth: true,
+      cullBack: true,
+      depthOnly: false,
+      alphaBlend: false,
+    ))
+      case Ok(created)
+        created
+      case Err(error)
+        destroyWebGpu3dFrameContext(surface, edit frame)
+        return Err(mapWebGpu3dError(error))
+    end
+    if frame.hasShadowPass
+      frame.shadowPipeline = match webGpuCreatePipeline3d(surface, WebGpuPipeline3dConfig(
+        shaderSource: draw3dShadowWgslSource(),
+        vertexEntry: draw3dWgslShadowVertexEntry(),
+        fragmentEntry: "",
+        format: surface.format,
+        depthWriteEnabled: true,
+        reversedDepth: true,
+        cullBack: false,
+        depthOnly: true,
+        alphaBlend: false,
+      ))
+        case Ok(created)
+          created
+        case Err(error)
+          destroyWebGpu3dFrameContext(surface, edit frame)
+          return Err(mapWebGpu3dError(error))
+      end
+    end
+    for index in 0..listLength(scene.items)
+      let item = listGet(scene.items, index)
+      match uploadSingleItem3d(surface, WebGpuItemUploadRequest(frame: frame, scene: scene, item: item))
+        case Ok(uploaded)
+          listPush(edit frame.items, uploaded)
+        case Err(error)
+          destroyWebGpu3dFrameContext(surface, edit frame)
+          return Err(error)
+      end
+    end
+    return Ok(frame)
+  end
+
+  private function encodeIndexedDrawItem(
+    passHandle: Int,
+    item: WebGpuUploadedItem3d,
+    bindGroupHandle: Int
+  ) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  do
+    if item.indexCount <= 0 or bindGroupHandle <= 0
+      return Ok(true)
+    end
+    match webGpuPassSetBindGroup(passHandle, 0, bindGroupHandle)
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+      case Ok(_)
+    end
+    match webGpuPassSetVertexBuffer(passHandle, WebGpuVertexBufferBinding(0, item.vertexBuffer, 0))
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+      case Ok(_)
+    end
+    match webGpuPassSetIndexBuffer(passHandle, WebGpuIndexBufferBinding(item.indexBuffer, wgpuIndexFormatUInt32(), 0))
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+      case Ok(_)
+    end
+    match webGpuPassDrawIndexed(passHandle, WebGpuDrawIndexedCommand(item.indexCount, 1, 0, 0, 0))
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+      case Ok(_)
+        return Ok(true)
+    end
+  end
+
+  private function executeWebGpuShadowPass(surface: WebGpuSurface, frame: WebGpu3dFrameContext) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  do
+    if not frame.hasShadowPass or not frame.shadowPipeline.isLive
+      return Ok(true)
+    end
+    let passHandle = match webGpuBeginRenderPassDepth(surface, WebGpuRenderPassDepthConfig(
+      depthTextureHandle: frame.shadowTexture,
+      clearColor: WebGpuClearColor(0.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32),
+      depthClear: 0.0 as Float32,
+      loadColor: false,
+      depthOnly: true,
+      storeDepth: true,
+      reversedDepth: true,
+    ))
+      case Ok(handle)
+        handle
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+    end
+    var encodeOutcome: Result<Bool, GfxError> = match webGpuPassSetPipeline(passHandle, frame.shadowPipeline)
+      case Ok(_)
+        Ok(true)
+      case Err(error)
+        Err(mapWebGpu3dError(error))
+    end
+    match encodeOutcome
+      case Ok(_)
+        for index in 0..listLength(frame.items)
+          let item = listGet(frame.items, index)
+          if item.castShadow
+            match encodeIndexedDrawItem(passHandle, item, item.shadowBindGroup)
+              case Err(error)
+                encodeOutcome = Err(error)
+                break
+              case Ok(_)
+            end
+          end
+        end
+      case Err(_)
+    end
+    let endOutcome = webGpuEndRenderPass(surface, passHandle)
+    match encodeOutcome
+      case Err(error)
+        ignoreResult(endOutcome)
+        return Err(error)
+      case Ok(_)
+    end
+    return match endOutcome
+      case Ok(_)
+        Ok(true)
+      case Err(error)
+        Err(mapWebGpu3dError(error))
+    end
+  end
+
+  private function executeWebGpuMainPass3d(
+    surface: WebGpuSurface,
+    clearColor: GfxClearColor,
+    frame: WebGpu3dFrameContext
+  ) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  do
+    let backing = resolveWebGpu3dBackingSize(surface)
+    let passHandle = match webGpuBeginRenderPassDepth(surface, WebGpuRenderPassDepthConfig(
+      depthTextureHandle: frame.depthTexture,
+      clearColor: WebGpuClearColor(clearColor.red, clearColor.green, clearColor.blue, clearColor.alpha),
+      depthClear: 0.0 as Float32,
+      loadColor: false,
+      depthOnly: false,
+      storeDepth: false,
+      reversedDepth: true,
+    ))
+      case Ok(handle)
+        handle
+      case Err(error)
+        return Err(mapWebGpu3dError(error))
+    end
+    var encodeOutcome: Result<Bool, GfxError> = match webGpuPassSetPipeline(passHandle, frame.mainPipeline)
+      case Err(error)
+        Err(mapWebGpu3dError(error))
+      case Ok(_)
+        match webGpuPassSetScissor(passHandle, WebGpuScissorRect(0, 0, backing.width, backing.height))
+          case Err(error)
+            Err(mapWebGpu3dError(error))
+          case Ok(_)
+            Ok(true)
+        end
+    end
+    match encodeOutcome
+      case Ok(_)
+        for index in 0..listLength(frame.items)
+          let item = listGet(frame.items, index)
+          match encodeIndexedDrawItem(passHandle, item, item.mainBindGroup)
+            case Err(error)
+              encodeOutcome = Err(error)
+              break
+            case Ok(_)
+          end
+        end
+      case Err(_)
+    end
+    let endOutcome = webGpuEndRenderPass(surface, passHandle)
+    match encodeOutcome
+      case Err(error)
+        ignoreResult(endOutcome)
+        return Err(error)
+      case Ok(_)
+    end
+    return match endOutcome
+      case Ok(_)
+        Ok(true)
+      case Err(error)
+        Err(mapWebGpu3dError(error))
+    end
+  end
+
+  function draw3dPresentWebGpu(
+    surface: WebGpuSurface,
+    clearColor: GfxClearColor,
+    scene: Draw3dScene
+  ) returns Result<Bool, GfxError>
+    effects [alloc, ffi]
+  default
+    let _ = surface
+    let _ = clearColor
+    let _ = scene
+    return Err(GfxUnsupported(reason: "WebGPU 3D presentation is only available on wasm targets"))
+  target(wasm)
+    if not surface.isLive or surface.deviceHandle <= 0 or surface.surfaceHandle <= 0
+      return Err(GfxSurfaceFailed(reason: "WebGPU surface is not active"))
+    end
+    var frame = try buildWebGpu3dFrameContext(surface, scene)
+    let renderOutcome: Result<Bool, GfxError> = match executeWebGpuShadowPass(surface, frame)
+      case Err(error)
+        Err(error)
+      case Ok(_)
+        match executeWebGpuMainPass3d(surface, clearColor, frame)
+          case Err(error)
+            Err(error)
+          case Ok(_)
+            if scene.hasHud and draw2dInstanceCount(scene.hudList) > 0
+              draw2dPresentWebGpuOverlay(surface, scene.hudList)
+            else
+              Ok(true)
+            end
+        end
+    end
+    destroyWebGpu3dFrameContext(surface, edit frame)
+    match renderOutcome
+      case Err(error)
+        return Err(error)
+      case Ok(_)
+    end
+    let presentStatus = sal_gpu_present_frame(surface.surfaceHandle, 0)
+    if presentStatus < 0
+      return Err(GfxSurfaceFailed(reason: "sal_gpu_present_frame failed after 3D pass"))
+    end
+    return Ok(true)
+  end
+end

@@ -107,6 +107,6 @@ export function createSalGpuResourcesHost(state) {
       if (!devices.has(BigInt(deviceId)) || !rec || rec.deviceId !== BigInt(deviceId)) return -1n;
       bindGroups.delete(key); return 0n;
     },
-    ...createSalGpuResources3dHost(state, resolveFormat, ALPHA_BLEND, SAMPLER_DESC),
+    ...createSalGpuResources3dHost(state, resolveFormat, ALPHA_BLEND, SAMPLER_DESC, uploadTexture),
   };
 }

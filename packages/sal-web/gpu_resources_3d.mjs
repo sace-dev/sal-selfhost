@@ -2,17 +2,12 @@
 import { hasBalancedDelims, stripWgslComments } from "./gpu_wgsl_parse.mjs";
 import { compileWebGl2Pipeline } from "./gpu_wgsl_glsl.mjs";
 
-const VERTEX_3D_LAYOUT = [{
-  arrayStride: 32,
-  attributes: [
-    { shaderLocation: 0, offset: 0, format: "float32x3" },
-    { shaderLocation: 1, offset: 12, format: "float32x3" },
-    { shaderLocation: 2, offset: 24, format: "float32x2" },
-  ],
-}];
+const VERTEX_3D_LAYOUT = [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x3" }, { shaderLocation: 2, offset: 24, format: "float32x2" }] }];
 
-export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, samplerDesc) {
+export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, samplerDesc, uploadTexture) {
   const { allocHandle, readSlice, getWebGl2Context, devices, buffers, pipelines, renderPipelines, textures, bindGroups } = state;
+  const decodeHex = (ptr, len) => { const s = readSlice(ptr, len), n = s.length >> 1, out = new Uint8Array(n); for (let i = 0; i < n; i++) out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16); return out; };
+  const shadowSamplerDesc = { ...samplerDesc, compare: "greater-equal" };
   return {
     sal_gpu_create_depth_texture(deviceId, width, height, usageFlags) {
       const key = BigInt(deviceId), entry = devices.get(key), w = Number(width), h = Number(height), flags = Number(usageFlags);
@@ -26,7 +21,7 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
           const usage = shaderReadable ? (baseUsage | (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 4)) : baseUsage;
           texture = entry.device.createTexture({ size: [w, h, 1], format: "depth32float", usage });
           view = texture.createView?.() ?? null;
-          if (shaderReadable) sampler = entry.device.createSampler(samplerDesc);
+          if (shaderReadable) sampler = entry.device.createSampler(shadowSamplerDesc);
         }
         textures.set(id, { deviceId: key, width: w, height: h, format: "depth32float", isDepth: true, texture, view, sampler, shadow: null });
         return id;
@@ -94,7 +89,7 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
         }
         if (sTex) {
           if (sTex.view || sTex.texture) entries.push({ binding: 4, resource: sTex.view ?? sTex.texture.createView() });
-          const shadowSampler = sTex.sampler ?? aTex?.sampler ?? (entry.device ? entry.device.createSampler(samplerDesc) : null);
+          const shadowSampler = sTex.sampler ?? (entry.device ? entry.device.createSampler(sTex.isDepth ? shadowSamplerDesc : samplerDesc) : null);
           if (shadowSampler) entries.push({ binding: 5, resource: shadowSampler });
         }
         const id = allocHandle();
@@ -102,6 +97,16 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
         bindGroups.set(id, { deviceId: key, bindGroup, groupIndex: Number(groupIndex), resourceKind: 4, uniformBufId: uKey, materialBufId: mKey, albedoTexId: aKey, shadowTexId: sKey });
         return id;
       } catch { return -3n; }
+    },
+    sal_gpu_write_buffer_hex(deviceId, bufferId, offset, hexPtr, hexLen) {
+      const entry = devices.get(BigInt(deviceId)), buf = buffers.get(BigInt(bufferId)), start = Number(offset);
+      if (!entry || !buf) return -1n;
+      try { const src = decodeHex(hexPtr, hexLen); if (start < 0 || start + src.byteLength > buf.size) return -2n; buf.shadow.set(src, start); if (entry.device && buf.gpuBuffer && src.byteLength > 0) entry.device.queue.writeBuffer(buf.gpuBuffer, start, src); return 0n; } catch { return -3n; }
+    },
+    sal_gpu_create_texture_rgba8_hex(deviceId, width, height, hexPtr, hexLen) {
+      const key = BigInt(deviceId), entry = devices.get(key), w = Number(width), h = Number(height);
+      if (!entry || w <= 0 || h <= 0) return -1n;
+      try { const expected = w * h * 4, pixels = new Uint8Array(expected), src = decodeHex(hexPtr, hexLen); if (src.byteLength > 0) { if (src.byteLength < expected) return -2n; pixels.set(src.subarray(0, expected)); } return uploadTexture(entry, key, w, h, pixels); } catch { return -3n; }
     },
   };
 }

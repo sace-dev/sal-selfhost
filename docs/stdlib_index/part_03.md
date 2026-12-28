@@ -89,6 +89,35 @@ stdlib.gfx.camera3d::orbitCameraZoom | function orbitCameraZoom(edit camera: std
 stdlib.gfx.camera3d::FirstPersonCamera | record FirstPersonCamera { position: Vec3f, yawRadians: Float32, pitchRadians: Float32, fieldOfViewRadians: Float32, aspectRatio: Float32, nearPlane: Float32, farPlane: Float32 }
 stdlib.gfx.camera3d::OrbitCamera | record OrbitCamera { target: Vec3f, distance: Float32, yawRadians: Float32, pitchRadians: Float32, fieldOfViewRadians: Float32, aspectRatio: Float32, nearPlane: Float32, farPlane: Float32 }
 
+### stdlib.gfx.cull_gpu
+stdlib.gfx.cull_gpu::cullGpuDefaultPaletteTextures | function cullGpuDefaultPaletteTextures() returns List<stdlib::gfx::cull_gpu::GpuIndirectTexture> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuExtractFrustumPlanes | function cullGpuExtractFrustumPlanes(read viewProjection: Mat4f) returns List<Vec4f> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuMetalComputeEntry | function cullGpuMetalComputeEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalComputeMslSource | function cullGpuMetalComputeMslSource() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalFragmentEntry | function cullGpuMetalFragmentEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalRenderMslSource | function cullGpuMetalRenderMslSource() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuMetalVertexEntry | function cullGpuMetalVertexEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuPackFrustumUniformBytes | function cullGpuPackFrustumUniformBytes(read planes: List<Vec4f>, read sphereCount: UInt32) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuPackIndexBytes | function cullGpuPackIndexBytes(read indices: List<UInt32>) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuPackSceneUniformBytes | function cullGpuPackSceneUniformBytes(read viewProjection: Mat4f) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuPackSpheresBytes | function cullGpuPackSpheresBytes(read spheres: List<stdlib::gfx::cull_gpu::GpuCullSphere>) returns List<UInt8> effects [alloc]
+stdlib.gfx.cull_gpu::cullGpuSphereIsVisible | function cullGpuSphereIsVisible(read planes: List<Vec4f>, read sphere: stdlib::gfx::cull_gpu::GpuCullSphere) returns Bool effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanComputeSpirvHex | function cullGpuVulkanComputeSpirvHex() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanEntry | function cullGpuVulkanEntry() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanFragmentSpirvHex | function cullGpuVulkanFragmentSpirvHex() returns String effects none
+stdlib.gfx.cull_gpu::cullGpuVulkanVertexSpirvHex | function cullGpuVulkanVertexSpirvHex() returns String effects none
+stdlib.gfx.cull_gpu::gpuCullSceneNew | function gpuCullSceneNew(read camera: stdlib::gfx::camera3d::OrbitCamera, read spheres: List<stdlib::gfx::cull_gpu::GpuCullSphere>, read mesh: stdlib::gfx::mesh3d::MeshBuffer3d) returns stdlib::gfx::cull_gpu::GpuCullScene effects [alloc]
+stdlib.gfx.cull_gpu::gpuCullSceneWithTextures | function gpuCullSceneWithTextures(read scene: stdlib::gfx::cull_gpu::GpuCullScene, read textures: List<stdlib::gfx::cull_gpu::GpuIndirectTexture>) returns stdlib::gfx::cull_gpu::GpuCullScene effects none
+stdlib.gfx.cull_gpu::gpuIndirectRenderCulled | function gpuIndirectRenderCulled(read config: stdlib::gfx::types::GfxWindowConfig, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::cull_gpu::GpuCullScene) returns Result<stdlib::gfx::cull_gpu::GpuIndirectResult, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.cull_gpu::gpuIndirectRenderMetal | function gpuIndirectRenderMetal(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::cull_gpu::GpuCullScene) returns Result<stdlib::gfx::cull_gpu::GpuIndirectResult, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.cull_gpu::gpuIndirectRenderSoftware | function gpuIndirectRenderSoftware(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::cull_gpu::GpuCullScene) returns stdlib::gfx::cull_gpu::GpuIndirectResult effects [alloc]
+stdlib.gfx.cull_gpu::gpuIndirectRenderVulkanOffscreen | function gpuIndirectRenderVulkanOffscreen(read preferSoftware: Bool, read clearColor: stdlib::gfx::types::GfxClearColor, read input: stdlib::gfx::cull_gpu::GpuVulkanIndirectInput) returns Result<stdlib::gfx::cull_gpu::GpuIndirectResult, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
+stdlib.gfx.cull_gpu::GpuCullScene | record GpuCullScene { camera: stdlib::gfx::camera3d::OrbitCamera, spheres: List<stdlib::gfx::cull_gpu::GpuCullSphere>, mesh: stdlib::gfx::mesh3d::MeshBuffer3d, textures: List<stdlib::gfx::cull_gpu::GpuIndirectTexture> }
+stdlib.gfx.cull_gpu::GpuCullSphere | record GpuCullSphere { center: Vec3f, radius: Float32, indexCount: UInt32, firstIndex: UInt32, vertexOffset: Int32, textureSlot: UInt32 }
+stdlib.gfx.cull_gpu::GpuIndirectResult | record GpuIndirectResult { visibleCount: Int32, totalCount: Int32, frameBuffer: stdlib::gfx::types::GfxFrameBufferRgba8 }
+stdlib.gfx.cull_gpu::GpuIndirectTexture | record GpuIndirectTexture { width: Int32, height: Int32, pixelsRgba8: List<UInt8> }
+stdlib.gfx.cull_gpu::GpuVulkanIndirectInput | record GpuVulkanIndirectInput { size: stdlib::gfx::types::GfxSurfaceSize, scene: stdlib::gfx::cull_gpu::GpuCullScene }
+
 ### stdlib.gfx.draw2d
 stdlib.gfx.draw2d::camera2dDefault | function camera2dDefault() returns stdlib::gfx::draw2d::Camera2d effects none
 stdlib.gfx.draw2d::camera2dScreenToWorld | function camera2dScreenToWorld(read camera: stdlib::gfx::draw2d::Camera2d, read screenPoint: Vec2f) returns Vec2f effects none
@@ -111,6 +140,8 @@ stdlib.gfx.draw2d::draw2dMetalVertexEntry | function draw2dMetalVertexEntry() re
 stdlib.gfx.draw2d::draw2dPackInstanceBytes | function draw2dPackInstanceBytes(read instances: List<stdlib::gfx::draw2d::Draw2dInstance>) returns List<UInt8> effects [alloc]
 stdlib.gfx.draw2d::draw2dPackUniformBytes | function draw2dPackUniformBytes(read viewport: stdlib::gfx::types::GfxSurfaceSize, read camera: stdlib::gfx::draw2d::Camera2d, read texture: stdlib::gfx::draw2d::Draw2dTexture) returns List<UInt8> effects [alloc]
 stdlib.gfx.draw2d::draw2dPopClip | function draw2dPopClip(edit list: stdlib::gfx::draw2d::Draw2dList) returns Unit effects [alloc]
+stdlib.gfx.draw2d::draw2dPresentWebGpu | function draw2dPresentWebGpu(read surface: stdlib::platform::web_gpu::WebGpuSurface, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<Bool, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw2d::draw2dPresentWebGpuOverlay | function draw2dPresentWebGpuOverlay(read surface: stdlib::platform::web_gpu::WebGpuSurface, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<Bool, stdlib::gfx::types::GfxError> effects [alloc, ffi]
 stdlib.gfx.draw2d::draw2dPushClip | function draw2dPushClip(edit list: stdlib::gfx::draw2d::Draw2dList, read bounds: stdlib::math::linalg::Rectf) returns Unit effects [alloc]
 stdlib.gfx.draw2d::draw2dRenderOffscreen | function draw2dRenderOffscreen(read config: stdlib::gfx::types::GfxWindowConfig, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
 stdlib.gfx.draw2d::draw2dRenderSoftware | function draw2dRenderSoftware(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read list: stdlib::gfx::draw2d::Draw2dList) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc]
@@ -128,6 +159,7 @@ stdlib.gfx.draw2d::draw2dVulkanFragmentSpirvHex | function draw2dVulkanFragmentS
 stdlib.gfx.draw2d::draw2dVulkanVertexEntry | function draw2dVulkanVertexEntry() returns String effects none
 stdlib.gfx.draw2d::draw2dVulkanVertexSpirvHex | function draw2dVulkanVertexSpirvHex() returns String effects none
 stdlib.gfx.draw2d::draw2dWgslFragmentEntry | function draw2dWgslFragmentEntry() returns String effects none
+stdlib.gfx.draw2d::draw2dWgslShader | function draw2dWgslShader() returns String effects none
 stdlib.gfx.draw2d::draw2dWgslSource | function draw2dWgslSource() returns String effects none
 stdlib.gfx.draw2d::draw2dWgslVertexEntry | function draw2dWgslVertexEntry() returns String effects none
 stdlib.gfx.draw2d::Camera2d | record Camera2d { target: Vec2f, offset: Vec2f, zoom: Float32, rotationRadians: Float32 }
@@ -143,6 +175,9 @@ stdlib.gfx.draw2d::Draw2dTextStyle | record Draw2dTextStyle { text: String, font
 stdlib.gfx.draw2d::Draw2dTexture | record Draw2dTexture { width: Int32, height: Int32, pixelsRgba8: List<UInt8> }
 
 ### stdlib.gfx.draw3d
+stdlib.gfx.draw3d::createWhiteFallbackTexture3d | function createWhiteFallbackTexture3d(read surface: stdlib::platform::web_gpu::WebGpuSurface) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::destroyUploadedItem3d | function destroyUploadedItem3d(read surface: stdlib::platform::web_gpu::WebGpuSurface, read item: stdlib::gfx::draw3d::WebGpuUploadedItem3d) returns Unit effects [alloc, ffi]
+stdlib.gfx.draw3d::destroyWebGpu3dFrameContext | function destroyWebGpu3dFrameContext(read surface: stdlib::platform::web_gpu::WebGpuSurface, edit frame: stdlib::gfx::draw3d::WebGpu3dFrameContext) returns Unit effects [alloc, ffi]
 stdlib.gfx.draw3d::draw3dAddPointLight | function draw3dAddPointLight(edit scene: stdlib::gfx::draw3d::Draw3dScene, read light: stdlib::gfx::draw3d::Draw3dPointLight) returns Unit effects [alloc]
 stdlib.gfx.draw3d::draw3dApplyQuality | function draw3dApplyQuality(edit scene: stdlib::gfx::draw3d::Draw3dScene, read settings: stdlib::gfx::quality::GfxQualitySettings) returns Unit effects none
 stdlib.gfx.draw3d::draw3dBegin | function draw3dBegin(read viewport: stdlib::gfx::types::GfxSurfaceSize) returns stdlib::gfx::draw3d::Draw3dScene effects [alloc]
@@ -158,6 +193,7 @@ stdlib.gfx.draw3d::draw3dMetalShadowVertexEntry | function draw3dMetalShadowVert
 stdlib.gfx.draw3d::draw3dPackIndexBytes | function draw3dPackIndexBytes(read indices: List<UInt32>) returns List<UInt8> effects [alloc]
 stdlib.gfx.draw3d::draw3dPackMaterialBufferBytes | function draw3dPackMaterialBufferBytes(read scene: stdlib::gfx::draw3d::Draw3dScene, read material: stdlib::gfx::mesh3d::MaterialPbr3d) returns List<UInt8> effects [alloc]
 stdlib.gfx.draw3d::draw3dPackSceneUniformBytes | function draw3dPackSceneUniformBytes(read scene: stdlib::gfx::draw3d::Draw3dScene, read item: stdlib::gfx::draw3d::Draw3dItem) returns List<UInt8> effects [alloc]
+stdlib.gfx.draw3d::draw3dPresentWebGpu | function draw3dPresentWebGpu(read surface: stdlib::platform::web_gpu::WebGpuSurface, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<Bool, stdlib::gfx::types::GfxError> effects [alloc, ffi]
 stdlib.gfx.draw3d::draw3dRenderMetalOffscreen | function draw3dRenderMetalOffscreen(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi]
 stdlib.gfx.draw3d::draw3dRenderOffscreen | function draw3dRenderOffscreen(read config: stdlib::gfx::types::GfxWindowConfig, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns Result<stdlib::gfx::types::GfxFrameBufferRgba8, stdlib::gfx::types::GfxError> effects [alloc, ffi, hw]
 stdlib.gfx.draw3d::draw3dRenderSoftware | function draw3dRenderSoftware(read size: stdlib::gfx::types::GfxSurfaceSize, read clearColor: stdlib::gfx::types::GfxClearColor, read scene: stdlib::gfx::draw3d::Draw3dScene) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects [alloc]
@@ -166,15 +202,28 @@ stdlib.gfx.draw3d::draw3dSetFirstPersonCamera | function draw3dSetFirstPersonCam
 stdlib.gfx.draw3d::draw3dSetHudOverlay | function draw3dSetHudOverlay(edit scene: stdlib::gfx::draw3d::Draw3dScene, read hud: stdlib::gfx::draw2d::Draw2dList) returns Unit effects none
 stdlib.gfx.draw3d::draw3dSetOrbitCamera | function draw3dSetOrbitCamera(edit scene: stdlib::gfx::draw3d::Draw3dScene, read camera: stdlib::gfx::camera3d::OrbitCamera) returns Unit effects none
 stdlib.gfx.draw3d::draw3dSetSunLight | function draw3dSetSunLight(edit scene: stdlib::gfx::draw3d::Draw3dScene, read light: stdlib::gfx::draw3d::Draw3dSunLight) returns Unit effects none
+stdlib.gfx.draw3d::draw3dShadowWgslSource | function draw3dShadowWgslSource() returns String effects none
 stdlib.gfx.draw3d::draw3dShadowsActive | function draw3dShadowsActive(read scene: stdlib::gfx::draw3d::Draw3dScene) returns Bool effects none
 stdlib.gfx.draw3d::draw3dVulkanEntry | function draw3dVulkanEntry() returns String effects none
 stdlib.gfx.draw3d::draw3dVulkanPbrFragmentSpirvHex | function draw3dVulkanPbrFragmentSpirvHex() returns String effects none
 stdlib.gfx.draw3d::draw3dVulkanPbrVertexSpirvHex | function draw3dVulkanPbrVertexSpirvHex() returns String effects none
 stdlib.gfx.draw3d::draw3dVulkanShadowVertexSpirvHex | function draw3dVulkanShadowVertexSpirvHex() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslPbrFragmentEntry | function draw3dWgslPbrFragmentEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslPbrVertexEntry | function draw3dWgslPbrVertexEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslShadowVertexEntry | function draw3dWgslShadowVertexEntry() returns String effects none
+stdlib.gfx.draw3d::draw3dWgslSource | function draw3dWgslSource() returns String effects none
+stdlib.gfx.draw3d::mapWebGpu3dError | function mapWebGpu3dError(read error: stdlib::gpu::GpuError) returns stdlib::gfx::types::GfxError effects [alloc]
+stdlib.gfx.draw3d::uploadSingleItem3d | function uploadSingleItem3d(read surface: stdlib::platform::web_gpu::WebGpuSurface, read request: stdlib::gfx::draw3d::WebGpuItemUploadRequest) returns Result<stdlib::gfx::draw3d::WebGpuUploadedItem3d, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::uploadWebGpu3dBuffer | function uploadWebGpu3dBuffer(read surface: stdlib::platform::web_gpu::WebGpuSurface, read upload: stdlib::gfx::draw3d::WebGpu3dBufferUpload) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
+stdlib.gfx.draw3d::uploadWebGpuRgba8Texture3d | function uploadWebGpuRgba8Texture3d(read surface: stdlib::platform::web_gpu::WebGpuSurface, read size: stdlib::gfx::types::GfxSurfaceSize, read pixels: List<UInt8>) returns Result<Int, stdlib::gfx::types::GfxError> effects [alloc, ffi]
 stdlib.gfx.draw3d::Draw3dItem | record Draw3dItem { mesh: stdlib::gfx::mesh3d::MeshBuffer3d, material: stdlib::gfx::mesh3d::MaterialPbr3d, modelMatrix: Mat4f, castShadow: Bool }
 stdlib.gfx.draw3d::Draw3dPointLight | record Draw3dPointLight { position: Vec3f, color: Vec3f, intensity: Float32, range: Float32 }
 stdlib.gfx.draw3d::Draw3dScene | record Draw3dScene { viewport: stdlib::gfx::types::GfxSurfaceSize, viewProjection: Mat4f, lightViewProjection: Mat4f, cameraPosition: Vec3f, sunLight: stdlib::gfx::draw3d::Draw3dSunLight, pointLights: List<stdlib::gfx::draw3d::Draw3dPointLight>, items: List<stdlib::gfx::draw3d::Draw3dItem>, quality: stdlib::gfx::quality::GfxQualitySettings, hasHud: Bool, hudList: stdlib::gfx::draw2d::Draw2dList, wireframe: Bool }
 stdlib.gfx.draw3d::Draw3dSunLight | record Draw3dSunLight { direction: Vec3f, color: Vec3f, intensity: Float32, ambientStrength: Float32, castShadows: Bool }
+stdlib.gfx.draw3d::WebGpu3dBufferUpload | record WebGpu3dBufferUpload { payload: List<UInt8>, minimumBytes: Int, usageBits: UInt64 }
+stdlib.gfx.draw3d::WebGpu3dFrameContext | record WebGpu3dFrameContext { mainPipeline: stdlib::platform::web_gpu::WebGpuRenderPipeline, shadowPipeline: stdlib::platform::web_gpu::WebGpuRenderPipeline, depthTexture: Int, shadowTexture: Int, whiteTexture: Int, hasShadowPass: Bool, items: List<stdlib::gfx::draw3d::WebGpuUploadedItem3d> }
+stdlib.gfx.draw3d::WebGpuItemUploadRequest | record WebGpuItemUploadRequest { frame: stdlib::gfx::draw3d::WebGpu3dFrameContext, scene: stdlib::gfx::draw3d::Draw3dScene, item: stdlib::gfx::draw3d::Draw3dItem }
+stdlib.gfx.draw3d::WebGpuUploadedItem3d | record WebGpuUploadedItem3d { vertexBuffer: Int, indexBuffer: Int, uniformBuffer: Int, materialBuffer: Int, albedoTexture: Int, ownsAlbedoTexture: Bool, mainBindGroup: Int, shadowBindGroup: Int, indexCount: Int32, castShadow: Bool }
 
 ### stdlib.gfx.font
 stdlib.gfx.font::FontError | choice FontError = FontInvalidHeader(reason: String) | FontMissingTable(tableName: String) | FontUnsupportedFormat(reason: String) | FontOutOfBounds(reason: String)
@@ -289,62 +338,3 @@ stdlib.gfx.sw::SwRectStyle | record SwRectStyle { left: Int32, top: Int32, width
 stdlib.gfx.sw::SwScreenTriangle | record SwScreenTriangle { firstX: Float32, firstY: Float32, secondX: Float32, secondY: Float32, thirdX: Float32, thirdY: Float32, signedArea: Float32, leftPixel: Int32, rightPixel: Int32, topPixel: Int32, bottomPixel: Int32 }
 stdlib.gfx.sw::SwTextStyle | record SwTextStyle { originX: Int32, originY: Int32, scale: Int32, color: stdlib::gfx::types::GfxClearColor, text: String }
 stdlib.gfx.sw::SwTileBand | record SwTileBand { bandIndex: Int, rowStart: Int32, rowEnd: Int32, size: stdlib::gfx::types::GfxSurfaceSize, clearColor: stdlib::gfx::types::GfxClearColor, triangle: stdlib::gfx::types::GfxTriangle }
-
-### stdlib.gfx.sw3d
-stdlib.gfx.sw3d::sw3dBlendPackedColor | function sw3dBlendPackedColor(read existing: UInt32, read incoming: stdlib::gfx::types::GfxClearColor) returns UInt32 effects none
-stdlib.gfx.sw3d::sw3dClampRange | function sw3dClampRange(read value: Int32, read limit: Int32) returns Int32 effects none
-stdlib.gfx.sw3d::sw3dClampUnit | function sw3dClampUnit(read value: Float32) returns Float32 effects none
-stdlib.gfx.sw3d::sw3dClear | function sw3dClear(edit target: stdlib::gfx::sw3d::Sw3dTarget, read clearColor: stdlib::gfx::types::GfxClearColor) returns Unit effects [alloc]
-stdlib.gfx.sw3d::sw3dCreateTarget | function sw3dCreateTarget(read width: Int32, read height: Int32, read clearColor: stdlib::gfx::types::GfxClearColor) returns stdlib::gfx::sw3d::Sw3dTarget effects [alloc]
-stdlib.gfx.sw3d::sw3dDrawIndexedMesh | function sw3dDrawIndexedMesh(edit target: stdlib::gfx::sw3d::Sw3dTarget, read mesh: stdlib::gfx::sw3d::Sw3dDrawMesh) returns Unit effects [alloc]
-stdlib.gfx.sw3d::sw3dDrawWireSegment | function sw3dDrawWireSegment(edit target: stdlib::gfx::sw3d::Sw3dTarget, read edge: stdlib::gfx::sw3d::Sw3dWireSegment) returns Unit effects [alloc]
-stdlib.gfx.sw3d::sw3dIntoFrameBuffer | function sw3dIntoFrameBuffer(read target: stdlib::gfx::sw3d::Sw3dTarget) returns stdlib::gfx::types::GfxFrameBufferRgba8 effects none
-stdlib.gfx.sw3d::sw3dPackClearColor | function sw3dPackClearColor(read color: stdlib::gfx::types::GfxClearColor) returns UInt32 effects none
-stdlib.gfx.sw3d::sw3dSafeNormalize | function sw3dSafeNormalize(read vector: Vec3f, read fallback: Vec3f) returns Vec3f effects none
-stdlib.gfx.sw3d::sw3dSampleTextureBilinear | function sw3dSampleTextureBilinear(read material: stdlib::gfx::sw3d::Sw3dMaterial, read texCoord: Vec2f) returns stdlib::math::linalg::Color effects none
-stdlib.gfx.sw3d::sw3dSampleTextureNearest | function sw3dSampleTextureNearest(read material: stdlib::gfx::sw3d::Sw3dMaterial, read texCoord: Vec2f) returns stdlib::math::linalg::Color effects none
-stdlib.gfx.sw3d::sw3dShadeFragment | function sw3dShadeFragment(read sample: stdlib::gfx::sw3d::Sw3dShadeInput, read material: stdlib::gfx::sw3d::Sw3dMaterial, read light: stdlib::gfx::sw3d::Sw3dLight) returns stdlib::gfx::types::GfxClearColor effects none
-stdlib.gfx.sw3d::sw3dWireColor | function sw3dWireColor(read material: stdlib::gfx::sw3d::Sw3dMaterial, read texCoord: Vec2f) returns stdlib::gfx::types::GfxClearColor effects none
-stdlib.gfx.sw3d::sw3dWriteDepthPixel | function sw3dWriteDepthPixel(edit target: stdlib::gfx::sw3d::Sw3dTarget, read pixelIndex: Int, read fragment: stdlib::gfx::sw3d::Sw3dFragmentWrite) returns Unit effects [alloc]
-stdlib.gfx.sw3d::Sw3dDrawMesh | record Sw3dDrawMesh { modelMatrix: Mat4f, viewProjection: Mat4f, vertices: List<stdlib::gfx::sw3d::Sw3dVertex>, indices: List<UInt32>, material: stdlib::gfx::sw3d::Sw3dMaterial, light: stdlib::gfx::sw3d::Sw3dLight, cullBackFaces: Bool, wireframe: Bool }
-stdlib.gfx.sw3d::Sw3dFragmentWrite | record Sw3dFragmentWrite { depth: Float32, color: stdlib::gfx::types::GfxClearColor }
-stdlib.gfx.sw3d::Sw3dLight | record Sw3dLight { direction: Vec3f, color: Vec3f, intensity: Float32, ambientStrength: Float32 }
-stdlib.gfx.sw3d::Sw3dMaterial | record Sw3dMaterial { baseColor: stdlib::math::linalg::Color, metallic: Float32, roughness: Float32, hasTexture: Bool, textureWidth: Int32, textureHeight: Int32, texturePixelsRgba8: List<UInt8> }
-stdlib.gfx.sw3d::Sw3dShadeInput | record Sw3dShadeInput { worldNormal: Vec3f, texCoord: Vec2f, viewDirection: Vec3f }
-stdlib.gfx.sw3d::Sw3dTarget | record Sw3dTarget { width: Int32, height: Int32, colorPixels: List<UInt8>, depthBuffer: List<Float32> }
-stdlib.gfx.sw3d::Sw3dVertex | record Sw3dVertex { position: Vec3f, normal: Vec3f, texCoord: Vec2f }
-stdlib.gfx.sw3d::Sw3dWireSegment | record Sw3dWireSegment { startX: Float32, startY: Float32, startDepth: Float32, endX: Float32, endY: Float32, endDepth: Float32, color: stdlib::gfx::types::GfxClearColor }
-
-### stdlib.gfx.timestep
-stdlib.gfx.timestep::fixedTimestepAccumulate | function fixedTimestepAccumulate(edit clock: stdlib::gfx::timestep::FixedTimestep, read rawDeltaSeconds: Float64) returns Unit effects none
-stdlib.gfx.timestep::fixedTimestepAdvance | function fixedTimestepAdvance(edit clock: stdlib::gfx::timestep::FixedTimestep, read rawDeltaSeconds: Float64) returns Int effects none
-stdlib.gfx.timestep::fixedTimestepConsumeOne | function fixedTimestepConsumeOne(edit clock: stdlib::gfx::timestep::FixedTimestep) returns Bool effects none
-stdlib.gfx.timestep::fixedTimestepCreate | function fixedTimestepCreate(read hertz: Float64) returns stdlib::gfx::timestep::FixedTimestep effects none
-stdlib.gfx.timestep::FixedTimestep | record FixedTimestep { fixedStepSeconds: Float64, accumulatorSeconds: Float64, maximumFrameDeltaSeconds: Float64, totalStepsExecuted: Int, interpolationAlpha: Float32 }
-
-### stdlib.gfx.ttf
-stdlib.gfx.ttf::ttfBuildAsciiAtlas | function ttfBuildAsciiAtlas(read font: stdlib::gfx::ttf::TtfFont, read pixelHeight: Float32) returns Result<stdlib::gfx::font::FontAtlas, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfBuildAsciiAtlasWithMode | function ttfBuildAsciiAtlasWithMode(read font: stdlib::gfx::ttf::TtfFont, read options: stdlib::gfx::ttf::TtfRasterOptions) returns Result<stdlib::gfx::font::FontAtlas, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfBuildAsciiSdfAtlas | function ttfBuildAsciiSdfAtlas(read font: stdlib::gfx::ttf::TtfFont, read pixelHeight: Float32) returns Result<stdlib::gfx::font::FontAtlas, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfFlattenContour | function ttfFlattenContour(edit edges: List<stdlib::gfx::ttf::TtfRasterEdge>, read outline: stdlib::gfx::ttf::TtfGlyphOutline, read task: stdlib::gfx::ttf::TtfContourFlattenTask) returns Unit effects [alloc]
-stdlib.gfx.ttf::ttfGlyphId | function ttfGlyphId(read font: stdlib::gfx::ttf::TtfFont, read codePoint: Int32) returns Int32 effects none
-stdlib.gfx.ttf::ttfGlyphOutline | function ttfGlyphOutline(read font: stdlib::gfx::ttf::TtfFont, read glyphId: Int32) returns Result<stdlib::gfx::ttf::TtfGlyphOutline, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfHorizontalAdvance | function ttfHorizontalAdvance(read font: stdlib::gfx::ttf::TtfFont, read glyphId: Int32) returns Int32 effects none
-stdlib.gfx.ttf::ttfLeftSideBearing | function ttfLeftSideBearing(read font: stdlib::gfx::ttf::TtfFont, read glyphId: Int32) returns Int32 effects none
-stdlib.gfx.ttf::ttfParse | function ttfParse(read fontBytes: Bytes) returns Result<stdlib::gfx::ttf::TtfFont, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfRasterizeEdgesAntialiased | function ttfRasterizeEdgesAntialiased(read edges: List<stdlib::gfx::ttf::TtfRasterEdge>, read grid: stdlib::gfx::ttf::TtfRasterGridSize) returns List<UInt8> effects [alloc]
-stdlib.gfx.ttf::ttfRasterizeEdgesSdf | function ttfRasterizeEdgesSdf(read edges: List<stdlib::gfx::ttf::TtfRasterEdge>, read grid: stdlib::gfx::ttf::TtfRasterGridSize) returns List<UInt8> effects [alloc]
-stdlib.gfx.ttf::ttfRasterizeGlyph | function ttfRasterizeGlyph(read font: stdlib::gfx::ttf::TtfFont, read codePoint: Int32, read pixelHeight: Float32) returns Result<stdlib::gfx::ttf::TtfRasterGlyph, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfRasterizeGlyphStyled | function ttfRasterizeGlyphStyled(read font: stdlib::gfx::ttf::TtfFont, read codePoint: Int32, read options: stdlib::gfx::ttf::TtfRasterOptions) returns Result<stdlib::gfx::ttf::TtfRasterGlyph, stdlib::gfx::font::FontError> effects [alloc]
-stdlib.gfx.ttf::ttfReadInt16Be | function ttfReadInt16Be(read data: Bytes, read offset: Int) returns Int32 effects none
-stdlib.gfx.ttf::ttfReadInt8 | function ttfReadInt8(read data: Bytes, read offset: Int) returns Int32 effects none
-stdlib.gfx.ttf::ttfReadUint16Be | function ttfReadUint16Be(read data: Bytes, read offset: Int) returns Int32 effects none
-stdlib.gfx.ttf::ttfReadUint32Be | function ttfReadUint32Be(read data: Bytes, read offset: Int) returns Int64 effects none
-stdlib.gfx.ttf::TtfContourFlattenTask | record TtfContourFlattenTask { startIndex: Int, endIndex: Int, scale: Float32, leftPixel: Int32, topPixel: Int32 }
-stdlib.gfx.ttf::TtfFont | record TtfFont { fontBytes: Bytes, unitsPerEm: Int32, glyphCount: Int32, indexToLocFormat: Int32, ascent: Int32, descent: Int32, lineGap: Int32, horizontalMetricCount: Int32, cmapOffset: Int32, cmapLength: Int32, cmapSubtableOffset: Int32, cmapFormat: Int32, hmtxOffset: Int32, hmtxLength: Int32, locaOffset: Int32, locaLength: Int32, glyfOffset: Int32, glyfLength: Int32 }
-stdlib.gfx.ttf::TtfGlyphOutline | record TtfGlyphOutline { glyphId: Int32, minimumX: Int32, minimumY: Int32, maximumX: Int32, maximumY: Int32, points: List<stdlib::gfx::ttf::TtfOutlinePoint>, contourEnds: List<Int32> }
-stdlib.gfx.ttf::TtfOutlinePoint | record TtfOutlinePoint { pointX: Float32, pointY: Float32, onCurve: Bool }
-stdlib.gfx.ttf::TtfRasterEdge | record TtfRasterEdge { startX: Float32, startY: Float32, endX: Float32, endY: Float32 }
-stdlib.gfx.ttf::TtfRasterGlyph | record TtfRasterGlyph { codePoint: Int32, glyphId: Int32, width: Int32, height: Int32, bearingLeft: Float32, bearingTop: Float32, advanceWidth: Float32, coverageAlpha: List<UInt8>, isSignedDistance: Bool }
-stdlib.gfx.ttf::TtfRasterGridSize | record TtfRasterGridSize { width: Int32, height: Int32 }
-stdlib.gfx.ttf::TtfRasterOptions | record TtfRasterOptions { pixelHeight: Float32, isSignedDistance: Bool }

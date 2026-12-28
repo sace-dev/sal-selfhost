@@ -1,0 +1,369 @@
+namespace stdlib.gfx.cull_gpu
+  use stdlib::gfx::types
+
+  use stdlib::gfx::camera3d
+
+  use stdlib::gfx::mesh3d
+
+  use stdlib::gfx::sw3d
+
+  use stdlib::math::linalg
+
+  use stdlib::platform::objc
+
+  use stdlib::platform::metal_core
+
+  use stdlib::platform::vulkan_abi
+
+  use stdlib::platform::vulkan_core
+
+  use stdlib::platform::vulkan_offscreen
+
+  use stdlib::platform::vulkan_2d
+
+  use stdlib::platform::vulkan_indirect
+
+  -- Unified pure-SAL GPU compute frustum culling + hardware drawIndexedIndirect +
+  -- 8-slot multi-texture array rendering with automatic Tier 1/2/3 dispatch:
+  --   darwin / ios             -> Apple Metal 3 compute cull + indirect draw
+  --   linux / windows / android -> Vulkan 1.3 compute cull + vkCmdPipelineBarrier2 + vkCmdDrawIndexedIndirect
+  --   preferSoftware / wasm    -> Pure-SAL Tier-3 CPU frustum cull + sw_3d
+
+  record GpuVulkanIndirectInput
+    size: GfxSurfaceSize
+    scene: GpuCullScene
+  end
+
+  function gpuCullSceneNew(camera: OrbitCamera, spheres: List<GpuCullSphere>, mesh: MeshBuffer3d) returns GpuCullScene
+    effects [alloc]
+  do
+    return GpuCullScene(camera: camera, spheres: spheres, mesh: mesh, textures: cullGpuDefaultPaletteTextures())
+  end
+
+  function gpuCullSceneWithTextures(scene: GpuCullScene, textures: List<GpuIndirectTexture>) returns GpuCullScene
+  do
+    var updated = scene
+    updated.textures = textures
+    return updated
+  end
+
+  private function resolvedPalette(textures: List<GpuIndirectTexture>) returns List<GpuIndirectTexture> effects [alloc]
+  do
+    if listLength(textures) > 0
+      return textures
+    end
+    return cullGpuDefaultPaletteTextures()
+  end
+
+  private function sliceMeshIndices(indices: List<UInt32>, firstIndex: UInt32, indexCount: UInt32) returns List<UInt32>
+    effects [alloc]
+  do
+    let total = listLength(indices)
+    let startOffset = firstIndex as Int
+    let desired = indexCount as Int
+    if startOffset <= 0 and desired >= total
+      return indices
+    end
+    var sliced: List<UInt32> = listNew()
+    let finish = if startOffset + desired < total
+      startOffset + desired
+    else
+      total
+    end
+    for cursor in startOffset..finish
+      listPush(edit sliced, listGet(indices, cursor))
+    end
+    return sliced
+  end
+
+  private function softwareMaterialForSlot(palette: List<GpuIndirectTexture>, slotIndex: UInt32) returns Sw3dMaterial
+    effects [alloc]
+  do
+    let count = listLength(palette)
+    let clamped = (slotIndex & 7 as UInt32) as Int
+    if clamped < count
+      let texture = listGet(palette, clamped)
+      if texture.width > 0 and texture.height > 0
+        return Sw3dMaterial(
+          baseColor: Color(red: 1.0 as Float32, green: 1.0 as Float32, blue: 1.0 as Float32, alpha: 1.0 as Float32),
+          metallic: 0.0 as Float32,
+          roughness: 0.5 as Float32,
+          hasTexture: true,
+          textureWidth: texture.width,
+          textureHeight: texture.height,
+          texturePixelsRgba8: texture.pixelsRgba8,
+        )
+      end
+    end
+    return Sw3dMaterial(
+      baseColor: Color(red: 1.0 as Float32, green: 1.0 as Float32, blue: 1.0 as Float32, alpha: 1.0 as Float32),
+      metallic: 0.0 as Float32,
+      roughness: 0.5 as Float32,
+      hasTexture: false,
+      textureWidth: 0 as Int32,
+      textureHeight: 0 as Int32,
+      texturePixelsRgba8: listNew(),
+    )
+  end
+
+  function gpuIndirectRenderSoftware(
+    size: GfxSurfaceSize,
+    clearColor: GfxClearColor,
+    scene: GpuCullScene
+  ) returns GpuIndirectResult
+    effects [alloc]
+  do
+    let viewProjection = orbitCameraViewProjection(scene.camera)
+    let planes = cullGpuExtractFrustumPlanes(viewProjection)
+    let palette = resolvedPalette(scene.textures)
+    var target = sw3dCreateTarget(size.width, size.height, clearColor)
+    var vertices: List<Sw3dVertex> = listNew()
+    let vertexTotal = scene.mesh.vertexCount as Int
+    for vertexIndex in 0..vertexTotal
+      let unpacked = unpackVertex3d(scene.mesh.vertexBytes, vertexIndex)
+      listPush(edit vertices, Sw3dVertex(position: unpacked.position, normal: unpacked.normal, texCoord: unpacked.texCoord))
+    end
+    let light = Sw3dLight(
+      direction: vec3fNew(-0.4 as Float32, -0.9 as Float32, -0.6 as Float32),
+      color: vec3fNew(1.0 as Float32, 1.0 as Float32, 1.0 as Float32),
+      intensity: 1.0 as Float32,
+      ambientStrength: 0.35 as Float32,
+    )
+    let totalCount = listLength(scene.spheres)
+    var visibleCount: Int32 = 0 as Int32
+    for index in 0..totalCount
+      let sphere = listGet(scene.spheres, index)
+      if cullGpuSphereIsVisible(planes, sphere)
+        visibleCount = visibleCount + 1 as Int32
+        let slicedIndices = sliceMeshIndices(scene.mesh.indices, sphere.firstIndex, sphere.indexCount)
+        let material = softwareMaterialForSlot(palette, sphere.textureSlot)
+        sw3dDrawIndexedMesh(edit target, Sw3dDrawMesh(
+          modelMatrix: mat4fTranslation(sphere.center),
+          viewProjection: viewProjection,
+          vertices: vertices,
+          indices: slicedIndices,
+          material: material,
+          light: light,
+          cullBackFaces: false,
+          wireframe: false,
+        ))
+      end
+    end
+    return GpuIndirectResult(visibleCount: visibleCount, totalCount: totalCount as Int32, frameBuffer: sw3dIntoFrameBuffer(target))
+  end
+
+  private function buildMetalTextureUploads(textures: List<GpuIndirectTexture>) returns List<MetalTextureUpload> effects [alloc]
+  do
+    let palette = resolvedPalette(textures)
+    var uploads: List<MetalTextureUpload> = listNew()
+    let count = listLength(palette)
+    let limit = if count < 8
+      count
+    else
+      8
+    end
+    for index in 0..limit
+      let item = listGet(palette, index)
+      listPush(edit uploads, MetalTextureUpload(item.width, item.height, item.pixelsRgba8))
+    end
+    return uploads
+  end
+
+  private function buildVulkanTextureUploads(textures: List<GpuIndirectTexture>) returns List<VulkanTextureUpload> effects [alloc]
+  do
+    let palette = resolvedPalette(textures)
+    var uploads: List<VulkanTextureUpload> = listNew()
+    let count = listLength(palette)
+    let limit = if count < 8
+      count
+    else
+      8
+    end
+    for index in 0..limit
+      let item = listGet(palette, index)
+      listPush(edit uploads, VulkanTextureUpload(width: item.width as UInt32, height: item.height as UInt32, pixels: item.pixelsRgba8))
+    end
+    return uploads
+  end
+
+  function gpuIndirectRenderMetal(
+    size: GfxSurfaceSize,
+    clearColor: GfxClearColor,
+    scene: GpuCullScene
+  ) returns Result<GpuIndirectResult, GfxError>
+    effects [alloc, ffi]
+  default
+    return Ok(gpuIndirectRenderSoftware(size, clearColor, scene))
+  target(native)
+    if targetOs() != "darwin" and targetOs() != "ios"
+      return Ok(gpuIndirectRenderSoftware(size, clearColor, scene))
+    end
+    let viewProjection = orbitCameraViewProjection(scene.camera)
+    let planes = cullGpuExtractFrustumPlanes(viewProjection)
+    let sphereCount = listLength(scene.spheres) as UInt32
+    var context = match metalCreateContext(65536)
+      case Ok(created)
+        created
+      case Err(reason)
+        return Err(GfxDeviceStartupFailed(reason: reason))
+    end
+    let pass = MetalIndirectDrawPass(
+      computeMslSource: cullGpuMetalComputeMslSource(),
+      computeEntry: cullGpuMetalComputeEntry(),
+      renderMslSource: cullGpuMetalRenderMslSource(),
+      vertexEntry: cullGpuMetalVertexEntry(),
+      fragmentEntry: cullGpuMetalFragmentEntry(),
+      width: size.width,
+      height: size.height,
+      clearColor: MtlClearColor(clearColor.red as Float64, clearColor.green as Float64, clearColor.blue as Float64, clearColor.alpha as Float64),
+      vertexBytes: scene.mesh.vertexBytes,
+      indexBytes: cullGpuPackIndexBytes(scene.mesh.indices),
+      sphereBytes: cullGpuPackSpheresBytes(scene.spheres),
+      frustumUniformBytes: cullGpuPackFrustumUniformBytes(planes, sphereCount),
+      sceneUniformBytes: cullGpuPackSceneUniformBytes(viewProjection),
+      sphereCount: sphereCount,
+      textures: buildMetalTextureUploads(scene.textures),
+    )
+    let outcome = metalDrawIndexedIndirectWithCount(edit context, pass)
+    metalDestroyContext(edit context)
+    return match outcome
+      case Err(reason)
+        Err(GfxReadbackFailed(reason: reason))
+      case Ok(indirect)
+        Ok(GpuIndirectResult(
+          visibleCount: indirect.visibleCount,
+          totalCount: indirect.totalCount,
+          frameBuffer: GfxFrameBufferRgba8(
+            width: indirect.readback.width,
+            height: indirect.readback.height,
+            pixels: indirect.readback.pixels,
+            backend: BackendMetal,
+            tier: TierGpuDriven,
+          ),
+        ))
+    end
+  end
+
+  private function renderVulkanWithContext(
+    edit context: VulkanContext,
+    clearColor: GfxClearColor,
+    input: GpuVulkanIndirectInput
+  ) returns Result<GpuIndirectResult, GfxError>
+    effects [alloc, ffi, hw]
+  do
+    let scene = input.scene
+    let viewProjection = orbitCameraViewProjection(scene.camera)
+    let planes = cullGpuExtractFrustumPlanes(viewProjection)
+    let sphereCount = listLength(scene.spheres) as UInt32
+    let request = VulkanIndirectDrawRequest(
+      computeSpirvHex: cullGpuVulkanComputeSpirvHex(),
+      vertexSpirvHex: cullGpuVulkanVertexSpirvHex(),
+      fragmentSpirvHex: cullGpuVulkanFragmentSpirvHex(),
+      entryName: cullGpuVulkanEntry(),
+      width: input.size.width,
+      height: input.size.height,
+      clearColor: VulkanClearColor(red: clearColor.red, green: clearColor.green, blue: clearColor.blue, alpha: clearColor.alpha),
+      vertexBytes: scene.mesh.vertexBytes,
+      indexBytes: cullGpuPackIndexBytes(scene.mesh.indices),
+      sphereBytes: cullGpuPackSpheresBytes(scene.spheres),
+      frustumUniformBytes: cullGpuPackFrustumUniformBytes(planes, sphereCount),
+      sceneUniformBytes: cullGpuPackSceneUniformBytes(viewProjection),
+      sphereCount: sphereCount,
+      textures: buildVulkanTextureUploads(scene.textures),
+    )
+    let outcome = vulkanRenderIndirectCulledOffscreen(context, request)
+    vulkanDestroyContext(edit context)
+    return match outcome
+      case Err(reason)
+        Err(GfxReadbackFailed(reason: reason))
+      case Ok(indirect)
+        let tier = if indirect.readback.isSoftwareLavapipe
+          TierCompatGpu
+        else
+          TierGpuDriven
+        end
+        Ok(GpuIndirectResult(
+          visibleCount: indirect.visibleCount,
+          totalCount: indirect.totalCount,
+          frameBuffer: GfxFrameBufferRgba8(
+            width: indirect.readback.width,
+            height: indirect.readback.height,
+            pixels: indirect.readback.pixels,
+            backend: BackendVulkan,
+            tier: tier,
+          ),
+        ))
+    end
+  end
+
+  function gpuIndirectRenderVulkanOffscreen(
+    preferSoftware: Bool,
+    clearColor: GfxClearColor,
+    input: GpuVulkanIndirectInput
+  ) returns Result<GpuIndirectResult, GfxError>
+    effects [alloc, ffi, hw]
+  default
+    return Ok(gpuIndirectRenderSoftware(input.size, clearColor, input.scene))
+  target(native)
+    if input.size.width <= 0 or input.size.height <= 0
+      return Err(GfxOutOfBounds(reason: "indirect render target requires positive dimensions"))
+    end
+    if targetOs() == "linux" or targetOs() == "android"
+      var context = match vulkanCreateContext(preferSoftware)
+        case Ok(created)
+          created
+        case Err(_)
+          return Ok(gpuIndirectRenderSoftware(input.size, clearColor, input.scene))
+      end
+      return renderVulkanWithContext(edit context, clearColor, input)
+    else if targetOs() == "windows"
+      let loader = match vulkanLoadLibraryWindows()
+        case Ok(loaded)
+          loaded
+        case Err(_)
+          return Ok(gpuIndirectRenderSoftware(input.size, clearColor, input.scene))
+      end
+      let options = VulkanContextOptions(preferSoftware: preferSoftware, instanceExtensions: listNew(), deviceExtensions: listNew())
+      var context = match vulkanCreateContextWithOptions(loader, options)
+        case Ok(created)
+          created
+        case Err(_)
+          return Ok(gpuIndirectRenderSoftware(input.size, clearColor, input.scene))
+      end
+      return renderVulkanWithContext(edit context, clearColor, input)
+    end
+    return Ok(gpuIndirectRenderSoftware(input.size, clearColor, input.scene))
+  end
+
+  function gpuIndirectRenderCulled(
+    config: GfxWindowConfig,
+    clearColor: GfxClearColor,
+    scene: GpuCullScene
+  ) returns Result<GpuIndirectResult, GfxError>
+    effects [alloc, ffi, hw]
+  default
+    if config.width <= 0 or config.height <= 0
+      return Err(GfxOutOfBounds(reason: "indirect render target requires positive dimensions"))
+    end
+    return Ok(gpuIndirectRenderSoftware(GfxSurfaceSize(width: config.width, height: config.height), clearColor, scene))
+  target(wasm)
+    if config.width <= 0 or config.height <= 0
+      return Err(GfxOutOfBounds(reason: "indirect render target requires positive dimensions"))
+    end
+    return Ok(gpuIndirectRenderSoftware(GfxSurfaceSize(width: config.width, height: config.height), clearColor, scene))
+  target(native)
+    if config.width <= 0 or config.height <= 0
+      return Err(GfxOutOfBounds(reason: "indirect render target requires positive dimensions"))
+    end
+    let size = GfxSurfaceSize(width: config.width, height: config.height)
+    if config.preferSoftware
+      return Ok(gpuIndirectRenderSoftware(size, clearColor, scene))
+    end
+    if targetOs() == "darwin" or targetOs() == "ios"
+      return gpuIndirectRenderMetal(size, clearColor, scene)
+    else if targetOs() == "linux" or targetOs() == "windows" or targetOs() == "android"
+      return gpuIndirectRenderVulkanOffscreen(false, clearColor, GpuVulkanIndirectInput(size: size, scene: scene))
+    end
+    return Ok(gpuIndirectRenderSoftware(size, clearColor, scene))
+  end
+end
