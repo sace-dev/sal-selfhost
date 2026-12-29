@@ -41,7 +41,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 
 def invoke(command, environment=None, cwd=None):
-    settings = {**os.environ, "SAL_RUNTIME": str(ROOT / "runtime"), **(environment or {})}
+    rt_env = "runtime" if (cwd is not None and Path(cwd).resolve() == ROOT.resolve()) else str(ROOT / "runtime")
+    settings = {**os.environ, "SAL_RUNTIME": rt_env, **(environment or {})}
     return subprocess.run([str(part) for part in command], capture_output=True, text=True, env=settings,
                           cwd=str(cwd) if cwd else None, timeout=600, check=False)
 

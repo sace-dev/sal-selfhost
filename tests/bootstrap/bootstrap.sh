@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 die() { echo "bootstrap: $*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
-usage: bash tests/bootstrap/bootstrap.sh [--seed SEED] [--skip-rungs] [--dry-run]
+usage: bash tests/bootstrap/bootstrap.sh [--seed SEED] [--fast-stage1] [--skip-rungs] [--dry-run]
   --seed SEED       the sal3 seed to start from (default: $SAL3_SEED, then sal3 on
                     PATH, then ~/.local/bin/sal3; --from-sal2 is kept as a legacy alias)
   --skip-rungs      stop at the fixed point, without the probe and the oracle
@@ -18,10 +18,12 @@ EOF
 
 seed=${SAL3_SEED:-}
 skip_rungs=false
+fast_stage1=false
 dry=false
 while (($#)); do
     case $1 in
         --dry-run) dry=true ;;
+        --fast-stage1) fast_stage1=true ;;
         --seed|--from-sal2)
             (($# >= 2)) && [[ -n $2 ]] || { usage >&2; exit 2; }
             shift
@@ -147,27 +149,36 @@ PY
 }
 
 emit_pure_sal_runtime() {
-    local compiler=$1 outdir=$2 slab_switches abi os_files=()
+    local compiler=$1 outdir=$2 slab_switches abi os_files=() pids=() pid
     slab_switches=$(read_slab_switches "$compiler")
     for abi in "${abi_modules[@]}"; do
         "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
-            "runtime/sal/${abi}_abi.sal" -o "$outdir/sal_rt_${abi}_sal.ll"
-        check_slab_ll "$outdir/sal_rt_${abi}_sal.ll"
+            "runtime/sal/${abi}_abi.sal" -o "$outdir/sal_rt_${abi}_sal.ll" &
+        pids+=("$!")
     done
     "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
-        runtime/sal/rt_core_*.sal -o "$outdir/sal_rt_group_core.ll"
-    patch_seed_rt_core "$outdir/sal_rt_group_core.ll"
+        runtime/sal/rt_core_*.sal -o "$outdir/sal_rt_group_core.ll" &
+    pids+=("$!")
     "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
-        runtime/sal/rt_collections_*.sal -o "$outdir/sal_rt_group_collections.ll"
+        runtime/sal/rt_collections_*.sal -o "$outdir/sal_rt_group_collections.ll" &
+    pids+=("$!")
     "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
-        runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$outdir/sal_rt_group_values.ll"
+        runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$outdir/sal_rt_group_values.ll" &
+    pids+=("$!")
     while IFS= read -r f; do
         os_files+=("$f")
     done < <(list_rt_os_sources)
     "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
-        "${os_files[@]}" -o "$outdir/sal_rt_group_os.ll"
+        "${os_files[@]}" -o "$outdir/sal_rt_group_os.ll" &
+    pids+=("$!")
+    for pid in "${pids[@]}"; do
+        wait "$pid"
+    done
+    for abi in "${abi_modules[@]}"; do
+        check_slab_ll "$outdir/sal_rt_${abi}_sal.ll"
+    done
+    patch_seed_rt_core "$outdir/sal_rt_group_core.ll"
 }
-
 clear_stage() {
     local folder="build/${1}_shards" abi grp
     rm -f "build/$1"{,.o,.ll}
@@ -186,18 +197,17 @@ clear_stage() {
 }
 
 link_stage() {
-    local folder=$1
+    local folder=$1 opt_flag=${2:--O2} stage_lto=${3-$lto}
     # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
     printf '%s\n' "$folder"/*.ll "$bridge" | xargs -P "$jobs" -n 1 bash -c '
-        case $3 in
-            *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -x ir -c - -o "${3%.ll}.o" < "$3" ;;
-            *.c)  name=${3##*/}
-                  clang ${1:+"$1"} -Wall -Wextra -Werror -O2 -std=c11 -pthread -DSAL_SELFHOST -c "$3" -o "$2/${name%.c}.o" ;;
+        case $4 in
+            *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror "$2" -x ir -c - -o "${4%.ll}.o" < "$4" ;;
+            *.c)  name=${4##*/}
+                  clang ${1:+"$1"} -Wall -Wextra -Werror "$2" -std=c11 -pthread -DSAL_SELFHOST -c "$4" -o "$3/${name%.c}.o" ;;
         esac
-    ' _ "$lto" "$folder"
-    (cd "$folder" && clang ${lto:+"$lto"} ${linker:+"$linker"} -O2 -pthread ./*.o -lm -o compiler)
+    ' _ "$stage_lto" "$opt_flag" "$folder"
+    (cd "$folder" && clang ${stage_lto:+"$stage_lto"} ${linker:+"$linker"} "$opt_flag" -pthread ./*.o -lm -o compiler)
 }
-
 split_shards() {
     awk -v count="$shards" -v folder="$1" '
         /^; === SAL_LLVM_SHARD / {
@@ -244,12 +254,12 @@ read_slab_switches() {
 }
 
 build_stage() {
-    local compiler=$1 stage=$2 folder="$work/$2" switches slab_switches
+    local compiler=$1 stage=$2 opt_flag=${3:--O2} stage_lto=${4-$lto} folder="$work/$2" switches slab_switches
     switches=$(read_switches "$1")
     local TIMEFORMAT="$2 clang + link: %3R seconds"
     rm -rf "$folder"
     mkdir "$folder"
-    echo "$compiler -> build/$stage ($shards LLVM modules)"
+    echo "$compiler -> build/$stage ($shards LLVM modules, $opt_flag ${stage_lto:-no-lto})"
     if ((shards == 1)); then
         "$compiler" emit llvm ${switches:+"$switches"} --triple "$host_triple" "${sources[@]}" > "$folder/shard_0000.ll"
     else
@@ -260,7 +270,7 @@ build_stage() {
     "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
         runtime/sal/rt_host_*.sal -o "$folder/sal_rt_host_sal.ll"
     printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 python3 "$auditor" --check-ll
-    time link_stage "$folder"
+    time link_stage "$folder" "$opt_flag" "$stage_lto"
     mv "$folder/compiler" "build/$stage"
     if ((shards == 1)); then
         mv "$folder/shard_0000.ll" "build/$stage.ll"
@@ -270,7 +280,6 @@ build_stage() {
         mv "$folder" "build/${stage}_shards"
     fi
 }
-
 same_modules() {
     if ((shards == 1)); then
         cmp -s "build/$1.ll" "build/$2.ll"
@@ -360,7 +369,15 @@ compiler=$seed
 if ! can_emit_slab "$compiler"; then
     die "Seed cannot emit all pure-SAL runtime ABIs (${abi_modules[*]}); C fallback was removed. Use a current sal3 binary."
 fi
+if $fast_stage1; then
+    clear_stage sal2
+    build_stage "$compiler" sal2 -O1 ""
+    compiler=./build/sal2
+fi
 build_stage "$compiler" sal3
+if $fast_stage1; then
+    clear_stage sal2
+fi
 build_stage ./build/sal3 sal4
 # The seed may be older than the code generator in this tree. Then only sal4 is
 # what this tree makes of itself, so it takes the place of sal3.
