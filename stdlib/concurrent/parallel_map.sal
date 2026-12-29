@@ -1,0 +1,425 @@
+namespace stdlib.concurrent
+  -- Deterministic index-ordered parallel map (`parMapOrdered`, `parMapOrderedResult`)
+  -- with bounded worker waves, overflow-safe bounds clamping, budget enforcement,
+  -- external cancellation handling, and least-indexed error determinism.
+
+  must record ReadyMapRequest
+    request: ParallelMapRequest
+    readySender: ChannelSender<Int>
+    holdReceiver: ChannelReceiver<Int>
+  end
+
+  private must record ReadyGate
+    hasSender: Bool
+    sender: ChannelSender<Int>
+    hold: ChannelReceiver<Int>
+  end
+
+  private record SliceBounds
+    startIndex: Int
+    endIndex: Int
+  end
+
+  private record WaveDispatch
+    waveStart: Int
+    config: ParallelConfig
+  end
+
+  private record IndexedChunkValues<output>
+    chunkSlot: Int
+    values: List<output>
+  end
+
+  private choice IndexedChunkOutcome<output, error>
+    ChunkSucceeded(chunkSlot: Int, values: List<output>)
+    ChunkFailed(chunkSlot: Int, failingIndex: Int, error: error)
+    ChunkCancelled(chunkSlot: Int)
+  end
+
+  private function emptyReadyGate() returns ReadyGate
+  do
+    return ReadyGate(hasSender: false, sender: ChannelSender(handle: 0), hold: ChannelReceiver(handle: 0))
+  end
+
+  -- Closes the gate WITHOUT sending `1` on early-return paths (validation/cancel/budget/empty/sequential).
+  private function closeWaveReadyWithoutSignal(take gate: ReadyGate) effects [concurrent]
+  do
+    let ReadyGate(hasSender: active, sender: rawSender, hold: rawHold) = take gate
+    if active
+      closeSender(take rawSender)
+      closeReceiver(take rawHold)
+    else
+      let ChannelSender(handle: _) = take rawSender
+      let ChannelReceiver(handle: _) = take rawHold
+    end
+  end
+
+  -- 2-way rendezvous strictly after Wave 0 workers spawn and before draining: sends `1` then waits on `hold`.
+  private function signalWaveReady(take gate: ReadyGate) effects [concurrent]
+  do
+    let ReadyGate(hasSender: active, sender: rawSender, hold: rawHold) = take gate
+    if active
+      var tx = moved(take rawSender)
+      var holdRx = moved(take rawHold)
+      match sendInt(edit tx, 1)
+        case Ok(_)
+        case Err(_)
+      end
+      closeSender(take tx)
+      match receiveInt(edit holdRx)
+        case Ok(_)
+        case Err(_)
+      end
+      closeReceiver(take holdRx)
+    else
+      let ChannelSender(handle: _) = take rawSender
+      let ChannelReceiver(handle: _) = take rawHold
+    end
+  end
+
+  private function waveChunkTotal(totalCount: Int, dispatch: WaveDispatch) returns Int
+  do
+    let remaining = totalCount - dispatch.waveStart
+    if remaining <= 0
+      return 0
+    end
+    let remainingChunks = 1 + (remaining - 1) / dispatch.config.chunkSize
+    if remainingChunks < dispatch.config.workerCount
+      return remainingChunks
+    end
+    return dispatch.config.workerCount
+  end
+
+  private function mapRangeValues<item, output>(
+    items: List<item>,
+    bounds: SliceBounds,
+    take mapper: Fn(item) returns output effects [alloc]
+  ) returns List<output>
+    effects [alloc]
+  do
+    var mapped: List<output> = listNew()
+    for index in bounds.startIndex..bounds.endIndex
+      listPush(edit mapped, mapper(listGet(items, index)))
+    end
+    return mapped
+  end
+
+  private function mapRangeOutcome<item, output, error>(
+    items: List<item>,
+    bounds: SliceBounds,
+    take mapper: Fn(item) returns Result<output, error> effects [alloc]
+  ) returns IndexedChunkOutcome<output, error>
+    effects [alloc, concurrent]
+  do
+    var mapped: List<output> = listNew()
+    for index in bounds.startIndex..bounds.endIndex
+      if fiberIsCancelled()
+        return IndexedChunkOutcome::ChunkCancelled(chunkSlot: 0)
+      end
+      match mapper(listGet(items, index))
+        case Ok(value)
+          listPush(edit mapped, value)
+        case Err(failure)
+          return IndexedChunkOutcome::ChunkFailed(chunkSlot: 0, failingIndex: index, error: failure)
+      end
+    end
+    return IndexedChunkOutcome::ChunkSucceeded(chunkSlot: 0, values: mapped)
+  end
+
+  private function runMapWave<item, output>(
+    items: List<item>,
+    dispatch: WaveDispatch,
+    take mapper: Fn(item) returns output effects [alloc]
+  ) returns Result<List<output>, ParallelError<String>>
+    effects [alloc, concurrent]
+  do
+    let totalCount = listLength(items)
+    let waveChunkCount = waveChunkTotal(totalCount, dispatch)
+    let pair = channelNew<IndexedChunkValues<output>>(waveChunkCount)
+    let ChannelPair(sender: initialSender, receiver: initialReceiver) = take pair
+    var sender = moved(take initialSender)
+    var receiver = moved(take initialReceiver)
+    scope waveGroup do
+      for slotIndex in 0..waveChunkCount
+        let startIndex = boundedAdvance(BoundedSpan(offset: dispatch.waveStart, totalCount: totalCount), slotIndex * dispatch.config.chunkSize)
+        let endIndex = boundedAdvance(BoundedSpan(offset: startIndex, totalCount: totalCount), dispatch.config.chunkSize)
+        let workerSender = senderClone(edit sender)
+        let workerMapper = mapper
+        spawn(edit waveGroup, take workerSender, take workerMapper) do
+          var fiberSender = moved(take workerSender)
+          let chunkValues = mapRangeValues(items, SliceBounds(startIndex: startIndex, endIndex: endIndex), take workerMapper)
+          let packet = IndexedChunkValues(chunkSlot: slotIndex, values: chunkValues)
+          select
+            case send(edit fiberSender, packet)
+            case closed
+            case cancelled
+          end
+          closeSender(take fiberSender)
+        end
+      end
+    end
+    closeSender(take sender)
+    var slots: List<Option<List<output>>> = emptyOptionSlots(waveChunkCount)
+    var receivedCount = 0
+    while receivedCount < waveChunkCount
+      select
+        case recv(edit receiver) => packet
+          listSet(edit slots, packet.chunkSlot, Some(packet.values))
+          receivedCount = receivedCount + 1
+        case closed
+          closeReceiver(take receiver)
+          return Err(ParallelError::Cancelled)
+        case cancelled
+          closeReceiver(take receiver)
+          return Err(ParallelError::Cancelled)
+      end
+    end
+    closeReceiver(take receiver)
+    return collectOrderedSlots<output, String>(slots)
+  end
+
+  -- Maps every element deterministically in exact input index order across up to `workerCount` fibers.
+  function parMapOrdered<item, output>(
+    items: List<item>,
+    config: ParallelConfig,
+    take mapper: Fn(item) returns output effects [alloc]
+  ) returns Result<List<output>, ParallelError<String>>
+    effects [alloc, concurrent]
+  do
+    match validateParallelConfig<String>(config)
+      case Err(configError)
+        return Err(configError)
+      case Ok(_)
+    end
+    let totalCount = listLength(items)
+    if totalCount == 0
+      return Ok(listNew())
+    end
+    if config.workerCount == 1 or totalCount <= config.chunkSize
+      return Ok(mapRangeValues(items, SliceBounds(startIndex: 0, endIndex: totalCount), take mapper))
+    end
+    var outputs: List<output> = listNew()
+    var cursor = 0
+    let waveStride = config.workerCount * config.chunkSize
+    while cursor < totalCount
+      let waveMapper = mapper
+      match runMapWave(items, WaveDispatch(waveStart: cursor, config: config), take waveMapper)
+        case Err(waveError)
+          return Err(waveError)
+        case Ok(waveValues)
+          appendAll(edit outputs, waveValues)
+      end
+      cursor = boundedAdvance(BoundedSpan(offset: cursor, totalCount: totalCount), waveStride)
+    end
+    return Ok(outputs)
+  end
+
+  private function attachChunkSlot<output, error>(
+    slotIndex: Int,
+    outcome: IndexedChunkOutcome<output, error>
+  ) returns IndexedChunkOutcome<output, error>
+  do
+    match outcome
+      case ChunkSucceeded(_, values)
+        return IndexedChunkOutcome::ChunkSucceeded(chunkSlot: slotIndex, values: values)
+      case ChunkFailed(_, failingIndex, failure)
+        return IndexedChunkOutcome::ChunkFailed(chunkSlot: slotIndex, failingIndex: failingIndex, error: failure)
+      case ChunkCancelled(_)
+        return IndexedChunkOutcome::ChunkCancelled(chunkSlot: slotIndex)
+    end
+  end
+
+  private must record WaveResultDispatch
+    waveStart: Int
+    config: ParallelConfig
+    readyGate: ReadyGate
+  end
+
+  private function runMapResultWave<item, output, error>(
+    items: List<item>,
+    take dispatch: WaveResultDispatch,
+    take mapper: Fn(item) returns Result<output, error> effects [alloc]
+  ) returns Result<List<output>, ParallelError<error>>
+    effects [alloc, concurrent]
+  do
+    let WaveResultDispatch(waveStart, config: waveConfig, readyGate) = take dispatch
+    let baseDispatch = WaveDispatch(waveStart: waveStart, config: waveConfig)
+    let totalCount = listLength(items)
+    let waveChunkCount = waveChunkTotal(totalCount, baseDispatch)
+    let pair = channelNew<IndexedChunkOutcome<output, error>>(waveChunkCount)
+    let ChannelPair(sender: initialSender, receiver: initialReceiver) = take pair
+    var sender = moved(take initialSender)
+    var receiver = moved(take initialReceiver)
+    var slots: List<Option<List<output>>> = emptyOptionSlots(waveChunkCount)
+    var slotStatuses = emptyStatusSlots(waveChunkCount)
+    var bestErrorIndex = -1
+    var bestErrorSlot = -1
+    var bestError: Option<error> = None
+    var receivedCount = 0
+    scope waveGroup do
+      for slotIndex in 0..waveChunkCount
+        let startIndex = boundedAdvance(BoundedSpan(offset: waveStart, totalCount: totalCount), slotIndex * waveConfig.chunkSize)
+        let endIndex = boundedAdvance(BoundedSpan(offset: startIndex, totalCount: totalCount), waveConfig.chunkSize)
+        let workerSender = senderClone(edit sender)
+        let workerMapper = mapper
+        spawn(edit waveGroup, take workerSender, take workerMapper) do
+          var fiberSender = moved(take workerSender)
+          let rawOutcome = mapRangeOutcome(items, SliceBounds(startIndex: startIndex, endIndex: endIndex), take workerMapper)
+          let packet = attachChunkSlot(slotIndex, rawOutcome)
+          select
+            case send(edit fiberSender, packet)
+            case closed
+            case cancelled
+          end
+          closeSender(take fiberSender)
+        end
+      end
+      closeSender(take sender)
+      signalWaveReady(take readyGate)
+      while receivedCount < waveChunkCount
+        select
+          case recv(edit receiver) => packet
+            match packet
+              case ChunkSucceeded(chunkSlot, values)
+                listSet(edit slots, chunkSlot, Some(values))
+                listSet(edit slotStatuses, chunkSlot, 1)
+              case ChunkFailed(chunkSlot, failingIndex, failure)
+                listSet(edit slotStatuses, chunkSlot, 2)
+                let chosen = parallelLeastErrorIndex(bestErrorIndex, failingIndex)
+                if bestErrorIndex < 0 or chosen == failingIndex and failingIndex < bestErrorIndex
+                  bestErrorIndex = failingIndex
+                  bestErrorSlot = chunkSlot
+                  bestError = Some(failure)
+                end
+              case ChunkCancelled(chunkSlot)
+                listSet(edit slotStatuses, chunkSlot, 0)
+            end
+            receivedCount = receivedCount + 1
+            if bestErrorSlot >= 0 and parallelResolveWaveError(slotStatuses, bestErrorSlot)
+              scopeCancel(edit waveGroup)
+              receivedCount = waveChunkCount
+            end
+          case closed
+            receivedCount = waveChunkCount
+          case cancelled
+            receivedCount = waveChunkCount
+        end
+      end
+    end
+    closeReceiver(take receiver)
+    let summary = WaveOutcomeSummary(
+      slotStatuses: slotStatuses,
+      bestErrorSlot: bestErrorSlot,
+      bestErrorIndex: bestErrorIndex,
+      bestError: bestError,
+      waveChunkCount: waveChunkCount,
+    )
+    match parallelClassifyWaveOutcome(summary)
+      case Err(waveError)
+        return Err(waveError)
+      case Ok(_)
+        return collectOrderedSlots<output, error>(slots)
+    end
+  end
+
+  private must record ReadyExecutionRequest
+    request: ParallelMapRequest
+    readyGate: ReadyGate
+  end
+
+  private function executeMapOrderedResult<item, output, error>(
+    items: List<item>,
+    take execution: ReadyExecutionRequest,
+    take mapper: Fn(item) returns Result<output, error> effects [alloc]
+  ) returns Result<List<output>, ParallelError<error>>
+    effects [alloc, concurrent]
+  do
+    let ReadyExecutionRequest(request, readyGate: initialGate) = take execution
+    var pendingGate = moved(take initialGate)
+    match validateParallelConfig<error>(request.config)
+      case Err(configError)
+        closeWaveReadyWithoutSignal(take pendingGate)
+        return Err(configError)
+      case Ok(_)
+    end
+    if request.cancel.cancelled or fiberIsCancelled()
+      closeWaveReadyWithoutSignal(take pendingGate)
+      return Err(ParallelError::Cancelled)
+    end
+    let totalCount = listLength(items)
+    match validateParallelBudget<error>(totalCount, request.budget)
+      case Err(budgetError)
+        closeWaveReadyWithoutSignal(take pendingGate)
+        return Err(budgetError)
+      case Ok(_)
+    end
+    if totalCount == 0
+      closeWaveReadyWithoutSignal(take pendingGate)
+      return Ok(listNew())
+    end
+    if request.config.workerCount == 1 or totalCount <= request.config.chunkSize
+      closeWaveReadyWithoutSignal(take pendingGate)
+      match mapRangeOutcome(items, SliceBounds(startIndex: 0, endIndex: totalCount), take mapper)
+        case ChunkSucceeded(_, values)
+          return Ok(values)
+        case ChunkFailed(_, failingIndex, failure)
+          return Err(ParallelError::ItemFailed(index: failingIndex, error: failure))
+        case ChunkCancelled(_)
+          return Err(ParallelError::Cancelled)
+      end
+    end
+    var outputs: List<output> = listNew()
+    let waveStride = request.config.workerCount * request.config.chunkSize
+    let firstMapper = mapper
+    let firstDispatch = WaveResultDispatch(waveStart: 0, config: request.config, readyGate: take pendingGate)
+    match runMapResultWave(items, take firstDispatch, take firstMapper)
+      case Err(waveError)
+        return Err(waveError)
+      case Ok(waveValues)
+        appendAll(edit outputs, waveValues)
+    end
+    var cursor = boundedAdvance(BoundedSpan(offset: 0, totalCount: totalCount), waveStride)
+    while cursor < totalCount
+      if fiberIsCancelled()
+        return Err(ParallelError::Cancelled)
+      end
+      let waveMapper = mapper
+      let waveDispatch = WaveResultDispatch(waveStart: cursor, config: request.config, readyGate: emptyReadyGate())
+      match runMapResultWave(items, take waveDispatch, take waveMapper)
+        case Err(waveError)
+          return Err(waveError)
+        case Ok(waveValues)
+          appendAll(edit outputs, waveValues)
+      end
+      cursor = boundedAdvance(BoundedSpan(offset: cursor, totalCount: totalCount), waveStride)
+    end
+    return Ok(outputs)
+  end
+
+  -- Fallible deterministic parallel map enforcing budget, cancellation, and least-indexed errors.
+  function parMapOrderedResult<item, output, error>(
+    items: List<item>,
+    request: ParallelMapRequest,
+    take mapper: Fn(item) returns Result<output, error> effects [alloc]
+  ) returns Result<List<output>, ParallelError<error>>
+    effects [alloc, concurrent]
+  do
+    let execution = ReadyExecutionRequest(request: request, readyGate: emptyReadyGate())
+    return executeMapOrderedResult(items, take execution, take mapper)
+  end
+
+  -- Internal/test hook performing a 2-way rendezvous strictly after passing entry validation/cancel
+  -- checks and spawning Wave 0 worker fibers (sending `1`, then holding on `holdReceiver` before drain).
+  function parMapOrderedResultWithReadySignal<item, output, error>(
+    items: List<item>,
+    take readyRequest: ReadyMapRequest,
+    take mapper: Fn(item) returns Result<output, error> effects [alloc]
+  ) returns Result<List<output>, ParallelError<error>>
+    effects [alloc, concurrent]
+  do
+    let ReadyMapRequest(request, readySender, holdReceiver) = take readyRequest
+    let gate = ReadyGate(hasSender: true, sender: take readySender, hold: take holdReceiver)
+    let execution = ReadyExecutionRequest(request: request, readyGate: take gate)
+    return executeMapOrderedResult(items, take execution, take mapper)
+  end
+end

@@ -28,7 +28,7 @@ Every core milestone in this plan (`F0`–`F5` and `G0`–`G5`) has landed in `s
 | **F3 — Standard Library** | **Complete** | 155 prod / 68 test stdlib files covering formats, compression/archives, HTTP/2, WS, DNS, PQ TLS 1.3, `sync`, `path`/`args`, `tensor`, `ai/*`, `gpu/*` | Continuous fuzzing & live interop benchmarks |
 | **F4 — Platforms & Distribution** | **Complete** | Pure-SAL Win32/IOCP + Win64 fibers, WASM JSPI fibers + `sal-web`, cross-compile bundler, Homebrew/Winget, `sal-lang.org` + installers | Apple notarization secrets in live release runs |
 | **F5 — Throughput & Formal Polish** | **Complete** | Inline headers (`D12`), Tarjan SCC + `LineOffsetIndex` (`D13`), parallel shard emitter (`D14`), VOPR `sim_faults.sal`, D2/D3/D4/D8/D9 | Const-generic `Simd<T, N>` & `bv_decide` automation ([`ROADMAP.md`](./ROADMAP.md)) |
-| **G0–G5 — Unified GPU Stack** | **Complete** | Unified math, `gpu_layout`, barrier uniformity, GPU-VM, `stdlib/gpu` (easy/compute/canvas/scene), direct SPIR-V 1.6 + Vulkan 1.3, Apple MSL 3.1 + Metal 3, RT/Mesh/CoopMat/Graph/Profiler, iOS/Android bundlers | Wire `spirv`/`msl` directly into `sal emit` CLI (`shell/emit_targets.sal`) |
+| **G0–G5 — Unified GPU Stack** | **Complete** | Unified math, `gpu_layout`, barrier uniformity, GPU-VM, `stdlib/gpu` (easy/compute/canvas/scene), direct SPIR-V 1.6 + Vulkan 1.3, Apple MSL 3.1 + Metal 3, `sal emit spirv`/`msl` CLI (`shell/emit_targets.sal`), RT/Mesh/CoopMat/Graph/Profiler, iOS/Android bundlers | Hardware Vulkan/Metal/mobile device CI coverage |
 
 ---
 

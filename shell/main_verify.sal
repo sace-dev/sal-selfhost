@@ -1,17 +1,31 @@
 namespace shell.main
+  use types::facts
+
+  use types::mir
+
+  use util::text
+
   use backends::caps
 
   use frontend::flat_check::driver
 
   use ir::elide_apply
 
+  use ir::flat_guarantees
+
   use ir::flat_lower
+
+  use ir::flat_pipeline
 
   use ir::lower_request
 
   use ir::pipeline
 
+  use ir::thinning_pass
+
   use ir::verify_state
+
+  use prove::facts_bridge
 
   use prove::release_elision
 
@@ -21,29 +35,161 @@ namespace shell.main
 
   use shell::outcome
 
-  private function lowerCommandMir(
+  record CommandMirOutcome
+    result: PipelineMirResult
+    reportLines: List<String>
+  end
+
+  private function singleVerifyError(message: String) returns List<String> effects [alloc]
+  do
+    var errors: List<String> = listNew()
+    listPush(edit errors, message)
+    return errors
+  end
+
+  function thinningOptionsForCommand(command: ShellCommand) returns ThinningOptions
+  do
+    return ThinningOptions(not command.parity.noThinning, command.elideTrust == "smt", command.sizeMode, command.parity.reportElision)
+  end
+
+  private function reportLinesForCommand(command: ShellCommand, report: ThinningReport) returns List<String> effects [alloc]
+  do
+    if not command.parity.reportElision
+      return listNew()
+    end
+    return splitText(formatThinningReport(report), "\n")
+  end
+
+  private function collectTierZeroThinningFacts(program: CheckedFlatProgram) returns List<FactRecord> effects [alloc]
+  do
+    var records: List<FactRecord> = listNew()
+    let loaded = prove::source::loadProofSources(program.index.sources)
+    if listLength(loaded.errors) > 0
+      return records
+    end
+    let proveReport = prove::driver::proveModule(loaded.module, prove::stages::defaultProveOptions(""))
+    appendThinningFacts(edit records, loaded.module, proveReport)
+    return records
+  end
+
+  private function lowerCommandMirWithFacts(
+    edit program: CheckedFlatProgram,
+    take request: PipelineRequest,
+    command: ShellCommand
+  ) returns CommandMirOutcome
+    effects [alloc]
+  do
+    let bindingConfig = FactsBindingConfig("0.1.0", command.entryName, command.strictImports, command.freestandingMode, command.noRuntime)
+    let verified = verifyFactsBundleForProgram(FactsVerifyRequest(program, command.factsPayload, command.factsSecret, bindingConfig))
+    let bundle = match verified
+      case Err(reason)
+        return CommandMirOutcome(MirFailed(StageElided, LoweringErrors(singleVerifyError(reason))), listNew())
+      case Ok(validBundle)
+        validBundle
+    end
+    let asked = LowerRequest(listClone(request.entries), request.target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take asked)
+    return match acceptLoweredWithMode(lowered, request.target, command.verifyMode)
+      case Err(errors)
+        CommandMirOutcome(MirFailed(StageLowered, errors), listNew())
+      case Ok(accepted)
+        match compileLoweredWithMode(accepted, PipelineRequest(listClone(request.entries), request.target, noProvedFacts()), command.verifyMode)
+          case MirFailed(stage, errors)
+            CommandMirOutcome(MirFailed(stage, errors), listNew())
+          case MirReady(checked)
+            let allowSmt = command.elideTrust == "smt"
+            let applyRequest = FactsApplyRequest(listClone(request.entries), request.target, checked, allowSmt)
+            let thinningRequest = FactsThinningRequest(applyRequest, thinningOptionsForCommand(command))
+            let thinned = applyVerifiedFactsAndThinning(edit program, bundle, thinningRequest)
+            if command.verifyMode != VerifyDisabled
+              let verifyRequest = ir::verify::ElidedVerifyRequest(request.target, thinned.certificates)
+              let postReport = ir::verify::verifyRewrittenRoutines(checked, thinned.moduleValue, verifyRequest)
+              if listLength(postReport.errors) > 0
+                return CommandMirOutcome(MirFailed(StageChecked, VerificationErrors(postReport.errors)), listNew())
+              end
+            end
+            CommandMirOutcome(MirReady(thinned.moduleValue), reportLinesForCommand(command, thinned.report))
+        end
+    end
+  end
+
+  private function lowerCommandMirElided(
+    edit program: CheckedFlatProgram,
+    take request: PipelineRequest,
+    command: ShellCommand
+  ) returns CommandMirOutcome
+    effects [alloc]
+  do
+    let thinning = thinningOptionsForCommand(command)
+    var beforeTraps = 0
+    if thinning.enableThinning or command.parity.reportElision
+      let baselineAsked = LowerRequest(listClone(request.entries), request.target, ExecutableMir)
+      let baselineLowered = lowerFlatCheckedProgram(edit program, take baselineAsked)
+      match acceptLoweredWithMode(baselineLowered, request.target, VerifyDisabled)
+        case Ok(accepted)
+          match compileLoweredWithMode(accepted, PipelineRequest(listClone(request.entries), request.target, noProvedFacts()), VerifyDisabled)
+            case MirReady(baselineChecked)
+              beforeTraps = countModuleTraps(baselineChecked)
+            case MirFailed(_, _)
+          end
+        case Err(_)
+      end
+    end
+    let elidedResult = lowerFlatMirElidedWithMode(edit program, ElidedMirRequest(listClone(request.entries), request.target, command.verifyMode))
+    return match elidedResult
+      case MirFailed(stage, errors)
+        CommandMirOutcome(MirFailed(stage, errors), listNew())
+      case MirReady(elidedModule)
+        let afterTraps = countModuleTraps(elidedModule)
+        let elidedTraps = if beforeTraps > afterTraps
+          beforeTraps - afterTraps
+        else
+          0
+        end
+        if not thinning.enableThinning
+          var bypassReport = emptyThinningReport()
+          bypassReport.elidedTraps = elidedTraps
+          return CommandMirOutcome(MirReady(elidedModule), reportLinesForCommand(command, bypassReport))
+        end
+        let facts = collectTierZeroThinningFacts(program)
+        let targetRequest = ThinningTargetRequest(facts, thinning, request.target, elidedTraps)
+        let thinned = applyThinningForTarget(elidedModule, targetRequest)
+        CommandMirOutcome(MirReady(thinned.moduleValue), reportLinesForCommand(command, thinned.report))
+    end
+  end
+
+  function lowerCommandMirWithReport(
+    edit program: CheckedFlatProgram,
+    take request: PipelineRequest,
+    command: ShellCommand
+  ) returns CommandMirOutcome
+    effects [alloc]
+  do
+    if (command.kind == CommandEmit or command.kind == CommandBuild or command.kind == CommandBench) and command.proofsPath != ""
+      return lowerCommandMirWithFacts(edit program, take request, command)
+    end
+    if command.elideProved
+      return lowerCommandMirElided(edit program, take request, command)
+    end
+    let asked = LowerRequest(listClone(request.entries), request.target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take asked)
+    let finalResult = match acceptLoweredWithMode(lowered, request.target, command.verifyMode)
+      case Err(errors)
+        MirFailed(StageLowered, errors)
+      case Ok(accepted)
+        compileLoweredWithMode(accepted, PipelineRequest(listClone(request.entries), request.target, request.facts), command.verifyMode)
+    end
+    return CommandMirOutcome(finalResult, reportLinesForCommand(command, emptyThinningReport()))
+  end
+
+  function lowerCommandMir(
     edit program: CheckedFlatProgram,
     take request: PipelineRequest,
     command: ShellCommand
   ) returns PipelineMirResult
     effects [alloc]
   do
-    if command.elideProved and request.target.id == TargetLlvm
-      return lowerFlatMirElidedWithMode(edit program, ElidedMirRequest(listClone(request.entries), request.target, command.verifyMode))
-    end
-    let asked = LowerRequest(listClone(request.entries), request.target, ExecutableMir)
-    let lowered = lowerFlatCheckedProgram(edit program, take asked)
-    return match acceptLoweredWithMode(lowered, request.target, command.verifyMode)
-      case Err(errors)
-        MirFailed(StageLowered, errors)
-      case Ok(accepted)
-        let facts = if command.elideProved and request.target.id == TargetLlvm
-          proveReleaseFacts(edit program, take ReleaseElisionRequest(listClone(request.entries), request.target, accepted.module))
-        else
-          request.facts
-        end
-        compileLoweredWithMode(accepted, PipelineRequest(listClone(request.entries), request.target, facts), command.verifyMode)
-    end
+    return lowerCommandMirWithReport(edit program, take request, command).result
   end
 
   private function verifyCheckCommand(
@@ -53,8 +199,9 @@ namespace shell.main
   ) returns Option<ShellOutcome>
     effects [alloc]
   do
+    let hasGuarantees = programHasGuarantees(program)
     let checksMir = command.verifyMode == VerifyStrict or command.verifyExplicit and command.verifyMode != VerifyDisabled
-    if not checksMir
+    if not checksMir and not hasGuarantees
       return None
     end
     let checkTarget = if command.targetName == ""
@@ -63,6 +210,13 @@ namespace shell.main
       target
     end
     let targetCapabilities = ir::lower_request::capabilitiesWithOs(emitCapabilities(checkTarget), ir::lower_request::targetOsFromTriple(command.targetTriple))
+    if not checksMir
+      let guaranteeErrors = checkProgramGuarantees(edit program, targetCapabilities)
+      if listLength(guaranteeErrors) > 0
+        return Some(pipelineFailure(checkTarget, StageLowered, LoweringErrors(guaranteeErrors)))
+      end
+      return None
+    end
     let request = PipelineRequest(listNew(), targetCapabilities, noProvedFacts())
     return match lowerCommandMir(edit program, take request, command)
       case MirFailed(stage, errors)

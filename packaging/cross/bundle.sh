@@ -21,10 +21,10 @@ runtime_group_modules() {
         rt_collections) echo "rt_collections_helpers rt_collections_list rt_collections_list_slots rt_collections_map rt_collections_map_index rt_collections_ordered rt_collections_str" ;;
         rt_values) echo "rt_values_dec rt_values_queue" ;;
         rt_os)
-            local base="rt_os_blocking rt_os_chan rt_os_cli_fs rt_os_handles rt_os_net rt_os_net_names rt_os_net_wait rt_os_platform rt_os_process rt_os_process_io rt_os_process_wait rt_os_reactor rt_os_sanitizer rt_os_sched rt_os_scope rt_os_select rt_os_sockets rt_os_stack rt_os_start rt_os_timer rt_os_trim rt_os_worker"
+            local base="epoch_wake host_interface rt_os_blocking rt_os_chan rt_os_cli_fs rt_os_handles rt_os_net rt_os_net_names rt_os_net_wait rt_os_platform rt_os_process rt_os_process_io rt_os_process_wait rt_os_reactor rt_os_sanitizer rt_os_sched rt_os_scope rt_os_select rt_os_sockets rt_os_stack rt_os_start rt_os_timer rt_os_trim rt_os_worker"
             if [[ $mode == "darwin" ]]; then echo "$base rt_os_poller_kqueue"; else echo "$base rt_os_poller_epoll"; fi
             ;;
-        windows) echo "fiber_ctx rt_os_windows rt_os_windows_iocp" ;;
+        windows) echo "fiber_ctx rt_os_windows rt_os_windows_iocp epoch_wake host_interface" ;;
         freestanding) echo "bump_allocator stack_buffer byte_slice" ;;
         *) die "unknown runtime group: $group" ;;
     esac
@@ -107,8 +107,8 @@ emit_unit() {
 case "$runtime_mode" in
     windows)
         emit_unit "sal_rt_fiber_ctx_win64" runtime/sal/fiber_ctx.sal
-        emit_unit "sal_rt_windows" runtime/sal/rt_os_windows.sal runtime/sal/rt_os_windows_iocp.sal
-        cp runtime/sal/fiber_ctx.sal runtime/sal/rt_os_windows.sal runtime/sal/rt_os_windows_iocp.sal "$stage/runtime/sal/"
+        emit_unit "sal_rt_windows" runtime/sal/rt_os_windows.sal runtime/sal/rt_os_windows_iocp.sal runtime/sal/epoch_wake.sal runtime/sal/host_interface.sal
+        cp runtime/sal/fiber_ctx.sal runtime/sal/rt_os_windows.sal runtime/sal/rt_os_windows_iocp.sal runtime/sal/epoch_wake.sal runtime/sal/host_interface.sal "$stage/runtime/sal/"
         ;;
     freestanding)
         emit_unit "sal_rt_freestanding" runtime/sal/bump_allocator.sal runtime/sal/stack_buffer.sal runtime/sal/byte_slice.sal

@@ -1,0 +1,334 @@
+namespace ir.thinning_stack_scan
+  use types::mir
+
+  use ir::thinning_secret
+
+  use ir::thinning_stack_size
+
+  -- Intra-function escape and exclusive-ownership scanner for Wave 4B.
+  -- Strictly fail-closed: aliasing, escape, mutation, or loop re-allocation disqualifies.
+  record BoxCandidate
+    name: String
+    innerType: MirType
+  end
+
+  record StackLocalScan
+    boxCandidates: MirSeq<BoxCandidate>
+    boxDefinitions: Map<String, Int>
+    boxEscapes: Map<String, Bool>
+    containerOrder: List<String>
+    containerCandidates: Map<String, Bool>
+    containerDefinitions: Map<String, Int>
+    containerAliased: Map<String, Bool>
+    parameters: Map<String, Bool>
+  end
+
+  private function markDisqualified(edit scan: StackLocalScan, name: String) effects [alloc]
+  do
+    mapSet(edit scan.boxEscapes, name, true)
+    mapSet(edit scan.containerAliased, name, true)
+  end
+
+  private function placeRootName(place: MirPlace) returns String effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        name
+      case PlaceField(base, _, _)
+        placeRootName(unbox(base))
+    end
+  end
+
+  private function scanExpressionList(edit scan: StackLocalScan, items: MirSeq<MirExpression>) effects [alloc]
+  do
+    var remaining = items
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanExpression(edit scan, unbox(head))
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  private function scanFieldInitializers(edit scan: StackLocalScan, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var remaining = fields
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanExpression(edit scan, unbox(head).value)
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  private function scanCallArguments(edit scan: StackLocalScan, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var remaining = arguments
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              scanExpression(edit scan, value)
+            case MirArgumentPlace(place)
+              markDisqualified(edit scan, placeRootName(place))
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  private function scanRuntimeCall(edit scan: StackLocalScan, symbol: String, arguments: MirSeq<MirExpression>) effects [alloc]
+  do
+    if safeExclusiveReceiverSymbol(symbol)
+      match arguments
+        case MirCons(first, rest)
+          let receiver = unbox(first)
+          match receiver.kind
+            case MirExpressionLocal(name)
+              mapSet(edit scan.boxEscapes, name, true)
+            else
+              scanExpression(edit scan, receiver)
+          end
+          scanExpressionList(edit scan, unbox(rest))
+          return
+        case MirNil
+          return
+      end
+    end
+    scanExpressionList(edit scan, arguments)
+  end
+
+  private function scanExpression(edit scan: StackLocalScan, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        markDisqualified(edit scan, name)
+      case MirExpressionField(base, _)
+        scanExpression(edit scan, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        scanExpressionList(edit scan, elements)
+      case MirExpressionUnary(_, operand)
+        scanExpression(edit scan, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        scanExpression(edit scan, unbox(left))
+        scanExpression(edit scan, unbox(right))
+      case MirExpressionCast(operand)
+        scanExpression(edit scan, unbox(operand))
+      case MirExpressionRotate(_, value, count)
+        scanExpression(edit scan, unbox(value))
+        scanExpression(edit scan, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        scanExpression(edit scan, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        scanExpression(edit scan, unbox(left))
+        scanExpression(edit scan, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        scanExpressionList(edit scan, arguments)
+      case MirExpressionRecord(_, fields)
+        scanFieldInitializers(edit scan, fields)
+      case MirExpressionVariant(_, _, fields)
+        scanFieldInitializers(edit scan, fields)
+      case MirExpressionArrayGet(array, index)
+        scanExpression(edit scan, unbox(array))
+        scanExpression(edit scan, unbox(index))
+      case MirExpressionView(_, arguments)
+        scanExpressionList(edit scan, arguments)
+      case MirExpressionCall(_, arguments)
+        scanCallArguments(edit scan, arguments)
+      case MirExpressionRuntime(symbol, arguments, _)
+        scanRuntimeCall(edit scan, symbol, arguments)
+      case MirExpressionOwnNew(value)
+        scanExpression(edit scan, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        let target = unbox(boxed)
+        match target.kind
+          case MirExpressionLocal(name)
+            mapSet(edit scan.containerAliased, name, true)
+          else
+            scanExpression(edit scan, target)
+        end
+      case MirExpressionDeepClone(value)
+        scanExpression(edit scan, unbox(value))
+      else
+        return
+    end
+  end
+
+  private function bumpCount(edit table: Map<String, Int>, name: String) effects [alloc]
+  do
+    let prior = if mapHas(table, name)
+      mapGet(table, name)
+    else
+      0
+    end
+    mapSet(edit table, name, prior + 1)
+  end
+
+  private function recordContainerCandidate(edit scan: StackLocalScan, name: String) effects [alloc]
+  do
+    if not mapHas(scan.containerCandidates, name)
+      listPush(edit scan.containerOrder, name)
+    end
+    mapSet(edit scan.containerCandidates, name, true)
+  end
+
+  private function scanLetStatement(edit scan: StackLocalScan, statement: MirStatement, atTopLevel: Bool) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        bumpCount(edit scan.boxDefinitions, name)
+        bumpCount(edit scan.containerDefinitions, name)
+        let eligible = atTopLevel and not mapHas(scan.parameters, name) and not mirTypeContainsSecret(valueType)
+        if eligible
+          match valueType
+            case MirTypeOwn(inner)
+              match value.kind
+                case MirExpressionOwnNew(boxedValue)
+                  scan.boxCandidates = MirCons(own(BoxCandidate(name, unbox(inner))), own(scan.boxCandidates))
+                  scanExpression(edit scan, unbox(boxedValue))
+                  return
+                else
+              end
+            case MirTypeContainer(_, _)
+              match value.kind
+                case MirExpressionRuntime(symbol, arguments, _)
+                  if freshContainerConstructor(symbol)
+                    recordContainerCandidate(edit scan, name)
+                    scanExpressionList(edit scan, arguments)
+                    return
+                  end
+                else
+              end
+            case MirTypeBytes
+              match value.kind
+                case MirExpressionRuntime(symbol, arguments, _)
+                  if freshContainerConstructor(symbol)
+                    recordContainerCandidate(edit scan, name)
+                    scanExpressionList(edit scan, arguments)
+                    return
+                  end
+                else
+              end
+            else
+          end
+        end
+        markDisqualified(edit scan, name)
+        scanExpression(edit scan, value)
+      else
+        return
+    end
+  end
+
+  private function scanArms(edit scan: StackLocalScan, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var remaining = arms
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          match arm.pattern
+            case MirPatternVariant(_, _, bindings)
+              var bound = bindings
+              while true
+                match bound
+                  case MirNil
+                    break
+                  case MirCons(bindHead, bindTail)
+                    markDisqualified(edit scan, unbox(bindHead).local)
+                    bound = unbox(bindTail)
+                end
+              end
+            else
+          end
+          scanBlock(edit scan, arm.body, false)
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  private function scanBlock(edit scan: StackLocalScan, body: MirSeq<MirStatement>, atTopLevel: Bool) effects [alloc]
+  do
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          match statement
+            case MirLet(_, _, _)
+              scanLetStatement(edit scan, statement, atTopLevel)
+            case MirAssign(place, value)
+              markDisqualified(edit scan, placeRootName(place))
+              scanExpression(edit scan, value)
+            case MirArraySet(place, index, value)
+              markDisqualified(edit scan, placeRootName(place))
+              scanExpression(edit scan, index)
+              scanExpression(edit scan, value)
+            case MirIf(condition, thenBody, elseBody)
+              scanExpression(edit scan, condition)
+              scanBlock(edit scan, thenBody, false)
+              scanBlock(edit scan, elseBody, false)
+            case MirWhile(condition, loopBody)
+              scanExpression(edit scan, condition)
+              scanBlock(edit scan, loopBody, false)
+            case MirForRange(loopVariable, _, rangeStart, rangeEnd, loopBody)
+              markDisqualified(edit scan, loopVariable)
+              scanExpression(edit scan, rangeStart)
+              scanExpression(edit scan, rangeEnd)
+              scanBlock(edit scan, loopBody, false)
+            case MirMatch(scrutinee, arms)
+              scanExpression(edit scan, scrutinee)
+              scanArms(edit scan, arms)
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  scanExpression(edit scan, returned)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              scanExpression(edit scan, expression)
+            case MirTrapIf(condition, _, _)
+              scanExpression(edit scan, condition)
+            case MirDrop(place)
+              match place
+                case PlaceLocal(_, _)
+                case PlaceField(_, _, _)
+                  markDisqualified(edit scan, placeRootName(place))
+              end
+            else
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function scanRoutineStackAndCow(routine: MirFunction) returns StackLocalScan effects [alloc]
+  do
+    var parameters: Map<String, Bool> = mapNew()
+    var cursor = routine.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          mapSet(edit parameters, unbox(head).name, true)
+          cursor = unbox(tail)
+      end
+    end
+    var scan = StackLocalScan(MirNil, mapNew(), mapNew(), listNew(), mapNew(), mapNew(), mapNew(), parameters)
+    scanBlock(edit scan, routine.body, true)
+    return scan
+  end
+end

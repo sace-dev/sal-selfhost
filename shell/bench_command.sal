@@ -1,0 +1,378 @@
+namespace shell.main
+  use diag::render
+
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use backends::vm::value
+
+  use util::text
+
+  use backends::vm::compile_bc
+
+  use backends::vm::interp
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::graph
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use ir::elide_apply
+
+  use ir::pipeline
+
+  use pkg::manifest_discovery
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  use shell::fs_io
+
+  use shell::law_tests
+
+  use shell::native_laws
+
+  use shell::native_tests
+
+  use shell::outcome
+
+  use shell::symbol_impact
+
+  use shell::run_output
+
+  record BenchStats
+    iterations: Int
+    elapsedMicroseconds: Int
+    lastValue: String
+  end
+
+  private function threeDigitText(value: Int) returns String effects [alloc]
+  do
+    let bounded = max(value, 0) % 1000
+    if bounded < 10
+      return "00" + integerText(bounded)
+    end
+    if bounded < 100
+      return "0" + integerText(bounded)
+    end
+    return integerText(bounded)
+  end
+
+  function formatBenchReportLine(name: String, stats: BenchStats) returns String effects [alloc]
+  do
+    let elapsed = max(stats.elapsedMicroseconds, 0)
+    let wholeMilliseconds = elapsed / 1000
+    let fractionalMilliseconds = elapsed % 1000
+    let nanosecondsPerIteration = if stats.iterations > 0
+      elapsed * 1000 / stats.iterations
+    else
+      0
+    end
+    let iterationsPerSecond = if elapsed > 0
+      stats.iterations * 1000000 / elapsed
+    else
+      0
+    end
+    let timing = "total_ms=" + integerText(wholeMilliseconds) + "." + threeDigitText(fractionalMilliseconds) + " ns_per_iter=" + integerText(nanosecondsPerIteration) + " ops_per_sec=" + integerText(iterationsPerSecond)
+    return "BENCH " + name + " iterations=" + integerText(stats.iterations) + " " + timing + " result=" + stats.lastValue
+  end
+
+  private function isBenchFunctionName(qualifiedName: String) returns Bool
+  do
+    return startsWith(qualifiedName, "bench") or containsText(qualifiedName, "::bench")
+  end
+
+  function discoverBenchEntries(index: FlatIndex, command: ShellCommand) returns List<String> effects [alloc]
+  do
+    let explicit = allRequestedEntries(command)
+    if listLength(explicit) > 0
+      return explicit
+    end
+    var discovered: List<String> = listNew()
+    var hasMain = false
+    for position in 1..listLength(index.declarations)
+      let row = listGet(index.declarations, position)
+      if declarationKind(row) == declaredFunction() and not declarationHas(row, declarationExtern()) and not declarationHas(row, declarationDuplicate()) and row.memberCount == 0
+        let qualifiedName = pathName(index.types, row.path, "::")
+        if isBenchFunctionName(qualifiedName)
+          listPush(edit discovered, qualifiedName)
+        else if qualifiedName == "main"
+          hasMain = true
+        end
+      end
+    end
+    if listLength(discovered) == 0 and hasMain
+      listPush(edit discovered, "main")
+    end
+    return discovered
+  end
+
+  function executeBenchCommand(take command: ShellCommand, take archive: SourceArchive) returns ShellOutcome
+    effects [alloc]
+  do
+    var activeArchive = archive
+    let entries = discoverBenchEntries(activeArchive.checked.program.index, command)
+    if listLength(entries) == 0
+      return shellLine("no benchmark functions found (define a 0-argument bench* function or pass --entry NAME)", 2)
+    end
+    let iterations = if command.parity.benchIterations > 0
+      command.parity.benchIterations
+    else
+      5
+    end
+    let request = PipelineRequest(listClone(entries), emitCapabilities(TargetVm), noProvedFacts())
+    let lowered = lowerCommandMir(edit activeArchive.checked.program, take request, command)
+    let module = match lowered
+      case MirFailed(stage, errors)
+        return pipelineFailure(TargetVm, stage, errors)
+      case MirReady(ready)
+        ready
+    end
+    let bytecode = compileMirToBytecode(module, listGet(entries, 0))
+    var lines: List<String> = listNew()
+    var totalIterations = 0
+    for entryIndex in 0..listLength(entries)
+      let name = listGet(entries, entryIndex)
+      var lastValue = ""
+      for step in 0..iterations
+        match executeFunction(bytecode, name, listNew())
+          case VmSuccess(value)
+            lastValue = shellValue(value)
+          case VmTrapped(fault)
+            let code = integerText(trapCodeNumber(fault.code) as Int)
+            return shellLine("BENCH FAIL " + name + " at iteration " + integerText(step) + ": trap " + code + ": " + fault.message, 1)
+        end
+      end
+      totalIterations = totalIterations + iterations
+      listPush(edit lines, formatBenchReportLine(name, BenchStats(iterations, 0, lastValue)))
+    end
+    listPush(edit lines, "bench: " + integerText(listLength(entries)) + " benchmarks passed (" + integerText(totalIterations) + " iterations)")
+    return ShellOutcome(0, lines, listNew())
+  end
+
+  private function extractManifestQuotedList(content: String, key: String) returns List<String> effects [alloc]
+  do
+    var items: List<String> = listNew()
+    let marker = "\"" + key + "\""
+    var cursor = 0
+    let limit = stringLength(content)
+    while cursor + stringLength(marker) <= limit
+      if matchAt(content, cursor, marker)
+        cursor = cursor + stringLength(marker)
+        break
+      end
+      cursor = cursor + 1
+    end
+    if cursor >= limit
+      return items
+    end
+    while cursor < limit and byteAt(content, cursor) != 91
+      cursor = cursor + 1
+    end
+    if cursor >= limit
+      return items
+    end
+    cursor = cursor + 1
+    while cursor < limit and byteAt(content, cursor) != 93
+      if byteAt(content, cursor) == 34
+        let start = cursor + 1
+        cursor = start
+        while cursor < limit and byteAt(content, cursor) != 34
+          cursor = cursor + 1
+        end
+        if cursor > start
+          listPush(edit items, stringSlice(content, start, cursor))
+        end
+      end
+      cursor = cursor + 1
+    end
+    return items
+  end
+
+  private function resolveManifestRelativeSource(manifestPath: String, rawSource: String) returns String effects [alloc]
+  do
+    if rawSource == "" or startsWith(rawSource, "/")
+      return rawSource
+    end
+    var slashIndex = -1
+    for index in 0..stringLength(manifestPath)
+      if byteAt(manifestPath, index) == 47
+        slashIndex = index
+      end
+    end
+    if slashIndex <= 0
+      return rawSource
+    end
+    let folder = stringSlice(manifestPath, 0, slashIndex)
+    if folder == "."
+      return rawSource
+    end
+    return folder + "/" + rawSource
+  end
+
+  private function resolveVirtualManifestCommand(edit command: ShellCommand, files: List<SourceFile>) returns Option<ShellOutcome>
+    effects [alloc]
+  do
+    if command.parity.manifestPath == "" and listLength(command.inputPaths) > 0
+      return None
+    end
+    var existingPaths: List<String> = listNew()
+    for index in 0..listLength(files)
+      let name = listGet(files, index).name
+      listPush(edit existingPaths, name)
+      if not startsWith(name, "/") and not startsWith(name, "./")
+        listPush(edit existingPaths, "./" + name)
+      end
+    end
+    return match selectManifestPath(command.parity.manifestPath, ".", existingPaths)
+      case Err(reason)
+        Some(shellLine(reason, 2))
+      case Ok(None)
+        None
+      case Ok(Some(manifestPath))
+        if listLength(command.inputPaths) == 0
+          let lookupPath = if startsWith(manifestPath, "./")
+            stringSlice(manifestPath, 2, stringLength(manifestPath))
+          else
+            manifestPath
+          end
+          let found = match shell::check_report::findVirtualFileText(files, manifestPath)
+            case Some(content)
+              Some(content)
+            case None
+              shell::check_report::findVirtualFileText(files, lookupPath)
+          end
+          match found
+            case Some(content)
+              let sources = extractManifestQuotedList(content, "sources")
+              for sourceIndex in 0..listLength(sources)
+                listPush(edit command.inputPaths, resolveManifestRelativeSource(lookupPath, listGet(sources, sourceIndex)))
+              end
+            case None
+              return Some(shellLine("cannot read manifest: " + manifestPath, 2))
+          end
+        end
+        None
+    end
+  end
+
+  private function prepareVirtualExecution(edit activeCommand: ShellCommand, files: List<SourceFile>) returns Option<ShellOutcome>
+    effects [alloc]
+  do
+    if (activeCommand.kind == CommandEmit or activeCommand.kind == CommandBuild or activeCommand.kind == CommandBench) and activeCommand.proofsPath != "" and activeCommand.factsPayload == ""
+      match shell::check_report::findVirtualFileText(files, activeCommand.proofsPath)
+        case Some(content)
+          activeCommand.factsPayload = content
+        case None
+          return Some(shellLine("cannot read proofs file: " + activeCommand.proofsPath, 2))
+      end
+    end
+    if activeCommand.kind == CommandCheck and activeCommand.showsDiscarded and listLength(activeCommand.inputPaths) == 0
+      return match shell::check_report::findVirtualFileText(files, prove::ledger::proofLogPath())
+        case Some(content)
+          Some(shell::check_report::discardedFromContent(content, activeCommand.outputJson))
+        case None
+          Some(shellLine("no proof ledger found at " + prove::ledger::proofLogPath(), 1))
+      end
+    end
+    return None
+  end
+
+  record VmTestRunPlan
+    outcome: ShellOutcome
+    checksLaws: Bool
+    laws: LawSelection
+    checked: OrderedProgram
+  end
+
+  private function filterTargetTests(index: FlatIndex, chosen: List<NativeTest>, targetCount: Int) returns List<NativeTest>
+    effects [alloc]
+  do
+    if targetCount <= 0
+      return chosen
+    end
+    let allowed = programTestsInFiles(index, "", targetCount)
+    var allowedNames: List<String> = listNew()
+    for indexPosition in 0..listLength(allowed)
+      listPush(edit allowedNames, listGet(allowed, indexPosition).functionName)
+    end
+    var kept: List<NativeTest> = listNew()
+    for indexPosition in 0..listLength(chosen)
+      let entry = listGet(chosen, indexPosition)
+      if listHas(allowedNames, entry.functionName)
+        listPush(edit kept, entry)
+      end
+    end
+    return kept
+  end
+
+  private function hasSelectedTargetLaw(picked: List<CatalogTest>, skippedLaws: List<String>) returns Bool effects [alloc]
+  do
+    for indexPosition in 0..listLength(picked)
+      let entry = listGet(picked, indexPosition)
+      if entry.functionName == "" and not listHas(skippedLaws, lawName(entry.symbolName))
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Executes matching VM unit tests once and returns the exact filtered law selection
+  -- (`selectsSymbols`, `filterPattern`, `testTargetCount`) without running laws yet.
+  function runVmTestsOnlyAndPlanLaws(take command: ShellCommand, take archive: SourceArchive) returns VmTestRunPlan
+    effects [alloc]
+  do
+    var activeArchive = archive
+    let filterPattern = command.filterPattern
+    let targetCount = command.testTargetCount
+    var checksLaws = false
+    var tests: List<NativeTest> = listNew()
+    var laws = LawSelection(filterPattern, listNew())
+    if selectsSymbols(command)
+      match namedSelection(edit activeArchive.checked.program, command)
+        case Err(message)
+          return VmTestRunPlan(shellLine(message, 1), false, laws, activeArchive.checked)
+        case Ok(selection)
+          if listLength(selection) == 0
+            return VmTestRunPlan(shellLine("0 impacted tests", 0), false, laws, activeArchive.checked)
+          end
+          let catalog = testCatalog(activeArchive.checked.program)
+          let noPlan = NativeLawPlan(activeArchive.files, listNew(), listNew(), listNew())
+          let picked = selectedTests(catalog, selection)
+          tests = filterTargetTests(activeArchive.checked.program.index, testFunctions(picked, noPlan), targetCount)
+          let skippedLaws = skipNonTargetLaws(activeArchive.checked.program.index, otherLaws(catalog, selection), targetCount)
+          laws = LawSelection("", skippedLaws)
+          checksLaws = hasSelectedTargetLaw(picked, skippedLaws)
+      end
+    else
+      checksLaws = hasMatchingLawsInFiles(activeArchive.checked, filterPattern, targetCount)
+      laws = LawSelection(filterPattern, skipNonTargetLaws(activeArchive.checked.program.index, listNew(), targetCount))
+      tests = programTestsInFiles(activeArchive.checked.program.index, filterPattern, targetCount)
+    end
+    var run = ShellRun(listNew(), listNew(), command)
+    for index in 0..listLength(tests)
+      listPush(edit run.entries, listGet(tests, index).functionName)
+      listPush(edit run.shownNames, listGet(tests, index).shownName)
+    end
+    var outcome = ShellOutcome(0, listNew(), listNew())
+    if listLength(tests) > 0
+      let request = PipelineRequest(listClone(run.entries), emitCapabilities(TargetVm), noProvedFacts())
+      match lowerCommandMir(edit activeArchive.checked.program, take request, run.command)
+        case MirFailed(stage, errors)
+          return VmTestRunPlan(pipelineFailure(TargetVm, stage, errors), false, laws, activeArchive.checked)
+        case MirReady(module)
+          outcome = shellExecute(module, run)
+      end
+    else if not checksLaws
+      return VmTestRunPlan(shellLine("no matching tests", 1), false, laws, activeArchive.checked)
+    end
+    return VmTestRunPlan(outcome, checksLaws, laws, activeArchive.checked)
+  end
+end

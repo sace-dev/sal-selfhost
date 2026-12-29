@@ -1,0 +1,273 @@
+namespace ir.guarantees
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  -- Overflow-checked stack scratch accounting and aggregate address materialization.
+  record CheckedScratch
+    bytes: Int
+    overflow: Bool
+  end
+
+  -- Half of signed 64-bit Int maximum so any addition up to ceiling never traps on signed overflow.
+  function scratchByteCeiling() returns Int
+  do
+    return 4611686018427387903
+  end
+
+  function scratchZero() returns CheckedScratch
+  do
+    return CheckedScratch(0, false)
+  end
+
+  function scratchOverflowed() returns CheckedScratch
+  do
+    return CheckedScratch(0, true)
+  end
+
+  function checkedAddScratch(first: CheckedScratch, second: CheckedScratch) returns CheckedScratch
+  do
+    if first.overflow or second.overflow or first.bytes < 0 or second.bytes < 0
+      return scratchOverflowed()
+    end
+    if first.bytes > scratchByteCeiling() - second.bytes
+      return scratchOverflowed()
+    end
+    return CheckedScratch(first.bytes + second.bytes, false)
+  end
+
+  function checkedLargerScratch(first: CheckedScratch, second: CheckedScratch) returns CheckedScratch
+  do
+    if first.overflow or second.overflow
+      return scratchOverflowed()
+    end
+    if second.bytes > first.bytes
+      return second
+    end
+    return first
+  end
+
+  function checkedFromUnsigned(value: UInt64) returns CheckedScratch
+  do
+    if value > scratchByteCeiling() as UInt64
+      return scratchOverflowed()
+    end
+    return CheckedScratch(value as Int, false)
+  end
+
+  function checkedTypeStackBytes(layoutIndex: LayoutIndex, valueType: MirType) returns CheckedScratch effects [alloc]
+  do
+    match valueType
+      case MirTypeUnit
+        return scratchZero()
+      case MirTypeSecret(inner)
+        return checkedTypeStackBytes(layoutIndex, unbox(inner))
+      case MirTypeRecord(name)
+        return match indexedName(layoutIndex.records, name)
+          case Some(item)
+            checkedFromUnsigned(item.size as UInt64)
+          case None
+            scratchOverflowed()
+        end
+      case MirTypeChoice(name)
+        return match indexedName(layoutIndex.choices, name)
+          case Some(item)
+            checkedFromUnsigned(item.size as UInt64)
+          case None
+            scratchOverflowed()
+        end
+      case MirTypeArray(element, count)
+        let elementBytes = checkedTypeStackBytes(layoutIndex, unbox(element))
+        if elementBytes.overflow
+          return scratchOverflowed()
+        end
+        let countValue = count as Int
+        if countValue < 0
+          return scratchOverflowed()
+        end
+        if countValue == 0 or elementBytes.bytes == 0
+          return scratchZero()
+        end
+        if elementBytes.bytes > scratchByteCeiling() / countValue
+          return scratchOverflowed()
+        end
+        return CheckedScratch(elementBytes.bytes * countValue, false)
+      else
+        return checkedFromUnsigned(mirLayout(layoutIndex, valueType).size)
+    end
+  end
+
+  function checkedParametersStackBytes(layoutIndex: LayoutIndex, parameters: MirSeq<MirParameter>) returns CheckedScratch
+    effects [alloc]
+  do
+    var total = scratchZero()
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let step = if parameter.mode == MirModeEdit
+            CheckedScratch(8, false)
+          else
+            checkedTypeStackBytes(layoutIndex, parameter.valueType)
+          end
+          total = checkedAddScratch(total, step)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function checkedPatternBindingsScratch(layoutIndex: LayoutIndex, pattern: MirPattern) returns CheckedScratch
+    effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, _, bindings)
+        var total = scratchZero()
+        var cursor = bindings
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              if not ir::memory_operations::isGhostBinding(binding.local)
+                total = checkedAddScratch(total, checkedTypeStackBytes(layoutIndex, binding.valueType))
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return total
+      else
+        return scratchZero()
+    end
+  end
+
+  function mirTypeIsAggregate(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeRecord(_)
+        true
+      case MirTypeChoice(_)
+        true
+      case MirTypeArray(_, _)
+        true
+      case MirTypeSecret(inner)
+        mirTypeIsAggregate(unbox(inner))
+      else
+        false
+    end
+  end
+
+  function mirExpressionNeedsAddressSlot(expression: MirExpression) returns Bool
+  do
+    return match expression.kind
+      case MirExpressionLocal(_)
+        false
+      case MirExpressionRecord(_, _)
+        false
+      case MirExpressionVariant(_, _, _)
+        false
+      case MirExpressionArrayLiteral(_)
+        false
+      else
+        true
+    end
+  end
+
+  function checkedCallArgumentsScratch(layoutIndex: LayoutIndex, arguments: MirSeq<MirArgument>) returns CheckedScratch
+    effects [alloc]
+  do
+    var total = scratchZero()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              if mirTypeIsAggregate(value.valueType) and mirExpressionNeedsAddressSlot(value)
+                total = checkedAddScratch(total, checkedTypeStackBytes(layoutIndex, value.valueType))
+              end
+            case MirArgumentPlace(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function checkedRuntimeArgumentsScratch(
+    layoutIndex: LayoutIndex,
+    arguments: MirSeq<MirExpression>
+  ) returns CheckedScratch
+    effects [alloc]
+  do
+    var total = scratchZero()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = unbox(head)
+          if mirTypeIsAggregate(value.valueType) and mirExpressionNeedsAddressSlot(value)
+            total = checkedAddScratch(total, checkedTypeStackBytes(layoutIndex, value.valueType))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function mirPushFieldExpressions(
+    fields: MirSeq<MirFieldInitializer>,
+    work: MirSeq<MirExpression>
+  ) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var pending = work
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          pending = MirCons(own(unbox(head).value), own(pending))
+          cursor = unbox(tail)
+      end
+    end
+    return pending
+  end
+
+  function mirPushCallArgumentExpressions(
+    arguments: MirSeq<MirArgument>,
+    work: MirSeq<MirExpression>
+  ) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var pending = work
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(item, rest)
+          match unbox(item)
+            case MirArgumentValue(value)
+              pending = MirCons(own(value), own(pending))
+            case MirArgumentPlace(_)
+          end
+          cursor = unbox(rest)
+      end
+    end
+    return pending
+  end
+end

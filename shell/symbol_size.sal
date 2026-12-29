@@ -1,0 +1,245 @@
+namespace shell.native_entry
+  use types::mir
+
+  use backends::caps
+
+  use backends::llvm::abi
+
+  use ir::thinning_pass
+
+  use util::text
+
+  use shell::object_cache
+
+  record ThinLtoProbeRequest
+    triple: String
+    objectPath: String
+    outputPath: String
+  end
+
+  private function isWindowsTargetTriple(triple: String) returns Bool
+  do
+    return isWindowsTriple(triple) or containsText(triple, "windows") or containsText(triple, "msvc") or containsText(triple, "mingw")
+  end
+
+  -- Dead-strip linker flags per target triple for `--size` builds.
+  function sizeLinkFlags(triple: String) returns List<String> effects [alloc]
+  do
+    if isDarwinTriple(triple)
+      return oneText("-Wl,-dead_strip")
+    end
+    if containsText(triple, "msvc")
+      return oneText("-Wl,/OPT:REF")
+    end
+    return oneText("-Wl,--gc-sections")
+  end
+
+  private function sizeObjectTag(sizeMode: Bool) returns String
+  do
+    if sizeMode
+      return "-size"
+    end
+    return ""
+  end
+
+  private function releaseCachePrefix(sizeMode: Bool) returns String
+  do
+    if sizeMode
+      return "release-size:"
+    end
+    return "release:"
+  end
+
+  function runtimeCompileFlags(sizeMode: Bool, triple: String) returns String effects [alloc]
+  do
+    if sizeMode
+      return "-x ir -Oz -ffunction-sections -fdata-sections --target=" + triple
+    end
+    return "-x ir -O2 --target=" + triple
+  end
+
+  function devRuntimeSuffix(includeTestRunner: Bool, sizeMode: Bool) returns String
+  do
+    if includeTestRunner
+      if sizeMode
+        return "-sal-tr-size"
+      end
+      return "-sal-tr"
+    end
+    if sizeMode
+      return "-sal-size"
+    end
+    return "-sal"
+  end
+
+  function thinLtoProbeLinkCommand(request: ThinLtoProbeRequest) returns List<String> effects [alloc]
+  do
+    var link = words("clang --target=" + request.triple)
+    if not isDarwinTriple(request.triple) and not isWindowsTargetTriple(request.triple)
+      listPush(edit link, "-fuse-ld=lld")
+    end
+    listPush(edit link, "-flto=thin")
+    listPush(edit link, request.objectPath)
+    listPush(edit link, "-o")
+    listPush(edit link, request.outputPath)
+    return link
+  end
+
+  private function linkOptimizationFlag(build: SymbolBuild) returns String effects [alloc]
+  do
+    if build.sizeMode
+      return "-Oz"
+    end
+    return "-O" + integerText(build.optimization)
+  end
+
+  private function appendDeadStripLinkFlags(session: SymbolSession, output: String, edit command: List<String>) effects [alloc]
+  do
+    let triple = session.target.triple
+    if not session.build.noRuntime
+      if isDarwinTriple(triple)
+        if not session.build.noDeadStrip
+          listPush(edit command, "-Wl,-dead_strip")
+        end
+      else if isWindowsTargetTriple(triple)
+        if not session.build.noDeadStrip
+          let flags = sizeLinkFlags(triple)
+          for index in 0..listLength(flags)
+            listPush(edit command, listGet(flags, index))
+          end
+        end
+      else
+        appendLinuxLinkerFlags(session, edit command)
+      end
+    else if (session.build.sizeMode or session.build.isRelease) and not session.build.noDeadStrip and not endsWith(output, ".o")
+      let flags = sizeLinkFlags(triple)
+      for index in 0..listLength(flags)
+        listPush(edit command, listGet(flags, index))
+      end
+    end
+  end
+
+  private function deadStripCodeFlags(build: SymbolBuild) returns String effects [alloc]
+  do
+    let base = if build.sizeMode
+      "-Oz"
+    else
+      "-O" + integerText(build.optimization)
+    end
+    if (build.isRelease or build.sizeMode) and not build.noDeadStrip
+      return base + " -ffunction-sections -fdata-sections"
+    end
+    return base
+  end
+
+  -- Length-prefixed encoding `<len>:<item>;` so commas/delimiters inside paths never collide.
+  function encodeLengthPrefixedItems(items: List<String>) returns String effects [alloc]
+  do
+    var encoded = ""
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      encoded = encoded + integerText(stringLength(item)) + ":" + item + ";"
+    end
+    return encoded
+  end
+
+  -- All unique requested entry names for a `SymbolBuild` (primary `entryName` plus repeated `extraEntryNames`).
+  function symbolBuildEntries(build: SymbolBuild) returns List<String> effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    if build.entryName != ""
+      listPush(edit entries, build.entryName)
+    end
+    for index in 0..listLength(build.extraEntryNames)
+      let candidate = listGet(build.extraEntryNames, index)
+      if candidate != "" and not listHas(entries, candidate)
+        listPush(edit entries, candidate)
+      end
+    end
+    return entries
+  end
+
+  -- Folds every `--link` argument (length-prefixed) AND the raw SHA-256 content digest (stat fallback)
+  -- of any explicit external `.a`/`.o`/library path into `setupDigest` so replacing an external library
+  -- or object at the same path always invalidates and relinks the executable.
+  function appendLinkInputsDigest(linkLibraries: List<String>, edit parts: List<String>) effects [alloc, ffi]
+  do
+    if listLength(linkLibraries) == 0
+      return
+    end
+    listPush(edit parts, "link-args:" + encodeLengthPrefixedItems(linkLibraries))
+    for index in 0..listLength(linkLibraries)
+      let item = listGet(linkLibraries, index)
+      if not startsWith(item, "-")
+        let contentHash = sha256RawFileBytes(item)
+        let fingerprint = if contentHash != ""
+          "sha256:" + contentHash
+        else
+          "stamp:" + stampOf(item)
+        end
+        listPush(edit parts, "link-file:" + integerText(stringLength(item)) + ":" + item + ":" + fingerprint)
+      end
+    end
+  end
+
+  private function deadStripCompilerSuffix(build: SymbolBuild) returns String effects [alloc]
+  do
+    var suffix = ""
+    if build.noDeadStrip
+      suffix = suffix + " nodeadstrip"
+    end
+    if build.noThinning
+      suffix = suffix + " thin=0"
+    else
+      suffix = suffix + " thin=1"
+    end
+    if listLength(build.linkLibraries) > 0
+      suffix = suffix + " link=" + encodeLengthPrefixedItems(build.linkLibraries)
+    end
+    let entries = symbolBuildEntries(build)
+    if listLength(entries) > 1
+      suffix = suffix + " entries=" + encodeLengthPrefixedItems(entries)
+    end
+    return suffix
+  end
+
+  private function deadStripManifestSuffix(build: SymbolBuild) returns String
+  do
+    if build.noDeadStrip
+      return ".nodeadstrip"
+    end
+    return ""
+  end
+
+  private record NativeThinRequest
+    moduleValue: MirModule
+    target: TargetCapabilities
+    beforeTraps: Int
+  end
+
+  private function printThinningReportToStderr(report: ThinningReport) effects [alloc, ffi]
+  do
+    let lines = splitText(formatThinningReport(report), "\n")
+    for index in 0..listLength(lines)
+      let lineText = listGet(lines, index)
+      nativeErrorLine(asStrSlice(lineText))
+    end
+  end
+
+  private function thinAndReportNativeModule(session: SymbolSession, request: NativeThinRequest) returns MirModule
+    effects [alloc, ffi]
+  do
+    let afterTraps = countModuleTraps(request.moduleValue)
+    let elidedTraps = if request.beforeTraps > afterTraps
+      request.beforeTraps - afterTraps
+    else
+      0
+    end
+    let options = ThinningOptions(not session.build.noThinning, false, session.build.sizeMode, session.build.reportElision)
+    let thinned = applyThinningForTarget(request.moduleValue, ThinningTargetRequest(listNew(), options, request.target, elidedTraps))
+    if session.build.reportElision
+      printThinningReportToStderr(thinned.report)
+    end
+    return thinned.moduleValue
+  end
+end

@@ -1,0 +1,429 @@
+namespace ir.guarantees
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  use ir::ownership_plan
+
+  -- Expression and type-aware intrinsic resource classification for MIR guarantee verification.
+  function patternHasManagedBinding(layoutIndex: LayoutIndex, pattern: MirPattern) returns Bool effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, _, bindings)
+        var cursor = bindings
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              if not ir::memory_operations::isGhostBinding(binding.local) and mirTypeIsManaged(layoutIndex, binding.valueType)
+                return true
+              end
+              cursor = unbox(tail)
+          end
+        end
+      else
+    end
+    return false
+  end
+
+  function mirTypeIsFloat(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeFloat32
+        true
+      case MirTypeFloat64
+        true
+      case MirTypeSecret(inner)
+        mirTypeIsFloat(unbox(inner))
+      case MirTypeContainer(name, _)
+        name == "Float16" or name == "Vec2h" or name == "Vec4h" or name == "Vec2f" or name == "Vec3f" or name == "Vec4f" or name == "Mat2f" or name == "Mat3f" or name == "Mat4f"
+      else
+        false
+    end
+  end
+
+  function mirTypeIsSecretHeap(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeSecret(inner)
+        unbox(inner) == MirTypeString or unbox(inner) == MirTypeBytes
+      else
+        false
+    end
+  end
+
+  function mirTypeIsManaged(layoutIndex: LayoutIndex, valueType: MirType) returns Bool effects [alloc]
+  do
+    match valueType
+      case MirTypeHandle
+        return true
+      case MirTypeRecord(name)
+        if not isSome(indexedName(layoutIndex.records, name))
+          return true
+        end
+      case MirTypeChoice(name)
+        if not isSome(indexedName(layoutIndex.choices, name))
+          return true
+        end
+      case MirTypeArray(element, _)
+        return mirTypeIsManaged(layoutIndex, unbox(element))
+      case MirTypeSecret(_)
+        return true
+      else
+    end
+    return typeNeedsOwnershipHooks(layoutIndex.records, layoutIndex.choices, valueType)
+  end
+
+  function managedReadResourceMask(layoutIndex: LayoutIndex, valueType: MirType) returns Int effects [alloc]
+  do
+    if not mirTypeIsManaged(layoutIndex, valueType)
+      return 0
+    end
+    return match valueType
+      case MirTypeString
+        3
+      case MirTypeSecret(_)
+        3
+      case MirTypeRecord(_)
+        3
+      case MirTypeChoice(_)
+        3
+      case MirTypeArray(_, _)
+        3
+      else
+        2
+    end
+  end
+
+  private function memoryWriteTargetMask(layoutIndex: LayoutIndex, targetType: MirType) returns Int effects [alloc]
+  do
+    if ir::memory_operations::isMemoryType(targetType)
+      return match ir::memory_operations::memoryElementType(targetType)
+        case Some(element)
+          if managedReadResourceMask(layoutIndex, element) == 0
+            0
+          else
+            3
+          end
+        case None
+          3
+      end
+    end
+    return 3
+  end
+
+  private function rawStoreTargetMask(layoutIndex: LayoutIndex, targetType: MirType) returns Int effects [alloc]
+  do
+    return match targetType
+      case MirTypeArray(element, _)
+        if managedReadResourceMask(layoutIndex, unbox(element)) == 0
+          0
+        else
+          3
+        end
+      case MirTypeSlice(element)
+        if managedReadResourceMask(layoutIndex, unbox(element)) == 0
+          0
+        else
+          3
+        end
+      else
+        3
+    end
+  end
+
+  function isTypeAwareRuntimeSymbol(symbol: String) returns Bool
+  do
+    if ir::hw_operations::isMmioOperation(symbol) or memorySymbolMatches(symbol, ir::memory_operations::memoryReadSymbol()) or memorySymbolMatches(symbol, ir::shared_operations::sharedReadSymbol()) or memorySymbolMatches(symbol, ir::memory_operations::memoryWriteSymbol())
+      return true
+    end
+    return match classifyRaw(symbol)
+      case Some(RawStore)
+        true
+      case Some(RawCast)
+        true
+      case Some(RawArrayGet)
+        true
+      case Some(RawViewGet)
+        true
+      else
+        false
+    end
+  end
+
+  private function storeExpressionsMask(
+    layoutIndex: LayoutIndex,
+    arguments: MirSeq<MirExpression>,
+    isMemoryWrite: Bool
+  ) returns Int
+    effects [alloc]
+  do
+    var mask = 0
+    var position = 0
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let valueType = unbox(head).valueType
+          let itemMask = if position == 0
+            if isMemoryWrite
+              memoryWriteTargetMask(layoutIndex, valueType)
+            else
+              rawStoreTargetMask(layoutIndex, valueType)
+            end
+          else
+            managedReadResourceMask(layoutIndex, valueType)
+          end
+          mask = mask | itemMask
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    if position < 3
+      return 3
+    end
+    return mask
+  end
+
+  private function castExpressionsMask(resultType: MirType, arguments: MirSeq<MirExpression>) returns Int effects [alloc]
+  do
+    if mirTypeIsFloat(resultType)
+      return 8
+    end
+    var count = 0
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if mirTypeIsFloat(unbox(head).valueType)
+            return 8
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    if count == 0
+      return 8
+    end
+    return 0
+  end
+
+  private function storeCallArgumentsMask(
+    layoutIndex: LayoutIndex,
+    arguments: MirSeq<MirArgument>,
+    isMemoryWrite: Bool
+  ) returns Int
+    effects [alloc]
+  do
+    var mask = 0
+    var position = 0
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let valueType = match unbox(head)
+            case MirArgumentPlace(place)
+              placeType(place)
+            case MirArgumentValue(value)
+              value.valueType
+          end
+          let itemMask = if position == 0
+            if isMemoryWrite
+              memoryWriteTargetMask(layoutIndex, valueType)
+            else
+              rawStoreTargetMask(layoutIndex, valueType)
+            end
+          else
+            managedReadResourceMask(layoutIndex, valueType)
+          end
+          mask = mask | itemMask
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    if position < 3
+      return 3
+    end
+    return mask
+  end
+
+  private function castCallArgumentsMask(resultType: MirType, arguments: MirSeq<MirArgument>) returns Int effects [alloc]
+  do
+    if mirTypeIsFloat(resultType)
+      return 8
+    end
+    var count = 0
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let valueType = match unbox(head)
+            case MirArgumentPlace(place)
+              placeType(place)
+            case MirArgumentValue(value)
+              value.valueType
+          end
+          if mirTypeIsFloat(valueType)
+            return 8
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    if count == 0
+      return 8
+    end
+    return 0
+  end
+
+  function typedRawCallMask(layoutIndex: LayoutIndex, expression: MirExpression) returns Int effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionCall(callee, arguments)
+        if memorySymbolMatches(callee, ir::memory_operations::memoryReadSymbol()) or memorySymbolMatches(callee, ir::shared_operations::sharedReadSymbol())
+          managedReadResourceMask(layoutIndex, expression.valueType)
+        else if memorySymbolMatches(callee, ir::memory_operations::memoryWriteSymbol())
+          storeCallArgumentsMask(layoutIndex, arguments, true)
+        else
+          match classifyRaw(callee)
+            case Some(RawStore)
+              storeCallArgumentsMask(layoutIndex, arguments, false)
+            case Some(RawCast)
+              castCallArgumentsMask(expression.valueType, arguments)
+            case Some(RawArrayGet)
+              managedReadResourceMask(layoutIndex, expression.valueType)
+            case Some(RawViewGet)
+              managedReadResourceMask(layoutIndex, expression.valueType)
+            else
+              -1
+          end
+        end
+      else
+        -1
+    end
+  end
+
+  private function typedRuntimeMask(layoutIndex: LayoutIndex, expression: MirExpression) returns Int effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if ir::hw_operations::isMmioOperation(symbol)
+          ir::hw_operations::mmioExpressionResourceMask(expression)
+        else if memorySymbolMatches(symbol, ir::memory_operations::memoryReadSymbol()) or memorySymbolMatches(symbol, ir::shared_operations::sharedReadSymbol())
+          managedReadResourceMask(layoutIndex, expression.valueType)
+        else if memorySymbolMatches(symbol, ir::memory_operations::memoryWriteSymbol())
+          storeExpressionsMask(layoutIndex, arguments, true)
+        else
+          match classifyRaw(symbol)
+            case Some(RawStore)
+              storeExpressionsMask(layoutIndex, arguments, false)
+            case Some(RawCast)
+              castExpressionsMask(expression.valueType, arguments)
+            case Some(RawArrayGet)
+              managedReadResourceMask(layoutIndex, expression.valueType)
+            case Some(RawViewGet)
+              managedReadResourceMask(layoutIndex, expression.valueType)
+            else
+              runtimeSymbolResourceMask(symbol)
+          end
+        end
+      else
+        0
+    end
+  end
+
+  private function managedAggregateMask(layoutIndex: LayoutIndex, valueType: MirType) returns Int effects [alloc]
+  do
+    if mirTypeIsManaged(layoutIndex, valueType)
+      return 2
+    end
+    return 0
+  end
+
+  function mirExpressionDirectMask(layoutIndex: LayoutIndex, expression: MirExpression) returns Int effects [alloc]
+  do
+    if mirTypeIsSecretHeap(expression.valueType) and expression.kind != MirExpressionZero
+      return 3
+    end
+    match expression.kind
+      case MirExpressionString(_)
+        if expression.valueType != MirTypeString
+          return 3
+        end
+        return 0
+      case MirExpressionDecimalLiteral(_)
+        return 3
+      case MirExpressionOwnNew(_)
+        return 3
+      case MirExpressionDeepClone(_)
+        return 3
+      case MirExpressionUnbox(_, _)
+        return 2
+      case MirExpressionFloatMath(_, _)
+        return 8
+      case MirExpressionUnary(operator, operand)
+        let innerType = unbox(operand).valueType
+        if operator == MirOperatorNegate and (innerType == MirTypeDecimal or expression.valueType == MirTypeDecimal)
+          return 3
+        end
+        if mirTypeIsFloat(innerType) or mirTypeIsFloat(expression.valueType)
+          return 8
+        end
+        return 0
+      case MirExpressionBinary(operator, left, right)
+        let leftType = unbox(left).valueType
+        let rightType = unbox(right).valueType
+        if leftType == MirTypeDecimal or rightType == MirTypeDecimal or expression.valueType == MirTypeDecimal
+          if operator == MirOperatorAdd or operator == MirOperatorSubtract or operator == MirOperatorMultiply or operator == MirOperatorDivide or operator == MirOperatorRemainder
+            return 3
+          end
+          return 0
+        end
+        if (leftType == MirTypeString or rightType == MirTypeString) and operator == MirOperatorAdd
+          return 3
+        end
+        if mirTypeIsFloat(leftType) or mirTypeIsFloat(rightType) or mirTypeIsFloat(expression.valueType)
+          return 8
+        end
+        return 0
+      case MirExpressionCast(operand)
+        let sourceType = unbox(operand).valueType
+        if expression.valueType == MirTypeDecimal
+          return 3
+        end
+        if mirTypeIsFloat(sourceType) or mirTypeIsFloat(expression.valueType)
+          return 8
+        end
+        return 0
+      case MirExpressionArrayGet(_, _)
+        return managedReadResourceMask(layoutIndex, expression.valueType)
+      case MirExpressionView(operator, _)
+        if operator == MirViewSliceGet
+          return managedReadResourceMask(layoutIndex, expression.valueType)
+        end
+        return 0
+      case MirExpressionRecord(_, _)
+        return managedAggregateMask(layoutIndex, expression.valueType)
+      case MirExpressionVariant(_, _, _)
+        return managedAggregateMask(layoutIndex, expression.valueType)
+      case MirExpressionArrayLiteral(_)
+        return managedAggregateMask(layoutIndex, expression.valueType)
+      case MirExpressionRuntime(_, _, _)
+        return typedRuntimeMask(layoutIndex, expression)
+      else
+        return 0
+    end
+  end
+end

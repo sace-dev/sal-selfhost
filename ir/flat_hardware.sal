@@ -1,0 +1,326 @@
+namespace ir.flat_hardware
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::hw_operations
+
+  use ir::mir_util
+
+  -- Lowering request for early hardware/systems builtins (`Char`, `Mmio<T>`, `flags`).
+  record HardwareCall
+    name: String
+    node: Int
+    operands: MirSeq<MirExpression>
+    output: MirType
+  end
+
+  function isHardwareEarlyBuiltin(name: String) returns Bool
+  do
+    return name == "charFromCodePoint" or name == "charToCodePoint" or name == "mmioAt" or name == "flagsContains" or name == "flagsNot" or name == "flagsRaw" or name == "flagsFromRaw" or name == "flagsFromRawTruncate"
+  end
+
+  private function compareScalar(operator: MirBinaryOperator, left: MirExpression, right: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    return MirExpression(MirExpressionBinary(operator, own(left), own(right)), MirTypeBool)
+  end
+
+  private function unsignedWord32(value: Int128) returns MirExpression
+  do
+    return MirExpression(MirExpressionInteger(value), MirTypeInteger(MirUInt32))
+  end
+
+  private function unsignedWord64(value: Int128) returns MirExpression
+  do
+    return MirExpression(MirExpressionInteger(value), MirTypeInteger(MirUInt64))
+  end
+
+  private function optionChoiceName(output: MirType) returns String
+  do
+    return match output
+      case MirTypeChoice(name)
+        name
+      else
+        ""
+    end
+  end
+
+  private function noneOptionValue(choiceName: String, output: MirType) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionVariant(choiceName, 0, MirNil), output)
+  end
+
+  private function someOptionValue(choiceName: String, payload: MirExpression, output: MirType) returns MirExpression
+    effects [alloc]
+  do
+    let fields = MirCons(own(MirFieldInitializer("value", payload)), own(MirNil))
+    return MirExpression(MirExpressionVariant(choiceName, 1, fields), output)
+  end
+
+  private function lowerCharFromCodePoint(edit state: FlatState, request: HardwareCall) returns MirExpression effects [alloc]
+  do
+    let choiceName = optionChoiceName(request.output)
+    if choiceName == ""
+      return flatFailure(edit state, "charFromCodePoint requires Option<Char> result")
+    end
+    let codeValue = match fixedOperands(request.operands)
+      case OneOperand(first)
+        savedValue(edit state, first)
+      else
+        return flatFailure(edit state, "charFromCodePoint expects 1 argument")
+    end
+    let slot = freshName(edit state, "char_option")
+    emitFlat(edit state, MirLet(slot, request.output, noneOptionValue(choiceName, request.output)))
+    let assignSome = MirCons(own(MirAssign(PlaceLocal(slot, request.output), someOptionValue(choiceName, codeValue, request.output))), own(MirNil))
+    let highCheck = MirCons(own(MirIf(compareScalar(MirOperatorGreater, codeValue, unsignedWord32(57343)), assignSome, MirNil)), own(MirNil))
+    let surrogateCheck = MirCons(own(MirIf(compareScalar(MirOperatorLess, codeValue, unsignedWord32(55296)), assignSome, highCheck)), own(MirNil))
+    emitFlat(edit state, MirIf(compareScalar(MirOperatorLessEqual, codeValue, unsignedWord32(1114111)), surrogateCheck, MirNil))
+    return localValue(slot, request.output)
+  end
+
+  private function lowerCharToCodePoint(edit state: FlatState, request: HardwareCall) returns MirExpression effects [alloc]
+  do
+    return match fixedOperands(request.operands)
+      case OneOperand(first)
+        first
+      else
+        flatFailure(edit state, "charToCodePoint expects 1 argument")
+    end
+  end
+
+  private function mmioElementMirType(edit state: FlatState, callNode: Int) returns Option<MirType> effects [alloc]
+  do
+    let optionTypeId = nodeType(edit state, callNode)
+    let optionRow = typeAt(state.index.types, optionTypeId)
+    if rowKind(optionRow) != kindOptionType()
+      return None
+    end
+    let registerRow = typeAt(state.index.types, optionRow.first)
+    if rowKind(registerRow) != kindNamedType() or registerRow.second == 0
+      return None
+    end
+    let elementTypeId = listItem(state.index.types, registerRow.second)
+    if not frontend::flat_check::wellformed_types::isConcreteMmioScalarType(elementTypeId)
+      return None
+    end
+    return Some(mirType(edit state, elementTypeId))
+  end
+
+  private function callArgumentValueNode(state: FlatState, callNode: Int, argumentIndex: Int) returns Int
+  do
+    let node = flatNode(state, callNode)
+    let position = nodeExtra(node) + argumentIndex
+    let list = rightOf(node)
+    if position >= childListLength(state.index.tree, list)
+      return 0
+    end
+    let item = childAt(state.index.tree, list, position)
+    let row = flatNode(state, item)
+    if nodeTag(row) == tagArgument()
+      return leftOf(row)
+    end
+    return item
+  end
+
+  -- Validates the pre-erasure checker type of `mmioRead` / `mmioWrite` calls during lowering
+  -- so monomorphized `Char`, `flags`, `Int`, or `unit` types cannot slip through after erasure.
+  function validateMmioAccess(edit state: FlatState, name: String, callNode: Int) effects [alloc]
+  do
+    if name == "mmioRead"
+      let resultTypeId = nodeType(edit state, callNode)
+      if not frontend::flat_check::wellformed_types::isConcreteMmioScalarType(resultTypeId)
+        let _ = flatFailure(edit state, "mmioRead requires a fixed-width integer register type")
+      end
+      return
+    end
+    if name == "mmioWrite"
+      let valueNode = callArgumentValueNode(state, callNode, 1)
+      if valueNode == 0 or not frontend::flat_check::wellformed_types::isConcreteMmioScalarType(nodeType(edit state, valueNode))
+        let _ = flatFailure(edit state, "mmioWrite requires a fixed-width integer register type")
+      end
+    end
+  end
+
+  private function lowerMmioAt(edit state: FlatState, request: HardwareCall) returns MirExpression effects [alloc]
+  do
+    let choiceName = optionChoiceName(request.output)
+    if choiceName == ""
+      return flatFailure(edit state, "mmioAt requires Option<Mmio<T>> result")
+    end
+    let alignment = match mmioElementMirType(edit state, request.node)
+      case Some(elementType)
+        mmioAlignmentBytes(elementType)
+      case None
+        0
+    end
+    if alignment == 0
+      return flatFailure(edit state, "mmioAt requires a fixed-width integer register type")
+    end
+    let address = match fixedOperands(request.operands)
+      case OneOperand(first)
+        savedValue(edit state, first)
+      else
+        return flatFailure(edit state, "mmioAt expects 1 argument")
+    end
+    let slot = freshName(edit state, "mmio_option")
+    emitFlat(edit state, MirLet(slot, request.output, noneOptionValue(choiceName, request.output)))
+    let payload = MirExpression(MirExpressionRuntime(mmioAtSymbol(), MirCons(own(address), own(MirNil)), false), MirTypeInteger(MirUInt64))
+    let assignSome = MirCons(own(MirAssign(PlaceLocal(slot, request.output), someOptionValue(choiceName, payload, request.output))), own(MirNil))
+    let nonNullBody = if alignment == 1
+      assignSome
+    else
+      let remainder = MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(address), own(unsignedWord64((alignment - 1) as Int128))), MirTypeInteger(MirUInt64))
+      let aligned = compareScalar(MirOperatorEqual, remainder, unsignedWord64(0))
+      MirCons(own(MirIf(aligned, assignSome, MirNil)), own(MirNil))
+    end
+    let nonNull = compareScalar(MirOperatorNotEqual, address, unsignedWord64(0))
+    emitFlat(edit state, MirIf(nonNull, nonNullBody, MirNil))
+    return localValue(slot, request.output)
+  end
+
+  record FlagMemberRequest
+    declaration: Int
+    memberSymbol: Int
+    output: MirType
+  end
+
+  record FlagComplementRequest
+    declaration: Int
+    value: MirExpression
+    output: MirType
+  end
+
+  private function flagsMaskLiteral(mask: UInt128, output: MirType) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionInteger(mask as Int128), output)
+  end
+
+  function lowerFlagsMember(edit state: FlatState, request: FlagMemberRequest) returns MirExpression effects [alloc]
+  do
+    return match frontend::flat_check::flags_rules::flagsMemberMask(state.index, request.declaration, request.memberSymbol)
+      case Some(mask)
+        flagsMaskLiteral(mask, request.output)
+      case None
+        flatFailure(edit state, "unknown flags member")
+    end
+  end
+
+  function lowerFlagsComplement(edit state: FlatState, request: FlagComplementRequest) returns MirExpression
+    effects [alloc]
+  do
+    let allMask = frontend::flat_check::flags_rules::flagsAllMask(state.index, request.declaration)
+    let inverted = MirExpression(MirExpressionUnary(MirOperatorBitNot, own(request.value)), request.output)
+    return MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(inverted), own(flagsMaskLiteral(allMask, request.output))), request.output)
+  end
+
+  private function lowerFlagsBuiltin(edit state: FlatState, request: HardwareCall) returns MirExpression effects [alloc]
+  do
+    if request.name == "flagsRaw"
+      return match fixedOperands(request.operands)
+        case OneOperand(first)
+          first
+        else
+          flatFailure(edit state, "flagsRaw expects 1 argument")
+      end
+    end
+    if request.name == "flagsContains"
+      return match fixedOperands(request.operands)
+        case TwoOperands(setExpression, maskExpression)
+          let savedSet = savedValue(edit state, setExpression)
+          let savedMask = savedValue(edit state, maskExpression)
+          let masked = MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(savedSet), own(savedMask)), savedSet.valueType)
+          compareScalar(MirOperatorEqual, masked, savedMask)
+        else
+          flatFailure(edit state, "flagsContains expects 2 arguments")
+      end
+    end
+    if request.name == "flagsNot"
+      let value = match fixedOperands(request.operands)
+        case OneOperand(first)
+          first
+        else
+          return flatFailure(edit state, "flagsNot expects 1 argument")
+      end
+      let typeId = nodeType(edit state, request.node)
+      let flagsDeclaration = frontend::flat_check::flags_rules::flagsTypeDeclaration(state.index, typeId)
+      if flagsDeclaration == 0
+        return flatFailure(edit state, "flagsNot requires a flags type")
+      end
+      return lowerFlagsComplement(edit state, FlagComplementRequest(flagsDeclaration, value, request.output))
+    end
+    if request.name == "flagsFromRawTruncate"
+      let bits = match fixedOperands(request.operands)
+        case OneOperand(first)
+          first
+        else
+          return flatFailure(edit state, "flagsFromRawTruncate expects 1 argument")
+      end
+      let typeId = nodeType(edit state, request.node)
+      let flagsDeclaration = frontend::flat_check::flags_rules::flagsTypeDeclaration(state.index, typeId)
+      if flagsDeclaration == 0
+        return flatFailure(edit state, "flagsFromRawTruncate requires a flags type")
+      end
+      let allMask = frontend::flat_check::flags_rules::flagsAllMask(state.index, flagsDeclaration)
+      return MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(bits), own(flagsMaskLiteral(allMask, request.output))), request.output)
+    end
+    let choiceName = optionChoiceName(request.output)
+    if choiceName == ""
+      return flatFailure(edit state, "flagsFromRaw requires Option<Flags> result")
+    end
+    let optionTypeId = nodeType(edit state, request.node)
+    let optionRow = typeAt(state.index.types, optionTypeId)
+    let flagsDeclaration = if rowKind(optionRow) == kindOptionType()
+      frontend::flat_check::flags_rules::flagsTypeDeclaration(state.index, optionRow.first)
+    else
+      0
+    end
+    if flagsDeclaration == 0
+      return flatFailure(edit state, "flagsFromRaw requires Option<Flags> result")
+    end
+    let bits = match fixedOperands(request.operands)
+      case OneOperand(first)
+        savedValue(edit state, first)
+      else
+        return flatFailure(edit state, "flagsFromRaw expects 1 argument")
+    end
+    let backingScalar = listGet(state.index.declarations, flagsDeclaration).valueType
+    let allMask = frontend::flat_check::flags_rules::flagsAllMask(state.index, flagsDeclaration)
+    let invalidMask = frontend::flat_check::flags_rules::flagsBackingLimit(backingScalar) ^ allMask
+    let slot = freshName(edit state, "flags_option")
+    emitFlat(edit state, MirLet(slot, request.output, noneOptionValue(choiceName, request.output)))
+    let assignSome = MirCons(own(MirAssign(PlaceLocal(slot, request.output), someOptionValue(choiceName, bits, request.output))), own(MirNil))
+    let unknownBits = MirExpression(MirExpressionBinary(MirOperatorBitAnd, own(bits), own(flagsMaskLiteral(invalidMask, bits.valueType))), bits.valueType)
+    let valid = compareScalar(MirOperatorEqual, unknownBits, flagsMaskLiteral(0 as UInt128, bits.valueType))
+    emitFlat(edit state, MirIf(valid, assignSome, MirNil))
+    return localValue(slot, request.output)
+  end
+
+  function lowerHardwareEarlyBuiltin(edit state: FlatState, request: HardwareCall) returns MirExpression effects [alloc]
+  do
+    if request.name == "charFromCodePoint"
+      return lowerCharFromCodePoint(edit state, request)
+    end
+    if request.name == "charToCodePoint"
+      return lowerCharToCodePoint(edit state, request)
+    end
+    if request.name == "mmioAt"
+      return lowerMmioAt(edit state, request)
+    end
+    return lowerFlagsBuiltin(edit state, request)
+  end
+end

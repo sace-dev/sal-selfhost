@@ -1,0 +1,192 @@
+namespace ir.flat_guarantees
+  use types::mir
+
+  use backends::caps
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::table
+
+  use ir::cow_lower
+
+  use ir::guarantees
+
+  use ir::secret_lower
+
+  record GuaranteeCheckInput
+    module: MirModule
+    target: TargetCapabilities
+  end
+
+  -- Lowers AST `guarantees` clauses onto Seam 2 `FunctionGuarantee` specs and enforces them on lowered MIR.
+  function declarationHasGuarantees(index: FlatIndex, row: DeclarationRow) returns Bool
+  do
+    if row.node == 0
+      return false
+    end
+    let node = nodeAt(index.tree, row.node)
+    if nodeTag(node) != tagFunction()
+      return false
+    end
+    let parts = rightOf(node)
+    let contracts = partOf(index.tree, parts, 3)
+    if contracts == 0
+      return false
+    end
+    for position in 0..childListLength(index.tree, contracts)
+      let clauseNode = nodeAt(index.tree, childAt(index.tree, contracts, position))
+      if nodeTag(clauseNode) == tagGuarantees()
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Fast O(declarations) check so `sal check` incurs zero MIR lowering cost on programs without `guarantees`.
+  function programHasGuarantees(program: CheckedFlatProgram) returns Bool
+  do
+    let index = program.index
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if declarationKind(row) == declaredFunction() and declarationHasGuarantees(index, row)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function hasCheckedDeclaration(items: List<Int>, target: Int) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  function reportUninstantiatedGenericGuarantees(index: FlatIndex, checkedGenerics: List<Int>, edit errors: List<String>)
+    effects [alloc]
+  do
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      let isGeneric = declarationKind(row) == declaredFunction() and not declarationHas(row, declarationExtern()) and childListLength(index.tree, row.typeParameters) > 0
+      if isGeneric and declarationHasGuarantees(index, row) and not hasCheckedDeclaration(checkedGenerics, declaration)
+        let name = frontend::flat_check::type_text::pathName(index.types, row.path, "::")
+        listPush(edit errors, "generic function `" + name + "` declares guarantees but has no concrete instantiation to verify")
+      end
+    end
+  end
+
+  private function guaranteeLimitBytes(index: FlatIndex, limitNodeId: Int) returns Int
+  do
+    if limitNodeId == 0
+      return -1
+    end
+    let node = nodeAt(index.tree, limitNodeId)
+    if not hasFlag(node, flagWide())
+      return node.links
+    end
+    let magnitude = listGet(index.wides, node.links)
+    if magnitude > scratchByteCeiling() as UInt128
+      return -1
+    end
+    return magnitude as Int
+  end
+
+  private function decodeGuaranteeItem(index: FlatIndex, itemNode: AstNode) returns Option<GuaranteeKind>
+  do
+    let code = nodeExtra(itemNode)
+    if code == guaranteeCodeAllocationZero()
+      return Some(GuaranteeAllocationZero)
+    end
+    if code == guaranteeCodeReferenceCountZero()
+      return Some(GuaranteeReferenceCountZero)
+    end
+    if code == guaranteeCodeLocksZero()
+      return Some(GuaranteeLocksZero)
+    end
+    if code == guaranteeCodeNoRecursion()
+      return Some(GuaranteeNoRecursion)
+    end
+    if code == guaranteeCodeStaticScratch()
+      return Some(GuaranteeStaticScratch(guaranteeLimitBytes(index, leftOf(itemNode))))
+    end
+    if code == guaranteeCodeDeterministic()
+      return Some(GuaranteeDeterministic)
+    end
+    return None
+  end
+
+  function extractFunctionGuarantees(
+    index: FlatIndex,
+    row: DeclarationRow,
+    instanceName: String
+  ) returns Option<FunctionGuarantee>
+    effects [alloc]
+  do
+    if row.node == 0
+      return None
+    end
+    let node = nodeAt(index.tree, row.node)
+    if nodeTag(node) != tagFunction()
+      return None
+    end
+    let parts = rightOf(node)
+    let contracts = partOf(index.tree, parts, 3)
+    if contracts == 0
+      return None
+    end
+    var clauses: List<GuaranteeKind> = listNew()
+    for position in 0..childListLength(index.tree, contracts)
+      let clauseNode = nodeAt(index.tree, childAt(index.tree, contracts, position))
+      if nodeTag(clauseNode) == tagGuarantees()
+        let items = leftOf(clauseNode)
+        for itemIndex in 0..childListLength(index.tree, items)
+          let itemNode = nodeAt(index.tree, childAt(index.tree, items, itemIndex))
+          match decodeGuaranteeItem(index, itemNode)
+            case Some(kind)
+              listPush(edit clauses, kind)
+            case None
+          end
+        end
+      end
+    end
+    if listLength(clauses) == 0
+      return None
+    end
+    return Some(FunctionGuarantee(instanceName, clauses))
+  end
+
+  function formatGuaranteeViolation(violation: GuaranteeViolation) returns String effects [alloc]
+  do
+    if violation.calleePath == "" or violation.calleePath == violation.functionName
+      return "guarantee `" + violation.clauseName + "` violated by `" + violation.functionName + "`: " + violation.detail
+    end
+    return "guarantee `" + violation.clauseName + "` violated by `" + violation.functionName + "` via " + violation.calleePath + ": " + violation.detail
+  end
+
+  -- Fast-path no-op when a module declares zero `guarantees` clauses.
+  function enforceModuleGuarantees(
+    input: GuaranteeCheckInput,
+    requirements: List<FunctionGuarantee>,
+    edit errors: List<String>
+  )
+    effects [alloc]
+  do
+    if listLength(requirements) == 0
+      return
+    end
+    let owned = lowerCow(lowerSecrets(input.module, input.target))
+    let violations = checkModuleGuarantees(owned, requirements)
+    for index in 0..listLength(violations)
+      listPush(edit errors, formatGuaranteeViolation(listGet(violations, index)))
+    end
+  end
+end

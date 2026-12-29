@@ -1,0 +1,202 @@
+namespace ir.guarantees_pipeline_tests
+  use diag::render
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  private function singleSource(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("guarantees_sample.sal", source))
+    return files
+  end
+
+  private function pipelineMessages(source: String, entry: String) returns List<String> effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    if entry != ""
+      entries = words(entry)
+    end
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), noProvedFacts())
+    return match compileFlatSources(singleSource(source), true, take request)
+      case MirReady(_)
+        listNew()
+      case MirFailed(_, errors)
+        match errors
+          case LoweringErrors(messages)
+            messages
+          case InputDiagnostics(diagnostics)
+            var texts: List<String> = listNew()
+            for index in 0..listLength(diagnostics)
+              listPush(edit texts, listGet(diagnostics, index).message)
+            end
+            texts
+          else
+            var fallback: List<String> = listNew()
+            listPush(edit fallback, "other pipeline failure")
+            fallback
+        end
+    end
+  end
+
+  private function hasMessageContaining(messages: List<String>, needle: String) returns Bool
+  do
+    for index in 0..listLength(messages)
+      if containsText(listGet(messages, index), needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  test "C2 clean pure function passes all six guarantees end-to-end through lowering and verification" effects [alloc]
+  do
+    let source = "namespace sample.pure\n  function helper(value: Int) returns Int\n  do\n    return value + 1\n  end\n\n  function step(value: Int) returns Int\n    guarantees alloc = 0, rc = 0, locks = 0, no_recursion, static_scratch <= 256, deterministic\n  do\n    return helper(value) + helper(value)\n  end\nend\n"
+    assertEq(listLength(pipelineMessages(source, "")), 0)
+    assertEq(listLength(pipelineMessages(source, "sample::pure::step")), 0)
+  end
+
+  test "C2 transitive allocation and reference-count violations fail build with callee chain" effects [alloc]
+  do
+    let source = "namespace sample.heap\n  function grow(value: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, value)\n    return listLength(items)\n  end\n\n  function middle(value: Int) returns Int effects [alloc]\n  do\n    return grow(value)\n  end\n\n  function outer(value: Int) returns Int effects [alloc]\n    guarantees alloc = 0, rc = 0\n  do\n    return middle(value)\n  end\nend\n"
+    let errors = pipelineMessages(source, "sample::heap::outer")
+    assert(listLength(errors) >= 2)
+    assert(hasMessageContaining(errors, "alloc = 0"))
+    assert(hasMessageContaining(errors, "rc = 0"))
+    assert(hasMessageContaining(errors, "sample::heap::outer -> sample::heap::middle -> sample::heap::grow"))
+  end
+
+  test "C2 direct and mutual recursion fail no_recursion and static_scratch with cycle path" effects [alloc]
+  do
+    let directSource = "namespace sample.cycle\n  function countdown(count: Int) returns Int\n    guarantees no_recursion, static_scratch <= 128\n  do\n    if count <= 0\n      return 0\n    end\n    return countdown(count - 1)\n  end\nend\n"
+    let directErrors = pipelineMessages(directSource, "")
+    assertEq(listLength(directErrors), 2)
+    assert(hasMessageContaining(directErrors, "no_recursion"))
+    assert(hasMessageContaining(directErrors, "static_scratch <= 128"))
+
+    let mutualSource = "namespace sample.mutual\n  function ping(count: Int) returns Int\n    guarantees no_recursion\n  do\n    if count <= 0\n      return 0\n    end\n    return pong(count - 1)\n  end\n\n  function pong(count: Int) returns Int\n  do\n    return ping(count)\n  end\nend\n"
+    let mutualErrors = pipelineMessages(mutualSource, "")
+    assertEq(listLength(mutualErrors), 1)
+    assert(hasMessageContaining(mutualErrors, "sample::mutual::ping -> sample::mutual::pong -> sample::mutual::ping"))
+  end
+
+  test "C2 static_scratch rejects exceeding byte ceiling and passes within ceiling" effects [alloc]
+  do
+    let tightSource = "namespace sample.scratch\n  function frame(seed: UInt8) returns UInt8\n    guarantees static_scratch <= 64\n  do\n    let block: Array<UInt8, 96> = [seed; 96]\n    return arrayGet(block, 0)\n  end\nend\n"
+    let tightErrors = pipelineMessages(tightSource, "")
+    assertEq(listLength(tightErrors), 1)
+    assert(hasMessageContaining(tightErrors, "static_scratch <= 64"))
+
+    let wideSource = "namespace sample.scratch\n  function frame(seed: UInt8) returns UInt8\n    guarantees static_scratch <= 512\n  do\n    let block: Array<UInt8, 96> = [seed; 96]\n    return arrayGet(block, 0)\n  end\nend\n"
+    assertEq(listLength(pipelineMessages(wideSource, "")), 0)
+  end
+
+  test "C2 deterministic rejects float math and IO while decimal and secret string fail alloc and rc" effects [alloc]
+  do
+    let floatSource = "namespace sample.floats\n  function scale(value: Float64) returns Float64\n    guarantees deterministic\n  do\n    return value + 1.0\n  end\nend\n"
+    let floatErrors = pipelineMessages(floatSource, "")
+    assertEq(listLength(floatErrors), 1)
+    assert(hasMessageContaining(floatErrors, "deterministic"))
+
+    let secretSource = "namespace sample.secrets\n  function token() returns Secret<String> effects [alloc]\n    guarantees alloc = 0, rc = 0\n  do\n    return secret(\"hidden\")\n  end\nend\n"
+    let secretErrors = pipelineMessages(secretSource, "")
+    assertEq(listLength(secretErrors), 2)
+    assert(hasMessageContaining(secretErrors, "alloc = 0"))
+    assert(hasMessageContaining(secretErrors, "rc = 0"))
+
+    let decimalSource = "namespace sample.decimal\n  function addDecimal(left: Decimal, right: Decimal) returns Decimal effects [alloc]\n    guarantees alloc = 0, rc = 0\n  do\n    return left + right\n  end\nend\n"
+    let decimalErrors = pipelineMessages(decimalSource, "")
+    assertEq(listLength(decimalErrors), 2)
+    assert(hasMessageContaining(decimalErrors, "alloc = 0"))
+    assert(hasMessageContaining(decimalErrors, "rc = 0"))
+  end
+
+  test "C2 locks zero rejects concurrent effects and monomorphized generics check per concrete type" effects [alloc]
+  do
+    let lockSource = "namespace sample.locks\n  function syncWork() effects [concurrent]\n    guarantees locks = 0\n  do\n  end\nend\n"
+    let lockErrors = pipelineMessages(lockSource, "")
+    assertEq(listLength(lockErrors), 1)
+    assert(hasMessageContaining(lockErrors, "locks = 0"))
+
+    let genericPassSource = "namespace sample.generics\n  function identity<item>(value: item) returns item\n    guarantees alloc = 0, rc = 0\n  do\n    return value\n  end\n\n  function run() returns Int\n  do\n    return identity(7)\n  end\nend\n"
+    assertEq(listLength(pipelineMessages(genericPassSource, "sample::generics::run")), 0)
+
+    let genericFailSource = "namespace sample.generics\n  function identity<item>(value: item) returns item\n    guarantees rc = 0\n  do\n    return value\n  end\n\n  function run(text: String) returns String\n  do\n    return identity(text)\n  end\nend\n"
+    let genericFailErrors = pipelineMessages(genericFailSource, "sample::generics::run")
+    assertEq(listLength(genericFailErrors), 1)
+    assert(hasMessageContaining(genericFailErrors, "rc = 0"))
+  end
+
+  test "C2 multi-file programs preserve guarantees through AST merge and enforce cross-file call chains" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("multi/helper.sal", "namespace multi.helper\n  function allocateList(seed: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\nend\n"))
+    listPush(edit files, SourceFile("multi/caller.sal", "namespace multi.caller\n  use multi::helper\n\n  function entry(seed: Int) returns Int effects [alloc]\n    guarantees alloc = 0, rc = 0, static_scratch <= 128\n  do\n    return allocateList(seed)\n  end\nend\n"))
+    let request = PipelineRequest(words("multi::caller::entry"), capabilitiesFor(TargetLlvm), noProvedFacts())
+    let failed = match compileFlatSources(files, true, take request)
+      case MirFailed(_, LoweringErrors(messages))
+        hasMessageContaining(messages, "alloc = 0") and hasMessageContaining(messages, "rc = 0") and hasMessageContaining(messages, "multi::caller::entry -> multi::helper::allocateList")
+      else
+        false
+    end
+    assert(failed)
+  end
+
+  test "C2 post-ownership lowering catches dropped take parameters and rejects guarantees on ghost functions" effects [alloc]
+  do
+    let dropSource = "namespace sample.drops\n  function discardList(take items: List<Int>) returns Int\n    guarantees rc = 0\n  do\n    return 0\n  end\nend\n"
+    let dropErrors = pipelineMessages(dropSource, "")
+    assertEq(listLength(dropErrors), 1)
+    assert(hasMessageContaining(dropErrors, "rc = 0"))
+
+    let moveSource = "namespace sample.moves\n  function forwardList(take items: List<Int>) returns List<Int>\n    guarantees rc = 0\n  do\n    return items\n  end\nend\n"
+    assertEq(listLength(pipelineMessages(moveSource, "")), 0)
+
+    let ghostSource = "namespace sample.ghosts\n  ghost function phantom(value: Int) returns Int\n    guarantees alloc = 0\n  do\n    return value\n  end\nend\n"
+    let ghostErrors = pipelineMessages(ghostSource, "")
+    assertEq(listLength(ghostErrors), 1)
+    assert(hasMessageContaining(ghostErrors, "ghost functions cannot declare"))
+  end
+
+  test "C2 entry-selected builds verify unreachable private functions and reject uninstantiated generic guarantees" effects [alloc]
+  do
+    let unreachableSource = "namespace sample.unreachable\n  private function hiddenAllocator(seed: Int) returns Int effects [alloc]\n    guarantees alloc = 0\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\n\n  function main() returns Int\n  do\n    return 0\n  end\nend\n"
+    let unreachableErrors = pipelineMessages(unreachableSource, "sample::unreachable::main")
+    assertEq(listLength(unreachableErrors), 1)
+    assert(hasMessageContaining(unreachableErrors, "alloc = 0"))
+    assert(hasMessageContaining(unreachableErrors, "hiddenAllocator"))
+
+    let uninstantiatedGeneric = "namespace sample.uninstantiated\n  function genericUntested<item>(value: item) returns item\n    guarantees alloc = 0\n  do\n    return value\n  end\n\n  function main() returns Int\n  do\n    return 0\n  end\nend\n"
+    let genericErrors = pipelineMessages(uninstantiatedGeneric, "sample::uninstantiated::main")
+    assertEq(listLength(genericErrors), 1)
+    assert(hasMessageContaining(genericErrors, "no concrete instantiation to verify"))
+    assert(hasMessageContaining(genericErrors, "genericUntested"))
+
+    let allSeedErrors = pipelineMessages(uninstantiatedGeneric, "")
+    assertEq(listLength(allSeedErrors), 1)
+    assert(hasMessageContaining(allSeedErrors, "no concrete instantiation to verify"))
+  end
+
+  test "C2 entry-selected lowering skips non-function declarations without misreading slots and enforces unreachable guarantees" effects [alloc]
+  do
+    let failingSource = "namespace sample.declarations\n  type Meter = Int\n  record Pair\n    left: Meter\n    right: Meter\n  end\n  choice Toggle\n    Off\n    On\n  end\n\n  private function hiddenAllocator(seed: Meter) returns Int effects [alloc]\n    guarantees alloc = 0\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\n\n  function main() returns Int\n  do\n    let pair = Pair(1, 2)\n    return pair.left + pair.right\n  end\n\n  record TailBox\n    value: Meter\n  end\n  type TailMeter = Int\nend\n"
+    let failingErrors = pipelineMessages(failingSource, "sample::declarations::main")
+    assertEq(listLength(failingErrors), 1)
+    assert(hasMessageContaining(failingErrors, "alloc = 0"))
+    assert(hasMessageContaining(failingErrors, "hiddenAllocator"))
+
+    let passingSource = "namespace sample.clean_declarations\n  type Meter = Int\n  record Pair\n    left: Meter\n    right: Meter\n  end\n\n  private function hiddenPure(pair: Pair) returns Int\n    guarantees alloc = 0, rc = 0, locks = 0, no_recursion, deterministic\n  do\n    return pair.left + pair.right\n  end\n\n  function main() returns Int\n  do\n    return 0\n  end\n\n  type TailMeter = Int\nend\n"
+    assertEq(listLength(pipelineMessages(passingSource, "sample::clean_declarations::main")), 0)
+  end
+end

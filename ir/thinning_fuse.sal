@@ -1,0 +1,368 @@
+namespace ir.thinning_fuse
+  use types::mir
+
+  use types::facts
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::thinning_secret
+
+  use ir::thinning_fuse_scan
+
+  use ir::thinning_fuse_fold
+
+  use ir::thinning_fuse_loop
+
+  -- Wave 4D: Bounded constant/policy specialization (full Int128 collision-free keys,
+  -- fail-closed parameter substitution) followed by pure `MirForRange` loop fusion.
+  record FuseThinRequest
+    facts: List<FactRecord>
+    allowSmt: Bool
+    sizeFocused: Bool
+  end
+
+  record FuseThinResult
+    moduleValue: MirModule
+    specializedCalls: Int
+    fusedLoops: Int
+  end
+
+  private record SpecializeContext
+    functions: MirSeq<MirFunction>
+    externs: MirSeq<MirExtern>
+    duplicates: Map<String, Bool>
+    maximumStatements: Int
+    maximumClones: Int
+    cloneByKey: Map<String, String>
+    clones: MirSeq<MirFunction>
+    cloneCount: Int
+    specializedCalls: Int
+  end
+
+  private record PreparedCallSpecialization
+    key: String
+    bindings: MirSeq<ConstantBinding>
+    remainingParameters: MirSeq<MirParameter>
+    remainingArguments: MirSeq<MirArgument>
+    hasConstant: Bool
+  end
+
+  private function lookupFunctionByName(functions: MirSeq<MirFunction>, name: String) returns Option<MirFunction> effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == name
+            return Some(routine)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function externExists(externs: MirSeq<MirExtern>, name: String) returns Bool effects [alloc]
+  do
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).name == name
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function isEligibleHelper(context: SpecializeContext, routine: MirFunction) returns Bool effects [alloc]
+  do
+    if mapHas(context.duplicates, routine.name)
+      return false
+    end
+    if routine.name == "main" or startsWith(routine.name, "sal_") or endsWith(routine.name, "Main")
+      return false
+    end
+    if ir::thinning_fuse_scan::countBlockStatements(routine.body) > context.maximumStatements
+      return false
+    end
+    return not ir::thinning_fuse_scan::blockCallsTarget(routine.body, routine.name)
+  end
+
+  private function wideDecimalKeyText(value: Int128) returns String effects [alloc]
+  do
+    if value == 0
+      return "0"
+    end
+    let negative = value < 0
+    var current = value
+    var digits: List<String> = listNew()
+    while current != 0
+      let remainder = current % 10
+      let magnitude = if remainder < 0
+        (0 - remainder) as Int
+      else
+        remainder as Int
+      end
+      listPush(edit digits, integerText(magnitude))
+      current = current / 10
+    end
+    var reversed: List<String> = listNew()
+    if negative
+      listPush(edit reversed, "-")
+    end
+    var cursor = listLength(digits)
+    while cursor > 0
+      cursor = cursor - 1
+      listPush(edit reversed, listGet(digits, cursor))
+    end
+    return joinText(reversed, "")
+  end
+
+  private function constantKeyToken(expression: MirExpression) returns Option<String> effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionBool(flag)
+        Some(if flag
+          "b1"
+        else
+          "b0"
+        end)
+      case MirExpressionInteger(number)
+        Some("i" + wideDecimalKeyText(number))
+      else
+        None
+    end
+  end
+
+  private function prepareCallSpecialization(
+    callee: MirFunction,
+    arguments: MirSeq<MirArgument>
+  ) returns PreparedCallSpecialization
+    effects [alloc]
+  do
+    var parameterCursor = callee.parameters
+    var argumentCursor = arguments
+    var bindings: MirSeq<ConstantBinding> = MirNil
+    var remainingParameters: MirSeq<MirParameter> = MirNil
+    var remainingArguments: MirSeq<MirArgument> = MirNil
+    var keyParts: List<String> = listNew()
+    listPush(edit keyParts, callee.name)
+    var hasConstant = false
+    var position = 0
+    while true
+      match parameterCursor
+        case MirNil
+          match argumentCursor
+            case MirNil
+              break
+            case MirCons(_, _)
+              return PreparedCallSpecialization("", MirNil, MirNil, MirNil, false)
+          end
+        case MirCons(parameterHead, parameterTail)
+          match argumentCursor
+            case MirNil
+              return PreparedCallSpecialization("", MirNil, MirNil, MirNil, false)
+            case MirCons(argumentHead, argumentTail)
+              let parameter = unbox(parameterHead)
+              let argument = unbox(argumentHead)
+              var matched = false
+              if parameter.mode == MirModeRead and not ir::thinning_fuse_scan::blockMutatesOrShadowsName(callee.body, parameter.name)
+                match argument
+                  case MirArgumentValue(value)
+                    match constantKeyToken(value)
+                      case Some(token)
+                        if value.valueType == parameter.valueType
+                          bindings = MirCons(own(ConstantBinding(parameter.name, value)), own(bindings))
+                          listPush(edit keyParts, integerText(position) + "=" + token)
+                          hasConstant = true
+                          matched = true
+                        end
+                      case None
+                    end
+                  case MirArgumentPlace(_)
+                end
+              end
+              if not matched
+                remainingParameters = MirCons(own(parameter), own(remainingParameters))
+                remainingArguments = MirCons(own(argument), own(remainingArguments))
+              end
+              position = position + 1
+              parameterCursor = unbox(parameterTail)
+              argumentCursor = unbox(argumentTail)
+          end
+      end
+    end
+    return PreparedCallSpecialization(joinText(keyParts, "|"), orderedMir(bindings), orderedMir(remainingParameters), orderedMir(remainingArguments), hasConstant)
+  end
+
+  private function trySpecializeCall(
+    edit context: SpecializeContext,
+    calleeName: String,
+    arguments: MirSeq<MirArgument>
+  ) returns MirExpressionKind
+    effects [alloc]
+  do
+    match lookupFunctionByName(context.functions, calleeName)
+      case None
+        return MirExpressionCall(calleeName, arguments)
+      case Some(callee)
+        if not isEligibleHelper(context, callee)
+          return MirExpressionCall(calleeName, arguments)
+        end
+        let prepared = prepareCallSpecialization(callee, arguments)
+        if not prepared.hasConstant
+          return MirExpressionCall(calleeName, arguments)
+        end
+        if mapHas(context.cloneByKey, prepared.key)
+          context.specializedCalls = context.specializedCalls + 1
+          return MirExpressionCall(mapGet(context.cloneByKey, prepared.key), prepared.remainingArguments)
+        end
+        if context.cloneCount >= context.maximumClones
+          return MirExpressionCall(calleeName, arguments)
+        end
+        var fold = FoldState(prepared.bindings, false, false, false)
+        let foldedBody = foldSpecializedBlock(edit fold, callee.body)
+        if fold.unsupportedBindingReference or not fold.foldedBranch and not fold.foldedExpression
+          return MirExpressionCall(calleeName, arguments)
+        end
+        let cloneName = calleeName + "$thin_" + integerText(context.cloneCount)
+        if isSome(lookupFunctionByName(context.functions, cloneName)) or externExists(context.externs, cloneName)
+          return MirExpressionCall(calleeName, arguments)
+        end
+        let clone = MirFunction(cloneName, prepared.remainingParameters, callee.returnType, callee.effectMask, foldedBody, callee.span)
+        context.cloneCount = context.cloneCount + 1
+        context.specializedCalls = context.specializedCalls + 1
+        mapSet(edit context.cloneByKey, prepared.key, cloneName)
+        context.clones = MirCons(own(clone), own(context.clones))
+        return MirExpressionCall(cloneName, prepared.remainingArguments)
+    end
+  end
+
+  private function rewriteSpecializeExpression(edit context: SpecializeContext, expression: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    let updatedKind = match expression.kind
+      case MirExpressionCall(callee, arguments)
+        var rewrittenArguments: MirSeq<MirArgument> = MirNil
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let item = match unbox(head)
+                case MirArgumentValue(value)
+                  MirArgumentValue(rewriteSpecializeExpression(edit context, value))
+                case MirArgumentPlace(place)
+                  MirArgumentPlace(place)
+              end
+              rewrittenArguments = MirCons(own(item), own(rewrittenArguments))
+              cursor = unbox(tail)
+          end
+        end
+        trySpecializeCall(edit context, callee, orderedMir(rewrittenArguments))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(rewriteSpecializeExpression(edit context, unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        MirExpressionBinary(operator, own(rewriteSpecializeExpression(edit context, unbox(left))), own(rewriteSpecializeExpression(edit context, unbox(right))))
+      case MirExpressionCast(operand)
+        MirExpressionCast(own(rewriteSpecializeExpression(edit context, unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        MirExpressionWrapping(operator, own(rewriteSpecializeExpression(edit context, unbox(left))), own(rewriteSpecializeExpression(edit context, unbox(right))))
+      case MirExpressionField(base, field)
+        MirExpressionField(own(rewriteSpecializeExpression(edit context, unbox(base))), field)
+      else
+        expression.kind
+    end
+    return MirExpression(updatedKind, expression.valueType)
+  end
+
+  private function rewriteSpecializeBlock(
+    edit context: SpecializeContext,
+    body: MirSeq<MirStatement>
+  ) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, valueType, rewriteSpecializeExpression(edit context, value))
+            case MirAssign(place, value)
+              MirAssign(place, rewriteSpecializeExpression(edit context, value))
+            case MirIf(condition, thenBody, elseBody)
+              MirIf(rewriteSpecializeExpression(edit context, condition), rewriteSpecializeBlock(edit context, thenBody), rewriteSpecializeBlock(edit context, elseBody))
+            case MirWhile(condition, loopBody)
+              MirWhile(rewriteSpecializeExpression(edit context, condition), rewriteSpecializeBlock(edit context, loopBody))
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, loopBody)
+              MirForRange(loopVariable, valueType, rewriteSpecializeExpression(edit context, rangeStart), rewriteSpecializeExpression(edit context, rangeEnd), rewriteSpecializeBlock(edit context, loopBody))
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  MirReturn(Some(rewriteSpecializeExpression(edit context, returned)))
+                case None
+                  MirReturn(None)
+              end
+            case MirExpressionStatement(expression)
+              MirExpressionStatement(rewriteSpecializeExpression(edit context, expression))
+            case MirTrapIf(condition, code, origin)
+              MirTrapIf(rewriteSpecializeExpression(edit context, condition), code, origin)
+            else
+              unbox(head)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function thinSpecializeAndFuse(moduleValue: MirModule, request: FuseThinRequest) returns FuseThinResult effects [alloc]
+  do
+    let maximumStatements = if request.sizeFocused
+      12
+    else
+      24
+    end
+    let maximumClones = if request.sizeFocused
+      2
+    else
+      8
+    end
+    let duplicates = ir::thinning_secret::duplicateMirFunctionNames(moduleValue.functions)
+    var context = SpecializeContext(moduleValue.functions, moduleValue.externs, duplicates, maximumStatements, maximumClones, mapNew(), MirNil, 0, 0)
+    var reverse: MirSeq<MirFunction> = MirNil
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let updatedBody = rewriteSpecializeBlock(edit context, routine.body)
+          let updated = MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, updatedBody, routine.span)
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    let allFunctions = reverseOnto(reverse, orderedMir(context.clones))
+    let specializedModule = MirModule(moduleValue.records, moduleValue.choices, moduleValue.externs, allFunctions, moduleValue.trapSites)
+    let fused = fusePureLoops(specializedModule, request.facts, request.allowSmt)
+    return FuseThinResult(fused.moduleValue, context.specializedCalls, fused.fusedLoops)
+  end
+end

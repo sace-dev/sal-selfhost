@@ -4,13 +4,13 @@ set -euo pipefail
 export ASAN_OPTIONS=detect_leaks=1
 
 echo "=== Pure-SAL anti-entropy ratchets ==="
-deps_list=$(find types kernels util diag frontend pkg ir prove runtime/abi.sal backends/caps.sal backends/vm backends/formal backends/wasm backends/text backends/hosts backends/devices backends/llvm shell/proc.sal shell/cli_args.sal shell/cli_validate.sal shell/emit_targets.sal shell/target_registry.sal stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path -name "*.sal" ! -name "*_tests.sal" ! -path "backends/llvm/*_verify.sal" -print | LC_ALL=C sort)
+deps_list=$(find types kernels util diag frontend pkg ir prove runtime/abi.sal backends/caps.sal backends/vm backends/formal backends/wasm backends/text backends/hosts backends/devices backends/llvm shell/proc.sal shell/cli_args.sal shell/cli_parity_options.sal shell/cli_validate.sal shell/emit_targets.sal shell/target_registry.sal stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path -name "*.sal" ! -name "*_tests.sal" ! -path "backends/llvm/*_verify.sal" -print | LC_ALL=C sort)
 deps=()
 while IFS= read -r path; do
   [[ -n $path ]] && deps+=("$path")
 done <<< "$deps_list"
 ((${#deps[@]} > 0)) || { echo "FAIL: no ratchet dependency sources found" >&2; exit 1; }
-./build/sal3 test --native --filter shell::native_ratchets_tests:: "${deps[@]}" shell/native_ratchets_tests.sal shell/native_ratchets_abi_tests.sal shell/native_hygiene_ratchets_tests.sal
+./build/sal3 test --native --filter shell::native_ratchets_tests:: "${deps[@]}" shell/native_ratchets_tests.sal shell/native_ratchets_abi_tests.sal shell/native_hygiene_ratchets_tests.sal shell/native_seam_ratchets_tests.sal
 
 echo "=== Pure-SAL AST style & naming checker ==="
 bash tests/ci/run_style_check.sh ./build/sal3

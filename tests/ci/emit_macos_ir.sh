@@ -41,7 +41,7 @@ pids+=("$!")
 ./build/sal3 emit llvm --elide-proved --triple "$triple" \
   runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$out/sal_rt_group_values.ll" &
 pids+=("$!")
-os_files=()
+os_files=("runtime/sal/epoch_wake.sal" "runtime/sal/host_interface.sal")
 for f in runtime/sal/rt_os_*.sal; do
   [[ $f == *_tests.sal || $f == *poller_epoll.sal || $f == *rt_os_windows*.sal ]] && continue
   os_files+=("$f")

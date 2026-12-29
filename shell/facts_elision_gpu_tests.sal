@@ -1,0 +1,227 @@
+namespace shell.facts_elision_tests
+  use diag::render
+
+  use util::text
+
+  use prove::facts_codec
+
+  use shell::bundle_build
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  private function gpuMixedBoundsSource() returns String effects [alloc]
+  do
+    return "namespace demo\n" + "  gpu compute(workgroup = (64, 1, 1)) function scaleKernel(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "  do\n" + "    let lane = localInvocationIndex()\n" + "    let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "    let unguarded = storageReadAt(input, globalIndex)\n" + "    workgroupWriteAt(edit shared, lane, unguarded)\n" + "    workgroupBarrier()\n" + "    let safeCached = workgroupReadAt(shared, lane)\n" + "    storageWriteAt(edit output, globalIndex, safeCached)\n" + "  end\n" + "end\n"
+  end
+
+  private function gpuUnguardedStorageSource() returns String effects [alloc]
+  do
+    return "namespace demo\n" + "  gpu compute(workgroup = (64, 1, 1)) function copyOnly(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "  do\n" + "    let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "    let sample = storageReadAt(input, globalIndex)\n" + "    storageWriteAt(edit output, globalIndex, sample)\n" + "  end\n" + "end\n"
+  end
+
+  private function assertTextGpuTargetElision(targetName: String, faultToken: String, files: List<SourceFile>) effects [alloc]
+  do
+    let baseOutcome = runVirtualWithKey("emit " + targetName + " demo.sal", files, testFactsKey())
+    let elidedOutcome = runVirtualWithKey("emit " + targetName + " --elide-proved demo.sal", files, testFactsKey())
+    let factsOutcome = runVirtualWithKey("emit " + targetName + " --proofs gpu.facts demo.sal", files, testFactsKey())
+    assertEq(baseOutcome.exitCode, 0)
+    assertEq(elidedOutcome.exitCode, 0)
+    assertEq(factsOutcome.exitCode, 0)
+    let baseText = listGet(baseOutcome.outputLines, 0)
+    let elidedText = listGet(elidedOutcome.outputLines, 0)
+    let factsText = listGet(factsOutcome.outputLines, 0)
+    assertEq(countOccurrences(baseText, faultToken), 4)
+    assertEq(countOccurrences(elidedText, faultToken), 2)
+    assertEq(factsText, elidedText)
+    assert(stringLength(elidedText) < stringLength(baseText))
+  end
+
+  private function planArtifactLength(plan: BundlePlan, suffix: String) returns Int
+  do
+    for index in 0..listLength(plan.artifacts)
+      let artifact = listGet(plan.artifacts, index)
+      if endsWith(artifact.outputPath, suffix)
+        if artifact.isBinary
+          return stringLength(artifact.binaryHex)
+        else
+          return stringLength(artifact.textContent)
+        end
+      end
+    end
+    return -1
+  end
+
+  private function buildVirtualPlanWithKey(line: String, files: List<SourceFile>, key: String) returns Result<BundlePlan, String>
+    effects [alloc]
+  do
+    match parseCommandLine(words(line))
+      case Err(reason)
+        return Err(reason)
+      case Ok(parsed)
+        var active = parsed
+        active.factsSecret = key
+        if active.proofsPath != ""
+          match shell::check_report::findVirtualFileText(files, active.proofsPath)
+            case Some(payload)
+              active.factsPayload = payload
+            case None
+              return Err("missing proofs file")
+          end
+        end
+        var archive = loadSourceArchive(listClone(files), active.inputPaths, active.strictImports)
+        if listLength(archiveProblems(archive)) > 0
+          return Err("archive check failed")
+        end
+        return buildBundlePlan(active, edit archive, "demo")
+    end
+  end
+
+  test "A1 Gap 2: live GPU bounds elision across all 6 GPU targets preserves unguarded storage bounds and rejects tampered facts" effects [alloc]
+  do
+    let mixedSource = gpuMixedBoundsSource()
+    let proved = runProveExportWithKey(mixedSource, testFactsKey())
+    assertEq(proved.outcome.exitCode, 0)
+    assert(startsWith(proved.factsText, factsFormatVersion() + "\n"))
+
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.sal", mixedSource))
+    listPush(edit files, SourceFile("gpu.facts", proved.factsText))
+
+    assertTextGpuTargetElision("wgsl", "sal_record_fault(5u)", files)
+    assertTextGpuTargetElision("glsl", "atomicCompSwap(sal_fault, 0u, 5u)", files)
+    assertTextGpuTargetElision("msl", "sal_msl_record_fault(sal_fault, 5u)", files)
+    assertTextGpuTargetElision("hlsl", "sal_hlsl_record_fault(5u)", files)
+    assertTextGpuTargetElision("cuda", "sal_cuda_record_fault(sal_fault, 5u)", files)
+
+    let spirvBase = runVirtualWithKey("emit spirv demo.sal", files, testFactsKey())
+    let spirvElided = runVirtualWithKey("emit spirv --elide-proved demo.sal", files, testFactsKey())
+    let spirvFacts = runVirtualWithKey("emit spirv --proofs gpu.facts demo.sal", files, testFactsKey())
+    assertEq(spirvBase.exitCode, 0)
+    assertEq(spirvElided.exitCode, 0)
+    assertEq(spirvFacts.exitCode, 0)
+    assert(stringLength(listGet(spirvElided.outputLines, 0)) < stringLength(listGet(spirvBase.outputLines, 0)))
+    assertEq(listGet(spirvFacts.outputLines, 0), listGet(spirvElided.outputLines, 0))
+
+    let tampered = flipByteInPayload(proved.factsText, stringLength(proved.factsText) / 2)
+    var tamperedFiles: List<SourceFile> = listNew()
+    listPush(edit tamperedFiles, SourceFile("demo.sal", mixedSource))
+    listPush(edit tamperedFiles, SourceFile("gpu.facts", tampered))
+    for gpuTarget in ["wgsl", "glsl", "spirv", "msl", "hlsl", "cuda"]
+      let rejected = runVirtualWithKey("emit " + gpuTarget + " --proofs gpu.facts demo.sal", tamperedFiles, testFactsKey())
+      assert(rejected.exitCode != 0)
+    end
+
+    let unguardedSource = gpuUnguardedStorageSource()
+    let unguardedProved = runProveExportWithKey(unguardedSource, testFactsKey())
+    assertEq(unguardedProved.outcome.exitCode, 0)
+    assert(startsWith(unguardedProved.factsText, factsFormatVersion() + "\n"))
+    var unguardedFiles: List<SourceFile> = listNew()
+    listPush(edit unguardedFiles, SourceFile("demo.sal", unguardedSource))
+    listPush(edit unguardedFiles, SourceFile("unguarded.facts", unguardedProved.factsText))
+    for gpuTarget in ["wgsl", "glsl", "spirv", "msl", "hlsl", "cuda"]
+      let plainOutcome = runVirtualWithKey("emit " + gpuTarget + " demo.sal", unguardedFiles, testFactsKey())
+      let elidedOutcome = runVirtualWithKey("emit " + gpuTarget + " --elide-proved demo.sal", unguardedFiles, testFactsKey())
+      let factsOutcome = runVirtualWithKey("emit " + gpuTarget + " --proofs unguarded.facts demo.sal", unguardedFiles, testFactsKey())
+      assertEq(plainOutcome.exitCode, 0)
+      assertEq(elidedOutcome.exitCode, 0)
+      assertEq(factsOutcome.exitCode, 0)
+      assertEq(listGet(elidedOutcome.outputLines, 0), listGet(plainOutcome.outputLines, 0))
+      assertEq(listGet(factsOutcome.outputLines, 0), listGet(plainOutcome.outputLines, 0))
+    end
+  end
+
+  test "A1 Finding 4: web, ios, and android bundle builds verify and apply --proofs and fail closed on tamper" effects [alloc]
+  do
+    let webSource = provedArithSource() + "\n" + gpuMixedBoundsSource()
+    let webProved = runProveExportWithKey(webSource, testFactsKey())
+    assertEq(webProved.outcome.exitCode, 0)
+    var webFiles: List<SourceFile> = listNew()
+    listPush(edit webFiles, SourceFile("demo.sal", webSource))
+    listPush(edit webFiles, SourceFile("web.facts", webProved.factsText))
+
+    let webBasePlan = match buildVirtualPlanWithKey("build --target web -o dist-web demo.sal", webFiles, testFactsKey())
+      case Ok(plan)
+        plan
+      case Err(reason)
+        assertEq(reason, "")
+        BundlePlan("web", "dist-web", listNew(), listNew())
+    end
+    let webFactsPlan = match buildVirtualPlanWithKey("build --target web --proofs web.facts -o dist-web demo.sal", webFiles, testFactsKey())
+      case Ok(plan)
+        plan
+      case Err(reason)
+        assertEq(reason, "")
+        BundlePlan("web", "dist-web", listNew(), listNew())
+    end
+    assert(planArtifactLength(webFactsPlan, ".wasm") < planArtifactLength(webBasePlan, ".wasm"))
+    assert(planArtifactLength(webFactsPlan, ".wgsl") < planArtifactLength(webBasePlan, ".wgsl"))
+    assert(planArtifactLength(webFactsPlan, ".glsl") < planArtifactLength(webBasePlan, ".glsl"))
+
+    let gpuSource = gpuMixedBoundsSource()
+    let gpuProved = runProveExportWithKey(gpuSource, testFactsKey())
+    assertEq(gpuProved.outcome.exitCode, 0)
+    var mobileFiles: List<SourceFile> = listNew()
+    listPush(edit mobileFiles, SourceFile("demo.sal", gpuSource))
+    listPush(edit mobileFiles, SourceFile("mobile.facts", gpuProved.factsText))
+
+    let iosBasePlan = match buildVirtualPlanWithKey("build --target ios -o dist-ios demo.sal", mobileFiles, testFactsKey())
+      case Ok(plan)
+        plan
+      case Err(reason)
+        assertEq(reason, "")
+        BundlePlan("ios", "dist-ios", listNew(), listNew())
+    end
+    let iosFactsPlan = match buildVirtualPlanWithKey("build --target ios --proofs mobile.facts -o dist-ios demo.sal", mobileFiles, testFactsKey())
+      case Ok(plan)
+        plan
+      case Err(reason)
+        assertEq(reason, "")
+        BundlePlan("ios", "dist-ios", listNew(), listNew())
+    end
+    assert(planArtifactLength(iosFactsPlan, ".metal") < planArtifactLength(iosBasePlan, ".metal"))
+
+    let androidBasePlan = match buildVirtualPlanWithKey("build --target android -o dist-android demo.sal", mobileFiles, testFactsKey())
+      case Ok(plan)
+        plan
+      case Err(reason)
+        assertEq(reason, "")
+        BundlePlan("android", "dist-android", listNew(), listNew())
+    end
+    let androidFactsPlan = match buildVirtualPlanWithKey("build --target android --proofs mobile.facts -o dist-android demo.sal", mobileFiles, testFactsKey())
+      case Ok(plan)
+        plan
+      case Err(reason)
+        assertEq(reason, "")
+        BundlePlan("android", "dist-android", listNew(), listNew())
+    end
+    assert(planArtifactLength(androidFactsPlan, ".spv") < planArtifactLength(androidBasePlan, ".spv"))
+
+    let tamperedWeb = flipByteInPayload(webProved.factsText, stringLength(webProved.factsText) / 2)
+    var badWebFiles: List<SourceFile> = listNew()
+    listPush(edit badWebFiles, SourceFile("demo.sal", webSource))
+    listPush(edit badWebFiles, SourceFile("web.facts", tamperedWeb))
+    assert(runVirtualWithKey("build --target web --proofs web.facts -o dist-web demo.sal", badWebFiles, testFactsKey()).exitCode != 0)
+
+    let tamperedMobile = flipByteInPayload(gpuProved.factsText, stringLength(gpuProved.factsText) / 2)
+    var badMobileFiles: List<SourceFile> = listNew()
+    listPush(edit badMobileFiles, SourceFile("demo.sal", gpuSource))
+    listPush(edit badMobileFiles, SourceFile("mobile.facts", tamperedMobile))
+    assert(runVirtualWithKey("build --target ios --proofs mobile.facts -o dist-ios demo.sal", badMobileFiles, testFactsKey()).exitCode != 0)
+    assert(runVirtualWithKey("build --target android --proofs mobile.facts -o dist-android demo.sal", badMobileFiles, testFactsKey()).exitCode != 0)
+  end
+
+  test "A1 exact GPU shader name matching never strips suffix-matching CPU functions from CPU FIR" effects [alloc]
+  do
+    let contractFreeCollision = "namespace outer.demo\n" + "  gpu compute(workgroup = (64, 1, 1)) function run(edit shared: Workgroup<Float32>)\n" + "  do\n" + "    let lane = localInvocationIndex()\n" + "    workgroupWriteAt(edit shared, lane, 1.0 as Float32)\n" + "  end\n" + "end\n" + "namespace demo\n" + "  function run(denominator: Int64) returns Int64\n" + "  do\n" + "    return 10 / denominator\n" + "  end\n" + "end\n"
+    var proofSources: List<String> = listNew()
+    listPush(edit proofSources, contractFreeCollision)
+    let loaded = prove::source::loadProofSources(proofSources)
+    assert(isSome(prove::facts_bridge::findFirFunctionByName(loaded.module, "demo::run")))
+    let rejected = runProveExportWithKey(contractFreeCollision, testFactsKey())
+    assert(rejected.outcome.exitCode != 0)
+    assert(containsText(joinText(rejected.outcome.outputLines, "\n"), "demo::run"))
+    assertEq(rejected.factsText, "")
+  end
+end

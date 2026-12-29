@@ -102,7 +102,10 @@ fi
 
 list_rt_os_sources() {
     local f
-    for f in runtime/sal/rt_os_*.sal; do
+    {
+        printf '%s\n' "runtime/sal/epoch_wake.sal"
+  printf '%s\n' "runtime/sal/host_interface.sal"
+        for f in runtime/sal/rt_os_*.sal; do
         [[ $f == *_tests.sal ]] && continue
         if [[ $host_triple == *windows* || $host_triple == *mingw* || $host_triple == *msvc* ]]; then
             [[ $f == *poller_epoll.sal || $f == *poller_kqueue.sal ]] && continue
@@ -111,8 +114,9 @@ list_rt_os_sources() {
         else
             [[ $f == *poller_kqueue.sal || $f == *rt_os_windows*.sal ]] && continue
         fi
-        printf '%s\n' "$f"
-    done | sort
+            printf '%s\n' "$f"
+        done
+    } | sort
 }
 
 # Compatibility patch only when bootstrapping from an older seed that predates

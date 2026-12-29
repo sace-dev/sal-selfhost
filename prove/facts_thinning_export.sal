@@ -1,0 +1,319 @@
+namespace prove.facts_bridge
+  use types::facts
+
+  use types::fir
+
+  use util::text
+
+  use prove::driver
+
+  use prove::facts_thinning_bounds
+
+  use prove::types
+
+  -- Production Wave 4A/4C thinning-fact exporter: extracts proved `FactUnreachableError`,
+  -- `FactUnreachableNone`, and `FactValueRange` records from proved FIR obligations with
+  -- honest `TrustCertified` / `TrustSmt` provenance.
+  -- 4A variant facts always carry the exact 1-based preorder `FirExpressionMatch` ordinal
+  -- (`matchOrdinal > 0`, never `0`), matching `ir::thinning_variant` (`MirMatch` ordinal) 1-to-1.
+  -- 4C range facts only accumulate from unconditional top-level clauses/checks before any
+  -- control-flow split (`if`, `match`, loop, or `return`).
+  private record ThinningExportWalk
+    functionName: String
+    facts: List<ProvedFact>
+    variableNames: Map<Int, String>
+    variableTypes: Map<Int, FirType>
+    records: List<FactRecord>
+    bounds: List<BoundAccumulator>
+    matchOrdinal: Int
+    sawControlSplit: Bool
+  end
+
+  private function provedSiteTrust(walk: ThinningExportWalk, siteId: UInt32) returns Option<FactTrustLevel>
+  do
+    for index in 0..listLength(walk.facts)
+      let item = listGet(walk.facts, index)
+      if item.owner.kind == OwnerFunction and item.owner.name == walk.functionName and item.site == siteId
+        return match item.trust
+          case types::fir::TrustSmt
+            Some(types::facts::TrustSmt)
+          else
+            Some(TrustCertified)
+        end
+      end
+    end
+    return None
+  end
+
+  private function choiceSubjectFor(walk: ThinningExportWalk, scrutinee: FirExpression) returns String
+  do
+    return match scrutinee
+      case FirExpressionVariable(variableId)
+        let key = variableId as Int
+        if mapHas(walk.variableTypes, key)
+          match mapGet(walk.variableTypes, key)
+            case FirTypeChoice(name)
+              name
+            else
+              ""
+          end
+        else
+          ""
+        end
+      case FirExpressionConstructor(valueType, _, _)
+        match valueType
+          case FirTypeChoice(name)
+            name
+          else
+            ""
+        end
+      else
+        ""
+    end
+  end
+
+  private function resolveBoolConstant(expression: FirExpression, constants: Map<Int, Bool>) returns Option<Bool>
+  do
+    return match expression
+      case FirExpressionLiteral(literal)
+        match literal
+          case FirLiteralBool(flag)
+            Some(flag)
+          else
+            None
+        end
+      case FirExpressionVariable(variableId)
+        let key = variableId as Int
+        if mapHas(constants, key)
+          Some(mapGet(constants, key))
+        else
+          None
+        end
+      case FirExpressionPrimitive(primitive, arguments)
+        if primitive == FirPrimitiveNot
+          match arguments
+            case FirCons(head, tail)
+              match unbox(tail)
+                case FirNil
+                  match resolveBoolConstant(unbox(head), constants)
+                    case Some(flag)
+                      Some(not flag)
+                    case None
+                      None
+                  end
+                else
+                  None
+              end
+            case FirNil
+              None
+          end
+        else
+          None
+        end
+      else
+        None
+    end
+  end
+
+  private function armProvedUnreachableWith(
+    walk: ThinningExportWalk,
+    body: FirExpression,
+    edit constants: Map<Int, Bool>
+  ) returns Option<FactTrustLevel>
+    effects [alloc]
+  do
+    return match body
+      case FirExpressionCheck(site, condition, _, continuation)
+        match resolveBoolConstant(unbox(condition), constants)
+          case Some(flag)
+            if not flag
+              provedSiteTrust(walk, site)
+            else
+              armProvedUnreachableWith(walk, unbox(continuation), edit constants)
+            end
+          case None
+            armProvedUnreachableWith(walk, unbox(continuation), edit constants)
+        end
+      case FirExpressionLet(bindings, value, nextBody)
+        match bindings
+          case FirCons(head, tail)
+            match unbox(tail)
+              case FirNil
+                match resolveBoolConstant(unbox(value), constants)
+                  case Some(flag)
+                    mapSet(edit constants, unbox(head).variableId as Int, flag)
+                  case None
+                end
+              else
+            end
+          case FirNil
+        end
+        match armProvedUnreachableWith(walk, unbox(value), edit constants)
+          case Some(trust)
+            Some(trust)
+          case None
+            armProvedUnreachableWith(walk, unbox(nextBody), edit constants)
+        end
+      else
+        None
+    end
+  end
+
+  private function armProvedUnreachable(walk: ThinningExportWalk, body: FirExpression) returns Option<FactTrustLevel>
+    effects [alloc]
+  do
+    var constants: Map<Int, Bool> = mapNew()
+    return armProvedUnreachableWith(walk, body, edit constants)
+  end
+
+  private function collectFirBodyThinning(edit walk: ThinningExportWalk, expression: FirExpression) effects [alloc]
+  do
+    match expression
+      case FirExpressionLet(bindings, value, body)
+        var cursor = bindings
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let binding = unbox(head)
+              let key = binding.variableId as Int
+              if binding.hint != ""
+                mapSet(edit walk.variableNames, key, binding.hint)
+              end
+              mapSet(edit walk.variableTypes, key, binding.valueType)
+              cursor = unbox(tail)
+          end
+        end
+        collectFirBodyThinning(edit walk, unbox(value))
+        collectFirBodyThinning(edit walk, unbox(body))
+      case FirExpressionCheck(site, condition, _, continuation)
+        if not walk.sawControlSplit
+          match provedSiteTrust(walk, site)
+            case Some(trust)
+              let context = BoundScanContext(walk.variableNames, trust == types::facts::TrustSmt)
+              recordFirComparisonBound(edit walk.bounds, context, unbox(condition))
+            case None
+          end
+        end
+        collectFirBodyThinning(edit walk, unbox(continuation))
+      case FirExpressionMatch(scrutinee, arms)
+        walk.matchOrdinal = walk.matchOrdinal + 1
+        let matchSiteOrdinal = walk.matchOrdinal
+        let choiceName = choiceSubjectFor(walk, unbox(scrutinee))
+        walk.sawControlSplit = true
+        collectFirBodyThinning(edit walk, unbox(scrutinee))
+        var armCursor = arms
+        while true
+          match armCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let arm = unbox(head)
+              match arm.pattern
+                case FirPatternVariant(name, _, _)
+                  let isErrorVariant = name == "Err" or name == "Error" or endsWith(name, "__Err") or endsWith(name, "__Error") or endsWith(name, "::Err") or endsWith(name, "::Error")
+                  let isNoneVariant = name == "None" or endsWith(name, "__None") or endsWith(name, "::None")
+                  if choiceName != "" and (isErrorVariant or isNoneVariant)
+                    match armProvedUnreachable(walk, arm.body)
+                      case Some(trust)
+                        let factKind = if isNoneVariant
+                          FactUnreachableNone
+                        else
+                          FactUnreachableError
+                        end
+                        listPush(edit walk.records, FactRecord(walk.functionName, matchSiteOrdinal, factKind, trust, choiceName))
+                      case None
+                    end
+                  end
+                else
+              end
+              collectFirBodyThinning(edit walk, arm.body)
+              armCursor = unbox(tail)
+          end
+        end
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        walk.sawControlSplit = true
+        collectFirBodyThinning(edit walk, unbox(condition))
+        collectFirBodyThinning(edit walk, unbox(thenBranch))
+        collectFirBodyThinning(edit walk, unbox(elseBranch))
+      case FirExpressionForRange(_, _, _, _, _, _, _, body)
+        walk.sawControlSplit = true
+        collectFirBodyThinning(edit walk, unbox(body))
+      case FirExpressionWhile(_, _, _, _, body, _, _)
+        walk.sawControlSplit = true
+        collectFirBodyThinning(edit walk, unbox(body))
+      case FirExpressionReturn(value)
+        walk.sawControlSplit = true
+        collectFirBodyThinning(edit walk, unbox(value))
+      else
+        return
+    end
+  end
+
+  function appendThinningFacts(edit records: List<FactRecord>, moduleValue: FirModule, report: ProveReport)
+    effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let routine = unbox(head)
+          var names: Map<Int, String> = mapNew()
+          var valueTypes: Map<Int, FirType> = mapNew()
+          var parameterCursor = routine.parameters
+          while true
+            match parameterCursor
+              case FirNil
+                break
+              case FirCons(parameterHead, parameterTail)
+                let binding = unbox(parameterHead).binding
+                let key = binding.variableId as Int
+                if binding.hint != ""
+                  mapSet(edit names, key, binding.hint)
+                end
+                mapSet(edit valueTypes, key, binding.valueType)
+                parameterCursor = unbox(parameterTail)
+            end
+          end
+          var walk = ThinningExportWalk(routine.name, report.facts, names, valueTypes, records, listNew(), 0, false)
+          var clauseCursor = routine.ensuresClauses
+          while true
+            match clauseCursor
+              case FirNil
+                break
+              case FirCons(clauseHead, clauseTail)
+                let clause = unbox(clauseHead)
+                match clause.site
+                  case Some(siteId)
+                    match provedSiteTrust(walk, siteId)
+                      case Some(trust)
+                        let context = BoundScanContext(walk.variableNames, trust == types::facts::TrustSmt)
+                        recordFirComparisonBound(edit walk.bounds, context, clause.body)
+                      case None
+                    end
+                  case None
+                end
+                clauseCursor = unbox(clauseTail)
+            end
+          end
+          collectFirBodyThinning(edit walk, routine.body)
+          records = walk.records
+          for index in 0..listLength(walk.bounds)
+            let entry = listGet(walk.bounds, index)
+            if entry.hasLower and entry.hasUpper and entry.lowerValue <= entry.upperValue
+              let trust = if entry.usedSmt
+                types::facts::TrustSmt
+              else
+                TrustCertified
+              end
+              listPush(edit records, FactRecord(routine.name, 0, FactValueRange(entry.lowerValue, entry.upperValue), trust, entry.variableName))
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+end

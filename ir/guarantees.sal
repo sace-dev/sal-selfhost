@@ -1,0 +1,194 @@
+namespace ir.guarantees
+  use types::mir
+
+  choice GuaranteeKind
+    GuaranteeAllocationZero
+    GuaranteeReferenceCountZero
+    GuaranteeLocksZero
+    GuaranteeNoRecursion
+    GuaranteeStaticScratch(maximumBytes: Int)
+    GuaranteeDeterministic
+  end
+
+  record GuaranteeSpecification
+    kind: GuaranteeKind
+    clauseName: String
+  end
+
+  record FunctionGuarantee
+    functionName: String
+    clauses: List<GuaranteeKind>
+  end
+
+  record GuaranteeViolation
+    functionName: String
+    calleePath: String
+    clauseName: String
+    detail: String
+  end
+
+  function guaranteeClauseName(kind: GuaranteeKind) returns String effects [alloc]
+  do
+    return match kind
+      case GuaranteeAllocationZero
+        "alloc = 0"
+      case GuaranteeReferenceCountZero
+        "rc = 0"
+      case GuaranteeLocksZero
+        "locks = 0"
+      case GuaranteeNoRecursion
+        "no_recursion"
+      case GuaranteeStaticScratch(maximumBytes)
+        "static_scratch <= " + util::text::integerText(maximumBytes)
+      case GuaranteeDeterministic
+        "deterministic"
+    end
+  end
+
+  private function findResourceWitness(graph: ModuleCallGraph, start: Int, slot: Int) returns Option<GuaranteeViolation>
+    effects [alloc]
+  do
+    let owner = listGet(graph.summaries, start).name
+    let clauses = ["alloc = 0", "rc = 0", "locks = 0", "deterministic", ""]
+    var visited = filledList(listLength(graph.summaries), 0)
+    var queue = filledList(1, start)
+    var paths = filledList(1, owner)
+    listSet(edit visited, start, 1)
+    var head = 0
+    while head < listLength(queue)
+      let current = listGet(queue, head)
+      let path = listGet(paths, head)
+      head = head + 1
+      let detail = listGet(listGet(graph.summaries, current).details, slot)
+      if detail != ""
+        return Some(GuaranteeViolation(owner, path, arrayGet(clauses, slot), detail))
+      end
+      for edge in listGet(graph.edgeOffsets, current)..listGet(graph.edgeOffsets, current + 1)
+        let neighbor = listGet(graph.edgeTargets, edge)
+        if listGet(visited, neighbor) == 0
+          listSet(edit visited, neighbor, 1)
+          listPush(edit queue, neighbor)
+          listPush(edit paths, path + " -> " + listGet(graph.summaries, neighbor).name)
+        end
+      end
+    end
+    return None
+  end
+
+  private function checkSubgraph(graph: ModuleCallGraph, start: Int, kind: GuaranteeKind) returns Option<GuaranteeViolation>
+    effects [alloc]
+  do
+    let owner = listGet(graph.summaries, start).name
+    let clause = guaranteeClauseName(kind)
+    let count = listLength(graph.summaries)
+    var states = filledList(count, 0)
+    var bestScratch = filledList(count, scratchZero())
+    var bestPaths = filledList(count, "")
+    var vertices = filledList(count, 0)
+    var edges = filledList(count, 0)
+    listSet(edit states, start, 1)
+    listSet(edit vertices, 0, start)
+    listSet(edit edges, 0, listGet(graph.edgeOffsets, start))
+    var depth = 1
+    while depth > 0
+      let current = listGet(vertices, depth - 1)
+      let cursor = listGet(edges, depth - 1)
+      let limit = listGet(graph.edgeOffsets, current + 1)
+      if cursor < limit
+        listSet(edit edges, depth - 1, cursor + 1)
+        let neighbor = listGet(graph.edgeTargets, cursor)
+        if listGet(states, neighbor) == 1
+          var cycle = ""
+          for slot in 0..depth
+            cycle = cycle + listGet(graph.summaries, listGet(vertices, slot)).name + " -> "
+          end
+          cycle = cycle + listGet(graph.summaries, neighbor).name
+          return Some(GuaranteeViolation(owner, cycle, clause, "recursive call cycle detected: " + cycle))
+        else if listGet(states, neighbor) == 0
+          listSet(edit states, neighbor, 1)
+          listSet(edit vertices, depth, neighbor)
+          listSet(edit edges, depth, listGet(graph.edgeOffsets, neighbor))
+          depth = depth + 1
+        end
+      else
+        var heaviest = scratchZero()
+        var chosen = -1
+        for edge in listGet(graph.edgeOffsets, current)..limit
+          let neighbor = listGet(graph.edgeTargets, edge)
+          let candidate = listGet(bestScratch, neighbor)
+          if candidate.overflow and not heaviest.overflow or not heaviest.overflow and candidate.bytes > heaviest.bytes
+            heaviest = candidate
+            chosen = neighbor
+          end
+        end
+        let summary = listGet(graph.summaries, current)
+        listSet(edit bestScratch, current, checkedAddScratch(summary.localScratch, heaviest))
+        var path = summary.name
+        if chosen >= 0
+          path = path + " -> " + listGet(bestPaths, chosen)
+        end
+        listSet(edit bestPaths, current, path)
+        listSet(edit states, current, 2)
+        depth = depth - 1
+      end
+    end
+    match findResourceWitness(graph, start, 4)
+      case Some(witness)
+        return Some(GuaranteeViolation(owner, witness.calleePath, clause, witness.detail))
+      case None
+    end
+    match kind
+      case GuaranteeStaticScratch(maximumBytes)
+        let total = listGet(bestScratch, start)
+        if total.overflow
+          return Some(GuaranteeViolation(owner, listGet(bestPaths, start), clause, "static scratch calculation overflowed or encountered unknown type layout"))
+        end
+        if total.bytes > maximumBytes
+          return Some(GuaranteeViolation(owner, listGet(bestPaths, start), clause, "estimated static scratch " + util::text::integerText(total.bytes) + " bytes exceeds limit " + util::text::integerText(maximumBytes) + " bytes"))
+        end
+      else
+    end
+    return None
+  end
+
+  function checkModuleGuarantees(module: MirModule, guarantees: List<FunctionGuarantee>) returns List<GuaranteeViolation>
+    effects [alloc]
+  do
+    let graph = buildCallGraph(module)
+    var violations: List<GuaranteeViolation> = listNew()
+    for index in 0..listLength(guarantees)
+      let requirement = listGet(guarantees, index)
+      let start = util::text_index::textPosition(graph.namePositions, requirement.functionName)
+      for clauseIndex in 0..listLength(requirement.clauses)
+        let kind = listGet(requirement.clauses, clauseIndex)
+        let clause = guaranteeClauseName(kind)
+        let found = if util::text_index::textPosition(graph.duplicateNames, requirement.functionName) >= 0
+          Some(GuaranteeViolation(requirement.functionName, requirement.functionName, clause, "duplicate function definition `" + requirement.functionName + "` in MIR module fails closed"))
+        else if graph.firstDuplicate != ""
+          Some(GuaranteeViolation(requirement.functionName, requirement.functionName, clause, "MIR module contains duplicate function `" + graph.firstDuplicate + "` and fails closed"))
+        else if start < 0
+          Some(GuaranteeViolation(requirement.functionName, requirement.functionName, clause, "function `" + requirement.functionName + "` not found in MIR module"))
+        else
+          match kind
+            case GuaranteeAllocationZero
+              findResourceWitness(graph, start, 0)
+            case GuaranteeReferenceCountZero
+              findResourceWitness(graph, start, 1)
+            case GuaranteeLocksZero
+              findResourceWitness(graph, start, 2)
+            case GuaranteeDeterministic
+              findResourceWitness(graph, start, 3)
+            else
+              checkSubgraph(graph, start, kind)
+          end
+        end
+        match found
+          case Some(violation)
+            listPush(edit violations, violation)
+          case None
+        end
+      end
+    end
+    return violations
+  end
+end

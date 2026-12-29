@@ -1,0 +1,191 @@
+namespace stdlib.http
+  private function expectFormatted(result: Result<String, SseError>) returns String
+  do
+    return match result
+      case Ok(text)
+        text
+      case Err(_)
+        assert(false)
+        ""
+    end
+  end
+
+  private function expectWriterError(result: Result<SseWriter, SseError>) returns Option<SseError>
+  do
+    return match result
+      case Ok(_)
+        None
+      case Err(problem)
+        Some(problem)
+    end
+  end
+
+  private function stringWithNullByte(prefix: String, suffix: String) returns String effects [alloc]
+  do
+    var raw = bytesFromString(prefix)
+    bytesPush(edit raw, 0 as UInt8)
+    bytesAppend(edit raw, bytesFromString(suffix))
+    return bytesToString(raw)
+  end
+
+  test "stdlib.http sseResponseHeaders provides standard RFC 8895 event-stream headers" effects [alloc]
+  do
+    let headers = sseResponseHeaders()
+    assertEq(listLength(headers), 3)
+    assertEq(listGet(headers, 0), Header(name: "Content-Type", value: "text/event-stream"))
+    assertEq(listGet(headers, 1), Header(name: "Cache-Control", value: "no-cache"))
+    assertEq(listGet(headers, 2), Header(name: "Connection", value: "keep-alive"))
+  end
+
+  test "stdlib.http formatSseEvent handles single-line, event, id, retry, and multi-line data" effects [alloc]
+  do
+    let simple = expectFormatted(formatSseEvent(sseEvent("hello world")))
+    assertEq(simple, "data: hello world\n\n")
+
+    let full = expectFormatted(formatSseEvent(SseEvent(eventName: "token", data: "delta-1", eventId: "evt-42", retryMilliseconds: Some(1500))))
+    assertEq(full, "event: token\nid: evt-42\nretry: 1500\ndata: delta-1\n\n")
+
+    let zeroRetry = expectFormatted(formatSseEvent(SseEvent(eventName: "", data: "immediate", eventId: "", retryMilliseconds: Some(0))))
+    assertEq(zeroRetry, "retry: 0\ndata: immediate\n\n")
+
+    let multiLf = expectFormatted(formatSseEvent(sseEvent("line one\nline two\nline three")))
+    assertEq(multiLf, "data: line one\ndata: line two\ndata: line three\n\n")
+
+    let multiCrlf = expectFormatted(formatSseEvent(sseEvent("alpha\r\nbeta\rgamma\r\n")))
+    assertEq(multiCrlf, "data: alpha\ndata: beta\ndata: gamma\ndata: \n\n")
+
+    let emptyData = expectFormatted(formatSseEvent(sseEvent("")))
+    assertEq(emptyData, "data: \n\n")
+
+    -- Embedded field-looking lines in data stay safely scoped to data: prefixes.
+    let safeData = expectFormatted(formatSseEvent(sseEvent("ok\r\nevent: forged\nid: 999")))
+    assertEq(safeData, "data: ok\ndata: event: forged\ndata: id: 999\n\n")
+  end
+
+  test "stdlib.http formatSseComment handles keepalives and rejects CRLF/LF/NUL injection" effects [alloc]
+  do
+    assertEq(formatSseComment("keepalive"), Ok(": keepalive\n"))
+    assertEq(formatSseComment(""), Ok(":\n"))
+    assertEq(formatSseComment("bad\ndata: injected"), Err(SseError::HeaderInjection))
+    assertEq(formatSseComment("bad\r\nevent: evil"), Err(SseError::HeaderInjection))
+    assertEq(formatSseComment("bad\rcomment"), Err(SseError::HeaderInjection))
+    assertEq(formatSseComment(stringWithNullByte("bad", "null")), Err(SseError::HeaderInjection))
+  end
+
+  test "stdlib.http SSE formatting and writer reject header injection, negative retry, and closed writes" effects [alloc]
+  do
+    assertEq(formatSseEvent(SseEvent(eventName: "ping\r\ndata: evil", data: "ok", eventId: "", retryMilliseconds: None)), Err(SseError::HeaderInjection))
+    assertEq(formatSseEvent(SseEvent(eventName: "ping\n", data: "ok", eventId: "", retryMilliseconds: None)), Err(SseError::HeaderInjection))
+    assertEq(formatSseEvent(SseEvent(eventName: "ok", data: "ok", eventId: "id\r\nevent: x", retryMilliseconds: None)), Err(SseError::HeaderInjection))
+    assertEq(formatSseEvent(SseEvent(eventName: "ok", data: "ok", eventId: stringWithNullByte("id", "zero"), retryMilliseconds: None)), Err(SseError::HeaderInjection))
+    assertEq(formatSseEvent(SseEvent(eventName: "ok", data: "ok", eventId: "", retryMilliseconds: Some(-1))), Err(SseError::InvalidRetry))
+
+    var badValueHeaders: List<Header> = listNew()
+    listPush(edit badValueHeaders, Header(name: "X-Stream", value: "ok\r\nX-Injected: 1"))
+    assertEq(expectWriterError(sseWriterWithHeaders(badValueHeaders)), Some(SseError::HeaderInjection))
+
+    var badNameHeaders: List<Header> = listNew()
+    listPush(edit badNameHeaders, Header(name: "Bad:Name", value: "ok"))
+    assertEq(expectWriterError(sseWriterWithHeaders(badNameHeaders)), Some(SseError::HeaderInjection))
+
+    var emptyNameHeaders: List<Header> = listNew()
+    listPush(edit emptyNameHeaders, Header(name: "", value: "ok"))
+    assertEq(expectWriterError(sseWriterWithHeaders(emptyNameHeaders)), Some(SseError::HeaderInjection))
+
+    var writer = sseWriterNew()
+    assertEq(sseWriterSendComment(edit writer, "open"), Ok())
+    assertEq(sseWriterSendEvent(edit writer, sseNamedEvent("status", "ready")), Ok())
+    assertEq(writer.eventCount, 1)
+    assertEq(writer.commentCount, 1)
+    sseWriterClose(edit writer)
+    assertEq(sseWriterSendEvent(edit writer, sseEvent("late")), Err(SseError::WriterClosed))
+    assertEq(sseWriterSendComment(edit writer, "late"), Err(SseError::WriterClosed))
+  end
+
+  test "stdlib.http SseWriter round-trips through stdlib.ai SSE parser and live HTTP server exchange" effects [alloc, io, net]
+  do
+    var extraHeaders: List<Header> = listNew()
+    listPush(edit extraHeaders, Header(name: "X-Accel-Buffering", value: "no"))
+    var writer = match sseWriterWithHeaders(extraHeaders)
+      case Ok(created)
+        created
+      case Err(_)
+        assert(false)
+        sseWriterNew()
+    end
+    assertEq(sseWriterSendComment(edit writer, "heartbeat"), Ok())
+    assertEq(sseWriterSendEvent(edit writer, SseEvent(eventName: "update", data: "row-1\nrow-2", eventId: "seq-1", retryMilliseconds: Some(2500))), Ok())
+    assertEq(sseWriterSendEvent(edit writer, sseEvent("[DONE]")), Ok())
+
+    -- Verify streamed bytes parse cleanly via the WHATWG SSE parser in stdlib.ai.
+    var parser = stdlib::ai::sseParserNew()
+    let parsed = stdlib::ai::sseFeedChunk(edit parser, bytesToString(sseWriterBytes(writer)))
+    assertEq(listLength(parsed), 2)
+    let firstEvent = listGet(parsed, 0)
+    assertEq(firstEvent.event, "update")
+    assertEq(firstEvent.data, "row-1\nrow-2")
+    assertEq(firstEvent.id, "seq-1")
+    assertEq(firstEvent.isDone, false)
+    let secondEvent = listGet(parsed, 1)
+    assertEq(secondEvent.event, "message")
+    assertEq(secondEvent.data, "[DONE]")
+    assertEq(secondEvent.isDone, true)
+
+    -- Verify live loopback streaming over stdlib.http HttpServer / HttpExchange.
+    let beforeHandles = openCount()
+    var server = match serverBind("127.0.0.1:0")
+      case Ok(bound)
+        bound
+      case Err(_)
+        assert(false)
+        HttpServer(handle: 0)
+    end
+    let port = match serverPort(edit server)
+      case Ok(boundPort)
+        boundPort
+      case Err(_)
+        assert(false)
+        0
+    end
+    let url = stringConcat(stringConcat("http://127.0.0.1:", stdlib::text::formatInt64(port)), "/events")
+    let emptyHeaders: List<Header> = listNew()
+    let pending = match requestStart(defaultConfig(), HttpRequestSpec(method: "GET", url: url, headers: emptyHeaders, body: bytesNew()))
+      case Ok(started)
+        started
+      case Err(_)
+        assert(false)
+        PendingRequest(handle: 0)
+    end
+    let exchange = match serverAccept(edit server, 10000)
+      case Ok(accepted)
+        accepted
+      case Err(_)
+        assert(false)
+        HttpExchange(
+          handle: 0,
+          method: "",
+          path: "",
+          headers: listNew(),
+          body: bytesNew(),
+          tls: TlsInfo(isTls: false, isPostQuantum: false, negotiatedGroup: "", cipherSuite: ""),
+        )
+    end
+    assertEq(sseWriterRespond(take writer, take exchange), Ok())
+    let response = match requestFinish(take pending)
+      case Ok(received)
+        received
+      case Err(_)
+        assert(false)
+        HttpResponse(
+          status: 0,
+          headers: listNew(),
+          body: bytesNew(),
+          tls: TlsInfo(isTls: false, isPostQuantum: false, negotiatedGroup: "", cipherSuite: ""),
+        )
+    end
+    assertEq(response.status, 200 as Int32)
+    assertEq(bytesToString(response.body), ": heartbeat\nevent: update\nid: seq-1\nretry: 2500\ndata: row-1\ndata: row-2\n\ndata: [DONE]\n\n")
+    assertEq(serverClose(take server), Ok())
+    assertEq(openCount(), beforeHandles)
+  end
+end

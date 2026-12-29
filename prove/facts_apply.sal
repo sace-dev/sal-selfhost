@@ -1,0 +1,366 @@
+namespace prove.facts_bridge
+  use types::facts
+
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use kernels::elide
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::check_lower
+
+  use ir::elide_apply
+
+  use ir::mir_util
+
+  use prove::cache
+
+  use prove::driver
+
+  use prove::elision
+
+  use prove::gpu_elision
+
+  use prove::gpu_elision_mir
+
+  use prove::gpu_elision_types
+
+  use prove::hmac
+
+  use prove::invariant_elision
+
+  use prove::keys
+
+  use prove::release_elision
+
+  use prove::source
+
+  use prove::types
+
+  -- Applies verified `SignedFactsBundle` records to lowered MIR modules and GPU shaders
+  -- strictly through `ir::elide_apply` and `CertifiedRawTable` (Ratchet 9 compliant).
+  record FactsApplyRequest
+    entries: List<String>
+    target: TargetCapabilities
+    executable: MirModule
+    allowSmt: Bool
+  end
+
+  private record ExactContractMatch
+    functionName: String
+    siteIndex: Int
+    canonicalSubject: String
+  end
+
+  private function bridgeElisionSecret() returns String
+  do
+    return "sal3-facts-bridge-elision-v1"
+  end
+
+  private function hasAdmittedSite(admitted: List<FactRecord>, functionName: String, siteIndex: Int) returns Option<FactRecord>
+  do
+    for index in 0..listLength(admitted)
+      let entry = listGet(admitted, index)
+      if entry.functionName == functionName and entry.siteIndex == siteIndex
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  private function collectAdmittedFirFacts(admitted: List<FactRecord>, moduleValue: FirModule) returns List<ProvedFact>
+    effects [alloc]
+  do
+    var certified: List<ProvedFact> = listNew()
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let routine = unbox(head)
+          var siteCursor = routine.sites
+          while true
+            match siteCursor
+              case FirNil
+                break
+              case FirCons(siteHead, siteTail)
+                let site = unbox(siteHead)
+                match hasAdmittedSite(admitted, routine.name, site.id as Int)
+                  case Some(entry)
+                    if entry.trust == TrustCertified and entry.kind == siteKindToFactKind(site.kind)
+                      listPush(edit certified, ProvedFact(ProofOwner(OwnerFunction, routine.name), site.id, site.kind, site.part, TrustTier0))
+                    end
+                  case None
+                end
+                siteCursor = unbox(siteTail)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return certified
+  end
+
+  private function hasExactSmtContractFact(admitted: List<FactRecord>, expected: ExactContractMatch) returns Bool
+  do
+    if expected.canonicalSubject == ""
+      return false
+    end
+    for index in 0..listLength(admitted)
+      let entry = listGet(admitted, index)
+      if entry.functionName == expected.functionName and entry.siteIndex == expected.siteIndex and entry.kind == FactTrapContract and entry.trust == types::facts::TrustSmt and entry.subject == expected.canonicalSubject
+        return true
+      end
+    end
+    return false
+  end
+
+  private function exactSmtContractOriginCount(admitted: List<FactRecord>, routine: FirFunction, origin: String) returns Int
+    effects [alloc]
+  do
+    if origin == ""
+      return 0
+    end
+    var matchedCount = 0
+    var cursor = routine.sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.kind == SiteEnsures and site.origin == origin
+            let expectedSubject = ir::fir_names::partText(site.part) + "|" + site.origin
+            if hasExactSmtContractFact(admitted, ExactContractMatch(routine.name, site.id as Int, expectedSubject))
+              matchedCount = matchedCount + 1
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return matchedCount
+  end
+
+  private function collectSmtContractSites(
+    admitted: List<FactRecord>,
+    moduleValue: FirModule,
+    executable: MirModule
+  ) returns MirSeq<ProvedSite>
+    effects [alloc]
+  do
+    var sites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let isGeneric = containsText(routine.name, "<") or startsWith(routine.name, "__sal_m_")
+          match findFirFunctionByName(moduleValue, routine.name)
+            case Some(firRoutine)
+              let scan = scanRoutineTraps(routine.body)
+              var trapCursor = scan.contractTraps
+              while true
+                match trapCursor
+                  case MirNil
+                    break
+                  case MirCons(trapHead, trapTail)
+                    let trap = unbox(trapHead)
+                    if not isNonEnsuresContractOrigin(trap.origin)
+                      let firMatches = exactSmtContractOriginCount(admitted, firRoutine, trap.origin)
+                      let executionCount = originOccurrenceCount(scan.contractCounts, trap.origin)
+                      if firMatches > 0 and executionCount == firMatches
+                        var query = elideQuery(FactSmtChecked, ElideEnsuresClause, isGeneric)
+                        query.allowSmt = true
+                        if decideElide(query).allow
+                          sites = MirCons(own(ProvedSite(routine.name, trap.index, trap.statement, query)), own(sites))
+                        end
+                      end
+                    end
+                    trapCursor = unbox(trapTail)
+                end
+              end
+            case None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(sites)
+  end
+
+  private function hasAdmittedGpuFact(admitted: List<FactRecord>, item: GpuBoundsObligation) returns Bool
+  do
+    for index in 0..listLength(admitted)
+      let entry = listGet(admitted, index)
+      if entry.trust == TrustCertified and entry.kind == FactTrapGpuBounds and entry.functionName == item.functionName and entry.siteIndex == item.nodeId and entry.subject == item.origin
+        return true
+      end
+    end
+    return false
+  end
+
+  private function filterGpuReportByFacts(admitted: List<FactRecord>, report: GpuBoundsReport) returns GpuBoundsReport
+    effects [alloc]
+  do
+    var kept: List<GpuBoundsObligation> = listNew()
+    for index in 0..listLength(report.obligations)
+      let item = listGet(report.obligations, index)
+      if item.elidable and hasAdmittedGpuFact(admitted, item)
+        listPush(edit kept, item)
+      end
+    end
+    return GpuBoundsReport(kept, listLength(kept), 0, 0)
+  end
+
+  private function signMergedSites(base: ProvedFactSet, extraSites: MirSeq<ProvedSite>) returns ProvedFactSet effects [alloc]
+  do
+    var sites = base.sites
+    var places: List<String> = listNew()
+    var existing = sites
+    while true
+      match existing
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          listPush(edit places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          existing = unbox(tail)
+      end
+    end
+    var cursor = extraSites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          sites = MirCons(own(site), own(sites))
+          listPush(edit places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(places) == 0
+      return noProvedFacts()
+    end
+    let hash = if base.currentHash != ""
+      base.currentHash
+    else
+      framedField("facts_bundle", "verified")
+    end
+    let signature = hmacText(bridgeElisionSecret(), "SAL-FACT-MAC\n" + hash + joinText(places, ""))
+    return ProvedFactSet(hash, hash, signature, Some(signature), sites)
+  end
+
+  private function certifiedArithOriginsForFacts(
+    moduleValue: FirModule,
+    facts: List<ProvedFact>
+  ) returns MirSeq<CertifiedFunctionOrigins>
+    effects [alloc]
+  do
+    var factCursor = FactCursor(listClone(facts), 0)
+    var entries: MirSeq<CertifiedFunctionOrigins> = MirNil
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          let ownedFacts = takeRoutineFacts(edit factCursor, concrete.name)
+          let isGeneric = containsText(concrete.name, "<") or startsWith(concrete.name, "__sal_m_")
+          let index = buildRoutineElisionIndex(ownedFacts, concrete.sites)
+          if listLength(ownedFacts) > 0 and not isGeneric and index.proofOnlyCertified
+            var origins: MirSeq<String> = MirNil
+            var siteCursor = concrete.sites
+            while true
+              match siteCursor
+                case FirNil
+                  break
+                case FirCons(siteHead, siteTail)
+                  let site = unbox(siteHead)
+                  if startsWith(site.origin, "arith:") or startsWith(site.origin, "cast:")
+                    let certified = indexedOriginCertifiedCount(index, site.origin, Overflow) > 0 or indexedOriginCertifiedCount(index, site.origin, DivZero) > 0 or indexedOriginCertifiedCount(index, site.origin, Cast) > 0
+                    if certified
+                      origins = MirCons(head: own(site.origin), tail: own(origins))
+                    end
+                  end
+                  siteCursor = unbox(siteTail)
+              end
+            end
+            match origins
+              case MirCons(_, _)
+                entries = MirCons(head: own(CertifiedFunctionOrigins(concrete.name, origins)), tail: own(entries))
+              case MirNil
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return entries
+  end
+
+  function applyVerifiedFactsToMir(
+    edit program: CheckedFlatProgram,
+    bundle: SignedFactsBundle,
+    request: FactsApplyRequest
+  ) returns ElidedReleaseResult
+    effects [alloc]
+  do
+    let admitted = filterFactsByTrust(bundle.facts, request.allowSmt)
+    let firRequest = CheckedFirRequest(request.entries, request.target, true)
+    let prepared = prepareFirFromChecked(edit program, firRequest)
+    let hasFir = listLength(prepared.errors) == 0 and listLength(prepared.skipped) == 0
+    var baseFacts = noProvedFacts()
+    var lowered = request.executable
+    if hasFir
+      let certifiedFacts = collectAdmittedFirFacts(admitted, prepared.moduleValue)
+      let syntheticReport = ProveReport(listNew(), certifiedFacts, listNew(), listNew(), listNew(), listNew(), newProofCache(""))
+      if request.target.id == TargetLlvm
+        let origins = certifiedArithOriginsForFacts(prepared.moduleValue, certifiedFacts)
+        lowered = match lowerCheckedForCertifiedOrigins(request.executable, request.target, origins)
+          case Ok(checked)
+            checked
+          case Err(_)
+            request.executable
+        end
+      end
+      baseFacts = elisionFacts(ElisionInputs(prepared.moduleValue, syntheticReport, lowered), bridgeElisionSecret())
+      let invariantSites = collectInvariantElisionSites(InvariantElisionInputs(program.index, prepared.moduleValue, syntheticReport, lowered))
+      baseFacts = signMergedSites(baseFacts, invariantSites)
+    end
+    let gpuReport = filterGpuReportByFacts(admitted, analyzeGpuMirBounds(program.index, lowered))
+    let gpuSites = collectGpuBoundsElisionSites(gpuReport, lowered)
+    var mergedFacts = signMergedSites(baseFacts, gpuSites)
+    if request.allowSmt and hasFir
+      let smtSites = collectSmtContractSites(admitted, prepared.moduleValue, lowered)
+      mergedFacts = signMergedSites(mergedFacts, smtSites)
+    end
+    let policy = ElisionPolicy(mergedFacts, request.allowSmt)
+    let certificates = collectProvedRawCertificatesWithPolicy(lowered, policy, request.target)
+    let elided = applyElisionWithPolicy(lowered, policy)
+    return ElidedReleaseResult(elided, certificates)
+  end
+
+  function applyVerifiedGpuFacts(
+    program: CheckedFlatProgram,
+    bundle: SignedFactsBundle,
+    executable: MirModule
+  ) returns MirModule
+    effects [alloc]
+  do
+    let admitted = filterFactsByTrust(bundle.facts, false)
+    let gpuReport = filterGpuReportByFacts(admitted, analyzeGpuMirBounds(program.index, executable))
+    let facts = gpuBoundsElisionFacts(gpuReport, executable)
+    return applyElision(executable, facts)
+  end
+end

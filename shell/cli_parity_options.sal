@@ -1,0 +1,426 @@
+namespace shell.cli_args
+  use util::text
+
+  use backends::formal::lean
+
+  use backends::formal::quint
+
+  use backends::wasm::wasm_emit
+
+  use prove::property_regression
+
+  use prove::solver_schedule
+
+  use shell::target_registry
+
+  -- Extended Wave 1 CLI options (WASM memory pages, C11 heap, dead-strip control,
+  -- prover scheduling, Lean/Quint formal options, property-test flags, bench, repeatable
+  -- --link/--entry, and --manifest).
+  record CliParityOptions
+    wasmMemoryPages: Int
+    c11EnableHeap: Bool
+    noDeadStrip: Bool
+    noThinning: Bool
+    reportElision: Bool
+    solverJobs: Int
+    solverTimeoutMilliseconds: Int
+    leanProveMode: String
+    leanAllowUnproved: Bool
+    quintModuleName: String
+    quintIntegerDomain: String
+    propertyCases: Int
+    propertySeedText: String
+    exhaustiveLimit: Int
+    noPropertyCache: Bool
+    benchIterations: Int
+    linkLibraries: List<String>
+    extraEntries: List<String>
+    manifestPath: String
+  end
+
+  -- Default extended CLI options (all opt-in flags unset).
+  function defaultParityOptions() returns CliParityOptions effects [alloc]
+  do
+    return CliParityOptions(0, false, false, false, false, 0, 0, "", false, "", "", 0, "", 0, false, 0, listNew(), listNew(), "")
+  end
+
+  function allRequestedEntries(command: ShellCommand) returns List<String> effects [alloc]
+  do
+    if listLength(command.parity.extraEntries) > 0
+      return listClone(command.parity.extraEntries)
+    end
+    var entries: List<String> = listNew()
+    if command.entryName != ""
+      listPush(edit entries, command.entryName)
+    end
+    return entries
+  end
+
+  function formatLinkLibraryFlag(entry: String) returns String effects [alloc]
+  do
+    return sanitizeLinkLibraryFlag(entry)
+  end
+
+  function isParityValueFlag(flag: String) returns Bool effects [alloc]
+  do
+    return listHas(words("--wasm-memory-pages --jobs --timeout-ms --module --int-domain --prop-cases --prop-seed --exhaustive-limit --iterations --link --manifest"), flag)
+  end
+
+  function flagAllowsLeadingDash(flag: String) returns Bool
+  do
+    return flag == "--int-domain" or flag == "--link"
+  end
+
+  private function parseUnsignedDigits(digits: String) returns Option<UInt64> effects [alloc]
+  do
+    if stringLength(digits) == 0
+      return None
+    end
+    for index in 0..stringLength(digits)
+      if not hasByte("0123456789", byteAt(digits, index))
+        return None
+      end
+    end
+    match frontend::flat::literals::integerMagnitude(digits, ByteRange(0, stringLength(digits)))
+      case None
+        return None
+      case Some(magnitude)
+        if magnitude > 18446744073709551615
+          return None
+        end
+        return Some(magnitude as UInt64)
+    end
+  end
+
+  function setParitySwitch(edit command: ShellCommand, token: String) returns Option<String> effects [alloc]
+  do
+    if token == "--elide-proved" or token == "--no-elide-proved"
+      if command.kind != CommandBuild and command.kind != CommandEmit and command.kind != CommandBench
+        return Some(token + " requires build, emit or bench")
+      end
+      command.elideProved = token == "--elide-proved"
+      return Some("")
+    end
+    if token == "--heap"
+      if command.kind != CommandEmit
+        return Some("--heap requires emit c or emit c11")
+      end
+      command.parity.c11EnableHeap = true
+      return Some("")
+    end
+    if token == "--no-dead-strip"
+      if command.kind != CommandBuild and command.kind != CommandEmit
+        return Some("--no-dead-strip requires build or emit")
+      end
+      command.parity.noDeadStrip = true
+      return Some("")
+    end
+    if token == "--no-thinning" or token == "--report-elision"
+      if command.kind != CommandBuild and command.kind != CommandEmit and command.kind != CommandBench
+        return Some(token + " requires build, emit or bench")
+      end
+      command.parity.noThinning = command.parity.noThinning or token == "--no-thinning"
+      command.parity.reportElision = command.parity.reportElision or token == "--report-elision"
+      return Some("")
+    end
+    if token == "--prove" or startsWith(token, "--prove=")
+      if command.kind != CommandEmit
+        return Some("--prove requires emit lean")
+      end
+      if command.parity.leanProveMode != ""
+        return Some("duplicate option: --prove")
+      end
+      return match normalizeLeanProveToken(token)
+        case Err(reason)
+          Some(reason)
+        case Ok(normalized)
+          command.parity.leanProveMode = normalized
+          Some("")
+      end
+    end
+    if token == "--allow-unproved"
+      if command.kind != CommandEmit
+        return Some("--allow-unproved requires emit lean")
+      end
+      command.parity.leanAllowUnproved = true
+      return Some("")
+    end
+    if token == "--no-prop-cache"
+      if command.kind != CommandTest
+        return Some("--no-prop-cache requires test")
+      end
+      command.parity.noPropertyCache = true
+      return Some("")
+    end
+    return None
+  end
+
+  private function setPropertyParityOption(edit command: ShellCommand, flag: String, value: String) returns String effects [alloc]
+  do
+    if command.kind != CommandTest
+      return flag + " requires test"
+    end
+    if flag == "--prop-cases"
+      if command.parity.propertyCases != 0
+        return "duplicate option: --prop-cases"
+      end
+      let count = positiveCount(value)
+      if count == 0
+        return "invalid --prop-cases value: " + value
+      end
+      command.parity.propertyCases = count
+      return ""
+    end
+    if flag == "--prop-seed"
+      if command.parity.propertySeedText != ""
+        return "duplicate option: --prop-seed"
+      end
+      if isNone(parseUnsignedDigits(value))
+        return "invalid --prop-seed value: " + value
+      end
+      command.parity.propertySeedText = value
+      return ""
+    end
+    if command.parity.exhaustiveLimit != 0
+      return "duplicate option: --exhaustive-limit"
+    end
+    let limit = positiveCount(value)
+    if limit == 0
+      return "invalid --exhaustive-limit value: " + value
+    end
+    command.parity.exhaustiveLimit = limit
+    return ""
+  end
+
+  private function setSolverParityOption(edit command: ShellCommand, flag: String, value: String) returns String effects [alloc]
+  do
+    if command.kind != CommandProve
+      return flag + " requires prove"
+    end
+    if flag == "--jobs"
+      if command.parity.solverJobs != 0
+        return "duplicate option: --jobs"
+      end
+      let jobs = positiveCount(value)
+      if jobs == 0 or jobs > 256
+        return "invalid --jobs value: " + value + " (expected 1..=256)"
+      end
+      return match validateSolverJobs(jobs)
+        case Err(reason)
+          reason
+        case Ok(validJobs)
+          command.parity.solverJobs = validJobs
+          ""
+      end
+    end
+    if command.parity.solverTimeoutMilliseconds != 0
+      return "duplicate option: --timeout-ms"
+    end
+    let timeout = positiveCount(value)
+    if timeout == 0 or timeout > 3600000
+      return "invalid --timeout-ms value: " + value + " (expected 1..=3600000)"
+    end
+    return match validateSolverTimeoutMilliseconds(timeout)
+      case Err(reason)
+        reason
+      case Ok(validTimeout)
+        command.parity.solverTimeoutMilliseconds = validTimeout
+        ""
+    end
+  end
+
+  private function setFactsParityOption(edit command: ShellCommand, flag: String, value: String) returns String effects [alloc]
+  do
+    if flag == "--proofs"
+      if command.kind != CommandProve and command.kind != CommandBuild and command.kind != CommandEmit and command.kind != CommandBench
+        return "--proofs requires prove, build, emit or bench"
+      end
+      if command.proofsPath != ""
+        return "duplicate option: --proofs"
+      end
+      command.proofsPath = value
+      return ""
+    end
+    if flag == "--emit-facts"
+      if command.kind != CommandProve
+        return "--emit-facts requires prove"
+      end
+      if command.emitFactsPath != ""
+        return "duplicate option: --emit-facts"
+      end
+      command.emitFactsPath = value
+      return ""
+    end
+    if command.kind != CommandBuild and command.kind != CommandEmit and command.kind != CommandBench
+      return "--elide requires build, emit or bench"
+    end
+    if command.elideTrust != ""
+      return "duplicate option: --elide"
+    end
+    if value != "certified" and value != "smt"
+      return "invalid --elide mode: expected certified or smt"
+    end
+    command.elideTrust = value
+    return ""
+  end
+
+  function setParityOption(edit command: ShellCommand, flag: String, value: String) returns Option<String> effects [alloc]
+  do
+    if flag == "--proofs" or flag == "--emit-facts" or flag == "--elide"
+      return Some(setFactsParityOption(edit command, flag, value))
+    end
+    if flag == "--wasm-memory-pages"
+      if command.kind != CommandEmit and command.kind != CommandBuild
+        return Some("--wasm-memory-pages requires emit wasm or build --target web")
+      end
+      if command.parity.wasmMemoryPages != 0
+        return Some("duplicate option: --wasm-memory-pages")
+      end
+      let pages = positiveCount(value)
+      if pages == 0
+        return Some("invalid --wasm-memory-pages " + value + ": expected 1..=1024")
+      end
+      let failure = validateWasmOptions(wasmOptionsWithPages(pages))
+      if failure != ""
+        return Some(failure)
+      end
+      command.parity.wasmMemoryPages = pages
+      return Some("")
+    end
+    if flag == "--jobs" or flag == "--timeout-ms"
+      return Some(setSolverParityOption(edit command, flag, value))
+    end
+    if flag == "--module"
+      if command.kind != CommandEmit
+        return Some("--module requires emit quint")
+      end
+      if command.parity.quintModuleName != ""
+        return Some("duplicate option: --module")
+      end
+      return match resolveQuintModuleName(value)
+        case Err(reason)
+          Some(reason)
+        case Ok(validName)
+          command.parity.quintModuleName = validName
+          Some("")
+      end
+    end
+    if flag == "--int-domain"
+      if command.kind != CommandEmit
+        return Some("--int-domain requires emit quint")
+      end
+      if command.parity.quintIntegerDomain != ""
+        return Some("duplicate option: --int-domain")
+      end
+      return match parseQuintIntegerDomain(value)
+        case Err(reason)
+          Some(reason)
+        case Ok(_)
+          command.parity.quintIntegerDomain = value
+          Some("")
+      end
+    end
+    if flag == "--prop-cases" or flag == "--prop-seed" or flag == "--exhaustive-limit"
+      return Some(setPropertyParityOption(edit command, flag, value))
+    end
+    if flag == "--iterations"
+      if command.kind != CommandBench
+        return Some("--iterations requires bench")
+      end
+      if command.parity.benchIterations != 0
+        return Some("duplicate option: --iterations")
+      end
+      let count = positiveCount(value)
+      if count == 0 or count > 1000000
+        return Some("invalid --iterations value: " + value + " (expected 1..=1000000)")
+      end
+      command.parity.benchIterations = count
+      return Some("")
+    end
+    if flag == "--link"
+      if command.kind != CommandBuild
+        return Some("--link requires build")
+      end
+      let formatted = formatLinkLibraryFlag(value)
+      if formatted == "" or formatted == "-l"
+        return Some("invalid --link argument")
+      end
+      listPush(edit command.parity.linkLibraries, formatted)
+      return Some("")
+    end
+    if flag == "--manifest"
+      if command.kind == CommandFormat or command.kind == CommandBindgen or command.kind == CommandHelp
+        return Some("--manifest requires check, test, build, emit, prove, run or bench")
+      end
+      if command.parity.manifestPath != ""
+        return Some("duplicate option: --manifest")
+      end
+      command.parity.manifestPath = value
+      return Some("")
+    end
+    return None
+  end
+
+  function buildPropertyOptionsForCommand(command: ShellCommand) returns Result<PropertyTestOptions, String>
+    effects [alloc]
+  do
+    var options = defaultPropertyTestOptions()
+    if command.parity.propertyCases > 0
+      options.cases = command.parity.propertyCases
+    end
+    if command.parity.propertySeedText != ""
+      match parseUnsignedDigits(command.parity.propertySeedText)
+        case None
+          return Err("invalid --prop-seed value: " + command.parity.propertySeedText)
+        case Some(seedValue)
+          options.seed = Some(seedValue)
+      end
+    end
+    if command.parity.exhaustiveLimit > 0
+      options.exhaustiveLimit = command.parity.exhaustiveLimit
+    end
+    options.noCache = command.parity.noPropertyCache
+    return validatePropertyTestOptions(options)
+  end
+
+  function validateParityOptions(command: ShellCommand) returns String effects [alloc]
+  do
+    let kind = command.kind
+    let targetName = command.targetName
+    let isC11Source = targetName == "c" or targetName == "c11" or targetName == "embedded"
+    let isWasmOrWeb = targetName == "wasm" or targetName == "web"
+    let isNativeBuild = kind == CommandBuild and optionsForTarget(targetName).allowNativeBuildFlags
+    if command.parity.wasmMemoryPages != 0 and not (kind == CommandEmit and targetName == "wasm" or kind == CommandBuild and isWasmOrWeb)
+      return "--wasm-memory-pages requires emit wasm or build --target wasm|web"
+    end
+    if command.parity.c11EnableHeap and not (kind == CommandEmit and isC11Source)
+      return "--heap requires emit c or emit c11"
+    end
+    if command.parity.noDeadStrip and not (isNativeBuild or kind == CommandEmit and targetName == "wasm" or kind == CommandBuild and isWasmOrWeb)
+      return "--no-dead-strip requires build native, emit wasm or build --target wasm|web"
+    end
+    if (command.parity.leanProveMode != "" or command.parity.leanAllowUnproved) and (kind != CommandEmit or targetName != "lean")
+      return "--prove and --allow-unproved require emit lean"
+    end
+    if (command.parity.quintModuleName != "" or command.parity.quintIntegerDomain != "") and (kind != CommandEmit or targetName != "quint")
+      return "--module and --int-domain require emit quint"
+    end
+    if listLength(command.parity.linkLibraries) > 0 and not isNativeBuild
+      return "--link requires build native"
+    end
+    let entries = allRequestedEntries(command)
+    for entryIndex in 0..listLength(entries)
+      if listGet(entries, entryIndex) == ""
+        return "empty --entry name"
+      end
+    end
+    if kind == CommandTest
+      match buildPropertyOptionsForCommand(command)
+        case Err(reason)
+          return reason
+        case Ok(_)
+      end
+    end
+    return ""
+  end
+end

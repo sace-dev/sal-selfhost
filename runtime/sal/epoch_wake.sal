@@ -1,0 +1,411 @@
+namespace runtime.sal.epoch_wake
+  -- Lock-free generational slot-table `EpochWake` (mathematically UAF-free).
+  -- Handle: `(generation << 32) | slotIndex` (`generation` 1..0xFFFFFFFF, `slotIndex` 0..4095).
+  -- Slot (32 bytes, never freed): `+0 state` (`gen<<32 | CLOSED(1<<31) | CLAIMING(1<<30) | activeCount`), `+8 epoch`, `+16 waiterHead`.
+  -- Waiter node (24 bytes, freed by waiter after Acquire `detached == 1`): `+0 next`, `+8 fiber`, `+16 detached`.
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function sched_yield() returns Int32 effects [ffi]
+
+  extern function sal_fiber_current_ptr() returns UInt64 effects [ffi]
+
+  extern function sal_scope_is_cancelled(scopeAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function sal_os_park_fiber() effects [ffi]
+
+  extern function sal_os_wake_fiber(fiberAddress: UInt64) effects [ffi]
+
+  extern function sal_glob_runtime_3a_3asal_3a_3aepoch_5fwake_3a_3aepochTableBase() returns UInt64 effects [ffi]
+
+  extern function sal_glob_runtime_3a_3asal_3a_3aepoch_5fwake_3a_3aepochNextCursor() returns UInt64 effects [ffi]
+
+  global var epochTableBase: UInt64 = 0
+
+  global var epochNextCursor: UInt64 = 0
+
+  private function ensureSlotTable() returns UInt64 effects [ffi, hw]
+  do
+    let baseAddress = unsafe do
+      functionAddress(sal_glob_runtime_3a_3asal_3a_3aepoch_5fwake_3a_3aepochTableBase)
+    end
+    let existing = unsafe do
+      atomicLoad<UInt64>(baseAddress, Acquire)
+    end
+    if existing != 0 as UInt64
+      return existing
+    end
+    let fresh = calloc(4096 as UInt64, 32 as UInt64)
+    if fresh == 0 as UInt64
+      return 0 as UInt64
+    end
+    let previous = unsafe do
+      atomicCompareSwap<UInt64>(baseAddress, 0 as UInt64, fresh, AcqRel)
+    end
+    if previous == 0 as UInt64
+      return fresh
+    end
+    free(fresh)
+    return previous
+  end
+
+  private function isCurrentFiberCancelled(fiberAddress: UInt64) returns Bool effects [ffi, hw]
+  do
+    if targetOs() == "windows" or fiberAddress == 0 as UInt64
+      return false
+    end
+    let scopeAddress = unsafe do
+      ptrRead<UInt64>(wrappingAdd(fiberAddress, 40 as UInt64))
+    end
+    return sal_scope_is_cancelled(scopeAddress) != 0 as UInt64
+  end
+
+  private function lookupSlotAddress(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let generation = handle >> 32 as UInt32
+    let slotIndex = handle & 4294967295 as UInt64
+    if generation == 0 as UInt64 or slotIndex >= 4096 as UInt64
+      return 0 as UInt64
+    end
+    let table = unsafe do
+      atomicLoad<UInt64>(functionAddress(sal_glob_runtime_3a_3asal_3a_3aepoch_5fwake_3a_3aepochTableBase), Acquire)
+    end
+    if table == 0 as UInt64
+      return 0 as UInt64
+    end
+    return wrappingAdd(table, wrappingMul(slotIndex, 32 as UInt64))
+  end
+
+  private function acquireSlot(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = lookupSlotAddress(handle)
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let generation = handle >> 32 as UInt32
+    let blockedMask: UInt64 = 3221225472 as UInt64
+    let activeMask: UInt64 = 1073741823 as UInt64
+    return unsafe do
+      var current = atomicLoad<UInt64>(slotAddress, Acquire)
+      while true
+        let active = current & activeMask
+        if current >> 32 as UInt32 != generation or current & blockedMask != 0 as UInt64 or active == 0 as UInt64 or active == activeMask
+          return 0 as UInt64
+        end
+        let observed = atomicCompareSwap<UInt64>(slotAddress, current, wrappingAdd(current, 1 as UInt64), AcqRel)
+        if observed == current
+          return slotAddress
+        end
+        current = observed
+      end
+      0 as UInt64
+    end
+  end
+
+  private function releaseSlot(slotAddress: UInt64) effects [hw]
+  do
+    unsafe do
+      let _ = atomicFetchSub<UInt64>(slotAddress, 1 as UInt64, Release)
+    end
+  end
+
+  private function drainWaiters(slotAddress: UInt64, skipFiber: UInt64) effects [ffi, hw]
+  do
+    let headAddress = wrappingAdd(slotAddress, 16 as UInt64)
+    var node = unsafe do
+      var head = atomicLoad<UInt64>(headAddress, SeqCst)
+      var detached: UInt64 = 0 as UInt64
+      var swapped = false
+      while head != 0 as UInt64 and not swapped
+        let observed = atomicCompareSwap<UInt64>(headAddress, head, 0 as UInt64, SeqCst)
+        if observed == head
+          detached = head
+          swapped = true
+        else
+          head = observed
+        end
+      end
+      detached
+    end
+    while node != 0 as UInt64
+      let nextNode = unsafe do
+        ptrRead<UInt64>(node)
+      end
+      let fiberAddress = unsafe do
+        ptrRead<UInt64>(wrappingAdd(node, 8 as UInt64))
+      end
+      if targetOs() != "windows"
+        if fiberAddress != 0 as UInt64 and fiberAddress != skipFiber
+          sal_os_wake_fiber(fiberAddress)
+        end
+      end
+      unsafe do
+        atomicStore<UInt32>(wrappingAdd(node, 16 as UInt64), 1 as UInt32, Release)
+      end
+      node = nextNode
+    end
+  end
+
+  private function pushWaiterNode(slotAddress: UInt64, node: UInt64) effects [hw]
+  do
+    let headAddress = wrappingAdd(slotAddress, 16 as UInt64)
+    unsafe do
+      var currentHead = atomicLoad<UInt64>(headAddress, SeqCst)
+      var linked = false
+      while not linked
+        ptrWrite<UInt64>(node, currentHead)
+        let observed = atomicCompareSwap<UInt64>(headAddress, currentHead, node, SeqCst)
+        if observed == currentHead
+          linked = true
+        else
+          currentHead = observed
+        end
+      end
+    end
+  end
+
+  private function waitUntilDetached(node: UInt64) effects [ffi, hw]
+  do
+    let detachedAddress = wrappingAdd(node, 16 as UInt64)
+    while (unsafe do
+      atomicLoad<UInt32>(detachedAddress, Acquire)
+    end) == 0 as UInt32
+      if targetOs() != "windows"
+        let _ = sched_yield()
+      end
+    end
+  end
+
+  private function parkUntilEpochAdvances(slotAddress: UInt64, seenEpoch: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let epochAddress = wrappingAdd(slotAddress, 8 as UInt64)
+    let closedBit: UInt64 = 2147483648 as UInt64
+    if targetOs() == "windows"
+      var observed = unsafe do
+        atomicLoad<UInt64>(epochAddress, Acquire)
+      end
+      while observed == seenEpoch and (unsafe do
+        atomicLoad<UInt64>(slotAddress, Acquire) & closedBit == 0 as UInt64
+      end)
+        observed = unsafe do
+          atomicLoad<UInt64>(epochAddress, Acquire)
+        end
+      end
+      return observed
+    end
+    let currentFiber = sal_fiber_current_ptr()
+    while true
+      let observed = unsafe do
+        atomicLoad<UInt64>(epochAddress, Acquire)
+      end
+      let closed = unsafe do
+        atomicLoad<UInt64>(slotAddress, Acquire) & closedBit != 0 as UInt64
+      end
+      if observed != seenEpoch or closed or isCurrentFiberCancelled(currentFiber)
+        return observed
+      end
+      let node = if currentFiber != 0 as UInt64
+        calloc(1 as UInt64, 24 as UInt64)
+      else
+        0 as UInt64
+      end
+      if node == 0 as UInt64
+        let _ = sched_yield()
+        continue
+      end
+      unsafe do
+        ptrWrite<UInt64>(wrappingAdd(node, 8 as UInt64), currentFiber)
+        atomicStore<UInt32>(wrappingAdd(node, 16 as UInt64), 0 as UInt32, Relaxed)
+      end
+      pushWaiterNode(slotAddress, node)
+      let afterPush = unsafe do
+        atomicLoad<UInt64>(epochAddress, SeqCst)
+      end
+      let closedAfterPush = unsafe do
+        atomicLoad<UInt64>(slotAddress, SeqCst) & closedBit != 0 as UInt64
+      end
+      if afterPush != seenEpoch or closedAfterPush or isCurrentFiberCancelled(currentFiber)
+        drainWaiters(slotAddress, currentFiber)
+        waitUntilDetached(node)
+        free(node)
+        return afterPush
+      end
+      sal_os_park_fiber()
+      if (unsafe do
+        atomicLoad<UInt32>(wrappingAdd(node, 16 as UInt64), Acquire)
+      end) == 0 as UInt32
+        drainWaiters(slotAddress, currentFiber)
+        waitUntilDetached(node)
+      end
+      free(node)
+    end
+    return 0 as UInt64
+  end
+
+  export "sal_rt_epoch_wake_new" function epochWakeCreate() returns UInt64 effects [ffi, hw]
+  do
+    let table = ensureSlotTable()
+    if table == 0 as UInt64
+      return 0 as UInt64
+    end
+    let startCursor = unsafe do
+      atomicFetchAdd<UInt64>(functionAddress(sal_glob_runtime_3a_3asal_3a_3aepoch_5fwake_3a_3aepochNextCursor), 1 as UInt64, Relaxed)
+    end
+    let lowMask: UInt64 = 4294967295 as UInt64
+    let closedBit: UInt64 = 2147483648 as UInt64
+    let claimingBits: UInt64 = 3221225472 as UInt64
+    var attempt: UInt64 = 0 as UInt64
+    while attempt < 4096 as UInt64
+      let slotIndex = wrappingAdd(startCursor, attempt) & 4095 as UInt64
+      let slotAddress = wrappingAdd(table, wrappingMul(slotIndex, 32 as UInt64))
+      let current = unsafe do
+        atomicLoad<UInt64>(slotAddress, Acquire)
+      end
+      let oldGeneration = current >> 32 as UInt32
+      let reusable = current == 0 as UInt64 or current & lowMask == closedBit
+      if reusable and oldGeneration < lowMask
+        let claimingState = oldGeneration << 32 as UInt32 | claimingBits
+        let observed = unsafe do
+          atomicCompareSwap<UInt64>(slotAddress, current, claimingState, AcqRel)
+        end
+        if observed == current
+          let nextGeneration = wrappingAdd(oldGeneration, 1 as UInt64)
+          let liveState = nextGeneration << 32 as UInt32 | 1 as UInt64
+          unsafe do
+            atomicStore<UInt64>(wrappingAdd(slotAddress, 8 as UInt64), 0 as UInt64, Relaxed)
+            atomicStore<UInt64>(wrappingAdd(slotAddress, 16 as UInt64), 0 as UInt64, Relaxed)
+            atomicStore<UInt64>(slotAddress, liveState, Release)
+          end
+          return nextGeneration << 32 as UInt32 | slotIndex
+        end
+      end
+      attempt = wrappingAdd(attempt, 1 as UInt64)
+    end
+    return 0 as UInt64
+  end
+
+  export "sal_rt_epoch_wake_current" function epochWakeCurrentValue(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = acquireSlot(handle)
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let observed = unsafe do
+      atomicLoad<UInt64>(wrappingAdd(slotAddress, 8 as UInt64), Acquire)
+    end
+    releaseSlot(slotAddress)
+    return observed
+  end
+
+  export "sal_rt_epoch_wake_notify" function epochWakeSignal(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = acquireSlot(handle)
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let previous = unsafe do
+      atomicFetchAdd<UInt64>(wrappingAdd(slotAddress, 8 as UInt64), 1 as UInt64, SeqCst)
+    end
+    drainWaiters(slotAddress, 0 as UInt64)
+    releaseSlot(slotAddress)
+    return wrappingAdd(previous, 1 as UInt64)
+  end
+
+  export "sal_rt_epoch_wake_wait_since" function epochWakeAwaitSince(handle: UInt64, seenEpoch: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = acquireSlot(handle)
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let initial = unsafe do
+      atomicLoad<UInt64>(wrappingAdd(slotAddress, 8 as UInt64), Acquire)
+    end
+    let closed = unsafe do
+      atomicLoad<UInt64>(slotAddress, Acquire) & 2147483648 as UInt64 != 0 as UInt64
+    end
+    var result = initial
+    if initial == seenEpoch and not closed
+      result = parkUntilEpochAdvances(slotAddress, seenEpoch)
+    end
+    releaseSlot(slotAddress)
+    return result
+  end
+
+  export "sal_rt_epoch_wake_drop" function epochWakeDestroy(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = lookupSlotAddress(handle)
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let generation = handle >> 32 as UInt32
+    let closedBit: UInt64 = 2147483648 as UInt64
+    let blockedMask: UInt64 = 3221225472 as UInt64
+    let activeMask: UInt64 = 1073741823 as UInt64
+    var wonClose = false
+    unsafe do
+      var current = atomicLoad<UInt64>(slotAddress, Acquire)
+      var finished = false
+      while not finished
+        if current >> 32 as UInt32 != generation or current & blockedMask != 0 as UInt64 or current & activeMask == 0 as UInt64
+          finished = true
+        else
+          let observed = atomicCompareSwap<UInt64>(slotAddress, current, current | closedBit, SeqCst)
+          if observed == current
+            wonClose = true
+            finished = true
+          else
+            current = observed
+          end
+        end
+      end
+    end
+    if not wonClose
+      return 0 as UInt64
+    end
+    let _ = unsafe do
+      atomicFetchAdd<UInt64>(wrappingAdd(slotAddress, 8 as UInt64), 1 as UInt64, SeqCst)
+    end
+    drainWaiters(slotAddress, 0 as UInt64)
+    releaseSlot(slotAddress)
+    return 1 as UInt64
+  end
+
+  export "sal_epoch_wake_set_epoch" function epochWakeSetEpochForTest(handle: UInt64, value: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = acquireSlot(handle)
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    unsafe do
+      atomicStore<UInt64>(wrappingAdd(slotAddress, 8 as UInt64), value, SeqCst)
+    end
+    releaseSlot(slotAddress)
+    return 1 as UInt64
+  end
+
+  export "sal_epoch_wake_new" function epochWakeNewBridge() returns UInt64 effects [ffi, hw]
+  do
+    return epochWakeCreate()
+  end
+
+  export "sal_epoch_wake_current" function epochWakeCurrentBridge(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return epochWakeCurrentValue(handle)
+  end
+
+  export "sal_epoch_wake_notify" function epochWakeNotifyBridge(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return epochWakeSignal(handle)
+  end
+
+  export "sal_epoch_wake_wait_since" function epochWakeWaitSinceBridge(handle: UInt64, seenEpoch: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return epochWakeAwaitSince(handle, seenEpoch)
+  end
+
+  export "sal_epoch_wake_drop" function epochWakeDropBridge(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return epochWakeDestroy(handle)
+  end
+end

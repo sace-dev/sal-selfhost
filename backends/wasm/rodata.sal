@@ -1,0 +1,299 @@
+namespace backends.wasm.rodata
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use util::text_index
+
+  use backends::wasm::encode
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::state
+
+  use backends::wasm::values
+
+  -- Returns true if `valueType` is or recursively contains `Secret<T>`.
+  function typeHasSecret(emitter: Emitter, valueType: MirType) returns Bool effects [alloc]
+  do
+    var lookup = backends::wasm::wasm_secret_exports::WasmExportSecretLookup(emitter.records, emitter.choices, newTextIndex())
+    return backends::wasm::wasm_secret_exports::typeContainsSecret(edit lookup, valueType)
+  end
+
+  -- Allocates a fresh heap string block and writes literal bytes via immediates (never rodata)
+  -- so secret string literals are never placed in immortal SectionData and get scrubbed on drop.
+  function emitHeapSecretText(edit emitter: Emitter, text: String) returns Bool effects [alloc]
+  do
+    let byteCount = stringLength(text)
+    let block = takeLocal(edit emitter, KindHandle)
+    pushFlag(edit emitter, byteCount)
+    pushFlag(edit emitter, 0)
+    pushFlag(edit emitter, byteCount)
+    runtimeCall(edit emitter, "allocate")
+    writeLocal(edit emitter, block)
+    for index in 0..byteCount
+      readLocal(edit emitter, block)
+      pushFlag(edit emitter, stringByteAt(text, index))
+      instruction(edit emitter, "i32.store8")
+      operation(edit emitter.code, 0)
+      appendCount(edit emitter.code.octets, 16 + index)
+    end
+    readLocal(edit emitter, block)
+    returnLocal(edit emitter, block)
+    return true
+  end
+
+  -- Allocates a fresh heap block for a 128-bit integer (16 payload bytes) or decimal (24 payload bytes with scale at +32) inside `Secret<...>`.
+  function emitHeapSecretWords(edit emitter: Emitter, valueBits: UInt128, scale: Int) returns Bool effects [alloc]
+  do
+    let payloadSize = if scale >= 0
+      24
+    else
+      16
+    end
+    let lowHalf = lowBits(valueBits as Int128)
+    let highHalf = lowBits((valueBits >> 64) as Int128)
+    let block = takeLocal(edit emitter, KindHandle)
+    pushFlag(edit emitter, payloadSize)
+    pushFlag(edit emitter, 0)
+    pushFlag(edit emitter, 0)
+    runtimeCall(edit emitter, "allocate")
+    writeLocal(edit emitter, block)
+    readLocal(edit emitter, block)
+    pushWord(edit emitter, lowHalf)
+    storeAt(edit emitter, KindWord, 16)
+    readLocal(edit emitter, block)
+    pushWord(edit emitter, highHalf)
+    storeAt(edit emitter, KindWord, 24)
+    if scale >= 0
+      readLocal(edit emitter, block)
+      pushWord(edit emitter, scale)
+      storeAt(edit emitter, KindWord, 32)
+    end
+    readLocal(edit emitter, block)
+    returnLocal(edit emitter, block)
+    return true
+  end
+
+  private function wordBitsFromSigned(value: Int64) returns UInt64
+  do
+    if value >= 0
+      return value as UInt64
+    end
+    let adjusted = value + 9223372036854775807 + 1
+    return adjusted as UInt64 + 9223372036854775808 as UInt64
+  end
+
+  private function staticConstantWord(edit emitter: Emitter, expression: MirExpression) returns Option<UInt64> effects [alloc]
+  do
+    if emitter.secretDepth > 0 or typeHasSecret(emitter, expression.valueType)
+      return None
+    end
+    let kind = valueKind(expression.valueType)
+    if kind == KindNone or kind == KindUnsupported
+      return None
+    end
+    return match expression.kind
+      case MirExpressionInteger(value)
+        if kind == KindHandle
+          Some(placeWords(edit emitter.data, wideBits(value), -1) as UInt64)
+        else
+          Some(wordBitsFromSigned(lowBits(value)))
+        end
+      case MirExpressionBool(flag)
+        if flag
+          Some(1 as UInt64)
+        else
+          Some(0 as UInt64)
+        end
+      case MirExpressionFloat(number)
+        if kind == KindSingle
+          Some(floatBits(number, singleFormat()))
+        else
+          Some(floatBits(number, doubleFormat()))
+        end
+      case MirExpressionString(text)
+        Some(placeText(edit emitter.data, text) as UInt64)
+      case MirExpressionDecimalLiteral(text)
+        let parsed = decimalText(text)
+        if parsed.valid
+          Some(placeWords(edit emitter.data, parsed.coefficient, parsed.scale) as UInt64)
+        else
+          None
+        end
+      case MirExpressionZero
+        Some(0 as UInt64)
+      case MirExpressionOwnNew(inner)
+        staticConstantWord(edit emitter, unbox(inner))
+      case MirExpressionArrayLiteral(elements)
+        match placeStaticArray(edit emitter, elements, expression.valueType)
+          case Some(address)
+            Some(address as UInt64)
+          case None
+            None
+        end
+      case MirExpressionRecord(name, fields)
+        match placeStaticRecord(edit emitter, name, fields)
+          case Some(address)
+            Some(address as UInt64)
+          case None
+            None
+        end
+      else
+        None
+    end
+  end
+
+  -- Packs a compile-time constant array into static WASM SectionData (`rodata`) before heap base.
+  function placeStaticArray(
+    edit emitter: Emitter,
+    elements: MirSeq<MirExpression>,
+    valueType: MirType
+  ) returns Option<Int>
+    effects [alloc]
+  do
+    if emitter.secretDepth > 0 or typeHasSecret(emitter, valueType)
+      return None
+    end
+    let arrayShape = match storedType(valueType)
+      case MirTypeArray(element, length)
+        let managedFlag = if managed(unbox(element))
+          1
+        else
+          0
+        end
+        Some(StaticBlock(managedFlag, length as Int, bytesNew()))
+      else
+        None
+    end
+    let meta = match arrayShape
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    if meta.length == 0
+      return Some(0)
+    end
+    var payload = bytesNew()
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match staticConstantWord(edit emitter, unbox(head))
+            case Some(wordBits)
+              appendLittleEndian(edit payload, wordBits, 8)
+            case None
+              return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if bytesLength(payload) != meta.length * 8
+      return None
+    end
+    let key = "rodata array " + integerText(meta.managedWords) + " " + bytesHex(payload)
+    let address = placeBlock(edit emitter.data, key, StaticBlock(meta.managedWords, 0, payload))
+    return Some(address)
+  end
+
+  -- Packs a compile-time constant record into static WASM SectionData (`rodata`) before heap base.
+  function placeStaticRecord(
+    edit emitter: Emitter,
+    recordName: String,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns Option<Int>
+    effects [alloc]
+  do
+    if emitter.secretDepth > 0 or typeHasSecret(emitter, MirTypeRecord(recordName))
+      return None
+    end
+    let layout = match indexedName(emitter.layouts, layoutKey(recordName, 0))
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    if layout.size == 0
+      return Some(0)
+    end
+    let wordCount = layout.size / 8
+    var words: List<UInt64> = listNew()
+    for _ in 0..wordCount
+      listPush(edit words, 0 as UInt64)
+    end
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if typeHasSecret(emitter, field.value.valueType)
+            return None
+          end
+          match fieldSlot(layout, field.name)
+            case Some(slot)
+              if valueKind(field.value.valueType) != KindNone
+                match staticConstantWord(edit emitter, field.value)
+                  case Some(wordBits)
+                    let wordIndex = (slot.offset - 16) / 8
+                    if wordIndex < 0 or wordIndex >= wordCount
+                      return None
+                    end
+                    listSet(edit words, wordIndex, wordBits)
+                  case None
+                    return None
+                end
+              end
+            case None
+              return None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var payload = bytesNew()
+    for index in 0..wordCount
+      appendLittleEndian(edit payload, listGet(words, index), 8)
+    end
+    let key = "rodata record " + recordName + " " + bytesHex(payload)
+    let address = placeBlock(edit emitter.data, key, StaticBlock(layout.managedWords, 0, payload))
+    return Some(address)
+  end
+
+  -- Attempts to emit a constant array literal directly from static WASM `rodata`.
+  function tryEmitStaticArray(edit emitter: Emitter, elements: MirSeq<MirExpression>, valueType: MirType) returns Bool
+    effects [alloc]
+  do
+    match placeStaticArray(edit emitter, elements, valueType)
+      case Some(address)
+        pushFlag(edit emitter, address)
+        return true
+      case None
+        return false
+    end
+  end
+
+  -- Attempts to emit a constant record literal directly from static WASM `rodata`.
+  function tryEmitStaticRecord(
+    edit emitter: Emitter,
+    recordName: String,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns Bool
+    effects [alloc]
+  do
+    match placeStaticRecord(edit emitter, recordName, fields)
+      case Some(address)
+        pushFlag(edit emitter, address)
+        return true
+      case None
+        return false
+    end
+  end
+end

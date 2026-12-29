@@ -1,0 +1,258 @@
+namespace stdlib.concurrent
+  -- Canonical binary-tree parallel fold (`parFold`, `parFoldCanonical`, `parFoldAssociative`).
+  -- Always reduces along the `length / 2` canonical binary tree from `kernels::parallel_tree`
+  -- so even non-associative operations (e.g. IEEE-754 floating-point summation) yield
+  -- bit-for-bit identical results across 1 vs N workers and every `chunkSize`.
+
+  record ParallelFoldRequest<item>
+    config: ParallelConfig
+    identity: item
+    cancel: ParallelCancelToken
+  end
+
+  record AssociativeFoldRequest<item>
+    config: ParallelConfig
+    identity: item
+    cancel: ParallelCancelToken
+    lawReference: String
+  end
+
+  private record SliceLengthRange
+    startIndex: Int
+    length: Int
+  end
+
+  private record FoldSliceTask
+    startIndex: Int
+    length: Int
+    workerLease: Int
+    chunkSize: Int
+  end
+
+  private choice FoldOutcomeBox<item>
+    FoldBoxOk(value: item)
+    FoldBoxCancelled
+  end
+
+  function parallelFoldRequest<item>(config: ParallelConfig, identity: item) returns ParallelFoldRequest<item>
+  do
+    return ParallelFoldRequest(config: config, identity: identity, cancel: parallelCancelTokenActive())
+  end
+
+  private function canonicalFoldSliceSequential<item>(
+    items: List<item>,
+    range: SliceLengthRange,
+    take combine: Fn(item, item) returns item effects [alloc]
+  ) returns item
+    effects [alloc]
+  do
+    if range.length <= 1
+      return listGet(items, range.startIndex)
+    end
+    let leftLength = parallelCanonicalSplit(range.length)
+    let leftCombine = combine
+    let leftValue = canonicalFoldSliceSequential(items, SliceLengthRange(startIndex: range.startIndex, length: leftLength), take leftCombine)
+    let rightCombine = combine
+    let rightValue = canonicalFoldSliceSequential(items, SliceLengthRange(startIndex: range.startIndex + leftLength, length: range.length - leftLength), take rightCombine)
+    return combine(leftValue, rightValue)
+  end
+
+  private function canonicalFoldSliceChecked<item>(
+    items: List<item>,
+    range: SliceLengthRange,
+    take combine: Fn(item, item) returns item effects [alloc]
+  ) returns Result<item, ParallelError<String>>
+    effects [alloc, concurrent]
+  do
+    if fiberIsCancelled()
+      return Err(ParallelError::Cancelled)
+    end
+    if range.length <= 1
+      return Ok(listGet(items, range.startIndex))
+    end
+    let leftLength = parallelCanonicalSplit(range.length)
+    let leftCombine = combine
+    let leftValue = match canonicalFoldSliceChecked(items, SliceLengthRange(startIndex: range.startIndex, length: leftLength), take leftCombine)
+      case Ok(value)
+        value
+      case Err(failure)
+        return Err(failure)
+    end
+    let rightCombine = combine
+    let rightValue = match canonicalFoldSliceChecked(items, SliceLengthRange(startIndex: range.startIndex + leftLength, length: range.length - leftLength), take rightCombine)
+      case Ok(value)
+        value
+      case Err(failure)
+        return Err(failure)
+    end
+    let combined = combine(leftValue, rightValue)
+    if fiberIsCancelled()
+      return Err(ParallelError::Cancelled)
+    end
+    return Ok(combined)
+  end
+
+  private function canonicalFoldSliceParallel<item>(
+    items: List<item>,
+    task: FoldSliceTask,
+    take combine: Fn(item, item) returns item effects [alloc]
+  ) returns Result<item, ParallelError<String>>
+    effects [alloc, concurrent]
+  do
+    if fiberIsCancelled()
+      return Err(ParallelError::Cancelled)
+    end
+    if task.length <= 1
+      return Ok(listGet(items, task.startIndex))
+    end
+    if task.workerLease <= 1 or task.length <= task.chunkSize
+      return canonicalFoldSliceChecked(items, SliceLengthRange(startIndex: task.startIndex, length: task.length), take combine)
+    end
+    let leftLength = parallelCanonicalSplit(task.length)
+    let rightLength = task.length - leftLength
+    let leftLease = parallelSubtreeWorkerLease(task.workerLease)
+    let rightLease = task.workerLease - leftLease
+    let pair = channelNew<FoldOutcomeBox<item>>(1)
+    let ChannelPair(sender: initialSender, receiver: initialReceiver) = take pair
+    var receiver = moved(take initialReceiver)
+    var rightResult: Result<item, ParallelError<String>> = Err(ParallelError::Cancelled)
+    scope foldGroup do
+      let leftCombine = combine
+      spawn(edit foldGroup, take initialSender, take leftCombine) do
+        var fiberSender = moved(take initialSender)
+        let leftTask = FoldSliceTask(startIndex: task.startIndex, length: leftLength, workerLease: leftLease, chunkSize: task.chunkSize)
+        let packet = match canonicalFoldSliceParallel(items, leftTask, take leftCombine)
+          case Ok(computedLeft)
+            FoldOutcomeBox::FoldBoxOk(value: computedLeft)
+          case Err(_)
+            FoldOutcomeBox::FoldBoxCancelled
+        end
+        select
+          case send(edit fiberSender, packet)
+          case closed
+          case cancelled
+        end
+        closeSender(take fiberSender)
+      end
+      let rightTask = FoldSliceTask(
+        startIndex: task.startIndex + leftLength,
+        length: rightLength,
+        workerLease: rightLease,
+        chunkSize: task.chunkSize,
+      )
+      let rightCombine = combine
+      match rightResult
+        case Ok(_)
+        case Err(_)
+      end
+      rightResult = canonicalFoldSliceParallel(items, rightTask, take rightCombine)
+    end
+    var leftResult: Result<item, ParallelError<String>> = Err(ParallelError::Cancelled)
+    select
+      case recv(edit receiver) => boxed
+        match leftResult
+          case Ok(_)
+          case Err(_)
+        end
+        match boxed
+          case FoldBoxOk(value)
+            leftResult = Ok(value)
+          case FoldBoxCancelled
+            leftResult = Err(ParallelError::Cancelled)
+        end
+      case closed
+      case cancelled
+    end
+    closeReceiver(take receiver)
+    let leftValue = match leftResult
+      case Ok(value)
+        value
+      case Err(failure)
+        match rightResult
+          case Ok(_)
+          case Err(_)
+        end
+        return Err(failure)
+    end
+    let rightValue = match rightResult
+      case Ok(value)
+        value
+      case Err(failure)
+        return Err(failure)
+    end
+    let combined = combine(leftValue, rightValue)
+    if fiberIsCancelled()
+      return Err(ParallelError::Cancelled)
+    end
+    return Ok(combined)
+  end
+
+  -- Reduces `items` strictly along the canonical binary tree (`length / 2` split), producing
+  -- bit-for-bit identical output across all `workerCount` and `chunkSize` values and propagating
+  -- `Err(ParallelError::Cancelled)` on both pre-cancellation and mid-operation cancellation.
+  function parFoldCanonical<item>(
+    items: List<item>,
+    request: ParallelFoldRequest<item>,
+    take combine: Fn(item, item) returns item effects [alloc]
+  ) returns Result<item, ParallelError<String>>
+    effects [alloc, concurrent]
+  do
+    match validateParallelConfig<String>(request.config)
+      case Err(configError)
+        return Err(configError)
+      case Ok(_)
+    end
+    if request.cancel.cancelled or fiberIsCancelled()
+      return Err(ParallelError::Cancelled)
+    end
+    let totalCount = listLength(items)
+    if totalCount == 0
+      return Ok(request.identity)
+    end
+    let rootTask = FoldSliceTask(
+      startIndex: 0,
+      length: totalCount,
+      workerLease: request.config.workerCount,
+      chunkSize: request.config.chunkSize,
+    )
+    return canonicalFoldSliceParallel(items, rootTask, take combine)
+  end
+
+  -- Infallible canonical parallel fold using `defaultParallelConfig()`.
+  -- Never returns `identity` for non-empty inputs, even if an ambient scope is cancelled.
+  function parFold<item>(
+    items: List<item>,
+    identity: item,
+    take combine: Fn(item, item) returns item effects [alloc]
+  ) returns item
+    effects [alloc, concurrent]
+  do
+    let totalCount = listLength(items)
+    if totalCount == 0
+      return identity
+    end
+    let fallbackCombine = combine
+    let request = parallelFoldRequest(defaultParallelConfig(), identity)
+    match parFoldCanonical(items, request, take combine)
+      case Ok(folded)
+        return folded
+      case Err(_)
+        return canonicalFoldSliceSequential(items, SliceLengthRange(startIndex: 0, length: totalCount), take fallbackCombine)
+    end
+  end
+
+  -- Law-contracted associative parallel fold backed by canonical-tree bit-exact reduction.
+  function parFoldAssociative<item>(
+    items: List<item>,
+    request: AssociativeFoldRequest<item>,
+    take combine: Fn(item, item) returns item effects [alloc]
+  ) returns Result<item, ParallelError<String>>
+    effects [alloc, concurrent]
+  do
+    if stringLength(request.lawReference) == 0
+      return Err(ParallelError::InvalidConfig(reason: "associative lawReference must be non-empty"))
+    end
+    let foldRequest = ParallelFoldRequest(config: request.config, identity: request.identity, cancel: request.cancel)
+    return parFoldCanonical(items, foldRequest, take combine)
+  end
+end

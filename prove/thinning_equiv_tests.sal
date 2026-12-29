@@ -1,0 +1,384 @@
+namespace prove.thinning_equiv_tests
+  use diag::render
+
+  use types::mir
+
+  use types::facts
+
+  use types::fir
+
+  use types::span
+
+  use kernels::effect
+
+  use backends::caps
+
+  use backends::vm::value
+
+  use backends::vm::compile_bc
+
+  use backends::vm::interp
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use ir::thinning_pass
+
+  use prove::facts_bridge
+
+  use prove::cache
+
+  use prove::driver
+
+  use prove::external
+
+  use prove::report
+
+  use prove::source
+
+  use prove::types
+
+  -- Differential VM equivalence tests proving un-thinned (`enableThinning = false`) and
+  -- thinned (`enableThinning = true`) MIR produce identical runtime results across all 4 passes
+  -- (`4A` variant erasure, `4B` stack promotion, `4C` integer narrowing, `4D` specialization + fusion),
+  -- plus end-to-end verification of `prove::facts_bridge::applyVerifiedFactsAndThinning`.
+  private function wordType() returns MirType
+  do
+    return MirTypeInteger(MirInt64)
+  end
+
+  private function literalNumber(value: Int) returns MirExpression effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionInteger(value as Int128), wordType())
+  end
+
+  private function localExpression(name: String, valueType: MirType) returns MirExpression effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionLocal(name), valueType)
+  end
+
+  private function runEntryNumber(moduleValue: MirModule, entryName: String) returns Int effects [alloc]
+  do
+    let bytecode = compileMirToBytecode(moduleValue, entryName)
+    match executeBytecode(bytecode, listNew())
+      case VmSuccess(resultValue)
+        match resultValue
+          case VmInteger(bits, _)
+            return bits as Int
+          else
+            assert(false)
+            return 0
+        end
+      case VmTrapped(_)
+        assert(false)
+        return 0
+    end
+  end
+
+  private function buildCombinedEquivalenceModule() returns MirModule effects [alloc]
+  do
+    let resultType = MirTypeChoice("Outcome")
+    let payloadField = MirField("payload", wordType(), 8)
+    let goodVariant = MirVariantDeclaration("Ok", 0, MirCons(own(payloadField), own(MirNil)))
+    let errorVariant = MirVariantDeclaration("Err", 1, MirCons(own(payloadField), own(MirNil)))
+    let choiceDeclaration = MirChoiceDeclaration("Outcome", MirCons(own(goodVariant), own(MirCons(own(errorVariant), own(MirNil)))), 16, 8, 1)
+
+    let helperParameters = MirCons(own(MirParameter("value", wordType(), MirModeRead)), own(MirCons(own(MirParameter("doubleMode", MirTypeBool, MirModeRead)), own(MirNil))))
+    let doubled = mirExpressionOf(MirExpressionWrapping(MirWrappingMultiply, own(localExpression("value", wordType())), own(literalNumber(2))), wordType())
+    let helperIf = MirIf(localExpression("doubleMode", MirTypeBool), MirCons(own(MirReturn(Some(doubled))), own(MirNil)), MirCons(own(MirReturn(Some(localExpression("value", wordType())))), own(MirNil)))
+    let helperRoutine = MirFunction("scalePolicy", helperParameters, wordType(), effectNone(), MirCons(own(helperIf), own(MirNil)), Some(dummySpan()))
+
+    let boxType = MirTypeOwn(own(wordType()))
+    let boxLet = MirLet("boxedSeed", boxType, mirExpressionOf(MirExpressionOwnNew(own(literalNumber(15))), boxType))
+    let unboxSeed = MirLet("seed", wordType(), mirExpressionOf(MirExpressionUnbox(own(localExpression("boxedSeed", boxType)), true), wordType()))
+    let dropSeed = MirDrop(PlaceLocal("boxedSeed", boxType))
+
+    let smallLet = MirLet("smallFactor", wordType(), literalNumber(7))
+    let smallFlag = MirLet("withinLimit", MirTypeBool, mirExpressionOf(MirExpressionBinary(MirOperatorLess, own(localExpression("smallFactor", wordType())), own(literalNumber(20))), MirTypeBool))
+    let callTrueArguments = MirCons(own(MirArgumentValue(localExpression("seed", wordType()))), own(MirCons(own(MirArgumentValue(mirExpressionOf(MirExpressionBool(true), MirTypeBool))), own(MirNil))))
+    let callFalseArguments = MirCons(own(MirArgumentValue(localExpression("smallFactor", wordType()))), own(MirCons(own(MirArgumentValue(mirExpressionOf(MirExpressionBool(false), MirTypeBool))), own(MirNil))))
+    let scaledFirst = MirLet("firstPart", wordType(), mirExpressionOf(MirExpressionCall("scalePolicy", callTrueArguments), wordType()))
+    let scaledSecond = MirLet("secondPart", wordType(), mirExpressionOf(MirExpressionCall("scalePolicy", callFalseArguments), wordType()))
+
+    let totalFirstLet = MirLet("totalFirst", wordType(), literalNumber(0))
+    let totalSecondLet = MirLet("totalSecond", wordType(), literalNumber(0))
+    let firstLoopBody = MirCons(own(MirAssign(PlaceLocal("totalFirst", wordType()), mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(localExpression("totalFirst", wordType())), own(localExpression("cursorFirst", wordType()))), wordType()))), own(MirNil))
+    let secondLoopBody = MirCons(own(MirAssign(PlaceLocal("totalSecond", wordType()), mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(localExpression("totalSecond", wordType())), own(localExpression("cursorSecond", wordType()))), wordType()))), own(MirNil))
+    let firstLoop = MirForRange("cursorFirst", wordType(), literalNumber(0), literalNumber(6), firstLoopBody)
+    let secondLoop = MirForRange("cursorSecond", wordType(), literalNumber(0), literalNumber(6), secondLoopBody)
+
+    let goodConstruct = mirExpressionOf(MirExpressionVariant("Outcome", 0, MirCons(own(MirFieldInitializer("payload", localExpression("firstPart", wordType()))), own(MirNil))), resultType)
+    let outcomeLet = MirLet("wrapped", resultType, goodConstruct)
+    let extractedLet = MirLet("unwrapped", wordType(), literalNumber(0))
+    let goodArm = MirArm(MirPatternVariant("Ok", 0, MirCons(own(MirBinding("item", "payload", wordType())), own(MirNil))), MirCons(own(MirAssign(PlaceLocal("unwrapped", wordType()), localExpression("item", wordType()))), own(MirNil)))
+    let errorArm = MirArm(MirPatternVariant("Err", 1, MirCons(own(MirBinding("fault", "payload", wordType())), own(MirNil))), MirCons(own(MirAssign(PlaceLocal("unwrapped", wordType()), localExpression("fault", wordType()))), own(MirNil)))
+    let matchStatement = MirMatch(localExpression("wrapped", resultType), MirCons(own(goodArm), own(MirCons(own(errorArm), own(MirNil)))))
+
+    let bonus = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(localExpression("unwrapped", wordType())), own(localExpression("secondPart", wordType()))), wordType())
+    let loopTotals = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(localExpression("totalFirst", wordType())), own(localExpression("totalSecond", wordType()))), wordType())
+    let finalValue = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(bonus), own(loopTotals)), wordType())
+    let returnStatement = MirReturn(Some(finalValue))
+
+    var body: MirSeq<MirStatement> = MirCons(own(returnStatement), own(MirNil))
+    body = MirCons(own(matchStatement), own(body))
+    body = MirCons(own(extractedLet), own(body))
+    body = MirCons(own(outcomeLet), own(body))
+    body = MirCons(own(secondLoop), own(body))
+    body = MirCons(own(firstLoop), own(body))
+    body = MirCons(own(totalSecondLet), own(body))
+    body = MirCons(own(totalFirstLet), own(body))
+    body = MirCons(own(scaledSecond), own(body))
+    body = MirCons(own(scaledFirst), own(body))
+    body = MirCons(own(smallFlag), own(body))
+    body = MirCons(own(smallLet), own(body))
+    body = MirCons(own(dropSeed), own(body))
+    body = MirCons(own(unboxSeed), own(body))
+    body = MirCons(own(boxLet), own(body))
+
+    let entryRoutine = MirFunction("combinedEntry", MirNil, wordType(), effectNone(), body, Some(dummySpan()))
+    let functions = MirCons(own(helperRoutine), own(MirCons(own(entryRoutine), own(MirNil))))
+    return MirModule(MirNil, MirCons(own(choiceDeclaration), own(MirNil)), MirNil, functions, listNew())
+  end
+
+  test "combined 4A+4B+4C+4D thinning preserves bit-exact VM execution and passes verifyMirModule" effects [alloc]
+  do
+    let baseModule = buildCombinedEquivalenceModule()
+    var facts: List<FactRecord> = listNew()
+    listPush(edit facts, FactRecord("combinedEntry", 1, FactUnreachableError, TrustCertified, "Outcome"))
+    listPush(edit facts, FactRecord("combinedEntry", 0, FactValueRange(0, 100), TrustCertified, "smallFactor"))
+
+    let baseline = applyThinningPipeline(baseModule, facts, disabledThinningOptions())
+    assert(baseline.verified)
+    let baselineValue = runEntryNumber(baseline.moduleValue, "combinedEntry")
+    assertEq(baselineValue, 67)
+
+    let thinned = applyThinningPipeline(baseModule, facts, ThinningOptions(true, false, false, true))
+    assert(thinned.verified)
+    assertEq(thinned.report.erasedVariants, 1)
+    assertEq(thinned.report.stackPromotions, 1)
+    assertEq(thinned.report.narrowedIntegers, 1)
+    assertEq(thinned.report.specializedCalls, 2)
+    assertEq(thinned.report.fusedLoops, 1)
+    assertEq(listLength(verifyMirModule(thinned.moduleValue, StageElided, capabilitiesFor(TargetVm)).errors), 0)
+
+    let thinnedValue = runEntryNumber(thinned.moduleValue, "combinedEntry")
+    assertEq(thinnedValue, baselineValue)
+  end
+
+  test "4D policy specialization caps clones under sizeFocused and skips recursive helpers" effects [alloc]
+  do
+    let baseModule = buildCombinedEquivalenceModule()
+    let sized = applyThinningPipeline(baseModule, listNew(), ThinningOptions(true, false, true, false))
+    assert(sized.verified)
+    assertEq(sized.report.specializedCalls, 2)
+    assertEq(runEntryNumber(sized.moduleValue, "combinedEntry"), 67)
+
+    let recursiveCallArguments = MirCons(own(MirArgumentValue(localExpression("input", wordType()))), own(MirCons(own(MirArgumentValue(mirExpressionOf(MirExpressionBool(false), MirTypeBool))), own(MirNil))))
+    let recursiveBody = MirCons(own(MirIf(localExpression("flag", MirTypeBool), MirCons(own(MirReturn(Some(mirExpressionOf(MirExpressionCall("recurseHelper", recursiveCallArguments), wordType())))), own(MirNil)), MirCons(own(MirReturn(Some(localExpression("input", wordType())))), own(MirNil)))), own(MirNil))
+    let recursiveParameters = MirCons(own(MirParameter("input", wordType(), MirModeRead)), own(MirCons(own(MirParameter("flag", MirTypeBool, MirModeRead)), own(MirNil))))
+    let recursiveHelper = MirFunction("recurseHelper", recursiveParameters, wordType(), effectNone(), recursiveBody, Some(dummySpan()))
+    let callerArguments = MirCons(own(MirArgumentValue(literalNumber(9))), own(MirCons(own(MirArgumentValue(mirExpressionOf(MirExpressionBool(true), MirTypeBool))), own(MirNil))))
+    let caller = MirFunction("caller", MirNil, wordType(), effectNone(), MirCons(own(MirReturn(Some(mirExpressionOf(MirExpressionCall("recurseHelper", callerArguments), wordType())))), own(MirNil)), Some(dummySpan()))
+    let recursiveModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(recursiveHelper), own(MirCons(own(caller), own(MirNil)))), listNew())
+    let thinnedRecursive = applyThinningPipeline(recursiveModule, listNew(), defaultThinningOptions())
+    assert(thinnedRecursive.verified)
+    assertEq(thinnedRecursive.report.specializedCalls, 0)
+    assertEq(runEntryNumber(thinnedRecursive.moduleValue, "caller"), 9)
+  end
+
+  test "applyVerifiedFactsAndThinning honors ThinningOptions and delegates to Wave 4 passes" effects [alloc]
+  do
+    var checked = checkFlatSource("function sample() returns Int do return 42 end\n")
+    let boxType = MirTypeOwn(own(wordType()))
+    let allocate = MirLet("boxed", boxType, mirExpressionOf(MirExpressionOwnNew(own(literalNumber(42))), boxType))
+    let unboxLet = MirLet("narrowed", wordType(), mirExpressionOf(MirExpressionUnbox(own(localExpression("boxed", boxType)), true), wordType()))
+    let dropBox = MirDrop(PlaceLocal("boxed", boxType))
+    let returnStatement = MirReturn(Some(localExpression("narrowed", wordType())))
+    let body = MirCons(own(allocate), own(MirCons(own(unboxLet), own(MirCons(own(dropBox), own(MirCons(own(returnStatement), own(MirNil))))))))
+    let routine = MirFunction("sample", MirNil, wordType(), effectNone(), body, Some(dummySpan()))
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    var facts: List<FactRecord> = listNew()
+    listPush(edit facts, FactRecord("sample", 0, FactValueRange(0, 100), TrustCertified, "narrowed"))
+    let bundle = SignedFactsBundle("verified", FactsDigestBinding("compiler", "source", "module"), facts, "signature")
+    var entries: List<String> = listNew()
+    listPush(edit entries, "sample")
+    let applyRequest = FactsApplyRequest(entries, capabilitiesFor(TargetLlvm), moduleValue, false)
+    let bypassed = applyVerifiedFactsAndThinning(edit checked, bundle, FactsThinningRequest(applyRequest, disabledThinningOptions()))
+    assert(bypassed.verified)
+    assertEq(bypassed.report.stackPromotions, 0)
+    assertEq(bypassed.report.narrowedIntegers, 0)
+    let thinned = applyVerifiedFactsAndThinning(edit checked, bundle, FactsThinningRequest(applyRequest, defaultThinningOptions()))
+    assert(thinned.verified)
+    assertEq(thinned.report.stackPromotions, 1)
+    assertEq(thinned.report.narrowedIntegers, 1)
+    assertEq(runEntryNumber(thinned.moduleValue, "sample"), 42)
+  end
+
+  test "Astra 6 and 10: double fail-closed allowSmt blocks SMT thinning and appendThinningFacts exports 4A/4C facts" effects [alloc]
+  do
+    var checked = checkFlatSource("function smtCheck() returns Int do return 42 end\n")
+    let localLet = MirLet("value", wordType(), literalNumber(42))
+    let body = MirCons(own(localLet), own(MirCons(own(MirReturn(Some(localExpression("value", wordType())))), own(MirNil))))
+    let routine = MirFunction("smtCheck", MirNil, wordType(), effectNone(), body, Some(dummySpan()))
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    var smtFacts: List<FactRecord> = listNew()
+    listPush(edit smtFacts, FactRecord("smtCheck", 1, FactValueRange(0, 100), types::facts::TrustSmt, "value"))
+    let bundle = SignedFactsBundle("verified", FactsDigestBinding("compiler", "source", "module"), smtFacts, "signature")
+    var entries: List<String> = listNew()
+    listPush(edit entries, "smtCheck")
+    let blockedApply = FactsApplyRequest(entries, capabilitiesFor(TargetLlvm), moduleValue, false)
+    let smtOptions = ThinningOptions(true, true, false, false)
+    let blocked = applyVerifiedFactsAndThinning(edit checked, bundle, FactsThinningRequest(blockedApply, smtOptions))
+    assert(blocked.verified)
+    assertEq(blocked.report.narrowedIntegers, 0)
+
+    -- Astra 10: appendThinningFacts exports proved FactValueRange and site-specific FactUnreachableError from FIR.
+    let binding = FirBinding(1, FirTypeInteger(FirInt64), "boundedValue")
+    let choiceBinding = FirBinding(2, FirTypeChoice("Outcome"), "choiceInput")
+    let lowerCheck = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareGreaterEqual, Some(FirInt64)), FirCons(own(FirExpressionVariable(1)), own(FirCons(own(FirExpressionLiteral(FirLiteralInteger(0, FirInt64))), own(FirNil)))))
+    let upperCheck = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareLessEqual, Some(FirInt64)), FirCons(own(FirExpressionVariable(1)), own(FirCons(own(FirExpressionLiteral(FirLiteralInteger(100, FirInt64))), own(FirNil)))))
+    let lowerClause = FirClause(0, Some(10), FirNil, lowerCheck)
+    let upperClause = FirClause(1, Some(11), FirNil, upperCheck)
+    let deadArm = FirArm(FirPatternVariant("Err", 1, FirNil), FirExpressionCheck(12, own(FirExpressionLiteral(FirLiteralBool(false))), Contract, own(FirExpressionLiteral(FirLiteralUnit))))
+    let liveArm = FirArm(FirPatternVariant("Ok", 0, FirNil), FirExpressionLiteral(FirLiteralUnit))
+    let matchBody = FirExpressionMatch(own(FirExpressionVariable(2)), FirCons(own(liveArm), own(FirCons(own(deadArm), own(FirNil)))))
+    let firParameters = FirCons(own(FirParameter(binding, false)), own(FirCons(own(FirParameter(choiceBinding, false)), own(FirNil))))
+    let firRoutine = FirFunction("exportedSample", firParameters, FirTypeUnit, FirNil, FirCons(own(lowerClause), own(FirCons(own(upperClause), own(FirNil)))), matchBody, FirNil, false)
+    let firModule = FirModule(FirNil, FirNil, FirCons(own(firRoutine), own(FirNil)), FirNil)
+    var provedFacts: List<ProvedFact> = listNew()
+    listPush(edit provedFacts, ProvedFact(ProofOwner(OwnerFunction, "exportedSample"), 10, SiteEnsures, PartEnsures(0), TrustTier0))
+    listPush(edit provedFacts, ProvedFact(ProofOwner(OwnerFunction, "exportedSample"), 11, SiteEnsures, PartEnsures(1), TrustTier0))
+    listPush(edit provedFacts, ProvedFact(ProofOwner(OwnerFunction, "exportedSample"), 12, SiteAssert, PartBody, types::fir::TrustSmt))
+    let report = ProveReport(listNew(), provedFacts, listNew(), listNew(), listNew(), listNew(), newProofCache(""))
+    var exported: List<FactRecord> = listNew()
+    appendThinningFacts(edit exported, firModule, report)
+    var sawRange = false
+    var sawUnreachable = false
+    for index in 0..listLength(exported)
+      let entry = listGet(exported, index)
+      if entry.kind == FactValueRange(0, 100) and entry.subject == "boundedValue" and entry.trust == TrustCertified
+        sawRange = true
+      end
+      if entry.kind == FactUnreachableError and entry.subject == "Outcome" and entry.trust == types::facts::TrustSmt
+        assertEq(entry.siteIndex, 1)
+        sawUnreachable = true
+      end
+    end
+    assert(sawRange)
+    assert(sawUnreachable)
+  end
+
+  test "Astra 11: end-to-end real SAL prove -> export -> lower -> thin erases Match 1 Err and preserves Match 2 Err" effects [alloc]
+  do
+    let programText = "function inspectOutcomes(second: Result<Int64, Int64>) returns Int64\n" + "do\n" + "  let first: Result<Int64, Int64> = Ok(10)\n" + "  var prefix: Int64 = 0\n" + "  match first\n" + "    case Ok(item)\n" + "      prefix = item\n" + "    case Err(_)\n" + "      assert(false)\n" + "  end\n" + "  match second\n" + "    case Ok(item)\n" + "      return item\n" + "    case Err(code)\n" + "      return code\n" + "  end\n" + "end\n" + "function main() returns Int64\n" + "do\n" + "  let input: Result<Int64, Int64> = Err(99)\n" + "  return inspectOutcomes(input)\n" + "end\n"
+
+    var sourceFiles: List<SourceFile> = listNew()
+    listPush(edit sourceFiles, SourceFile("source_0.sal", programText))
+    var checked = checkFlatSources(sourceFiles, false)
+    assertEq(listLength(checked.diagnostics), 0)
+
+    let preparedFir = prepareFirFromChecked(edit checked, CheckedFirRequest(listNew(), capabilitiesFor(TargetVm), true))
+    assertEq(listLength(preparedFir.errors), 0)
+    let secret = "astra-11-signing-key"
+    let proofSource = ProofSource(preparedFir.moduleValue, listNew(), listNew())
+    let options = externalOptions(proofSource, SolverZ3, secret)
+    let waiting = proveModule(preparedFir.moduleValue, options)
+    assertEq(listLength(waiting.pending), 1)
+    let settledOptions = acceptCleanOutput(options, listGet(waiting.pending, 0).script, "unsat\n")
+    let proveReport = proveModule(preparedFir.moduleValue, settledOptions)
+    assert(isAccepted(proveReport))
+    assertEq(listLength(proveReport.pending), 0)
+    assertEq(listLength(proveReport.facts), 1)
+
+    var exportSources: List<String> = listNew()
+    listPush(edit exportSources, programText)
+    let config = defaultFactsBindingConfig()
+    let payload = match exportSignedFactsFromProve(FactsExportRequest(exportSources, proveReport, secret, config))
+      case Ok(text)
+        text
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    let verifiedBundle = match verifyFactsBundleForProgram(FactsVerifyRequest(checked, payload, secret, config))
+      case Ok(bundle)
+        bundle
+      case Err(reason)
+        assertEq(reason, "")
+        SignedFactsBundle("", computeFactsBinding(checked, config), listNew(), "")
+    end
+
+    var exportedUnreachableCount = 0
+    var exportedChoice = ""
+    for index in 0..listLength(verifiedBundle.facts)
+      let entry = listGet(verifiedBundle.facts, index)
+      if entry.kind == FactUnreachableError
+        assertEq(entry.siteIndex, 1)
+        exportedChoice = entry.subject
+        exportedUnreachableCount = exportedUnreachableCount + 1
+      end
+    end
+    assertEq(exportedUnreachableCount, 1)
+
+    let lowered = lowerFlatCheckedProgram(edit checked, take LowerRequest(listNew(), capabilitiesFor(TargetVm), ExecutableMir))
+    assertEq(listLength(lowered.errors), 0)
+
+    -- Wildcard siteIndex == 0 must fail closed and erase zero arms.
+    var wildcardFacts: List<FactRecord> = listNew()
+    listPush(edit wildcardFacts, FactRecord("inspectOutcomes", 0, FactUnreachableError, TrustCertified, exportedChoice))
+    assertEq(applyThinningPipeline(lowered.module, wildcardFacts, defaultThinningOptions()).report.erasedVariants, 0)
+
+    -- Double fail-closed: allowSmt == false must not erase a TrustSmt variant fact.
+    var entries: List<String> = listNew()
+    listPush(edit entries, "main")
+    let blockedApply = FactsApplyRequest(entries, capabilitiesFor(TargetVm), lowered.module, false)
+    let blocked = applyVerifiedFactsAndThinning(edit checked, verifiedBundle, FactsThinningRequest(blockedApply, defaultThinningOptions()))
+    assert(blocked.verified)
+    assertEq(blocked.report.erasedVariants, 0)
+
+    -- Zero manual siteIndex injection: feed the real verified exported bundle directly into thinning.
+    let smtApply = FactsApplyRequest(entries, capabilitiesFor(TargetVm), lowered.module, true)
+    let smtThinning = ThinningOptions(true, true, false, false)
+    let thinned = applyVerifiedFactsAndThinning(edit checked, verifiedBundle, FactsThinningRequest(smtApply, smtThinning))
+    assert(thinned.verified)
+    assertEq(thinned.report.erasedVariants, 1)
+    assertEq(runEntryNumber(thinned.moduleValue, "main"), 99)
+  end
+
+  test "Astra 12: 4C exports only unconditional top-level range bounds and never leaks branch-scoped checks" effects [alloc]
+  do
+    let flagBinding = FirBinding(1, FirTypeBool, "flag")
+    let numberBinding = FirBinding(2, FirTypeInteger(FirInt64), "wideNumber")
+    let lowerGuard = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareGreaterEqual, Some(FirInt64)), FirCons(own(FirExpressionVariable(2)), own(FirCons(own(FirExpressionLiteral(FirLiteralInteger(0, FirInt64))), own(FirNil)))))
+    let upperGuard = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareLessEqual, Some(FirInt64)), FirCons(own(FirExpressionVariable(2)), own(FirCons(own(FirExpressionLiteral(FirLiteralInteger(100, FirInt64))), own(FirNil)))))
+    let innerUpper = FirExpressionCheck(31, own(upperGuard), Contract, own(FirExpressionLiteral(FirLiteralUnit)))
+    let thenBranch = FirExpressionCheck(30, own(lowerGuard), Contract, own(innerUpper))
+    let branchBody = FirExpressionIfThenElse(own(FirExpressionVariable(1)), own(thenBranch), own(FirExpressionLiteral(FirLiteralUnit)))
+    let firParameters = FirCons(own(FirParameter(flagBinding, false)), own(FirCons(own(FirParameter(numberBinding, false)), own(FirNil))))
+    let firRoutine = FirFunction("branchBounded", firParameters, FirTypeUnit, FirNil, FirNil, branchBody, FirNil, false)
+    let firModule = FirModule(FirNil, FirNil, FirCons(own(firRoutine), own(FirNil)), FirNil)
+    var provedFacts: List<ProvedFact> = listNew()
+    listPush(edit provedFacts, ProvedFact(ProofOwner(OwnerFunction, "branchBounded"), 30, SiteAssert, PartBody, TrustTier0))
+    listPush(edit provedFacts, ProvedFact(ProofOwner(OwnerFunction, "branchBounded"), 31, SiteAssert, PartBody, TrustTier0))
+    let report = ProveReport(listNew(), provedFacts, listNew(), listNew(), listNew(), listNew(), newProofCache(""))
+    var exported: List<FactRecord> = listNew()
+    appendThinningFacts(edit exported, firModule, report)
+    assertEq(listLength(exported), 0)
+
+    let wideLet = MirLet("wideNumber", wordType(), literalNumber(500))
+    let body = MirCons(own(wideLet), own(MirCons(own(MirReturn(Some(localExpression("wideNumber", wordType())))), own(MirNil))))
+    let routine = MirFunction("branchBounded", MirNil, wordType(), effectNone(), body, Some(dummySpan()))
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    let thinned = applyThinningPipeline(moduleValue, exported, defaultThinningOptions())
+    assert(thinned.verified)
+    assertEq(thinned.report.narrowedIntegers, 0)
+    assertEq(runEntryNumber(thinned.moduleValue, "branchBounded"), 500)
+  end
+end

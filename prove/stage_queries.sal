@@ -7,9 +7,13 @@ namespace prove.stages
 
   use prove::types
 
+  use prove::keys
+
   use prove::solver
 
   use prove::smt
+
+  use prove::solver_schedule
 
   use prove::lean
 
@@ -21,7 +25,12 @@ namespace prove.stages
     options: ProveOptions
   end
 
-  -- One script can cover several sites. It runs once.
+  private record CrossSmtPair
+    z3Query: SolverQuery
+    bitwuzlaQuery: SolverQuery
+  end
+
+  -- One script can cover several sites. It runs once per tool.
   private function plannedQuery(edit prover: Prover, stage: ProofStage, query: SolverQuery) returns ProofVerdict effects [alloc]
   do
     let position = listLength(prover.pending)
@@ -33,7 +42,7 @@ namespace prove.stages
     end
     for index in 0..position
       let earlier = listGet(prover.pending, index)
-      if earlier.script == plan.script
+      if earlier.script == plan.script and earlier.invocation.tool == plan.invocation.tool
         return VerdictUnknown("waiting for " + earlier.fileName)
       end
     end
@@ -69,6 +78,70 @@ namespace prove.stages
     end
   end
 
+  private function crossSmtVerdict(edit prover: Prover, stage: ProofStage, pair: CrossSmtPair) returns ProofVerdict
+    effects [alloc]
+  do
+    let z3Problem = queryProblem(pair.z3Query.script)
+    if z3Problem != ""
+      return VerdictUnknown(z3Problem)
+    end
+    let bitwuzlaProblem = queryProblem(pair.bitwuzlaQuery.script)
+    if bitwuzlaProblem != ""
+      return VerdictUnknown(bitwuzlaProblem)
+    end
+    let z3Outcome = findTranscript(stage.options.transcripts, pair.z3Query.script)
+    let bitwuzlaOutcome = findTranscript(stage.options.transcripts, pair.bitwuzlaQuery.script)
+    var missingVerdict: Option<ProofVerdict> = None
+    match z3Outcome
+      case None
+        missingVerdict = Some(plannedQuery(edit prover, stage, pair.z3Query))
+      case Some(_)
+    end
+    match bitwuzlaOutcome
+      case None
+        let planned = plannedQuery(edit prover, stage, pair.bitwuzlaQuery)
+        match missingVerdict
+          case None
+            missingVerdict = Some(planned)
+          case Some(_)
+        end
+      case Some(_)
+    end
+    match missingVerdict
+      case Some(waiting)
+        return waiting
+      case None
+    end
+    let z3Answer = match z3Outcome
+      case Some(outcome)
+        readSmtOutcome(outcome)
+      case None
+        SmtUnknown("missing Z3 transcript")
+    end
+    let bitwuzlaAnswer = match bitwuzlaOutcome
+      case Some(outcome)
+        readSmtOutcome(outcome)
+      case None
+        SmtUnknown("missing Bitwuzla transcript")
+    end
+    return match crossCheckSmtAnswers(z3Answer, bitwuzlaAnswer)
+      case CrossAgreedUnsat
+        VerdictProved(TrustSmt)
+      case CrossAgreedSat(model)
+        match confirmedModel(edit prover.machine, stage.owner.subject, ModelWitness(pair.z3Query.site as Int, pair.z3Query.names, model))
+          case Some(inputs)
+            VerdictRefuted(inputs)
+          case None
+            VerdictUnknown("unconfirmed solver model: " + modelText(model))
+        end
+      case CrossDisagreement(reason)
+        listPush(edit prover.conflicts, reason)
+        VerdictUnknown(reason)
+      case CrossUnknown(reason)
+        VerdictUnknown(reason)
+    end
+  end
+
   private function leanVerdict(edit prover: Prover, stage: ProofStage, query: SolverQuery) returns ProofVerdict effects [alloc]
   do
     let problem = leanQueryProblem(query)
@@ -95,6 +168,30 @@ namespace prove.stages
     return query.owner == owner and query.tool == tool
   end
 
+  private function findSiteQuery(queries: List<SolverQuery>, owner: ProofOwner, site: Int) returns Option<SolverQuery>
+    effects [alloc]
+  do
+    for index in 0..listLength(queries)
+      let query = listGet(queries, index)
+      if query.owner == owner and query.site as Int == site and query.tool == ToolBitwuzla
+        return Some(query)
+      end
+    end
+    return None
+  end
+
+  private function findZ3SiteQuery(queries: List<SolverQuery>, owner: ProofOwner, site: Int) returns Option<SolverQuery>
+    effects [alloc]
+  do
+    for index in 0..listLength(queries)
+      let query = listGet(queries, index)
+      if query.owner == owner and query.site as Int == site and query.tool == ToolZ3
+        return Some(query)
+      end
+    end
+    return None
+  end
+
   private function isWaiting(verdict: ProofVerdict) returns Bool
   do
     return match verdict
@@ -109,25 +206,74 @@ namespace prove.stages
   function runQueries(edit prover: Prover, stage: ProofStage, edit board: VerdictBoard) effects [alloc]
   do
     let queries = stage.options.queries
-    let tool = if stage.tier == TrustKernel
-      ToolLean
-    else
-      ToolZ3
-    end
-    for index in 0..listLength(queries)
-      let query = listGet(queries, index)
-      let site = query.site as Int
-      if isQueryFor(query, stage.owner.subject.owner, tool) and site < listLength(board.verdicts)
-        let current = listGet(board.verdicts, site)
-        if isUnknown(current) and not isWaiting(current)
-          let verdict = if tool == ToolLean
-            leanVerdict(edit prover, stage, query)
-          else
-            smtVerdict(edit prover, stage, query)
+    if stage.tier == TrustKernel
+      for index in 0..listLength(queries)
+        let query = listGet(queries, index)
+        let site = query.site as Int
+        if isQueryFor(query, stage.owner.subject.owner, ToolLean) and site < listLength(board.verdicts)
+          let current = listGet(board.verdicts, site)
+          if isUnknown(current) and not isWaiting(current)
+            listSet(edit board.verdicts, site, leanVerdict(edit prover, stage, query))
           end
-          listSet(edit board.verdicts, site, verdict)
+        end
+      end
+      return
+    end
+    let owner = stage.owner.subject.owner
+    for site in 0..listLength(board.verdicts)
+      let current = listGet(board.verdicts, site)
+      if isUnknown(current) and not isWaiting(current)
+        let z3Found = findZ3SiteQuery(queries, owner, site)
+        let bitwuzlaFound = findSiteQuery(queries, owner, site)
+        match z3Found
+          case Some(z3Query)
+            match bitwuzlaFound
+              case Some(bitwuzlaQuery)
+                listSet(edit board.verdicts, site, crossSmtVerdict(edit prover, stage, CrossSmtPair(z3Query, bitwuzlaQuery)))
+              case None
+                listSet(edit board.verdicts, site, smtVerdict(edit prover, stage, z3Query))
+            end
+          case None
+            match bitwuzlaFound
+              case Some(bitwuzlaQuery)
+                listSet(edit board.verdicts, site, smtVerdict(edit prover, stage, bitwuzlaQuery))
+              case None
+            end
         end
       end
     end
+  end
+
+  -- Derives the effective SMT solver identity for cache keys from both the
+  -- configured toolchain and the actual SMT queries staged for this owner.
+  function effectiveStageToolchain(stage: ProofStage) returns ToolchainIdentity effects [alloc]
+  do
+    var toolchain = stage.options.toolchain
+    if stage.tier != TrustSmt
+      return toolchain
+    end
+    let owner = stage.owner.subject.owner
+    var hasZ3 = false
+    var hasBitwuzla = false
+    for index in 0..listLength(stage.options.queries)
+      let query = listGet(stage.options.queries, index)
+      if query.owner == owner
+        if query.tool == ToolZ3
+          hasZ3 = true
+        else if query.tool == ToolBitwuzla
+          hasBitwuzla = true
+        end
+      end
+    end
+    if hasZ3 and hasBitwuzla
+      if not containsText(toolchain.smtSolver, "cross")
+        toolchain.smtSolver = "cross:" + toolchain.smtSolver + "+bitwuzla"
+      end
+    else if hasBitwuzla and not hasZ3
+      if toolchain.smtSolver == "z3"
+        toolchain.smtSolver = "bitwuzla"
+      end
+    end
+    return toolchain
   end
 end

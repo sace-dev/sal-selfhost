@@ -1,0 +1,169 @@
+namespace shell.facts_build
+  use diag::render
+
+  use types::facts
+
+  use types::mir
+
+  use util::sha256
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::thinning_pass
+
+  use ir::verify_raw
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::outcome
+
+  -- Verified `--proofs <facts>` payload threaded into native symbol builds.
+  record VerifiedBuildFacts
+    active: Bool
+    bundle: SignedFactsBundle
+    allowSmt: Bool
+    digestKey: String
+    rawPayload: String
+    secretKey: String
+    bindingConfig: prove::facts_bridge::FactsBindingConfig
+    thinning: ThinningOptions
+  end
+
+  record VerifiedBuildLowerRequest
+    entryName: String
+    extraEntryNames: List<String>
+    targetTriple: String
+    facts: VerifiedBuildFacts
+  end
+
+  record VerifiedBuildLowerResult
+    module: MirModule
+    certificates: CertifiedRawTable
+    report: ThinningReport
+  end
+
+  function inactiveBuildFacts() returns VerifiedBuildFacts effects [alloc]
+  do
+    let emptyBinding = FactsDigestBinding("", "", "")
+    let emptyConfig = prove::facts_bridge::defaultFactsBindingConfig()
+    return VerifiedBuildFacts(false, SignedFactsBundle("", emptyBinding, listNew(), ""), false, "", "", "", emptyConfig, defaultThinningOptions())
+  end
+
+  function factsBindingConfigForCommand(command: ShellCommand) returns prove::facts_bridge::FactsBindingConfig
+  do
+    return prove::facts_bridge::FactsBindingConfig("0.1.0", command.entryName, command.strictImports, command.freestandingMode, command.noRuntime)
+  end
+
+  function applyFactsDigestToCompiler(compiler: String, facts: VerifiedBuildFacts) returns String effects [alloc]
+  do
+    if not facts.active
+      return compiler
+    end
+    return compiler + "|facts=" + facts.digestKey
+  end
+
+  function applyFactsDigestToPolicy(policyDigest: String, facts: VerifiedBuildFacts) returns String effects [alloc]
+  do
+    if not facts.active
+      return policyDigest
+    end
+    return policyDigest + "|facts=" + facts.digestKey
+  end
+
+  function verifyBuildFactsForCommand(
+    command: ShellCommand,
+    files: List<SourceFile>
+  ) returns Result<VerifiedBuildFacts, ShellOutcome>
+    effects [alloc]
+  do
+    if command.proofsPath == ""
+      return Ok(inactiveBuildFacts())
+    end
+    let archive = loadSourceArchive(listClone(files), command.inputPaths, command.strictImports)
+    let problems = archiveProblems(archive)
+    if listLength(problems) > 0
+      return Err(shellDiagnostics(files, problems, command.outputJson))
+    end
+    let bindingConfig = factsBindingConfigForCommand(command)
+    let verifyRequest = prove::facts_bridge::FactsVerifyRequest(archive.checked.program, command.factsPayload, command.factsSecret, bindingConfig)
+    return match prove::facts_bridge::verifyFactsBundleForProgram(verifyRequest)
+      case Err(reason)
+        Err(shellFailure(reason, command.outputJson))
+      case Ok(bundle)
+        let allowSmt = command.elideTrust == "smt"
+        let thinning = ThinningOptions(not command.parity.noThinning, allowSmt, command.sizeMode, command.parity.reportElision)
+        let smtFlag = if allowSmt
+          "1"
+        else
+          "0"
+        end
+        let thinFlag = if thinning.enableThinning
+          "1"
+        else
+          "0"
+        end
+        let sizeFlag = if thinning.sizeFocused
+          "1"
+        else
+          "0"
+        end
+        let digestKey = sha256Hex(command.factsPayload) + "|smt=" + smtFlag + "|thin=" + thinFlag + "|size=" + sizeFlag
+        Ok(VerifiedBuildFacts(true, bundle, allowSmt, digestKey, command.factsPayload, command.factsSecret, bindingConfig, thinning))
+    end
+  end
+
+  -- Re-verifies the signed facts bundle directly against the exact `CheckedFlatProgram`
+  -- being lowered and runs proof-driven Wave 4 thinning before MIR verification.
+  function lowerVerifiedFactsModule(
+    edit program: CheckedFlatProgram,
+    request: VerifiedBuildLowerRequest
+  ) returns Result<VerifiedBuildLowerResult, String>
+    effects [alloc]
+  do
+    let reverifyRequest = prove::facts_bridge::FactsVerifyRequest(program, request.facts.rawPayload, request.facts.secretKey, request.facts.bindingConfig)
+    let verifiedBundle = match prove::facts_bridge::verifyFactsBundleForProgram(reverifyRequest)
+      case Err(reason)
+        return Err(reason)
+      case Ok(bundle)
+        bundle
+    end
+    var entries: List<String> = listNew()
+    if request.entryName != ""
+      listPush(edit entries, request.entryName)
+    end
+    for index in 0..listLength(request.extraEntryNames)
+      let candidate = listGet(request.extraEntryNames, index)
+      if candidate != "" and not listHas(entries, candidate)
+        listPush(edit entries, candidate)
+      end
+    end
+    let targetCapabilities = capabilitiesForTriple(TargetLlvm, request.targetTriple)
+    let lowerRequest = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    if listLength(lowered.errors) > 0
+      return Err(joinText(lowered.errors, "\n"))
+    end
+    if not ir::verify::verifyNativeDeclarations(lowered.module)
+      return Err("the compiler made declarations that contradict each other")
+    end
+    let applyRequest = prove::facts_bridge::FactsApplyRequest(entries, targetCapabilities, lowered.module, request.facts.allowSmt)
+    let thinningRequest = prove::facts_bridge::FactsThinningRequest(applyRequest, request.facts.thinning)
+    let thinned = prove::facts_bridge::applyVerifiedFactsAndThinning(edit program, verifiedBundle, thinningRequest)
+    let verifyRequest = ir::verify::StageElidedVerifyRequest(ir::verify_state::StageLowered, targetCapabilities, thinned.certificates)
+    let report = ir::verify::verifyRewrittenRoutinesAtStage(lowered.module, thinned.moduleValue, verifyRequest)
+    if listLength(report.errors) > 0
+      return Err("verified facts elision failed MIR verification")
+    end
+    return Ok(VerifiedBuildLowerResult(thinned.moduleValue, thinned.certificates, thinned.report))
+  end
+end

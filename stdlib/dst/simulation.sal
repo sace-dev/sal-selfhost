@@ -1,0 +1,371 @@
+namespace stdlib.dst
+  -- Zero-code-change native Deterministic Simulation Testing (DST) host facade.
+  -- Routes clock, fiber sleep, seeded entropy, fault injection, and durability barriers
+  -- through Seam 3 (`runtime/sal/host_interface.sal`) via `sal_host_dispatch`.
+  -- Production mode (`simulationIsActive() == false`) calls the real OS with zero overhead.
+  extern function sal_host_dispatch(operation: UInt32, first: UInt64, second: UInt64) returns UInt64 effects [concurrent, ffi]
+
+  extern function sal_os_set_sleep_hook(hookAddress: UInt64) effects [ffi]
+
+  extern function sal_glob_stdlib_3a_3adst_3a_3asimulationTraceWallPair() returns UInt64 effects [ffi]
+
+  extern function sal_glob_stdlib_3a_3adst_3a_3asimulationClockFaultPair() returns UInt64 effects [ffi]
+
+  extern function sal_glob_stdlib_3a_3adst_3a_3asimulationDomainStepPair() returns UInt64 effects [ffi]
+
+  extern function sal_glob_stdlib_3a_3adst_3a_3asimulationLimitInjectedPair() returns UInt64 effects [ffi]
+
+  global var simulationTraceWallPair: UInt128 = 0
+
+  global var simulationClockFaultPair: UInt128 = 0
+
+  global var simulationDomainStepPair: UInt128 = 0
+
+  global var simulationLimitInjectedPair: UInt128 = 0
+
+  record SimulationConfig
+    seed: UInt64
+    initialWallNanoseconds: UInt64
+    initialMonotonicNanoseconds: UInt64
+    faultProbabilityPartsPerMillion: UInt64
+    domainMask: UInt64
+    maximumSteps: UInt64
+  end
+
+  function simulationDomainNetwork() returns UInt64
+  do
+    return 1 as UInt64
+  end
+
+  function simulationDomainStorage() returns UInt64
+  do
+    return 2 as UInt64
+  end
+
+  function simulationDomainScheduler() returns UInt64
+  do
+    return 4 as UInt64
+  end
+
+  function simulationDomainAll() returns UInt64
+  do
+    return 7 as UInt64
+  end
+
+  function simulationBarrierOrdered() returns UInt64
+  do
+    return 1 as UInt64
+  end
+
+  function simulationBarrierPowerLoss() returns UInt64
+  do
+    return 2 as UInt64
+  end
+
+  function simulationDefaultConfig(seed: UInt64) returns SimulationConfig
+  do
+    return SimulationConfig(
+      seed: seed,
+      initialWallNanoseconds: 1700000000000000000 as UInt64,
+      initialMonotonicNanoseconds: 1000000 as UInt64,
+      faultProbabilityPartsPerMillion: 0 as UInt64,
+      domainMask: simulationDomainAll(),
+      maximumSteps: 100000 as UInt64,
+    )
+  end
+
+  private function stateSlotAddress(slotIndex: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let pairIndex = slotIndex >> 1 as UInt32
+    let baseAddress = unsafe do
+      if pairIndex == 0 as UInt64
+        functionAddress(sal_glob_stdlib_3a_3adst_3a_3asimulationTraceWallPair)
+      else if pairIndex == 1 as UInt64
+        functionAddress(sal_glob_stdlib_3a_3adst_3a_3asimulationClockFaultPair)
+      else if pairIndex == 2 as UInt64
+        functionAddress(sal_glob_stdlib_3a_3adst_3a_3asimulationDomainStepPair)
+      else
+        functionAddress(sal_glob_stdlib_3a_3adst_3a_3asimulationLimitInjectedPair)
+      end
+    end
+    return wrappingAdd(baseAddress, (slotIndex & 1 as UInt64) << 3 as UInt32)
+  end
+
+  private function loadStateWord(slotIndex: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      atomicLoad<UInt64>(stateSlotAddress(slotIndex), Acquire)
+    end
+  end
+
+  private function storeStateWord(slotIndex: UInt64, value: UInt64) effects [ffi, hw]
+  do
+    unsafe do
+      atomicStore<UInt64>(stateSlotAddress(slotIndex), value, Release)
+    end
+  end
+
+  private function isValidDomainFlag(domain: UInt64) returns Bool
+  do
+    return domain != 0 as UInt64 and domain & 18446744073709551608 as UInt64 == 0 as UInt64
+  end
+
+  private function mixTraceWord(eventTag: UInt64, eventValue: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let traceAddress = stateSlotAddress(0 as UInt64)
+    let prime: UInt64 = 1099511628211 as UInt64
+    return unsafe do
+      var current = atomicLoad<UInt64>(traceAddress, Acquire)
+      while true
+        let nextWord = wrappingMul(wrappingMul(current ^ eventTag, prime) ^ eventValue, prime)
+        let observed = atomicCompareSwap<UInt64>(traceAddress, current, nextWord, AcqRel)
+        if observed == current
+          return nextWord
+        end
+        current = observed
+      end
+      current
+    end
+  end
+
+  private function tryConsumeStepBudget() returns Bool effects [ffi, hw]
+  do
+    let stepAddress = stateSlotAddress(5 as UInt64)
+    let limit = loadStateWord(6 as UInt64)
+    return unsafe do
+      var current = atomicLoad<UInt64>(stepAddress, Acquire)
+      while true
+        if current >= limit
+          return false
+        end
+        let observed = atomicCompareSwap<UInt64>(stepAddress, current, wrappingAdd(current, 1 as UInt64), AcqRel)
+        if observed == current
+          return true
+        end
+        current = observed
+      end
+      false
+    end
+  end
+
+  private function saturatingAddClock(left: UInt64, right: UInt64) returns UInt64
+  do
+    let ceiling: UInt64 = 18446744073709551615 as UInt64
+    if right >= wrappingSub(ceiling, left)
+      return ceiling
+    end
+    return wrappingAdd(left, right)
+  end
+
+  private function simulationFiberSleepMillisAdapter(milliseconds: UInt64) returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let duration = if milliseconds > 18446744073709 as UInt64
+      18446744073709551615 as UInt64
+    else
+      wrappingMul(milliseconds, 1000000 as UInt64)
+    end
+    let _ = sal_host_dispatch(1 as UInt32, 2 as UInt64, duration)
+    let _ = mixTraceWord(10 as UInt64, duration)
+    return 0 as UInt64
+  end
+
+  function simulationStart(config: SimulationConfig) effects [concurrent, ffi, hw]
+  do
+    -- @sace-calls simulationFiberSleepMillisAdapter
+    -- Full host reset clears any stale callbacks (slots 0..5) before seeding.
+    let _ = sal_host_dispatch(0 as UInt32, 2 as UInt64, 0 as UInt64)
+    let _ = sal_host_dispatch(0 as UInt32, 1 as UInt64, config.seed)
+    let _ = sal_host_dispatch(1 as UInt32, 2 as UInt64, config.initialMonotonicNanoseconds)
+    var clampedParts = config.faultProbabilityPartsPerMillion
+    if clampedParts > 1000000 as UInt64
+      clampedParts = 1000000 as UInt64
+    end
+    var activeMask: UInt64 = 0 as UInt64
+    if config.domainMask >= 1 as UInt64 and config.domainMask <= 7 as UInt64
+      activeMask = config.domainMask
+    end
+    let _ = sal_host_dispatch(6 as UInt32, clampedParts, activeMask)
+    storeStateWord(0 as UInt64, 14695981039346656037 as UInt64)
+    storeStateWord(1 as UInt64, config.initialWallNanoseconds)
+    storeStateWord(2 as UInt64, config.initialMonotonicNanoseconds)
+    storeStateWord(3 as UInt64, clampedParts)
+    storeStateWord(4 as UInt64, activeMask)
+    storeStateWord(5 as UInt64, 0 as UInt64)
+    storeStateWord(6 as UInt64, config.maximumSteps)
+    storeStateWord(7 as UInt64, 0 as UInt64)
+    if targetOs() != "windows"
+      let hookAddress = unsafe do
+        functionAddress(simulationFiberSleepMillisAdapter)
+      end
+      sal_os_set_sleep_hook(hookAddress)
+    end
+    let _ = mixTraceWord(1 as UInt64, config.seed)
+  end
+
+  function simulationStop() effects [concurrent, ffi, hw]
+  do
+    if targetOs() != "windows"
+      sal_os_set_sleep_hook(0 as UInt64)
+    end
+    let _ = sal_host_dispatch(0 as UInt32, 2 as UInt64, 0 as UInt64)
+    storeStateWord(3 as UInt64, 0 as UInt64)
+    storeStateWord(4 as UInt64, 0 as UInt64)
+  end
+
+  function simulationIsActive() returns Bool effects [concurrent, ffi]
+  do
+    return sal_host_dispatch(0 as UInt32, 0 as UInt64, 0 as UInt64) != 0 as UInt64
+  end
+
+  function simulationAdvanceNanoseconds(deltaNanoseconds: UInt64) returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let updated = sal_host_dispatch(1 as UInt32, 2 as UInt64, deltaNanoseconds)
+    if simulationIsActive()
+      let _ = mixTraceWord(2 as UInt64, updated)
+    end
+    return updated
+  end
+
+  function simulationMonotonicNanoseconds() returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let current = sal_host_dispatch(1 as UInt32, 0 as UInt64, 0 as UInt64)
+    if simulationIsActive()
+      let _ = mixTraceWord(3 as UInt64, current)
+    end
+    return current
+  end
+
+  function simulationWallNanoseconds() returns UInt64 effects [concurrent, ffi, hw]
+  do
+    if not simulationIsActive()
+      return sal_host_dispatch(1 as UInt32, 1 as UInt64, 0 as UInt64)
+    end
+    let monotonicCurrent = sal_host_dispatch(1 as UInt32, 0 as UInt64, 0 as UInt64)
+    let monotonicBase = loadStateWord(2 as UInt64)
+    let wallBase = loadStateWord(1 as UInt64)
+    let elapsed = if monotonicCurrent >= monotonicBase
+      wrappingSub(monotonicCurrent, monotonicBase)
+    else
+      0 as UInt64
+    end
+    let wallCurrent = saturatingAddClock(wallBase, elapsed)
+    let _ = mixTraceWord(4 as UInt64, wallCurrent)
+    return wallCurrent
+  end
+
+  function simulationSleepNanoseconds(durationNanoseconds: UInt64) returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let status = sal_host_dispatch(2 as UInt32, durationNanoseconds, 0 as UInt64)
+    if simulationIsActive()
+      let _ = mixTraceWord(5 as UInt64, durationNanoseconds)
+    end
+    return status
+  end
+
+  function simulationRandomWord() returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let drawn = sal_host_dispatch(3 as UInt32, 0 as UInt64, 0 as UInt64)
+    if simulationIsActive()
+      let _ = mixTraceWord(6 as UInt64, drawn)
+    end
+    return drawn
+  end
+
+  function simulationShouldFault(domain: UInt64, operationKind: UInt64) returns Bool effects [concurrent, ffi, hw]
+  do
+    if not simulationIsActive() or not isValidDomainFlag(domain)
+      return false
+    end
+    let triggered = sal_host_dispatch(4 as UInt32, domain, operationKind) != 0 as UInt64
+    let flagWord = if triggered
+      1 as UInt64
+    else
+      0 as UInt64
+    end
+    let _ = mixTraceWord(7 as UInt64, domain << 16 as UInt32 | operationKind << 1 as UInt32 | flagWord)
+    return triggered
+  end
+
+  function simulationFaultInject(faultKind: UInt64, targetIdentifier: UInt64) returns Bool effects [concurrent, ffi, hw]
+  do
+    if not simulationIsActive() or not isValidDomainFlag(faultKind)
+      return false
+    end
+    let activeMask = loadStateWord(4 as UInt64)
+    let rateParts = loadStateWord(3 as UInt64)
+    if rateParts == 0 as UInt64 or activeMask & faultKind == 0 as UInt64
+      return false
+    end
+    let roll = sal_host_dispatch(3 as UInt32, 0 as UInt64, 0 as UInt64) % 1000000 as UInt64
+    let triggered = roll < rateParts
+    if triggered
+      let _ = unsafe do
+        atomicFetchAdd<UInt64>(stateSlotAddress(7 as UInt64), 1 as UInt64, AcqRel)
+      end
+    end
+    let flagWord = if triggered
+      1 as UInt64
+    else
+      0 as UInt64
+    end
+    let _ = mixTraceWord(8 as UInt64, targetIdentifier << 8 as UInt32 | faultKind << 1 as UInt32 | flagWord)
+    return triggered
+  end
+
+  function simulationStorageBarrier(descriptor: UInt64, strength: UInt64) returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let outcome = sal_host_dispatch(5 as UInt32, descriptor, strength)
+    if simulationIsActive()
+      let _ = mixTraceWord(9 as UInt64, descriptor << 4 as UInt32 | strength)
+    end
+    return outcome
+  end
+
+  function simulationTryRecordTraceEvent(eventTag: UInt64, eventValue: UInt64) returns Bool effects [ffi, hw]
+  do
+    if not tryConsumeStepBudget()
+      return false
+    end
+    let _ = mixTraceWord(eventTag, eventValue)
+    return true
+  end
+
+  function simulationRecordTraceEvent(eventTag: UInt64, eventValue: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if not tryConsumeStepBudget()
+      return loadStateWord(0 as UInt64)
+    end
+    return mixTraceWord(eventTag, eventValue)
+  end
+
+  function simulationIsBudgetExhausted() returns Bool effects [ffi, hw]
+  do
+    return loadStateWord(5 as UInt64) >= loadStateWord(6 as UInt64)
+  end
+
+  function simulationTraceDigest() returns UInt64 effects [ffi, hw]
+  do
+    return loadStateWord(0 as UInt64)
+  end
+
+  function simulationFaultCount() returns UInt64 effects [concurrent, ffi, hw]
+  do
+    let hostCount = sal_host_dispatch(7 as UInt32, 0 as UInt64, 0 as UInt64)
+    return wrappingAdd(hostCount, loadStateWord(7 as UInt64))
+  end
+
+  function simulationBarrierCount(strengthFilter: UInt64) returns UInt64 effects [concurrent, ffi]
+  do
+    return sal_host_dispatch(7 as UInt32, 1 as UInt64, strengthFilter)
+  end
+
+  function simulationStepCount() returns UInt64 effects [ffi, hw]
+  do
+    return loadStateWord(5 as UInt64)
+  end
+
+  function simulationMaximumSteps() returns UInt64 effects [ffi, hw]
+  do
+    return loadStateWord(6 as UInt64)
+  end
+end

@@ -1,0 +1,388 @@
+namespace ir.thinning_stack
+  use types::mir
+
+  use kernels::thinning
+
+  use ir::mir_util
+
+  use ir::thinning_secret
+
+  use ir::thinning_stack_size
+
+  use ir::thinning_stack_scan
+
+  -- Wave 4B: Non-escaping `Own<T>` stack promotion and TargetLlvm-gated exclusive CoW lowering.
+  -- Every decision delegates directly to `kernels::thinning::decideStackPromote` and
+  -- `kernels::thinning::decideExclusiveCow`.
+  record StackThinRequest
+    sizeFocused: Bool
+    allowUniqueCow: Bool
+  end
+
+  record StackCowThinResult
+    moduleValue: MirModule
+    stackPromotions: Int
+    exclusiveCowElisions: Int
+  end
+
+  private record StackRewriteState
+    promotedBoxes: MirSeq<BoxCandidate>
+    exclusiveContainers: Map<String, Bool>
+    stackPromotions: Int
+    exclusiveCowElisions: Int
+  end
+
+  private record RuntimeCallInput
+    symbol: String
+    arguments: MirSeq<MirExpression>
+    checkError: Bool
+  end
+
+  private record SelectedThinTargets
+    promotedBoxes: MirSeq<BoxCandidate>
+    exclusiveContainers: Map<String, Bool>
+    hasWork: Bool
+  end
+
+  private function lookupPromotedBox(promoted: MirSeq<BoxCandidate>, name: String) returns Option<MirType> effects [alloc]
+  do
+    var remaining = promoted
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let candidate = unbox(head)
+          if candidate.name == name
+            return Some(candidate.innerType)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function selectThinTargets(
+    scan: StackLocalScan,
+    moduleValue: MirModule,
+    request: StackThinRequest
+  ) returns SelectedThinTargets
+    effects [alloc]
+  do
+    let stackLimitBytes = if request.sizeFocused
+      128
+    else
+      256
+    end
+    var promoted: MirSeq<BoxCandidate> = MirNil
+    var hasWork = false
+    var remaining = scan.boxCandidates
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let candidate = unbox(head)
+          let name = candidate.name
+          let definitionCount = if mapHas(scan.boxDefinitions, name)
+            mapGet(scan.boxDefinitions, name)
+          else
+            0
+          end
+          let escapes = mapHas(scan.boxEscapes, name) or mapHas(scan.parameters, name) or definitionCount != 1
+          let sizeSummary = mirStaticTypeSize(candidate.innerType, moduleValue.records, moduleValue.choices)
+          let query = StackPromoteQuery(escapes, sizeSummary.boundedBytes, stackLimitBytes, sizeSummary.isManaged)
+          if decideStackPromote(query) == 1
+            promoted = MirCons(own(candidate), own(promoted))
+            hasWork = true
+          end
+          remaining = unbox(tail)
+      end
+    end
+    var exclusive: Map<String, Bool> = mapNew()
+    if request.allowUniqueCow
+      for index in 0..listLength(scan.containerOrder)
+        let name = listGet(scan.containerOrder, index)
+        let definitionCount = if mapHas(scan.containerDefinitions, name)
+          mapGet(scan.containerDefinitions, name)
+        else
+          0
+        end
+        let isUniqueLocal = not mapHas(scan.parameters, name) and definitionCount == 1
+        let mayAlias = mapHas(scan.containerAliased, name) and mapGet(scan.containerAliased, name)
+        let query = ExclusiveCowQuery(isUniqueLocal, isUniqueLocal, mayAlias)
+        if decideExclusiveCow(query) == 1
+          mapSet(edit exclusive, name, true)
+          hasWork = true
+        end
+      end
+    end
+    return SelectedThinTargets(promoted, exclusive, hasWork)
+  end
+
+  private function rewriteExpressionList(
+    edit state: StackRewriteState,
+    items: MirSeq<MirExpression>
+  ) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirExpression> = MirNil
+    var remaining = items
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          reverse = MirCons(own(rewriteExpression(edit state, unbox(head))), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteFields(
+    edit state: StackRewriteState,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    var remaining = fields
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let updated = MirFieldInitializer(field.name, rewriteExpression(edit state, field.value))
+          reverse = MirCons(own(updated), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteArguments(edit state: StackRewriteState, arguments: MirSeq<MirArgument>) returns MirSeq<MirArgument>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirArgument> = MirNil
+    var remaining = arguments
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirArgumentValue(value)
+              MirArgumentValue(rewriteExpression(edit state, value))
+            case MirArgumentPlace(place)
+              MirArgumentPlace(place)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteRuntimeExpression(edit state: StackRewriteState, callInput: RuntimeCallInput) returns MirExpressionKind
+    effects [alloc]
+  do
+    let rewrittenArguments = rewriteExpressionList(edit state, callInput.arguments)
+    let replacement = uniqueCowReplacement(callInput.symbol)
+    if replacement != ""
+      match rewrittenArguments
+        case MirCons(first, _)
+          match unbox(first).kind
+            case MirExpressionLocal(name)
+              if mapHas(state.exclusiveContainers, name)
+                state.exclusiveCowElisions = state.exclusiveCowElisions + 1
+                return MirExpressionRuntime(replacement, rewrittenArguments, callInput.checkError)
+              end
+            else
+          end
+        case MirNil
+      end
+    end
+    return MirExpressionRuntime(callInput.symbol, rewrittenArguments, callInput.checkError)
+  end
+
+  private function rewriteExpression(edit state: StackRewriteState, expression: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    let updatedKind = match expression.kind
+      case MirExpressionField(base, field)
+        MirExpressionField(own(rewriteExpression(edit state, unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        MirExpressionArrayLiteral(rewriteExpressionList(edit state, elements))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(rewriteExpression(edit state, unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        MirExpressionBinary(operator, own(rewriteExpression(edit state, unbox(left))), own(rewriteExpression(edit state, unbox(right))))
+      case MirExpressionCast(operand)
+        MirExpressionCast(own(rewriteExpression(edit state, unbox(operand))))
+      case MirExpressionRotate(rotateLeft, value, count)
+        MirExpressionRotate(rotateLeft, own(rewriteExpression(edit state, unbox(value))), own(rewriteExpression(edit state, unbox(count))))
+      case MirExpressionBitCount(kind, operand)
+        MirExpressionBitCount(kind, own(rewriteExpression(edit state, unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        MirExpressionWrapping(operator, own(rewriteExpression(edit state, unbox(left))), own(rewriteExpression(edit state, unbox(right))))
+      case MirExpressionFloatMath(operator, arguments)
+        MirExpressionFloatMath(operator, rewriteExpressionList(edit state, arguments))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, rewriteFields(edit state, fields))
+      case MirExpressionVariant(choiceName, tag, fields)
+        MirExpressionVariant(choiceName, tag, rewriteFields(edit state, fields))
+      case MirExpressionArrayGet(array, index)
+        MirExpressionArrayGet(own(rewriteExpression(edit state, unbox(array))), own(rewriteExpression(edit state, unbox(index))))
+      case MirExpressionView(operator, arguments)
+        MirExpressionView(operator, rewriteExpressionList(edit state, arguments))
+      case MirExpressionCall(callee, arguments)
+        MirExpressionCall(callee, rewriteArguments(edit state, arguments))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        rewriteRuntimeExpression(edit state, RuntimeCallInput(symbol, arguments, checkError))
+      case MirExpressionOwnNew(value)
+        MirExpressionOwnNew(own(rewriteExpression(edit state, unbox(value))))
+      case MirExpressionUnbox(boxed, consumeBox)
+        let target = unbox(boxed)
+        match target.kind
+          case MirExpressionLocal(name)
+            match lookupPromotedBox(state.promotedBoxes, name)
+              case Some(_)
+                MirExpressionLocal(name)
+              case None
+                MirExpressionUnbox(own(rewriteExpression(edit state, target)), consumeBox)
+            end
+          else
+            MirExpressionUnbox(own(rewriteExpression(edit state, target)), consumeBox)
+        end
+      case MirExpressionDeepClone(value)
+        MirExpressionDeepClone(own(rewriteExpression(edit state, unbox(value))))
+      else
+        expression.kind
+    end
+    return MirExpression(updatedKind, expression.valueType)
+  end
+
+  private function rewriteArms(edit state: StackRewriteState, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reverse: MirSeq<MirArm> = MirNil
+    var remaining = arms
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          reverse = MirCons(own(MirArm(arm.pattern, rewriteBlock(edit state, arm.body))), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteBlock(edit state: StackRewriteState, body: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          match statement
+            case MirLet(name, valueType, value)
+              match lookupPromotedBox(state.promotedBoxes, name)
+                case Some(innerType)
+                  match value.kind
+                    case MirExpressionOwnNew(innerValue)
+                      let rewrittenInner = rewriteExpression(edit state, unbox(innerValue))
+                      state.stackPromotions = state.stackPromotions + 1
+                      reverse = MirCons(own(MirLet(name, innerType, rewrittenInner)), own(reverse))
+                    else
+                      reverse = MirCons(own(MirLet(name, valueType, rewriteExpression(edit state, value))), own(reverse))
+                  end
+                case None
+                  reverse = MirCons(own(MirLet(name, valueType, rewriteExpression(edit state, value))), own(reverse))
+              end
+            case MirAssign(place, value)
+              reverse = MirCons(own(MirAssign(place, rewriteExpression(edit state, value))), own(reverse))
+            case MirArraySet(place, index, value)
+              reverse = MirCons(own(MirArraySet(place, rewriteExpression(edit state, index), rewriteExpression(edit state, value))), own(reverse))
+            case MirIf(condition, thenBody, elseBody)
+              reverse = MirCons(own(MirIf(rewriteExpression(edit state, condition), rewriteBlock(edit state, thenBody), rewriteBlock(edit state, elseBody))), own(reverse))
+            case MirWhile(condition, loopBody)
+              reverse = MirCons(own(MirWhile(rewriteExpression(edit state, condition), rewriteBlock(edit state, loopBody))), own(reverse))
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, loopBody)
+              reverse = MirCons(own(MirForRange(loopVariable, valueType, rewriteExpression(edit state, rangeStart), rewriteExpression(edit state, rangeEnd), rewriteBlock(edit state, loopBody))), own(reverse))
+            case MirMatch(scrutinee, arms)
+              reverse = MirCons(own(MirMatch(rewriteExpression(edit state, scrutinee), rewriteArms(edit state, arms))), own(reverse))
+            case MirReturn(value)
+              let updated = match value
+                case Some(returned)
+                  Some(rewriteExpression(edit state, returned))
+                case None
+                  None
+              end
+              reverse = MirCons(own(MirReturn(updated)), own(reverse))
+            case MirExpressionStatement(expression)
+              reverse = MirCons(own(MirExpressionStatement(rewriteExpression(edit state, expression))), own(reverse))
+            case MirTrapIf(condition, code, origin)
+              reverse = MirCons(own(MirTrapIf(rewriteExpression(edit state, condition), code, origin)), own(reverse))
+            case MirDrop(place)
+              let keep = match place
+                case PlaceLocal(name, _)
+                  lookupPromotedBox(state.promotedBoxes, name) == None
+                case PlaceField(_, _, _)
+                  true
+              end
+              if keep
+                reverse = MirCons(own(statement), own(reverse))
+              end
+            else
+              reverse = MirCons(own(statement), own(reverse))
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function thinStackAndCow(moduleValue: MirModule, request: StackThinRequest) returns StackCowThinResult effects [alloc]
+  do
+    let duplicates = duplicateMirFunctionNames(moduleValue.functions)
+    var totalStack = 0
+    var totalCow = 0
+    var reverse: MirSeq<MirFunction> = MirNil
+    var remaining = moduleValue.functions
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if mapHas(duplicates, routine.name)
+            reverse = MirCons(own(routine), own(reverse))
+          else
+            let scan = scanRoutineStackAndCow(routine)
+            let selected = selectThinTargets(scan, moduleValue, request)
+            if not selected.hasWork
+              reverse = MirCons(own(routine), own(reverse))
+            else
+              var state = StackRewriteState(selected.promotedBoxes, selected.exclusiveContainers, 0, 0)
+              let updatedBody = rewriteBlock(edit state, routine.body)
+              totalStack = totalStack + state.stackPromotions
+              totalCow = totalCow + state.exclusiveCowElisions
+              let updated = MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, updatedBody, routine.span)
+              reverse = MirCons(own(updated), own(reverse))
+            end
+          end
+          remaining = unbox(tail)
+      end
+    end
+    let updatedModule = MirModule(moduleValue.records, moduleValue.choices, moduleValue.externs, orderedMir(reverse), moduleValue.trapSites)
+    return StackCowThinResult(updatedModule, totalStack, totalCow)
+  end
+end

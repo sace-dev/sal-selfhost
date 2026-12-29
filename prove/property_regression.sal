@@ -1,0 +1,425 @@
+namespace prove.property_regression
+  use types::fir
+
+  use types::bc
+
+  use util::text
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use prove::random
+
+  use prove::machine
+
+  use prove::trial
+
+  use prove::property
+
+  record ExhaustivePlan
+    isExhaustive: Bool
+    domainSize: Int
+    rows: List<List<VmValue>>
+  end
+
+  record PropertyRunRequest
+    options: PropertyTestOptions
+    cachedEntries: List<RegressionEntry>
+  end
+
+  record CachedPropertyRun
+    report: PropertyReport
+    replayedFromCache: Bool
+    usedExhaustive: Bool
+    savedEntries: List<RegressionEntry>
+  end
+
+  record StoredRunInput
+    subject: TrialSubject
+    options: PropertyTestOptions
+  end
+
+  private record ExhaustiveOutcome
+    report: PropertyReport
+    entries: List<RegressionEntry>
+  end
+
+  private function finiteDomainValues(valueType: FirType) returns Option<List<VmValue>> effects [alloc]
+  do
+    match valueType
+      case FirTypeUnit
+        var items: List<VmValue> = listNew()
+        listPush(edit items, VmUnit)
+        return Some(items)
+      case FirTypeBool
+        var items: List<VmValue> = listNew()
+        listPush(edit items, VmBool(false))
+        listPush(edit items, VmBool(true))
+        return Some(items)
+      case FirTypeInteger(width)
+        match width
+          case FirUInt8
+            var items: List<VmValue> = listNew()
+            for number in 0..256
+              listPush(edit items, vmNumber(number as Int128, BytecodeUInt8))
+            end
+            return Some(items)
+          case FirInt8
+            var items: List<VmValue> = listNew()
+            for offset in 0..256
+              listPush(edit items, vmNumber((offset - 128) as Int128, BytecodeInt8))
+            end
+            return Some(items)
+          else
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  function encodeExhaustiveInputs(values: List<VmValue>) returns String effects [alloc]
+  do
+    var encoded: List<String> = listNew()
+    for index in 0..listLength(values)
+      let token = match listGet(values, index)
+        case VmUnit
+          "unit"
+        case VmBool(flag)
+          if flag
+            "bool:true"
+          else
+            "bool:false"
+          end
+        case VmInteger(bits, width)
+          match width
+            case BytecodeUInt8
+              "u8:" + integerText((bits & 255) as Int)
+            case BytecodeInt8
+              let raw = (bits & 255) as Int
+              let signedValue = if raw >= 128
+                raw - 256
+              else
+                raw
+              end
+              "i8:" + integerText(signedValue)
+            else
+              "unsupported"
+          end
+        else
+          "unsupported"
+      end
+      listPush(edit encoded, token)
+    end
+    return joinText(encoded, ",")
+  end
+
+  private function decodeOneExhaustiveValue(token: String) returns Option<VmValue> effects [alloc]
+  do
+    if token == "unit"
+      return Some(VmUnit)
+    end
+    if token == "bool:true"
+      return Some(VmBool(true))
+    end
+    if token == "bool:false"
+      return Some(VmBool(false))
+    end
+    if startsWith(token, "u8:")
+      let digits = stringSlice(token, 3, stringLength(token))
+      return match parseBoundedUnsignedInteger(digits, 255)
+        case Some(number)
+          Some(vmNumber(number as Int128, BytecodeUInt8))
+        case None
+          None
+      end
+    end
+    if startsWith(token, "i8:")
+      let digits = stringSlice(token, 3, stringLength(token))
+      if startsWith(digits, "-")
+        let magnitudeText = stringSlice(digits, 1, stringLength(digits))
+        return match parseBoundedUnsignedInteger(magnitudeText, 128)
+          case Some(magnitude)
+            Some(vmNumber((-magnitude) as Int128, BytecodeInt8))
+          case None
+            None
+        end
+      end
+      return match parseBoundedUnsignedInteger(digits, 127)
+        case Some(number)
+          Some(vmNumber(number as Int128, BytecodeInt8))
+        case None
+          None
+      end
+    end
+    return None
+  end
+
+  function decodeExhaustiveInputs(encoded: String) returns Option<List<VmValue>> effects [alloc]
+  do
+    if trimHorizontal(encoded) == ""
+      return None
+    end
+    let tokens = splitText(encoded, ",")
+    var values: List<VmValue> = listNew()
+    for index in 0..listLength(tokens)
+      match decodeOneExhaustiveValue(trimHorizontal(listGet(tokens, index)))
+        case Some(decoded)
+          listPush(edit values, decoded)
+        case None
+          return None
+      end
+    end
+    return Some(values)
+  end
+
+  function buildExhaustiveRows(parameters: FirSeq<FirBinding>, exhaustiveLimit: Int) returns ExhaustivePlan
+    effects [alloc]
+  do
+    if exhaustiveLimit <= 0
+      return ExhaustivePlan(false, 0, listNew())
+    end
+    var domains: List<List<VmValue>> = listNew()
+    var totalRows = 1
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match finiteDomainValues(unbox(head).valueType)
+            case Some(values)
+              let count = listLength(values)
+              if count == 0 or totalRows > exhaustiveLimit / count
+                return ExhaustivePlan(false, 0, listNew())
+              end
+              totalRows = totalRows * count
+              listPush(edit domains, values)
+            case None
+              return ExhaustivePlan(false, 0, listNew())
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(domains) == 0
+      return ExhaustivePlan(false, 0, listNew())
+    end
+    var rows: List<List<VmValue>> = listNew()
+    let emptyRow: List<VmValue> = listNew()
+    listPush(edit rows, emptyRow)
+    for domainIndex in 0..listLength(domains)
+      let domain = listGet(domains, domainIndex)
+      var expanded: List<List<VmValue>> = listNew()
+      for rowIndex in 0..listLength(rows)
+        let prefix = listGet(rows, rowIndex)
+        for valueIndex in 0..listLength(domain)
+          var nextRow = listClone(prefix)
+          listPush(edit nextRow, listGet(domain, valueIndex))
+          listPush(edit expanded, nextRow)
+        end
+      end
+      rows = expanded
+    end
+    return ExhaustivePlan(true, totalRows, rows)
+  end
+
+  private function hasSiteNumber(sites: List<Int>, targetSite: Int) returns Bool
+  do
+    for index in 0..listLength(sites)
+      if listGet(sites, index) == targetSite
+        return true
+      end
+    end
+    return false
+  end
+
+  private function replayOneCachedEntry(
+    edit machine: Machine,
+    subject: TrialSubject,
+    entry: RegressionEntry
+  ) returns Option<PropertyFailure>
+    effects [alloc]
+  do
+    if entry.mode == RegressionExhaustive
+      return match decodeExhaustiveInputs(entry.encodedInputs)
+        case None
+          None
+        case Some(values)
+          match runTrial(edit machine, subject, values)
+            case TrialFailed(sites)
+              if hasSiteNumber(sites, entry.site)
+                Some(PropertyFailure(entry.site, argumentsDisplay(machine, subject, values), entry.replay))
+              else
+                None
+              end
+            else
+              None
+          end
+      end
+    end
+    if entry.replay.caseIndex < 0 or entry.replay.caseIndex > 100000
+      return None
+    end
+    let replayReport = checkProperties(edit machine, subject, PropertyOptions(Some(entry.replay.seed), entry.replay.caseIndex + 1, 400))
+    for index in 0..listLength(replayReport.failures)
+      let failure = listGet(replayReport.failures, index)
+      if failure.site == entry.site
+        return Some(failure)
+      end
+    end
+    return None
+  end
+
+  private function runExhaustiveCases(
+    edit machine: Machine,
+    subject: TrialSubject,
+    rows: List<List<VmValue>>
+  ) returns ExhaustiveOutcome
+    effects [alloc]
+  do
+    let seed = defaultSeed(subject.owner.name)
+    let testKey = regressionKeyForOwner(subject.owner.name)
+    var report = PropertyReport(listNew(), 0, 0, "")
+    var entries: List<RegressionEntry> = listNew()
+    for rowIndex in 0..listLength(rows)
+      let values = listGet(rows, rowIndex)
+      match runTrial(edit machine, subject, values)
+        case TrialPassed
+          report.passed = report.passed + 1
+        case TrialDiscarded(_)
+          report.discarded = report.discarded + 1
+        case TrialStopped(reason)
+          report.problem = reason
+          report.discarded = report.discarded + 1
+        case TrialFailed(sites)
+          for slot in 0..listLength(sites)
+            let site = listGet(sites, slot)
+            if not hasFailure(report, site)
+              let replay = PropertyReplay(seed, rowIndex)
+              let display = argumentsDisplay(machine, subject, values)
+              listPush(edit report.failures, PropertyFailure(site, display, replay))
+              listPush(edit entries, RegressionEntry(testKey, RegressionExhaustive, site, replay, encodeExhaustiveInputs(values), display))
+            end
+          end
+      end
+    end
+    return ExhaustiveOutcome(report, entries)
+  end
+
+  private function randomEntriesFromFailures(testKey: String, failures: List<PropertyFailure>) returns List<RegressionEntry>
+    effects [alloc]
+  do
+    var saved: List<RegressionEntry> = listNew()
+    for index in 0..listLength(failures)
+      let failure = listGet(failures, index)
+      listPush(edit saved, RegressionEntry(testKey, RegressionRandom, failure.site, failure.replay, "", failure.counterexample))
+    end
+    return saved
+  end
+
+  -- Runs cached regressions first (unless `noCache`), then exhaustive small-domain
+  -- enumeration up to `exhaustiveLimit`, else seeded random property testing.
+  function runPropertyWithEntries(
+    edit machine: Machine,
+    subject: TrialSubject,
+    request: PropertyRunRequest
+  ) returns CachedPropertyRun
+    effects [alloc]
+  do
+    let options = request.options
+    let testKey = regressionKeyForOwner(subject.owner.name)
+    if not options.noCache and listLength(request.cachedEntries) > 0
+      var replayedFailures: List<PropertyFailure> = listNew()
+      var preservedEntries: List<RegressionEntry> = listNew()
+      for index in 0..listLength(request.cachedEntries)
+        let entry = listGet(request.cachedEntries, index)
+        match replayOneCachedEntry(edit machine, subject, entry)
+          case Some(failure)
+            if not hasFailure(PropertyReport(replayedFailures, 0, 0, ""), failure.site)
+              listPush(edit replayedFailures, failure)
+              listPush(edit preservedEntries, RegressionEntry(testKey, entry.mode, failure.site, failure.replay, entry.encodedInputs, failure.counterexample))
+            end
+          case None
+        end
+      end
+      if listLength(replayedFailures) > 0
+        let report = PropertyReport(replayedFailures, 0, 0, "")
+        return CachedPropertyRun(report, true, false, preservedEntries)
+      end
+    end
+    let plan = buildExhaustiveRows(subject.parameters, options.exhaustiveLimit)
+    if plan.isExhaustive
+      let outcome = runExhaustiveCases(edit machine, subject, plan.rows)
+      return CachedPropertyRun(outcome.report, false, true, outcome.entries)
+    end
+    let report = checkProperties(edit machine, subject, PropertyOptions(options.seed, options.cases, 400))
+    let saved = randomEntriesFromFailures(testKey, report.failures)
+    return CachedPropertyRun(report, false, false, saved)
+  end
+
+  function runPropertyWithStore(
+    edit machine: Machine,
+    edit store: RegressionStore,
+    input: StoredRunInput
+  ) returns Result<CachedPropertyRun, String>
+    effects [alloc]
+  do
+    let validated = match validatePropertyTestOptions(input.options)
+      case Ok(clean)
+        clean
+      case Err(reason)
+        return Err(reason)
+    end
+    let testKey = regressionKeyForOwner(input.subject.owner.name)
+    let filePath = regressionCaseFilePath(validated.regressionRoot, input.subject.owner.name)
+    let emptyCache: List<RegressionEntry> = listNew()
+    let cachedEntries = if validated.noCache
+      emptyCache
+    else
+      match storeReadText(store, filePath)
+        case Some(content)
+          parseRegressionCaseFile(testKey, content)
+        case None
+          emptyCache
+      end
+    end
+    let outcome = runPropertyWithEntries(edit machine, input.subject, PropertyRunRequest(validated, cachedEntries))
+    if not validated.noCache and listLength(outcome.savedEntries) > 0
+      storeWriteText(edit store, filePath, formatRegressionCaseFile(outcome.savedEntries))
+    end
+    return Ok(outcome)
+  end
+
+  function runPropertyWithCache(
+    edit machine: Machine,
+    subject: TrialSubject,
+    options: PropertyTestOptions
+  ) returns Result<CachedPropertyRun, String>
+    effects [alloc, ffi]
+  do
+    let validated = match validatePropertyTestOptions(options)
+      case Ok(clean)
+        clean
+      case Err(reason)
+        return Err(reason)
+    end
+    let testKey = regressionKeyForOwner(subject.owner.name)
+    let filePath = regressionCaseFilePath(validated.regressionRoot, subject.owner.name)
+    let emptyCache: List<RegressionEntry> = listNew()
+    let cachedEntries = if validated.noCache
+      emptyCache
+    else
+      loadRegressionEntriesFromDisk(filePath, testKey)
+    end
+    let outcome = runPropertyWithEntries(edit machine, subject, PropertyRunRequest(validated, cachedEntries))
+    if not validated.noCache and listLength(outcome.savedEntries) > 0
+      match saveRegressionEntriesAtomic(filePath, outcome.savedEntries)
+        case Err(reason)
+          return Err(reason)
+        case Ok(_)
+      end
+    end
+    return Ok(outcome)
+  end
+end

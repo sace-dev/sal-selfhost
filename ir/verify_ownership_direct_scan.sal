@@ -1,0 +1,415 @@
+namespace ir.verify_ownership
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  -- Fast-path scanner, state table, and loop pre-scan helpers for the flow-sensitive
+  -- direct-ownership verifier (`verify_ownership_direct.sal`).
+  -- State codes per lexical binding:
+  --   0  = NotUnique (parameter, aliased, escaped, cloned, retained, shared, secret, or reassigned)
+  --   1  = UniqueFresh List
+  --   2  = UniqueFresh Map
+  --   3  = UniqueFresh Set
+  --   4  = UniqueFresh Queue
+  --  -1  = Dropped (already freed by direct drop or explicit drop)
+
+  record DirectOwnershipState
+    names: List<String>
+    states: List<Int>
+    reachable: Bool
+  end
+
+  function directContainerTag(kind: ir::ownership_plan::ContainerKind) returns Int
+  do
+    return match kind
+      case ir::ownership_plan::ContainerList
+        1
+      case ir::ownership_plan::ContainerMap
+        2
+      case ir::ownership_plan::ContainerSet
+        3
+      case ir::ownership_plan::ContainerQueue
+        4
+      else
+        0
+    end
+  end
+
+  private function expressionsUseDirect(values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if expressionUsesDirect(unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function fieldsUseDirect(fields: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if expressionUsesDirect(unbox(head).value)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function expressionUsesDirect(value: MirExpression) returns Bool effects [alloc]
+  do
+    return match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        ir::ownership_plan::isUniqueMutatingRuntime(symbol) or ir::ownership_plan::isDirectDropRuntime(symbol) or expressionsUseDirect(arguments)
+      case MirExpressionField(base, _)
+        expressionUsesDirect(unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        expressionsUseDirect(elements)
+      case MirExpressionUnary(_, operand)
+        expressionUsesDirect(unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionUsesDirect(unbox(left)) or expressionUsesDirect(unbox(right))
+      case MirExpressionCast(operand)
+        expressionUsesDirect(unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        expressionUsesDirect(unbox(operand)) or expressionUsesDirect(unbox(count))
+      case MirExpressionBitCount(_, operand)
+        expressionUsesDirect(unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        expressionUsesDirect(unbox(left)) or expressionUsesDirect(unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        expressionsUseDirect(arguments)
+      case MirExpressionRecord(_, fields)
+        fieldsUseDirect(fields)
+      case MirExpressionVariant(_, _, fields)
+        fieldsUseDirect(fields)
+      case MirExpressionArrayGet(array, index)
+        expressionUsesDirect(unbox(array)) or expressionUsesDirect(unbox(index))
+      case MirExpressionView(_, arguments)
+        expressionsUseDirect(arguments)
+      case MirExpressionCall(_, arguments)
+        var cursor = arguments
+        var found = false
+        while not found
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(operand)
+                  found = expressionUsesDirect(operand)
+                case MirArgumentPlace(_)
+              end
+              cursor = unbox(tail)
+          end
+        end
+        found
+      case MirExpressionOwnNew(operand)
+        expressionUsesDirect(unbox(operand))
+      case MirExpressionUnbox(operand, _)
+        expressionUsesDirect(unbox(operand))
+      case MirExpressionDeepClone(operand)
+        expressionUsesDirect(unbox(operand))
+      else
+        false
+    end
+  end
+
+  function blockUsesDirect(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let found = match unbox(head)
+            case MirLet(_, _, value)
+              expressionUsesDirect(value)
+            case MirAssign(_, value)
+              expressionUsesDirect(value)
+            case MirArraySet(_, index, value)
+              expressionUsesDirect(index) or expressionUsesDirect(value)
+            case MirExpressionStatement(value)
+              expressionUsesDirect(value)
+            case MirTrapIf(condition, _, _)
+              expressionUsesDirect(condition)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  expressionUsesDirect(value)
+                case None
+                  false
+              end
+            case MirIf(condition, thenBody, elseBody)
+              expressionUsesDirect(condition) or blockUsesDirect(thenBody) or blockUsesDirect(elseBody)
+            case MirWhile(condition, nested)
+              expressionUsesDirect(condition) or blockUsesDirect(nested)
+            case MirForRange(_, _, rangeStart, rangeEnd, nested)
+              expressionUsesDirect(rangeStart) or expressionUsesDirect(rangeEnd) or blockUsesDirect(nested)
+            case MirMatch(scrutinee, arms)
+              var matched = expressionUsesDirect(scrutinee)
+              var armCursor = arms
+              while not matched
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    matched = blockUsesDirect(unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+              matched
+            else
+              false
+          end
+          if found
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function findDirectSlot(state: DirectOwnershipState, name: String) returns Int
+  do
+    var slot = listLength(state.names) - 1
+    while slot >= 0
+      if listGet(state.names, slot) == name
+        return slot
+      end
+      slot = slot - 1
+    end
+    return -1
+  end
+
+  function lookupDirectState(state: DirectOwnershipState, name: String) returns Int
+  do
+    let slot = findDirectSlot(state, name)
+    if slot < 0
+      return 0
+    end
+    return listGet(state.states, slot)
+  end
+
+  function updateDirectState(edit state: DirectOwnershipState, name: String, nextState: Int) effects [alloc]
+  do
+    let slot = findDirectSlot(state, name)
+    if slot >= 0
+      listSet(edit state.states, slot, nextState)
+    end
+  end
+
+  function pushDirectBinding(edit state: DirectOwnershipState, name: String, initialState: Int) effects [alloc]
+  do
+    listPush(edit state.names, name)
+    listPush(edit state.states, initialState)
+  end
+
+  function forkDirectState(state: DirectOwnershipState) returns DirectOwnershipState effects [alloc]
+  do
+    return DirectOwnershipState(listClone(state.names), listClone(state.states), state.reachable)
+  end
+
+  function joinDirectStates(
+    outer: DirectOwnershipState,
+    left: DirectOwnershipState,
+    right: DirectOwnershipState
+  ) returns DirectOwnershipState
+    effects [alloc]
+  do
+    let depth = listLength(outer.names)
+    var joinedNames: List<String> = listNew()
+    var joinedStates: List<Int> = listNew()
+    for slot in 0..depth
+      listPush(edit joinedNames, listGet(outer.names, slot))
+      let leftState = listGet(left.states, slot)
+      let rightState = listGet(right.states, slot)
+      let merged = if not left.reachable and not right.reachable
+        listGet(outer.states, slot)
+      else if not left.reachable
+        rightState
+      else if not right.reachable
+        leftState
+      else if leftState == rightState
+        leftState
+      else if leftState == -1 or rightState == -1
+        -1
+      else
+        0
+      end
+      listPush(edit joinedStates, merged)
+    end
+    return DirectOwnershipState(joinedNames, joinedStates, left.reachable or right.reachable)
+  end
+
+  private function expressionsPreserveLoopUnique(name: String, values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          return true
+        case MirCons(head, tail)
+          if not expressionPreservesLoopUnique(name, unbox(head))
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function expressionPreservesLoopUnique(name: String, value: MirExpression) returns Bool effects [alloc]
+  do
+    if not ir::cow_lower::expressionMentionsLocal(name, value)
+      return true
+    end
+    return match value.kind
+      case MirExpressionUnary(_, operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionPreservesLoopUnique(name, unbox(left)) and expressionPreservesLoopUnique(name, unbox(right))
+      case MirExpressionCast(operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        expressionPreservesLoopUnique(name, unbox(operand)) and expressionPreservesLoopUnique(name, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        expressionPreservesLoopUnique(name, unbox(left)) and expressionPreservesLoopUnique(name, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        expressionsPreserveLoopUnique(name, arguments)
+      case MirExpressionArrayGet(array, index)
+        expressionPreservesLoopUnique(name, unbox(array)) and expressionPreservesLoopUnique(name, unbox(index))
+      case MirExpressionRuntime(symbol, arguments, _)
+        let effect = ir::ownership_plan::classifyRuntimeOwnership(symbol)
+        let preserves = effect.readsHandlesOnly or effect.mutationKind == ir::ownership_plan::MutationCowDetach or effect.mutationKind == ir::ownership_plan::MutationUniqueInPlace or ir::ownership_plan::isOwnershipIntrinsic(symbol)
+        if not preserves
+          false
+        else
+          match arguments
+            case MirCons(first, tail)
+              expressionsPreserveLoopUnique(name, unbox(tail)) and (unbox(first).kind == MirExpressionLocal(name) or expressionPreservesLoopUnique(name, unbox(first)))
+            case MirNil
+              true
+          end
+        end
+      else
+        false
+    end
+  end
+
+  function downgradeOuterInExpression(edit state: DirectOwnershipState, outerDepth: Int, value: MirExpression)
+    effects [alloc]
+  do
+    for slot in 0..outerDepth
+      if listGet(state.states, slot) > 0
+        let name = listGet(state.names, slot)
+        if ir::cow_lower::expressionMentionsLocal(name, value) and not expressionPreservesLoopUnique(name, value)
+          listSet(edit state.states, slot, 0)
+        end
+      end
+    end
+  end
+
+  private function downgradeOuterSlot(edit state: DirectOwnershipState, name: String, outerDepth: Int) effects [alloc]
+  do
+    let slot = findDirectSlot(state, name)
+    if slot >= 0 and slot < outerDepth and listGet(state.states, slot) > 0
+      listSet(edit state.states, slot, 0)
+    end
+  end
+
+  -- Pre-scan a loop body before verification to downgrade any outer unique local that may be
+  -- aliased, reassigned, or dropped on a path that continues iterating (`includeBreaks == false`)
+  -- or exits via `break` (`includeBreaks == true`).
+  function preScanLoopBody(edit state: DirectOwnershipState, body: MirSeq<MirStatement>, includeBreaks: Bool)
+    effects [alloc]
+  do
+    let outerDepth = listLength(state.names)
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirReturn(_)
+              return
+            case MirBreak
+              return
+            case MirTrapIf(condition, _, _)
+              downgradeOuterInExpression(edit state, outerDepth, condition)
+              if ir::verify::alwaysTrue(condition)
+                return
+              end
+            case MirLet(_, _, value)
+              downgradeOuterInExpression(edit state, outerDepth, value)
+            case MirExpressionStatement(value)
+              downgradeOuterInExpression(edit state, outerDepth, value)
+            case MirAssign(place, value)
+              downgradeOuterSlot(edit state, storageRoot(place).name, outerDepth)
+              downgradeOuterInExpression(edit state, outerDepth, value)
+            case MirArraySet(place, index, value)
+              downgradeOuterSlot(edit state, storageRoot(place).name, outerDepth)
+              downgradeOuterInExpression(edit state, outerDepth, index)
+              downgradeOuterInExpression(edit state, outerDepth, value)
+            case MirDrop(place)
+              downgradeOuterSlot(edit state, storageRoot(place).name, outerDepth)
+            case MirIf(condition, thenBody, elseBody)
+              downgradeOuterInExpression(edit state, outerDepth, condition)
+              let thenExits = ir::cow_lower::blockExitSet(thenBody)
+              if thenExits.canFallthrough or thenExits.canContinue or includeBreaks and thenExits.canBreak
+                preScanLoopBody(edit state, thenBody, includeBreaks)
+              end
+              let elseExits = ir::cow_lower::blockExitSet(elseBody)
+              if elseExits.canFallthrough or elseExits.canContinue or includeBreaks and elseExits.canBreak
+                preScanLoopBody(edit state, elseBody, includeBreaks)
+              end
+            case MirWhile(condition, nested)
+              downgradeOuterInExpression(edit state, outerDepth, condition)
+              preScanLoopBody(edit state, nested, includeBreaks)
+            case MirForRange(_, _, rangeStart, rangeEnd, nested)
+              downgradeOuterInExpression(edit state, outerDepth, rangeStart)
+              downgradeOuterInExpression(edit state, outerDepth, rangeEnd)
+              preScanLoopBody(edit state, nested, includeBreaks)
+            case MirMatch(scrutinee, arms)
+              downgradeOuterInExpression(edit state, outerDepth, scrutinee)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    let armBody = unbox(armHead).body
+                    let armExits = ir::cow_lower::blockExitSet(armBody)
+                    if armExits.canFallthrough or armExits.canContinue or includeBreaks and armExits.canBreak
+                      preScanLoopBody(edit state, armBody, includeBreaks)
+                    end
+                    armCursor = unbox(armTail)
+                end
+              end
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+end

@@ -1,0 +1,393 @@
+namespace shell.native_entry
+  use util::text
+
+  use stdlib::path
+
+  use backends::formal::lean
+
+  use pkg::manifest_discovery
+
+  use prove::external
+
+  use prove::solver_schedule
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::outcome
+
+  use shell::proc
+
+  use shell::standard_library
+
+  record ParityFinishPlan
+    kind: CommandKind
+    targetName: String
+    leanProveMode: String
+    c11EnableHeap: Bool
+    emitHeader: Bool
+    outputPath: String
+  end
+
+  -- Captures output-finalization flags before `executeParsedCommand` consumes the command.
+  function parityFinishPlan(command: ShellCommand) returns ParityFinishPlan
+  do
+    return ParityFinishPlan(command.kind, command.targetName, command.parity.leanProveMode, command.parity.c11EnableHeap, command.emitHeader, command.outputPath)
+  end
+
+  private function extractNativeManifestSources(content: String) returns List<String> effects [alloc]
+  do
+    var items: List<String> = listNew()
+    let marker = "\"sources\""
+    var cursor = 0
+    let limit = stringLength(content)
+    while cursor + stringLength(marker) <= limit
+      if matchAt(content, cursor, marker)
+        cursor = cursor + stringLength(marker)
+        break
+      end
+      cursor = cursor + 1
+    end
+    while cursor < limit and byteAt(content, cursor) != 91
+      cursor = cursor + 1
+    end
+    if cursor >= limit
+      return items
+    end
+    cursor = cursor + 1
+    while cursor < limit and byteAt(content, cursor) != 93
+      if byteAt(content, cursor) == 34
+        let start = cursor + 1
+        cursor = start
+        while cursor < limit and byteAt(content, cursor) != 34
+          cursor = cursor + 1
+        end
+        if cursor > start
+          listPush(edit items, stringSlice(content, start, cursor))
+        end
+      end
+      cursor = cursor + 1
+    end
+    return items
+  end
+
+  private function nativeWorkingDirectory() returns String effects [alloc, ffi]
+  do
+    let result = listGet(runHostCommands(oneCommand(words("pwd")), 0), 0)
+    let printed = trimHorizontal(joinText(textLines(result.output.standardOutput), ""))
+    if printed != ""
+      return printed
+    end
+    let environmentPath = trimHorizontal(environmentText("PWD"))
+    if environmentPath != ""
+      return environmentPath
+    end
+    return "."
+  end
+
+  function resolveNativeManifestSourcePath(manifestPath: String, rawSource: String) returns String effects [alloc]
+  do
+    if rawSource == "" or startsWith(rawSource, "/")
+      return rawSource
+    end
+    let folder = pathDirname(manifestPath)
+    if folder == "" or folder == "."
+      return rawSource
+    end
+    return joinPath(folder, rawSource)
+  end
+
+  function nativePrepareManifestCommand(edit command: ShellCommand) returns Int effects [alloc, ffi]
+  do
+    if command.parity.manifestPath == "" and listLength(command.inputPaths) > 0
+      return 0
+    end
+    if command.kind == CommandHelp or command.kind == CommandFormat or command.kind == CommandBindgen or command.kind == CommandLsp or command.kind == CommandPackage or command.kind == CommandDoc or command.kind == CommandRepl
+      return 0
+    end
+    let workingDirectory = nativeWorkingDirectory()
+    match discoverManifestPath(command.parity.manifestPath, workingDirectory)
+      case Err(reason)
+        nativeErrorLine(asStrSlice(reason))
+        return 2
+      case Ok(None)
+        return 0
+      case Ok(Some(manifestPath))
+        command.parity.manifestPath = manifestPath
+        if listLength(command.inputPaths) == 0
+          let handle = nativeReadFile(asStrSlice(manifestPath))
+          if handle == 0
+            let message = "cannot read manifest: " + manifestPath
+            nativeErrorLine(asStrSlice(message))
+            return 2
+          end
+          let sources = extractNativeManifestSources(nativeText(handle))
+          for index in 0..listLength(sources)
+            let resolved = resolveNativeManifestSourcePath(manifestPath, listGet(sources, index))
+            listPush(edit command.inputPaths, resolved)
+          end
+        end
+        return 0
+    end
+  end
+
+  private function extractLeanTheoremNames(sourceText: String) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    let lines = splitText(sourceText, "\n")
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if startsWith(line, "#print axioms ")
+        let name = stringSlice(line, 14, stringLength(line))
+        if name != "" and not listHas(names, name)
+          listPush(edit names, name)
+        end
+      end
+    end
+    return names
+  end
+
+  private function nativeAuditLeanProveOutput(plan: ParityFinishPlan, outcome: ShellOutcome) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    if plan.kind != CommandEmit or plan.targetName != "lean" or plan.leanProveMode == "" or outcome.exitCode != 0 or listLength(outcome.outputLines) == 0
+      return outcome
+    end
+    let mode = match parseLeanProveMode(plan.leanProveMode)
+      case Err(reason)
+        return shellLine(reason, 2)
+      case Ok(parsed)
+        parsed
+    end
+    let scratch = nativeScratchOpen()
+    if scratch == 0
+      return shellLine("cannot create scratch directory for lean --prove audit", 1)
+    end
+    let folder = nativeText(scratch)
+    let leanSource = listGet(outcome.outputLines, 0)
+    let leanFile = joinPath(folder, "module.lean")
+    if nativeWriteFile(asStrSlice(leanFile), asStrSlice(leanSource)) == 0
+      let _ = nativeScratchClose()
+      return shellLine("cannot write " + leanFile, 1)
+    end
+    let host = solverHost()
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, host.leanProgram)
+    listPush(edit arguments, leanFile)
+    var commands: List<HostCommand> = listNew()
+    listPush(edit commands, HostCommand(arguments, folder, "", 120))
+    let result = listGet(runHostCommands(commands, 1536), 0)
+    let _ = nativeScratchClose()
+    if result.timedOut or result.exitCode != Some(0)
+      return shellLine("lean --prove failed: " + result.output.standardError, 1)
+    end
+    let theorems = extractLeanTheoremNames(leanSource)
+    let auditOutput = result.output.standardOutput + "\n" + result.output.standardError
+    return match verifyLeanAxiomAudit(LeanAuditExpectation(mode, theorems), auditOutput)
+      case Err(reason)
+        shellLine("lean axiom audit failed: " + reason, 1)
+      case Ok(_)
+        outcome
+    end
+  end
+
+  private function writeCompanionC11HeapFiles(plan: ParityFinishPlan, lines: List<String>) returns Bool effects [alloc, ffi]
+  do
+    if listLength(lines) < 2 or c11HeapHeaderCollisionError(plan.outputPath, plan.emitHeader) != ""
+      return false
+    end
+    let sourceBody = listGet(lines, 0)
+    if nativeWriteFile(asStrSlice(plan.outputPath), asStrSlice(sourceBody)) == 0
+      return false
+    end
+    let folder = pathDirname(plan.outputPath)
+    let runtimeHeaderPath = if folder == "" or folder == "."
+      "sal_cow_rt.h"
+    else
+      joinPath(folder, "sal_cow_rt.h")
+    end
+    let runtimeHeaderBody = listGet(lines, 1)
+    if nativeWriteFile(asStrSlice(runtimeHeaderPath), asStrSlice(runtimeHeaderBody)) == 0
+      return false
+    end
+    if plan.emitHeader and listLength(lines) >= 3
+      let length = stringLength(plan.outputPath)
+      let sibling = if endsWith(plan.outputPath, ".c")
+        stringSlice(plan.outputPath, 0, length - 2) + ".h"
+      else
+        plan.outputPath + ".h"
+      end
+      let siblingBody = listGet(lines, 2)
+      if nativeWriteFile(asStrSlice(sibling), asStrSlice(siblingBody)) == 0
+        return false
+      end
+    end
+    return true
+  end
+
+  function nativeFinishParityOutcome(plan: ParityFinishPlan, outcome: ShellOutcome, form: ArtifactForm) returns Int
+    effects [alloc, ffi, io]
+  do
+    let audited = nativeAuditLeanProveOutput(plan, outcome)
+    if audited.exitCode == 0 and plan.kind == CommandEmit and plan.c11EnableHeap and plan.outputPath != ""
+      for index in 0..listLength(audited.errorLines)
+        let lineText = listGet(audited.errorLines, index)
+        nativeErrorLine(asStrSlice(lineText))
+      end
+      let collision = c11HeapHeaderCollisionError(plan.outputPath, plan.emitHeader)
+      if collision != ""
+        nativeErrorLine(asStrSlice(collision))
+        return 2
+      end
+      if not writeCompanionC11HeapFiles(plan, audited.outputLines)
+        let message = "cannot write " + plan.outputPath
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      end
+      return 0
+    end
+    return nativeFinishOutcome(audited, form, plan.outputPath)
+  end
+
+  function solverScheduleOptionsForCommand(
+    command: ShellCommand,
+    kind: SolverKind
+  ) returns Result<SolverRunOptions, String>
+    effects [alloc]
+  do
+    let selection = match kind
+      case SolverAuto
+        SelectionAuto
+      case SolverZ3
+        SelectionZ3
+      case SolverBitwuzla
+        SelectionBitwuzla
+      case SolverCross
+        SelectionCross
+      case SolverLean
+        SelectionLean
+    end
+    var options = defaultSolverRunOptions()
+    options.selection = selection
+    if command.parity.solverJobs > 0
+      options.workerJobs = command.parity.solverJobs
+    end
+    if command.parity.solverTimeoutMilliseconds > 0
+      options.timeoutMilliseconds = command.parity.solverTimeoutMilliseconds
+    end
+    return validateSolverRunOptions(options)
+  end
+
+  function solverHostForKind(kind: SolverKind) returns SolverHost effects [alloc, ffi]
+  do
+    var host = solverHost()
+    if kind == SolverBitwuzla or kind == SolverCross
+      host.toolchain.smtSolver = host.toolchain.smtSolver + "|bitwuzla=" + programVersion("bitwuzla")
+    end
+    return host
+  end
+
+  function runBatchedSolverCommands(commands: List<HostCommand>, workerJobs: Int, megabytes: Int) returns List<HostResult>
+    effects [alloc, ffi]
+  do
+    let batches = match partitionWorkBatches(listLength(commands), workerJobs)
+      case Ok(planned)
+        planned
+      case Err(_)
+        var single: List<WorkBatch> = listNew()
+        listPush(edit single, WorkBatch(0, listLength(commands)))
+        single
+    end
+    var results: List<HostResult> = listNew()
+    for batchIndex in 0..listLength(batches)
+      let batch = listGet(batches, batchIndex)
+      var slice: List<HostCommand> = listNew()
+      for itemIndex in batch.startIndex..batch.endIndex
+        listPush(edit slice, listGet(commands, itemIndex))
+      end
+      let batchResults = runHostCommands(slice, megabytes)
+      for resultIndex in 0..listLength(batchResults)
+        listPush(edit results, listGet(batchResults, resultIndex))
+      end
+    end
+    return results
+  end
+
+  -- Injects exact millisecond timeout flags (`-t:<ms>` for Z3, `--time-limit=<ms>` for Bitwuzla)
+  -- into the solver invocation without rounding up to whole seconds.
+  function applySolverTimeoutMilliseconds(
+    tool: ExternalTool,
+    command: List<String>,
+    timeoutMilliseconds: Int
+  ) returns List<String>
+    effects [alloc]
+  do
+    if timeoutMilliseconds <= 0 or listLength(command) == 0 or tool == ToolLean
+      return command
+    end
+    let replacement = if tool == ToolBitwuzla
+      "--time-limit=" + integerText(timeoutMilliseconds)
+    else
+      "-t:" + integerText(timeoutMilliseconds)
+    end
+    var updated: List<String> = listNew()
+    var replaced = false
+    let count = listLength(command)
+    for index in 0..count
+      let word = listGet(command, index)
+      let isTimeoutFlag = if tool == ToolBitwuzla
+        startsWith(word, "--time-limit=")
+      else
+        startsWith(word, "-t:") or startsWith(word, "-T:")
+      end
+      if isTimeoutFlag
+        if not replaced
+          listPush(edit updated, replacement)
+          replaced = true
+        end
+      else if index + 1 == count and not replaced
+        listPush(edit updated, replacement)
+        listPush(edit updated, word)
+        replaced = true
+      else
+        listPush(edit updated, word)
+      end
+    end
+    return updated
+  end
+
+  function solverPassForCommand(
+    command: ShellCommand,
+    kind: SolverKind,
+    folder: String
+  ) returns Result<SolverPass, String>
+    effects [alloc, ffi]
+  do
+    let schedule = try solverScheduleOptionsForCommand(command, kind)
+    let host = solverHostForKind(kind)
+    return Ok(SolverPass(externalRounds(kind), folder, host.leanProgram, command.parity.solverTimeoutMilliseconds, schedule.workerJobs))
+  end
+
+  function solverRequestTimeout(plan: SolverPass, fallbackSeconds: Int) returns Int
+  do
+    if plan.timeoutMilliseconds > 0
+      return timeoutSecondsRoundedUp(plan.timeoutMilliseconds) + 2
+    end
+    return fallbackSeconds
+  end
+
+  function nativeWriteUpdatedProofs(command: ShellCommand, rendered: String) returns Option<ShellOutcome>
+    effects [alloc, ffi]
+  do
+    let proofsTarget = if command.proofsPath != ""
+      command.proofsPath
+    else
+      "sal.proofs"
+    end
+    if nativeWriteFile(asStrSlice(proofsTarget), asStrSlice(rendered)) == 0
+      return Some(shellLine("cannot write " + proofsTarget, 1))
+    end
+    return None
+  end
+end

@@ -1,0 +1,183 @@
+namespace ir.thinning_pass
+  use types::mir
+
+  use types::facts
+
+  use util::text
+
+  use backends::caps
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use ir::thinning_variant
+
+  use ir::thinning_stack
+
+  use ir::thinning_narrow
+
+  use ir::thinning_fuse
+
+  -- Wave 4 MIR thinning orchestrator (`4A -> 4B -> 4C -> 4D`), elision report formatting,
+  -- `--no-thinning` identity toggle, and fail-closed MIR verification guard.
+  record ThinningOptions
+    enableThinning: Bool
+    allowSmt: Bool
+    sizeFocused: Bool
+    reportElision: Bool
+  end
+
+  record ThinningReport
+    erasedVariants: Int
+    stackPromotions: Int
+    exclusiveCowElisions: Int
+    narrowedIntegers: Int
+    specializedCalls: Int
+    fusedLoops: Int
+    elidedTraps: Int
+    summaryLines: List<String>
+  end
+
+  record ThinningResult
+    moduleValue: MirModule
+    report: ThinningReport
+    verified: Bool
+  end
+
+  record ThinningTargetRequest
+    facts: List<FactRecord>
+    options: ThinningOptions
+    target: TargetCapabilities
+    elidedTraps: Int
+  end
+
+  function defaultThinningOptions() returns ThinningOptions
+  do
+    return ThinningOptions(true, false, false, false)
+  end
+
+  function disabledThinningOptions() returns ThinningOptions
+  do
+    return ThinningOptions(false, false, false, false)
+  end
+
+  function emptyThinningReport() returns ThinningReport effects [alloc]
+  do
+    return ThinningReport(0, 0, 0, 0, 0, 0, 0, listNew())
+  end
+
+  private function countBlockTraps(body: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, _, _)
+              total = total + 1
+            case MirIf(_, thenBody, elseBody)
+              total = total + countBlockTraps(thenBody) + countBlockTraps(elseBody)
+            case MirWhile(_, loopBody)
+              total = total + countBlockTraps(loopBody)
+            case MirForRange(_, _, _, _, loopBody)
+              total = total + countBlockTraps(loopBody)
+            case MirMatch(_, arms)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    total = total + countBlockTraps(unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function countModuleTraps(moduleValue: MirModule) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + countBlockTraps(unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function buildReportLines(report: ThinningReport) returns List<String> effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "thinning.erased_variants=" + integerText(report.erasedVariants))
+    listPush(edit lines, "thinning.stack_promotions=" + integerText(report.stackPromotions))
+    listPush(edit lines, "thinning.exclusive_cow_elisions=" + integerText(report.exclusiveCowElisions))
+    listPush(edit lines, "thinning.narrowed_integers=" + integerText(report.narrowedIntegers))
+    listPush(edit lines, "thinning.specialized_calls=" + integerText(report.specializedCalls))
+    listPush(edit lines, "thinning.fused_loops=" + integerText(report.fusedLoops))
+    listPush(edit lines, "thinning.elided_traps=" + integerText(report.elidedTraps))
+    return lines
+  end
+
+  function formatThinningReport(report: ThinningReport) returns String effects [alloc]
+  do
+    let lines = if listLength(report.summaryLines) > 0
+      report.summaryLines
+    else
+      buildReportLines(report)
+    end
+    return joinText(lines, "\n")
+  end
+
+  function applyThinningForTarget(moduleValue: MirModule, request: ThinningTargetRequest) returns ThinningResult
+    effects [alloc]
+  do
+    if not request.options.enableThinning
+      var bypassReport = emptyThinningReport()
+      bypassReport.elidedTraps = request.elidedTraps
+      bypassReport.summaryLines = buildReportLines(bypassReport)
+      return ThinningResult(moduleValue, bypassReport, true)
+    end
+    let afterVariants = thinVariants(moduleValue, request.facts, request.options.allowSmt)
+    let stackRequest = StackThinRequest(request.options.sizeFocused, request.target.id == TargetLlvm)
+    let afterStack = thinStackAndCow(afterVariants.moduleValue, stackRequest)
+    let afterNarrow = thinNarrowIntegers(afterStack.moduleValue, request.facts, request.options.allowSmt)
+    let fuseRequest = FuseThinRequest(request.facts, request.options.allowSmt, request.options.sizeFocused)
+    let afterFuse = thinSpecializeAndFuse(afterNarrow.moduleValue, fuseRequest)
+    let verification = verifyMirModule(afterFuse.moduleValue, StageElided, request.target)
+    if listLength(verification.errors) > 0
+      var fallback = emptyThinningReport()
+      fallback.elidedTraps = request.elidedTraps
+      fallback.summaryLines = buildReportLines(fallback)
+      return ThinningResult(moduleValue, fallback, false)
+    end
+    var report = ThinningReport(afterVariants.erasedVariants, afterStack.stackPromotions, afterStack.exclusiveCowElisions, afterNarrow.narrowedIntegers, afterFuse.specializedCalls, afterFuse.fusedLoops, request.elidedTraps, listNew())
+    report.summaryLines = buildReportLines(report)
+    return ThinningResult(afterFuse.moduleValue, report, true)
+  end
+
+  function applyThinningPipeline(
+    moduleValue: MirModule,
+    facts: List<FactRecord>,
+    options: ThinningOptions
+  ) returns ThinningResult
+    effects [alloc]
+  do
+    let request = ThinningTargetRequest(facts, options, capabilitiesFor(TargetLlvm), 0)
+    return applyThinningForTarget(moduleValue, request)
+  end
+end

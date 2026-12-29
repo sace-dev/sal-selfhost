@@ -1,0 +1,233 @@
+namespace ir.cow_values
+  use types::mir
+
+  use backends::caps
+
+  use ir::mir_util
+
+  use ir::slot_table
+
+  use ir::verify_state
+
+  -- Flow-sensitive drop-order check for explicit `sal_rt_*_drop` calls on a unique local.
+  -- State: 0 = not yet declared, 1 = live, 2 = dropped, -1 = invalid (double/loop/use-after drop).
+  private record ExplicitDropTrack
+    name: String
+    status: Int
+    declaredLoopDepth: Int
+    currentLoopDepth: Int
+    reachable: Bool
+  end
+
+  private function isExplicitDropOfLocal(name: String, value: MirExpression) returns Bool
+  do
+    return match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if ir::ownership_plan::directDropSymbolFor(symbol) != "" or ir::ownership_plan::isDirectDropRuntime(symbol)
+          match arguments
+            case MirCons(first, tail)
+              let emptyTail = match unbox(tail)
+                case MirNil
+                  true
+                else
+                  false
+              end
+              emptyTail and unbox(first).kind == MirExpressionLocal(name)
+            case MirNil
+              false
+          end
+        else
+          false
+        end
+      else
+        false
+    end
+  end
+
+  private function stepExplicitDropExpression(edit track: ExplicitDropTrack, value: MirExpression) effects [alloc]
+  do
+    if track.status < 0
+      return
+    end
+    if isExplicitDropOfLocal(track.name, value)
+      if track.status != 1 or track.currentLoopDepth > track.declaredLoopDepth
+        track.status = -1
+      else
+        track.status = 2
+      end
+    else if ir::cow_lower::expressionMentionsLocal(track.name, value) and track.status == 2
+      track.status = -1
+    end
+  end
+
+  private function joinExplicitDrop(left: ExplicitDropTrack, right: ExplicitDropTrack) returns ExplicitDropTrack
+  do
+    if left.status < 0 or right.status < 0
+      return ExplicitDropTrack(left.name, -1, left.declaredLoopDepth, left.currentLoopDepth, left.reachable or right.reachable)
+    end
+    if not left.reachable
+      return right
+    end
+    if not right.reachable
+      return left
+    end
+    let mergedStatus = if left.status == 2 or right.status == 2
+      2
+    else
+      left.status
+    end
+    return ExplicitDropTrack(left.name, mergedStatus, left.declaredLoopDepth, left.currentLoopDepth, true)
+  end
+
+  private function walkExplicitDropArms(edit track: ExplicitDropTrack, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var armCursor = arms
+    var started = false
+    var merged = track
+    while true
+      match armCursor
+        case MirNil
+          break
+        case MirCons(armHead, armTail)
+          var armTrack = track
+          walkExplicitDropBlock(edit armTrack, unbox(armHead).body)
+          merged = if started
+            joinExplicitDrop(merged, armTrack)
+          else
+            armTrack
+          end
+          started = true
+          armCursor = unbox(armTail)
+      end
+    end
+    if started
+      track = merged
+    end
+  end
+
+  private function walkExplicitDropBlock(edit track: ExplicitDropTrack, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while track.status >= 0 and track.reachable
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(localName, _, value)
+              stepExplicitDropExpression(edit track, value)
+              if localName == track.name
+                track.status = 1
+                track.declaredLoopDepth = track.currentLoopDepth
+              end
+            case MirExpressionStatement(value)
+              stepExplicitDropExpression(edit track, value)
+            case MirAssign(_, value)
+              stepExplicitDropExpression(edit track, value)
+            case MirArraySet(_, index, value)
+              stepExplicitDropExpression(edit track, index)
+              stepExplicitDropExpression(edit track, value)
+            case MirDrop(place)
+              if storageRoot(place).name == track.name and track.status == 2
+                track.status = -1
+              else if storageRoot(place).name == track.name and track.status == 1
+                track.status = 2
+              end
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  stepExplicitDropExpression(edit track, value)
+                case None
+              end
+              track.reachable = false
+            case MirTrapIf(condition, _, _)
+              stepExplicitDropExpression(edit track, condition)
+              if ir::verify::alwaysTrue(condition)
+                track.reachable = false
+              end
+            case MirBreak
+              track.reachable = false
+            case MirContinue
+              track.reachable = false
+            case MirIf(condition, thenBody, elseBody)
+              stepExplicitDropExpression(edit track, condition)
+              var thenTrack = track
+              var elseTrack = track
+              walkExplicitDropBlock(edit thenTrack, thenBody)
+              walkExplicitDropBlock(edit elseTrack, elseBody)
+              track = joinExplicitDrop(thenTrack, elseTrack)
+            case MirMatch(scrutinee, arms)
+              stepExplicitDropExpression(edit track, scrutinee)
+              walkExplicitDropArms(edit track, arms)
+            case MirWhile(condition, nested)
+              stepExplicitDropExpression(edit track, condition)
+              var loopTrack = ExplicitDropTrack(track.name, track.status, track.declaredLoopDepth, track.currentLoopDepth + 1, true)
+              walkExplicitDropBlock(edit loopTrack, nested)
+              if loopTrack.status < 0
+                track.status = -1
+              end
+            case MirForRange(_, _, rangeStart, rangeEnd, nested)
+              stepExplicitDropExpression(edit track, rangeStart)
+              stepExplicitDropExpression(edit track, rangeEnd)
+              var loopTrack = ExplicitDropTrack(track.name, track.status, track.declaredLoopDepth, track.currentLoopDepth + 1, true)
+              walkExplicitDropBlock(edit loopTrack, nested)
+              if loopTrack.status < 0
+                track.status = -1
+              end
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function explicitDropSafeForUnique(body: MirSeq<MirStatement>, name: String) returns Bool effects [alloc]
+  do
+    var track = ExplicitDropTrack(name, 0, 0, 0, true)
+    walkExplicitDropBlock(edit track, body)
+    return track.status >= 0
+  end
+
+  function scopeReleaseStatement(
+    useDirectDrop: Bool,
+    uniqueFresh: UniqueFreshSet,
+    slot: MirParameter
+  ) returns MirStatement
+    effects [alloc]
+  do
+    let directDrop = if useDirectDrop and isUniqueFreshLocal(uniqueFresh, slot.name)
+      ir::ownership_plan::directDropForContainer(ir::ownership_plan::containerOfType(slot.valueType))
+    else
+      ""
+    end
+    if directDrop != ""
+      let target = mirExpressionOf(MirExpressionLocal(slot.name), slot.valueType)
+      let call = mirExpressionOf(MirExpressionRuntime(directDrop, MirCons(own(target), own(MirNil)), true), MirTypeInteger(MirInt64))
+      return MirExpressionStatement(call)
+    end
+    return MirDrop(PlaceLocal(slot.name, slot.valueType))
+  end
+
+  function markDirectDropConsumed(slots: SlotTable, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, MirCons(first, _), _)
+        if ir::ownership_plan::isDirectDropRuntime(symbol)
+          match unbox(first).kind
+            case MirExpressionLocal(name)
+              let found = lookupSlot(slots, path, name)
+              if found.index >= 0
+                setDropped(edit path.dropped, found.index, true)
+              end
+            else
+          end
+        end
+      else
+    end
+  end
+
+  function lowerCowForTarget(program: MirModule, target: TargetCapabilities) returns MirModule effects [alloc]
+  do
+    return ir::cow_lower::lowerCowWithOptions(program, cowLowerOptionsForTarget(target))
+  end
+end

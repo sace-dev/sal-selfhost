@@ -1,0 +1,421 @@
+namespace ir.guarantees
+  use types::mir
+
+  use ir::ownership_plan
+
+  record FunctionSummary
+    name: String
+    localScratch: CheckedScratch
+    details: List<String>
+  end
+
+  record ModuleCallGraph
+    summaries: List<FunctionSummary>
+    namePositions: util::text_index::TextIndex
+    duplicateNames: util::text_index::TextIndex
+    firstDuplicate: String
+    edgeOffsets: List<Int>
+    edgeTargets: List<Int>
+  end
+
+  private record FunctionScanState
+    functionPositions: util::text_index::TextIndex
+    layoutIndex: ir::mono_layout::LayoutIndex
+    returnType: MirType
+    takeParameters: util::text_index::TextIndex
+    details: List<String>
+    edgeTargets: List<Int>
+  end
+
+  function filledList<item>(count: Int, value: item) returns List<item> effects [alloc]
+  do
+    var items: List<item> = listNew()
+    for _ in 0..count
+      listPush(edit items, value)
+    end
+    return items
+  end
+
+  -- Detail slots: 0 = alloc, 1 = rc, 2 = locks, 3 = nondeterminism, 4 = opaque/external callee.
+  private function noteMask(edit state: FunctionScanState, mask: Int, origin: String) effects [alloc]
+  do
+    let bits = [1, 2, 4, 8]
+    let labels = ["may allocate", "touches reference counts", "may acquire locks or block", "is nondeterministic"]
+    for slot in 0..4
+      if mask & arrayGet(bits, slot) != 0 and listGet(state.details, slot) == ""
+        listSet(edit state.details, slot, origin + " " + arrayGet(labels, slot))
+      end
+    end
+  end
+
+  private function noteRuntimeCall(edit state: FunctionScanState, symbol: String) effects [alloc]
+  do
+    noteMask(edit state, runtimeSymbolResourceMask(symbol), "runtime call `" + symbol + "`")
+    if runtimeSymbolOpaque(symbol) and listGet(state.details, 4) == ""
+      listSet(edit state.details, 4, "opaque or unknown runtime call `" + symbol + "` fails closed")
+    end
+  end
+
+  private function noteCall(edit state: FunctionScanState, callee: String) effects [alloc]
+  do
+    if util::text::startsWith(callee, ir::mir_operations::fiberPrefix())
+      noteMask(edit state, 15, "fiber spawn `" + callee + "`")
+    end
+    let target = util::text_index::textPosition(state.functionPositions, callee)
+    if target >= 0
+      listPush(edit state.edgeTargets, target)
+    else if util::text::startsWith(callee, "sal_rt_") or util::text::startsWith(callee, "$")
+      noteRuntimeCall(edit state, callee)
+    else
+      for slot in 0..5
+        if listGet(state.details, slot) == ""
+          listSet(edit state.details, slot, "external or unknown callee `" + callee + "` fails closed")
+        end
+      end
+    end
+  end
+
+  private function expressionOrigin(expression: MirExpression) returns String
+  do
+    return match expression.kind
+      case MirExpressionString(_)
+        "secret string literal"
+      case MirExpressionDecimalLiteral(_)
+        "decimal literal"
+      case MirExpressionOwnNew(_)
+        "`MirExpressionOwnNew`"
+      case MirExpressionUnbox(_, _)
+        "`MirExpressionUnbox`"
+      case MirExpressionDeepClone(_)
+        "`MirExpressionDeepClone`"
+      case MirExpressionBinary(_, _, _)
+        "binary operation"
+      case MirExpressionUnary(_, _)
+        "unary operation"
+      case MirExpressionFloatMath(_, _)
+        "floating-point math operation"
+      case MirExpressionCast(_)
+        "type cast"
+      case MirExpressionRecord(_, _)
+        "managed record construction"
+      case MirExpressionVariant(_, _, _)
+        "managed variant construction"
+      case MirExpressionArrayLiteral(_)
+        "managed array construction"
+      case MirExpressionArrayGet(_, _)
+        "managed array read"
+      case MirExpressionView(_, _)
+        "managed slice read"
+      else
+        "MIR expression"
+    end
+  end
+
+  private function scanExpression(edit state: FunctionScanState, root: MirExpression) returns CheckedScratch effects [alloc]
+  do
+    var scratch = scratchZero()
+    var work: MirSeq<MirExpression> = MirCons(own(root), own(MirNil))
+    while true
+      match work
+        case MirNil
+          break
+        case MirCons(head, tail)
+          work = unbox(tail)
+          let expression = unbox(head)
+          let directMask = mirExpressionDirectMask(state.layoutIndex, expression)
+          match expression.kind
+            case MirExpressionRuntime(symbol, arguments, _)
+              let argumentScratch = checkedRuntimeArgumentsScratch(state.layoutIndex, arguments)
+              scratch = checkedAddScratch(scratch, argumentScratch)
+              work = ir::mir_util::reverseOnto(arguments, work)
+              if isTypeAwareRuntimeSymbol(symbol)
+                noteMask(edit state, directMask, "typed intrinsic `" + symbol + "`")
+              else
+                noteRuntimeCall(edit state, symbol)
+              end
+            case MirExpressionField(base, _)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              let baseExpression = unbox(base)
+              if mirTypeIsAggregate(baseExpression.valueType) and mirExpressionNeedsAddressSlot(baseExpression)
+                let baseScratch = checkedTypeStackBytes(state.layoutIndex, baseExpression.valueType)
+                scratch = checkedAddScratch(scratch, baseScratch)
+              end
+              work = MirCons(base, own(work))
+            case MirExpressionUnary(_, operand)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(operand, own(work))
+            case MirExpressionCast(operand)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(operand, own(work))
+            case MirExpressionBitCount(_, operand)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(operand, own(work))
+            case MirExpressionOwnNew(value)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(value, own(work))
+            case MirExpressionUnbox(boxed, _)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(boxed, own(work))
+            case MirExpressionDeepClone(value)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(value, own(work))
+            case MirExpressionBinary(_, left, right)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(left, own(MirCons(right, own(work))))
+            case MirExpressionRotate(_, value, count)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(value, own(MirCons(count, own(work))))
+            case MirExpressionWrapping(_, left, right)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(left, own(MirCons(right, own(work))))
+            case MirExpressionArrayGet(array, index)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = MirCons(array, own(MirCons(index, own(work))))
+            case MirExpressionArrayLiteral(elements)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              scratch = checkedAddScratch(scratch, checkedTypeStackBytes(state.layoutIndex, expression.valueType))
+              work = ir::mir_util::reverseOnto(elements, work)
+            case MirExpressionFloatMath(_, arguments)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = ir::mir_util::reverseOnto(arguments, work)
+            case MirExpressionView(_, arguments)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              work = ir::mir_util::reverseOnto(arguments, work)
+            case MirExpressionRecord(_, fields)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              scratch = checkedAddScratch(scratch, checkedTypeStackBytes(state.layoutIndex, expression.valueType))
+              work = mirPushFieldExpressions(fields, work)
+            case MirExpressionVariant(_, _, fields)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              scratch = checkedAddScratch(scratch, checkedTypeStackBytes(state.layoutIndex, expression.valueType))
+              work = mirPushFieldExpressions(fields, work)
+            case MirExpressionCall(callee, arguments)
+              noteMask(edit state, directMask, expressionOrigin(expression))
+              let argumentScratch = checkedCallArgumentsScratch(state.layoutIndex, arguments)
+              scratch = checkedAddScratch(scratch, argumentScratch)
+              work = mirPushCallArgumentExpressions(arguments, work)
+              let typedMask = typedRawCallMask(state.layoutIndex, expression)
+              if typedMask >= 0
+                noteMask(edit state, typedMask, "typed intrinsic `" + callee + "`")
+              else
+                noteCall(edit state, callee)
+              end
+            else
+              noteMask(edit state, directMask, expressionOrigin(expression))
+          end
+      end
+    end
+    return scratch
+  end
+
+  private function noteSecretLiteralTarget(edit state: FunctionScanState, targetType: MirType, value: MirExpression)
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionString(_)
+        if mirTypeIsSecretHeap(targetType)
+          noteMask(edit state, 3, "secret string literal")
+        end
+      else
+    end
+  end
+
+  private function noteReturnOwnership(edit state: FunctionScanState, expression: MirExpression) effects [alloc]
+  do
+    let returnType = state.returnType
+    noteSecretLiteralTarget(edit state, returnType, expression)
+    match expression.kind
+      case MirExpressionLocal(name)
+        if util::text_index::textPosition(state.takeParameters, name) < 0
+          let mask = managedReadResourceMask(state.layoutIndex, expression.valueType) | managedReadResourceMask(state.layoutIndex, returnType)
+          noteMask(edit state, mask, "managed return of `" + name + "`")
+        end
+      case MirExpressionField(_, _)
+        let mask = managedReadResourceMask(state.layoutIndex, expression.valueType) | managedReadResourceMask(state.layoutIndex, returnType)
+        noteMask(edit state, mask, "managed field return")
+      else
+    end
+  end
+
+  private function collectTakeParameters(parameters: MirSeq<MirParameter>) returns util::text_index::TextIndex effects [alloc]
+  do
+    var index = util::text_index::newTextIndex()
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          if parameter.mode == MirModeTake
+            let _ = util::text_index::indexFirstText(edit index, parameter.name, 0)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return index
+  end
+
+  private function scanStatements(edit state: FunctionScanState, statements: MirSeq<MirStatement>) returns CheckedScratch
+    effects [alloc]
+  do
+    var total = scratchZero()
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, valueType, value)
+              noteSecretLiteralTarget(edit state, valueType, value)
+              match value.kind
+                case MirExpressionLocal(_)
+                  let copyMask = managedReadResourceMask(state.layoutIndex, valueType)
+                  noteMask(edit state, copyMask, "managed local copy")
+                case MirExpressionField(_, _)
+                  let copyMask = managedReadResourceMask(state.layoutIndex, valueType)
+                  noteMask(edit state, copyMask, "managed field copy")
+                else
+              end
+              let valueScratch = scanExpression(edit state, value)
+              let slotScratch = checkedTypeStackBytes(state.layoutIndex, valueType)
+              total = checkedAddScratch(total, checkedAddScratch(slotScratch, valueScratch))
+            case MirAssign(place, value)
+              let targetType = ir::mir_util::placeType(place)
+              noteSecretLiteralTarget(edit state, targetType, value)
+              if mirTypeIsManaged(state.layoutIndex, targetType)
+                let assignMask = if mirTypeIsSecretHeap(targetType)
+                  3
+                else
+                  2
+                end
+                noteMask(edit state, assignMask, "managed assignment")
+              end
+              let assignedScratch = scanExpression(edit state, value)
+              total = checkedAddScratch(total, assignedScratch)
+            case MirArraySet(_, index, value)
+              if mirTypeIsManaged(state.layoutIndex, value.valueType)
+                let elementMask = if mirTypeIsSecretHeap(value.valueType)
+                  3
+                else
+                  2
+                end
+                noteMask(edit state, elementMask, "managed array element write")
+              end
+              let indexScratch = scanExpression(edit state, index)
+              let valueScratch = scanExpression(edit state, value)
+              total = checkedAddScratch(total, checkedAddScratch(indexScratch, valueScratch))
+            case MirIf(condition, thenBody, elseBody)
+              let conditionScratch = scanExpression(edit state, condition)
+              let thenScratch = scanStatements(edit state, thenBody)
+              let elseScratch = scanStatements(edit state, elseBody)
+              total = checkedAddScratch(total, checkedAddScratch(conditionScratch, checkedLargerScratch(thenScratch, elseScratch)))
+            case MirWhile(condition, body)
+              let conditionScratch = scanExpression(edit state, condition)
+              let bodyScratch = scanStatements(edit state, body)
+              total = checkedAddScratch(total, checkedAddScratch(conditionScratch, bodyScratch))
+            case MirForRange(_, valueType, rangeStart, rangeEnd, body)
+              let startScratch = scanExpression(edit state, rangeStart)
+              let endScratch = scanExpression(edit state, rangeEnd)
+              let loopScratch = checkedTypeStackBytes(state.layoutIndex, valueType)
+              let bodyScratch = scanStatements(edit state, body)
+              let rangeScratch = checkedAddScratch(startScratch, endScratch)
+              total = checkedAddScratch(total, checkedAddScratch(rangeScratch, checkedAddScratch(loopScratch, bodyScratch)))
+            case MirMatch(scrutinee, arms)
+              let scrutineeValueScratch = scanExpression(edit state, scrutinee)
+              let scrutineeSlotScratch = checkedTypeStackBytes(state.layoutIndex, scrutinee.valueType)
+              let scrutineeScratch = checkedAddScratch(scrutineeValueScratch, scrutineeSlotScratch)
+              var widest = scratchZero()
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    let arm = unbox(armHead)
+                    if patternHasManagedBinding(state.layoutIndex, arm.pattern)
+                      noteMask(edit state, 2, "managed pattern binding")
+                    end
+                    let bindingScratch = checkedPatternBindingsScratch(state.layoutIndex, arm.pattern)
+                    let armBodyScratch = scanStatements(edit state, arm.body)
+                    let armBytes = checkedAddScratch(bindingScratch, armBodyScratch)
+                    widest = checkedLargerScratch(widest, armBytes)
+                    armCursor = unbox(armTail)
+                end
+              end
+              total = checkedAddScratch(total, checkedAddScratch(scrutineeScratch, widest))
+            case MirReturn(value)
+              match value
+                case Some(expression)
+                  noteReturnOwnership(edit state, expression)
+                  let returnScratch = scanExpression(edit state, expression)
+                  total = checkedAddScratch(total, returnScratch)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              total = checkedAddScratch(total, scanExpression(edit state, expression))
+            case MirTrapIf(condition, _, _)
+              total = checkedAddScratch(total, scanExpression(edit state, condition))
+            case MirDrop(_)
+              noteMask(edit state, 2, "`MirDrop`")
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function buildCallGraph(module: MirModule) returns ModuleCallGraph effects [alloc]
+  do
+    var positions = util::text_index::newTextIndex()
+    var duplicates = util::text_index::newTextIndex()
+    var firstDuplicate = ""
+    var routineIndex = 0
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routineName = unbox(head).name
+          if util::text_index::indexFirstText(edit positions, routineName, routineIndex) >= 0
+            let _ = util::text_index::indexFirstText(edit duplicates, routineName, routineIndex)
+            if firstDuplicate == ""
+              firstDuplicate = routineName
+            end
+          end
+          routineIndex = routineIndex + 1
+          cursor = unbox(tail)
+      end
+    end
+    let layoutIndex = ir::mono_layout::LayoutIndex(ir::mir_util::indexRecords(module.records), ir::mir_util::indexChoices(module.choices))
+    var summaries: List<FunctionSummary> = listNew()
+    var offsets = filledList(1, 0)
+    var targets: List<Int> = listNew()
+    cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let takeParameters = collectTakeParameters(routine.parameters)
+          var state = FunctionScanState(positions, layoutIndex, routine.returnType, takeParameters, filledList(5, ""), targets)
+          if util::text_index::textPosition(duplicates, routine.name) >= 0
+            for slot in 0..5
+              listSet(edit state.details, slot, "duplicate function definition `" + routine.name + "` fails closed")
+            end
+          end
+          noteMask(edit state, mirEffectResourceMask(routine.effectMask), "function `" + routine.name + "` effect mask")
+          let localScratch = checkedAddScratch(checkedParametersStackBytes(layoutIndex, routine.parameters), scanStatements(edit state, routine.body))
+          targets = state.edgeTargets
+          listPush(edit summaries, FunctionSummary(routine.name, localScratch, state.details))
+          listPush(edit offsets, listLength(targets))
+          cursor = unbox(tail)
+      end
+    end
+    return ModuleCallGraph(summaries, positions, duplicates, firstDuplicate, offsets, targets)
+  end
+end

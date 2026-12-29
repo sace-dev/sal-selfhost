@@ -1,0 +1,203 @@
+namespace shell.native_entry
+  use diag::render
+
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use shell::cli_args
+
+  use shell::facts_build
+
+  use shell::outcome
+
+  -- Loads or atomically creates the per-user HMAC key (`>= 32` bytes). Returns `""` on failure.
+  function nativeFactsSigningSecret() returns String effects [alloc, ffi]
+  do
+    let home = environmentText("HOME")
+    if home == ""
+      return ""
+    end
+    let keyPath = home + "/.cache/sal/sal3/proofs.key"
+    let keyHandle = nativeCacheKey(asStrSlice(keyPath))
+    if keyHandle == 0
+      return ""
+    end
+    let secret = nativeText(keyHandle)
+    if stringLength(secret) < 32
+      return ""
+    end
+    return secret
+  end
+
+  function nativePublishProvedFacts(targetPath: String, payload: String) returns Option<ShellOutcome> effects [alloc, ffi]
+  do
+    if targetPath == "" or payload == ""
+      return None
+    end
+    if nativeCachePublish(asStrSlice(targetPath), asStrSlice(payload)) == 0
+      return Some(shellLine("cannot write " + targetPath, 1))
+    end
+    return None
+  end
+
+  function nativeExportAndPublishFacts(
+    command: ShellCommand,
+    sources: List<String>,
+    report: prove::driver::ProveReport
+  ) returns Option<ShellOutcome>
+    effects [alloc, ffi]
+  do
+    if command.emitFactsPath == "" or not prove::report::isAccepted(report)
+      return None
+    end
+    let exportRequest = prove::facts_bridge::FactsExportRequest(sources, report, command.factsSecret, factsBindingConfigForCommand(command))
+    return match prove::facts_bridge::exportSignedFactsFromProve(exportRequest)
+      case Err(message)
+        Some(shellLine("cannot emit facts: " + message, 2))
+      case Ok(factsPayload)
+        nativePublishProvedFacts(command.emitFactsPath, factsPayload)
+    end
+  end
+
+  -- Fails closed whenever `--emit-facts` or `--proofs` (on build/emit) cannot obtain a valid key
+  -- or read the requested `.facts` file.
+  function nativePrepareFactsCommand(edit command: ShellCommand) returns Int effects [alloc, ffi]
+  do
+    let needsFactsKey = command.emitFactsPath != "" or (command.kind == CommandBuild or command.kind == CommandEmit or command.kind == CommandBench) and command.proofsPath != ""
+    if needsFactsKey
+      let secret = nativeFactsSigningSecret()
+      if secret == ""
+        let message = "cannot load or create facts signing key (~/.cache/sal/sal3/proofs.key)"
+        nativeErrorLine(asStrSlice(message))
+        return 2
+      end
+      command.factsSecret = secret
+    end
+    if (command.kind == CommandBuild or command.kind == CommandEmit or command.kind == CommandBench) and command.proofsPath != ""
+      let handle = nativeReadFile(asStrSlice(command.proofsPath))
+      if handle == 0
+        let message = "cannot read proofs file: " + command.proofsPath
+        nativeErrorLine(asStrSlice(message))
+        return 2
+      end
+      command.factsPayload = nativeText(handle)
+    end
+    return 0
+  end
+
+  function nativeVerifyBuildFacts(
+    command: ShellCommand,
+    files: List<SourceFile>
+  ) returns Result<VerifiedBuildFacts, ShellOutcome>
+    effects [alloc]
+  do
+    return verifyBuildFactsForCommand(command, files)
+  end
+
+  private function buildCheckedSymbolsWithFacts(
+    edit session: SymbolSession,
+    edit program: CheckedFlatProgram,
+    facts: VerifiedBuildFacts
+  )
+    effects [alloc, ffi]
+  do
+    if session.target.triple == "" or not findLibraries(edit session)
+      if session.report.failure == ""
+        session.report.failure = "cannot run clang"
+      end
+      return
+    end
+    let lowerRequest = VerifiedBuildLowerRequest(session.build.entryName, listClone(session.build.extraEntryNames), session.target.triple, facts)
+    let module = match lowerVerifiedFactsModule(edit program, lowerRequest)
+      case Err(reason)
+        session.report.failure = reason
+        return
+      case Ok(result)
+        session.certifiedRaw = result.certificates
+        if facts.thinning.reportElision
+          let rendered = ir::thinning_pass::formatThinningReport(result.report)
+          let reportLines = splitText(rendered, "\n")
+          for lineIndex in 0..listLength(reportLines)
+            let lineText = listGet(reportLines, lineIndex)
+            nativeErrorLine(asStrSlice(lineText))
+          end
+        end
+        result.module
+    end
+    session.report.failure = backends::llvm::embedded_targets::freestandingModuleFailure(module, session.target.triple, session.build.noRuntime)
+    if session.report.failure != ""
+      return
+    end
+    if session.build.noRuntime and endsWith(session.build.outputPath, ".o")
+      let output = session.build.outputPath
+      let emitted = emitNoRuntimeObject(session, module, symbolVerifyMode(session.build))
+      if listLength(emitted.errors) > 0
+        session.report.failure = joinText(emitted.errors, "\n")
+        return
+      end
+      let flags = codeFlags(session.build) + " --target=" + session.target.triple
+      if not compileCachedSingleObject(edit session, CompileTask(flags, emitted.llvmText, output))
+        return
+      end
+      session.report.objectCount = 1
+      listPush(edit session.report.compiled, output)
+      session.report.isLinked = true
+      return
+    end
+    if not session.build.noRuntime and not useHostedLibrary(edit session, module.externs)
+      return
+    end
+    setGraphicsLinkFlags(edit session, module.externs)
+    let objects = programObjects(edit session, take module)
+    if session.report.failure != ""
+      return
+    end
+    let paths = objectPaths(session, objects)
+    let stamp = linkProgram(edit session, paths)
+    if stamp != ""
+      session.report.isLinked = true
+    end
+  end
+
+  function buildIncrementalSymbolsWithFacts(take build: SymbolBuild, facts: VerifiedBuildFacts) returns SymbolBuildReport
+    effects [alloc, ffi]
+  do
+    if not facts.active
+      return buildIncrementalSymbols(take build)
+    end
+    var session = openSession(take build)
+    session.target.compiler = applyFactsDigestToCompiler(session.target.compiler, facts)
+    session.target.elideProved = false
+    session.objectCache.policyDigest = applyFactsDigestToPolicy(session.objectCache.policyDigest, facts)
+    match checkForSymbols(edit session)
+      case None
+        return session.report
+      case Some(checked)
+        var program = checked
+        if lockCache(edit session)
+          if not session.objectCache.disabled
+            loadObjects(edit session.store)
+          end
+          buildCheckedSymbolsWithFacts(edit session, edit program, facts)
+          unlockCache(edit session)
+        end
+        return session.report
+    end
+  end
+
+  function nativePreDispatch(edit command: ShellCommand) returns Int effects [alloc, ffi, io]
+  do
+    let gated = nativeDispatchCheckOrPolicy(command)
+    if gated >= 0
+      return gated
+    end
+    let factsStatus = nativePrepareFactsCommand(edit command)
+    if factsStatus != 0
+      return factsStatus
+    end
+    return -1
+  end
+end

@@ -1,0 +1,244 @@
+namespace shell.bundle_build
+  use types::facts
+
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use backends::devices::wgsl
+
+  use backends::devices::glsl
+
+  use backends::devices::msl_emit
+
+  use backends::devices::spirv_emit
+
+  use backends::devices::gpu_bundle_emit
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::flat_pipeline
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use ir::thinning_pass
+
+  use ir::verify_state
+
+  use prove::facts_bridge
+
+  use prove::release_elision
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  -- Verified `--proofs <facts>` and `--elide-proved` lowering helpers for Web, iOS,
+  -- and Android bundle builds (fail-closed on tampered/invalid `.facts`).
+  record BundleFactsContext
+    command: ShellCommand
+    bundle: Option<SignedFactsBundle>
+  end
+
+  function verifyBundleFacts(
+    command: ShellCommand,
+    program: CheckedFlatProgram
+  ) returns Result<BundleFactsContext, String>
+    effects [alloc]
+  do
+    if command.proofsPath == ""
+      return Ok(BundleFactsContext(command, None))
+    end
+    let config = FactsBindingConfig("0.1.0", command.entryName, command.strictImports, command.freestandingMode, command.noRuntime)
+    let verifyRequest = FactsVerifyRequest(program, command.factsPayload, command.factsSecret, config)
+    return match verifyFactsBundleForProgram(verifyRequest)
+      case Err(reason)
+        Err(reason)
+      case Ok(validBundle)
+        Ok(BundleFactsContext(command, Some(validBundle)))
+    end
+  end
+
+  record BundleWasmResult
+    moduleValue: MirModule
+    reportLines: List<String>
+  end
+
+  private function bundleReportLines(command: ShellCommand, report: ThinningReport) returns List<String> effects [alloc]
+  do
+    if not command.parity.reportElision
+      return listNew()
+    end
+    return splitText(formatThinningReport(report), "\n")
+  end
+
+  function lowerBundleWasmWithReport(
+    edit program: CheckedFlatProgram,
+    hostEntries: List<String>,
+    context: BundleFactsContext
+  ) returns Result<BundleWasmResult, String>
+    effects [alloc]
+  do
+    if listLength(hostEntries) == 0
+      return Ok(BundleWasmResult(MirModule(MirNil, MirNil, MirNil, MirNil, listNew()), bundleReportLines(context.command, emptyThinningReport())))
+    end
+    let wasmCapabilities = emitCapabilities(TargetWasm)
+    match context.bundle
+      case Some(verifiedBundle)
+        let asked = LowerRequest(listClone(hostEntries), wasmCapabilities, ExecutableMir)
+        let lowered = lowerFlatCheckedProgram(edit program, take asked)
+        return match acceptLoweredWithMode(lowered, wasmCapabilities, context.command.verifyMode)
+          case Err(_)
+            Err("failed to lower SAL program for WebAssembly web bundle")
+          case Ok(accepted)
+            match compileLoweredWithMode(accepted, PipelineRequest(listClone(hostEntries), wasmCapabilities, noProvedFacts()), context.command.verifyMode)
+              case MirFailed(_, _)
+                Err("failed to compile SAL program for WebAssembly web bundle")
+              case MirReady(checked)
+                let allowSmt = context.command.elideTrust == "smt"
+                let thinning = ThinningOptions(not context.command.parity.noThinning, allowSmt, context.command.sizeMode, context.command.parity.reportElision)
+                let thinningRequest = FactsThinningRequest(FactsApplyRequest(hostEntries, wasmCapabilities, checked, allowSmt), thinning)
+                let thinned = applyVerifiedFactsAndThinning(edit program, verifiedBundle, thinningRequest)
+                if context.command.verifyMode != VerifyDisabled
+                  let verifyRequest = ir::verify::ElidedVerifyRequest(wasmCapabilities, thinned.certificates)
+                  let postReport = ir::verify::verifyRewrittenRoutines(checked, thinned.moduleValue, verifyRequest)
+                  if listLength(postReport.errors) > 0
+                    return Err("verified facts elision failed MIR verification for web bundle")
+                  end
+                end
+                Ok(BundleWasmResult(thinned.moduleValue, bundleReportLines(context.command, thinned.report)))
+            end
+        end
+      case None
+        if context.command.elideProved
+          var beforeTraps = 0
+          let thinning = ThinningOptions(not context.command.parity.noThinning, context.command.elideTrust == "smt", context.command.sizeMode, context.command.parity.reportElision)
+          if thinning.enableThinning or context.command.parity.reportElision
+            let baseAsked = LowerRequest(listClone(hostEntries), wasmCapabilities, ExecutableMir)
+            let baseLowered = lowerFlatCheckedProgram(edit program, take baseAsked)
+            match acceptLoweredWithMode(baseLowered, wasmCapabilities, VerifyDisabled)
+              case Ok(baseAccepted)
+                match compileLoweredWithMode(baseAccepted, PipelineRequest(listClone(hostEntries), wasmCapabilities, noProvedFacts()), VerifyDisabled)
+                  case MirReady(baseChecked)
+                    beforeTraps = countModuleTraps(baseChecked)
+                  case MirFailed(_, _)
+                end
+              case Err(_)
+            end
+          end
+          let request = ElidedMirRequest(listClone(hostEntries), wasmCapabilities, context.command.verifyMode)
+          return match lowerFlatMirElidedWithMode(edit program, request)
+            case MirFailed(_, _)
+              Err("failed to lower elided SAL program for WebAssembly web bundle")
+            case MirReady(module)
+              let afterTraps = countModuleTraps(module)
+              let elidedTraps = if beforeTraps > afterTraps
+                beforeTraps - afterTraps
+              else
+                0
+              end
+              let thinned = applyThinningForTarget(module, ThinningTargetRequest(listNew(), thinning, wasmCapabilities, elidedTraps))
+              Ok(BundleWasmResult(thinned.moduleValue, bundleReportLines(context.command, thinned.report)))
+          end
+        end
+        let wasmRequest = PipelineRequest(listClone(hostEntries), wasmCapabilities, noProvedFacts())
+        return match lowerFlatMir(edit program, take wasmRequest)
+          case MirFailed(_, _)
+            Err("failed to lower SAL program for WebAssembly web bundle")
+          case MirReady(module)
+            Ok(BundleWasmResult(module, bundleReportLines(context.command, emptyThinningReport())))
+        end
+    end
+  end
+
+  private function elideBundleGpuModule(
+    program: CheckedFlatProgram,
+    module: MirModule,
+    context: BundleFactsContext
+  ) returns MirModule
+    effects [alloc]
+  do
+    return match context.bundle
+      case Some(verifiedBundle)
+        applyVerifiedGpuFacts(program, verifiedBundle, module)
+      case None
+        if context.command.elideProved
+          prove::gpu_elision::proveGpuBoundsElision(program, module).elidedModule
+        else
+          module
+        end
+    end
+  end
+
+  function emitEntryWebShaderWithFacts(
+    edit program: CheckedFlatProgram,
+    entryName: String,
+    context: BundleFactsContext
+  ) returns Result<WebEntryShader, String>
+    effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    listPush(edit entries, entryName)
+    let wgslLowered = lowerFlatCheckedProgram(edit program, take LowerRequest(listClone(entries), capabilitiesFor(TargetWgsl), ExecutableMir))
+    if listLength(wgslLowered.errors) > 0
+      return Err(joinText(wgslLowered.errors, "; "))
+    end
+    let wgslModule = elideBundleGpuModule(program, wgslLowered.module, context)
+    let wgslShaders = extractGpuShaders(program.index, wgslModule)
+    let descriptor = match wgslShaders
+      case MirCons(head, _)
+        unbox(head)
+      case MirNil
+        return Err("missing GPU shader descriptor for " + entryName)
+    end
+    let wgslText = try emitWgslShaders(wgslModule, wgslShaders)
+    let glslLowered = lowerFlatCheckedProgram(edit program, take LowerRequest(entries, capabilitiesFor(TargetGlsl), ExecutableMir))
+    if listLength(glslLowered.errors) > 0
+      return Err(joinText(glslLowered.errors, "; "))
+    end
+    let glslModule = elideBundleGpuModule(program, glslLowered.module, context)
+    let glslShaders = extractGpuShaders(program.index, glslModule)
+    let glslText = try emitGlslShaders(glslModule, glslShaders)
+    return Ok(WebEntryShader(descriptor, wgslText, glslText))
+  end
+
+  function emitMobileMslWithFacts(
+    edit program: CheckedFlatProgram,
+    gpuEntries: List<String>,
+    context: BundleFactsContext
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let lowered = lowerFlatCheckedProgram(edit program, take LowerRequest(gpuEntries, capabilitiesFor(TargetMsl), ExecutableMir))
+    if listLength(lowered.errors) > 0
+      return Err(joinText(lowered.errors, "; "))
+    end
+    let activeModule = elideBundleGpuModule(program, lowered.module, context)
+    return emitMslShaders(activeModule, extractGpuShaders(program.index, activeModule))
+  end
+
+  function emitMobileSpirvWithFacts(
+    edit program: CheckedFlatProgram,
+    gpuEntries: List<String>,
+    context: BundleFactsContext
+  ) returns Result<Bytes, String>
+    effects [alloc]
+  do
+    let lowered = lowerFlatCheckedProgram(edit program, take LowerRequest(gpuEntries, capabilitiesFor(TargetSpirv), ExecutableMir))
+    if listLength(lowered.errors) > 0
+      return Err(joinText(lowered.errors, "; "))
+    end
+    let activeModule = elideBundleGpuModule(program, lowered.module, context)
+    return emitSpirvShaders(activeModule, extractGpuShaders(program.index, activeModule))
+  end
+end

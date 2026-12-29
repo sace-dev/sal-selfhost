@@ -1,0 +1,374 @@
+namespace stdlib.tls_pq
+  -- Signature algorithms carried in peer certificates, distinguishing post-quantum from classical.
+  choice PeerSignatureAlgorithm
+    MlDsa65
+    MlDsa87
+    SlhDsa128s
+    ClassicalRsa2048
+    ClassicalEcdsaP256
+    ClassicalEd25519
+  end
+
+  -- Fail-closed errors returned by post-quantum peer certificate chain verification.
+  choice PeerChainError
+    EmptyChain
+    EmptyTrustAnchors
+    InvalidPolicyDepth
+    ChainTooDeep
+    ClassicalAlgorithmRejected
+    UnsupportedClassicalVerification
+    InvalidValidityWindow
+    CertificateNotYetValid
+    CertificateExpired
+    ServerNameMismatch
+    IntermediateNotAuthority
+    IssuerSubjectMismatch
+    UntrustedRoot
+    InvalidSignature
+    CryptoBackendFailure
+  end
+
+  -- A structured peer or CA certificate signed over its canonical To-Be-Signed payload.
+  record PeerCertificate
+    serialNumber: UInt64
+    subjectName: String
+    issuerName: String
+    notBeforeUnixSeconds: Int64
+    notAfterUnixSeconds: Int64
+    isCertificateAuthority: Bool
+    signatureAlgorithm: PeerSignatureAlgorithm
+    subjectPublicKey: Bytes
+    issuerKeyId: UInt64
+    signatureBytes: Bytes
+  end
+
+  -- Verification policy controlling PQ enforcement, server identity, clock, and chain depth.
+  record PeerChainPolicy
+    cryptoPolicy: stdlib::crypto::CryptoPolicy
+    expectedServerName: String
+    currentUnixSeconds: Int64
+    maximumChainDepth: Int
+  end
+
+  -- Verified summary returned only when every link from leaf to trusted root anchor validates.
+  record VerifiedPeerChain
+    leafSubject: String
+    rootSubject: String
+    chainLength: Int
+    isPostQuantumChain: Bool
+    leafAlgorithm: PeerSignatureAlgorithm
+  end
+
+  -- Builds the default fail-closed PQ-strict verification policy (max depth 8).
+  function defaultPeerChainPolicy(expectedServerName: String, currentUnixSeconds: Int64) returns PeerChainPolicy
+  do
+    return PeerChainPolicy(
+      cryptoPolicy: stdlib::crypto::CryptoPolicy::PostQuantumStrict,
+      expectedServerName: expectedServerName,
+      currentUnixSeconds: currentUnixSeconds,
+      maximumChainDepth: 8,
+    )
+  end
+
+  -- Returns true only for NIST post-quantum digital signature algorithms (ML-DSA / SLH-DSA).
+  function isPostQuantumSignatureAlgorithm(algorithm: PeerSignatureAlgorithm) returns Bool
+  do
+    return match algorithm
+      case PeerSignatureAlgorithm::MlDsa65
+        true
+      case PeerSignatureAlgorithm::MlDsa87
+        true
+      case PeerSignatureAlgorithm::SlhDsa128s
+        true
+      else
+        false
+    end
+  end
+
+  private function signatureAlgorithmCode(algorithm: PeerSignatureAlgorithm) returns UInt32
+  do
+    return match algorithm
+      case PeerSignatureAlgorithm::MlDsa65
+        1 as UInt32
+      case PeerSignatureAlgorithm::MlDsa87
+        2 as UInt32
+      case PeerSignatureAlgorithm::SlhDsa128s
+        3 as UInt32
+      case PeerSignatureAlgorithm::ClassicalRsa2048
+        101 as UInt32
+      case PeerSignatureAlgorithm::ClassicalEcdsaP256
+        102 as UInt32
+      case PeerSignatureAlgorithm::ClassicalEd25519
+        103 as UInt32
+    end
+  end
+
+  private function toCryptoSigAlgorithm(algorithm: PeerSignatureAlgorithm) returns Option<stdlib::crypto::SigAlg>
+  do
+    return match algorithm
+      case PeerSignatureAlgorithm::MlDsa65
+        Some(stdlib::crypto::SigAlg::MlDsa65)
+      case PeerSignatureAlgorithm::MlDsa87
+        Some(stdlib::crypto::SigAlg::MlDsa87)
+      case PeerSignatureAlgorithm::SlhDsa128s
+        Some(stdlib::crypto::SigAlg::SlhDsa128s)
+      else
+        None
+    end
+  end
+
+  private function certificateContextBytes() returns Bytes effects [alloc]
+  do
+    return bytesFromString("sal.tls_pq.peer_certificate.v1")
+  end
+
+  private function writeLengthPrefixedBytes(edit writer: stdlib::bytes::ByteWriter, data: Bytes) effects [alloc]
+  do
+    stdlib::bytes::writeU32Be(edit writer, bytesLength(data) as UInt32)
+    stdlib::bytes::writeBytes(edit writer, data)
+  end
+
+  -- Encodes the canonical domain-separated To-Be-Signed bytes covering all certificate fields.
+  function encodePeerCertificateTbs(certificate: PeerCertificate) returns Bytes effects [alloc]
+  do
+    var writer = stdlib::bytes::writerNew()
+    writeLengthPrefixedBytes(edit writer, certificateContextBytes())
+    stdlib::bytes::writeU64Be(edit writer, certificate.serialNumber)
+    writeLengthPrefixedBytes(edit writer, bytesFromString(certificate.subjectName))
+    writeLengthPrefixedBytes(edit writer, bytesFromString(certificate.issuerName))
+    stdlib::bytes::writeI64Be(edit writer, certificate.notBeforeUnixSeconds)
+    stdlib::bytes::writeI64Be(edit writer, certificate.notAfterUnixSeconds)
+    let authorityByte: UInt8 = if certificate.isCertificateAuthority
+      1 as UInt8
+    else
+      0 as UInt8
+    end
+    stdlib::bytes::writeU8(edit writer, authorityByte)
+    stdlib::bytes::writeU32Be(edit writer, signatureAlgorithmCode(certificate.signatureAlgorithm))
+    writeLengthPrefixedBytes(edit writer, certificate.subjectPublicKey)
+    stdlib::bytes::writeU64Be(edit writer, certificate.issuerKeyId)
+    return stdlib::bytes::writerFinish(take writer)
+  end
+
+  -- Signs a peer certificate using a post-quantum ML-DSA or SLH-DSA issuer secret key.
+  function signPeerCertificate(
+    unsignedCertificate: PeerCertificate,
+    issuerSecretKey: Secret<Bytes>
+  ) returns Result<PeerCertificate, PeerChainError>
+    effects [alloc]
+  do
+    let cryptoAlgorithm = match toCryptoSigAlgorithm(unsignedCertificate.signatureAlgorithm)
+      case Some(selected)
+        selected
+      case None
+        return Err(PeerChainError::ClassicalAlgorithmRejected)
+    end
+    let tbsBytes = encodePeerCertificateTbs(unsignedCertificate)
+    let request = stdlib::crypto::SignRequest(
+      algorithm: cryptoAlgorithm,
+      keyId: unsignedCertificate.issuerKeyId,
+      payload: tbsBytes,
+      context: certificateContextBytes(),
+    )
+    return match stdlib::crypto::signEnvelope(issuerSecretKey, request)
+      case Ok(envelope)
+        Ok(PeerCertificate(
+          serialNumber: unsignedCertificate.serialNumber,
+          subjectName: unsignedCertificate.subjectName,
+          issuerName: unsignedCertificate.issuerName,
+          notBeforeUnixSeconds: unsignedCertificate.notBeforeUnixSeconds,
+          notAfterUnixSeconds: unsignedCertificate.notAfterUnixSeconds,
+          isCertificateAuthority: unsignedCertificate.isCertificateAuthority,
+          signatureAlgorithm: unsignedCertificate.signatureAlgorithm,
+          subjectPublicKey: unsignedCertificate.subjectPublicKey,
+          issuerKeyId: unsignedCertificate.issuerKeyId,
+          signatureBytes: envelope.signature,
+        ))
+      case Err(_)
+        Err(PeerChainError::CryptoBackendFailure)
+    end
+  end
+
+  private function checkValidityWindow(
+    certificate: PeerCertificate,
+    currentUnixSeconds: Int64
+  ) returns Result<Unit, PeerChainError>
+  do
+    if certificate.notAfterUnixSeconds < certificate.notBeforeUnixSeconds
+      return Err(PeerChainError::InvalidValidityWindow)
+    end
+    if currentUnixSeconds < certificate.notBeforeUnixSeconds
+      return Err(PeerChainError::CertificateNotYetValid)
+    end
+    if currentUnixSeconds > certificate.notAfterUnixSeconds
+      return Err(PeerChainError::CertificateExpired)
+    end
+    return Ok()
+  end
+
+  private function checkAlgorithmPolicy(
+    certificate: PeerCertificate,
+    policy: PeerChainPolicy
+  ) returns Result<Unit, PeerChainError>
+  do
+    if policy.cryptoPolicy == stdlib::crypto::CryptoPolicy::PostQuantumStrict and not isPostQuantumSignatureAlgorithm(certificate.signatureAlgorithm)
+      return Err(PeerChainError::ClassicalAlgorithmRejected)
+    end
+    return Ok()
+  end
+
+  private function verifySignatureLink(
+    subjectCertificate: PeerCertificate,
+    issuerCertificate: PeerCertificate
+  ) returns Result<Unit, PeerChainError>
+    effects [alloc]
+  do
+    if not stringEquals(subjectCertificate.issuerName, issuerCertificate.subjectName)
+      return Err(PeerChainError::IssuerSubjectMismatch)
+    end
+    if not issuerCertificate.isCertificateAuthority
+      return Err(PeerChainError::IntermediateNotAuthority)
+    end
+    let cryptoAlgorithm = match toCryptoSigAlgorithm(subjectCertificate.signatureAlgorithm)
+      case Some(selected)
+        selected
+      case None
+        return Err(PeerChainError::UnsupportedClassicalVerification)
+    end
+    let tbsBytes = encodePeerCertificateTbs(subjectCertificate)
+    let envelope = stdlib::crypto::SignedEnvelope(
+      version: stdlib::crypto::envelopeVersion(),
+      algId: stdlib::crypto::sigAlgId(cryptoAlgorithm) as UInt32,
+      keyId: subjectCertificate.issuerKeyId,
+      payload: tbsBytes,
+      signature: subjectCertificate.signatureBytes,
+    )
+    let request = stdlib::crypto::VerifyEnvelopeRequest(
+      algorithm: cryptoAlgorithm,
+      publicKey: issuerCertificate.subjectPublicKey,
+      envelope: envelope,
+      context: certificateContextBytes(),
+    )
+    return match stdlib::crypto::verifyEnvelope(request)
+      case Ok(valid)
+        if valid
+          Ok()
+        else
+          Err(PeerChainError::InvalidSignature)
+        end
+      case Err(_)
+        Err(PeerChainError::InvalidSignature)
+    end
+  end
+
+  private function verifyAgainstAnchor(
+    topCertificate: PeerCertificate,
+    anchor: PeerCertificate,
+    policy: PeerChainPolicy
+  ) returns Result<Unit, PeerChainError>
+    effects [alloc]
+  do
+    let _ = try checkAlgorithmPolicy(anchor, policy)
+    let _ = try checkValidityWindow(anchor, policy.currentUnixSeconds)
+    if not anchor.isCertificateAuthority
+      return Err(PeerChainError::IntermediateNotAuthority)
+    end
+    let _ = try verifySignatureLink(anchor, anchor)
+    if stringEquals(topCertificate.subjectName, anchor.subjectName)
+      if not stdlib::crypto::constantTimeEq(topCertificate.subjectPublicKey, anchor.subjectPublicKey)
+        return Err(PeerChainError::UntrustedRoot)
+      end
+    end
+    return verifySignatureLink(topCertificate, anchor)
+  end
+
+  private function verifyTopAgainstTrustAnchors(
+    topCertificate: PeerCertificate,
+    trustAnchors: List<PeerCertificate>,
+    policy: PeerChainPolicy
+  ) returns Result<String, PeerChainError>
+    effects [alloc]
+  do
+    var matchedFailure: Option<PeerChainError> = None
+    let anchorCount = listLength(trustAnchors)
+    for index in 0..anchorCount
+      let anchor = listGet(trustAnchors, index)
+      if stringEquals(topCertificate.issuerName, anchor.subjectName)
+        match verifyAgainstAnchor(topCertificate, anchor, policy)
+          case Ok(_)
+            return Ok(anchor.subjectName)
+          case Err(problem)
+            match matchedFailure
+              case None
+                matchedFailure = Some(problem)
+              case Some(_)
+                let _ = 0
+            end
+        end
+      end
+    end
+    return match matchedFailure
+      case Some(problem)
+        Err(problem)
+      case None
+        Err(PeerChainError::UntrustedRoot)
+    end
+  end
+
+  -- Verifies a peer certificate chain (leaf -> intermediates -> trusted root anchor) fail-closed.
+  function verifyPqPeerChain(
+    chain: List<PeerCertificate>,
+    trustAnchors: List<PeerCertificate>,
+    policy: PeerChainPolicy
+  ) returns Result<VerifiedPeerChain, PeerChainError>
+    effects [alloc]
+  do
+    if policy.maximumChainDepth <= 0
+      return Err(PeerChainError::InvalidPolicyDepth)
+    end
+    let chainLength = listLength(chain)
+    if chainLength == 0
+      return Err(PeerChainError::EmptyChain)
+    end
+    if listLength(trustAnchors) == 0
+      return Err(PeerChainError::EmptyTrustAnchors)
+    end
+    if chainLength > policy.maximumChainDepth
+      return Err(PeerChainError::ChainTooDeep)
+    end
+
+    let leaf = listGet(chain, 0)
+    if stringLength(policy.expectedServerName) > 0 and not stringEquals(leaf.subjectName, policy.expectedServerName)
+      return Err(PeerChainError::ServerNameMismatch)
+    end
+
+    var allPostQuantum = true
+    for index in 0..chainLength
+      let current = listGet(chain, index)
+      let _ = try checkAlgorithmPolicy(current, policy)
+      let _ = try checkValidityWindow(current, policy.currentUnixSeconds)
+      if index > 0 and not current.isCertificateAuthority
+        return Err(PeerChainError::IntermediateNotAuthority)
+      end
+      if not isPostQuantumSignatureAlgorithm(current.signatureAlgorithm)
+        allPostQuantum = false
+      end
+    end
+
+    for index in 0..chainLength - 1
+      let child = listGet(chain, index)
+      let parent = listGet(chain, index + 1)
+      let _ = try verifySignatureLink(child, parent)
+    end
+
+    let topCertificate = listGet(chain, chainLength - 1)
+    let rootSubject = try verifyTopAgainstTrustAnchors(topCertificate, trustAnchors, policy)
+    return Ok(VerifiedPeerChain(
+      leafSubject: leaf.subjectName,
+      rootSubject: rootSubject,
+      chainLength: chainLength,
+      isPostQuantumChain: allPostQuantum,
+      leafAlgorithm: leaf.signatureAlgorithm,
+    ))
+  end
+end

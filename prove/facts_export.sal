@@ -1,0 +1,311 @@
+namespace prove.facts_bridge
+  use types::facts
+
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use util::sha256
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use prove::driver
+
+  use prove::gpu_elision_mir
+
+  use prove::gpu_elision_types
+
+  use prove::source
+
+  use prove::types
+
+  -- Target-independent digest binding, export, and fail-closed verification for
+  -- canonical `sal-proved-facts/1` bundles (`prove::facts_codec`).
+  -- `targetName` is intentionally excluded from `compilerDigest` so one verified
+  -- `.facts` bundle replays cleanly across all executable and GPU targets, while
+  -- compiler version, prover version, bridge schema, entry point, strict-imports,
+  -- freestanding, and no-runtime modes are strictly bound.
+  record FactsBindingConfig
+    compilerVersion: String
+    entryName: String
+    strictImports: Bool
+    freestandingMode: Bool
+    noRuntime: Bool
+  end
+
+  record FactsExportRequest
+    sources: List<String>
+    report: ProveReport
+    secret: String
+    config: FactsBindingConfig
+  end
+
+  record FactsVerifyRequest
+    program: CheckedFlatProgram
+    payload: String
+    secret: String
+    config: FactsBindingConfig
+  end
+
+  function defaultFactsBindingConfig() returns FactsBindingConfig
+  do
+    return FactsBindingConfig("0.1.0", "", false, false, false)
+  end
+
+  private function flagDigit(flag: Bool) returns String
+  do
+    return if flag
+      "1"
+    else
+      "0"
+    end
+  end
+
+  function computeFactsBinding(program: CheckedFlatProgram, config: FactsBindingConfig) returns FactsDigestBinding
+    effects [alloc]
+  do
+    let compilerPayload = "sal-compiler:" + config.compilerVersion + "|prover:" + ir::elide_apply::elisionProverVersion() + "|schema:facts-bridge-v2|entry:" + config.entryName + "|strict:" + flagDigit(config.strictImports) + "|freestanding:" + flagDigit(config.freestandingMode) + "|noruntime:" + flagDigit(config.noRuntime)
+    let compilerDigest = sha256Prefixed(compilerPayload)
+    var sourceParts: List<String> = listNew()
+    let indexedSources = program.index.sources
+    for index in 0..listLength(indexedSources)
+      let text = listGet(indexedSources, index)
+      listPush(edit sourceParts, integerText(stringLength(text)) + ":" + text + "\n")
+    end
+    let sourceDigest = sha256Prefixed(joinText(sourceParts, ""))
+    var moduleParts: List<String> = listNew()
+    listPush(edit moduleParts, "files:" + integerText(listLength(program.index.files)) + "\n")
+    for index in 0..listLength(program.index.declarations)
+      let declaration = listGet(program.index.declarations, index)
+      listPush(edit moduleParts, integerText(declaration.head) + ":" + integerText(declaration.path) + ":" + integerText(declaration.memberCount) + ":" + integerText(declaration.valueType) + "\n")
+    end
+    let moduleDigest = sha256Prefixed(joinText(moduleParts, ""))
+    return FactsDigestBinding(compilerDigest, sourceDigest, moduleDigest)
+  end
+
+  function siteKindToFactKind(kind: SiteKind) returns FactKind
+  do
+    return match kind
+      case SiteAddOverflow
+        FactTrapOverflow
+      case SiteSubtractOverflow
+        FactTrapOverflow
+      case SiteMultiplyOverflow
+        FactTrapOverflow
+      case SiteDivideOverflow
+        FactTrapOverflow
+      case SiteRemainderOverflow
+        FactTrapOverflow
+      case SiteNegateOverflow
+        FactTrapOverflow
+      case SiteOverflow
+        FactTrapOverflow
+      case SiteDivideByZero
+        FactTrapDivZero
+      case SiteRemainderByZero
+        FactTrapDivZero
+      case SiteArrayBounds
+        FactTrapBounds
+      case SiteSliceBounds
+        FactTrapBounds
+      case SiteShiftCount
+        FactTrapShift
+      case SiteRotateCount
+        FactTrapShift
+      case SiteCastOverflow
+        FactTrapCast
+      else
+        FactTrapContract
+    end
+  end
+
+  private function firTrustToLevel(trust: types::fir::FactTrust) returns FactTrustLevel
+  do
+    return match trust
+      case types::fir::TrustSmt
+        types::facts::TrustSmt
+      else
+        TrustCertified
+    end
+  end
+
+  function findFirFunctionByName(moduleValue: FirModule, name: String) returns Option<FirFunction> effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          return None
+        case FirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == name
+            return Some(routine)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function findFirSiteOrigin(sites: FirSeq<ObligationSite>, siteId: UInt32) returns String effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return ""
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.id == siteId
+            return site.origin
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+
+  private function appendTotalFunctionFacts(edit records: List<FactRecord>, moduleValue: FirModule, report: ProveReport)
+    effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let routine = unbox(head)
+          let totalSites = prove::callees::firCount(routine.sites)
+          var certifiedSites = 0
+          var hasRequires = false
+          var siteCursor = routine.sites
+          while true
+            match siteCursor
+              case FirNil
+                break
+              case FirCons(siteHead, siteTail)
+                match unbox(siteHead).part
+                  case PartRequires(_)
+                    hasRequires = true
+                  else
+                end
+                siteCursor = unbox(siteTail)
+            end
+          end
+          for index in 0..listLength(report.facts)
+            let item = listGet(report.facts, index)
+            if item.owner.kind == OwnerFunction and item.owner.name == routine.name and item.trust != types::fir::TrustSmt
+              certifiedSites = certifiedSites + 1
+            end
+          end
+          if not hasRequires and certifiedSites == totalSites
+            listPush(edit records, FactRecord(routine.name, -1, FactTotalFunction, TrustCertified, ""))
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function appendGpuFacts(edit records: List<FactRecord>, edit program: CheckedFlatProgram) effects [alloc]
+  do
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return
+    end
+    let gpuReport = analyzeGpuMirBounds(program.index, lowered.module)
+    for index in 0..listLength(gpuReport.obligations)
+      let item = listGet(gpuReport.obligations, index)
+      if item.elidable
+        listPush(edit records, FactRecord(item.functionName, item.nodeId, FactTrapGpuBounds, TrustCertified, item.origin))
+      end
+    end
+  end
+
+  function exportSignedFactsFromProve(request: FactsExportRequest) returns Result<String, String> effects [alloc]
+  do
+    if request.secret == ""
+      return Err("facts signing failed: missing HMAC signing key")
+    end
+    var sourceFiles: List<diag::render::SourceFile> = listNew()
+    for index in 0..listLength(request.sources)
+      listPush(edit sourceFiles, diag::render::SourceFile("source_" + integerText(index) + ".sal", listGet(request.sources, index)))
+    end
+    var checked = checkFlatSources(sourceFiles, request.config.strictImports)
+    let binding = computeFactsBinding(checked, request.config)
+    var records: List<FactRecord> = listNew()
+    let firRequest = CheckedFirRequest(listNew(), capabilitiesFor(TargetVm), true)
+    let prepared = prepareFirFromChecked(edit checked, firRequest)
+    let hasFir = listLength(prepared.errors) == 0
+    for index in 0..listLength(request.report.facts)
+      let item = listGet(request.report.facts, index)
+      if item.owner.kind == OwnerFunction
+        var origin = ""
+        if hasFir
+          match findFirFunctionByName(prepared.moduleValue, item.owner.name)
+            case Some(routine)
+              origin = findFirSiteOrigin(routine.sites, item.site)
+            case None
+          end
+        end
+        let subject = if origin != ""
+          ir::fir_names::partText(item.part) + "|" + origin
+        else
+          ir::fir_names::partText(item.part)
+        end
+        listPush(edit records, FactRecord(item.owner.name, item.site as Int, siteKindToFactKind(item.kind), firTrustToLevel(item.trust), subject))
+      end
+    end
+    if hasFir
+      appendTotalFunctionFacts(edit records, prepared.moduleValue, request.report)
+      appendThinningFacts(edit records, prepared.moduleValue, request.report)
+    end
+    appendGpuFacts(edit records, edit checked)
+    return Ok(prove::facts_codec::encodeSignedFactsBundle(binding, records, request.secret))
+  end
+
+  function verifyFactsBundleForProgram(request: FactsVerifyRequest) returns Result<SignedFactsBundle, String>
+    effects [alloc]
+  do
+    if request.secret == ""
+      return Err("facts verification failed: missing HMAC verification key")
+    end
+    let expectedBinding = computeFactsBinding(request.program, request.config)
+    let verification = prove::facts_codec::verifyFactsBundle(request.payload, expectedBinding, request.secret)
+    return match verification.bundle
+      case Some(bundle)
+        if verification.status == FactsValid
+          Ok(bundle)
+        else
+          Err("facts verification failed: rejected bundle")
+        end
+      case None
+        match verification.status
+          case FactsVersionMismatch
+            Err("facts verification failed: unsupported format version")
+          case FactsTruncatedPayload
+            Err("facts verification failed: truncated payload")
+          case FactsMalformedPayload
+            Err("facts verification failed: malformed payload")
+          case FactsDigestMismatch
+            Err("facts verification failed: compiler/source/module digest mismatch")
+          case FactsSignatureMismatch
+            Err("facts verification failed: invalid HMAC signature")
+          case FactsValid
+            Err("facts verification failed: empty bundle")
+        end
+    end
+  end
+end

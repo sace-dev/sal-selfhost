@@ -1,0 +1,403 @@
+namespace backends.llvm.llvm_total
+  use types::mir
+
+  use kernels::elide
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use util::text
+
+  use util::text_index
+
+  record TrapUsage
+    usesAbort: Bool
+    usesSetTrap: Bool
+    usesLlvmTrap: Bool
+    allOwnedTotal: Bool
+  end
+
+  function isPlainScalarType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(_)
+        true
+      case MirTypeBool
+        true
+      case MirTypeFloat32
+        true
+      case MirTypeFloat64
+        true
+      else
+        false
+    end
+  end
+
+  function isFloatingScalarType(valueType: MirType) returns Bool
+  do
+    return valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+  end
+
+  function isPlainScalarResult(valueType: MirType) returns Bool
+  do
+    return isPlainScalarType(valueType) or valueType == MirTypeUnit
+  end
+
+  private function isSafeShiftAmount(leftType: MirType, amountExpression: MirExpression) returns Bool
+  do
+    return match leftType
+      case MirTypeInteger(width)
+        match amountExpression.kind
+          case MirExpressionInteger(amount)
+            amount >= 0 and amount < mirIntegerBits(width) as Int128
+          else
+            false
+        end
+      else
+        false
+    end
+  end
+
+  private function isPositiveConstantDivisor(divisorExpression: MirExpression) returns Bool
+  do
+    return match divisorExpression.kind
+      case MirExpressionInteger(divisor)
+        divisor > 0
+      else
+        false
+    end
+  end
+
+  private function isTotalRawPair(rawKind: RawIntrinsic, first: MirExpression, second: MirExpression) returns Bool
+  do
+    if not isPlainScalarType(first.valueType) or not isPlainScalarType(second.valueType)
+      return false
+    end
+    if rawKind == RawRotateLeft or rawKind == RawRotateRight
+      return true
+    end
+    if rawKind == RawShiftLeft or rawKind == RawShiftRight
+      return isSafeShiftAmount(first.valueType, second)
+    end
+    if rawKind == RawDivide or rawKind == RawRemainder
+      return isPositiveConstantDivisor(second)
+    end
+    return false
+  end
+
+  function isTotalRawRuntime(symbol: String, targetType: MirType, arguments: MirSeq<MirExpression>) returns Bool
+    effects [alloc]
+  do
+    if not isPlainScalarType(targetType)
+      return false
+    end
+    match classifyRaw(symbol)
+      case Some(RawCast)
+        return match arguments
+          case MirCons(head, tail)
+            match unbox(tail)
+              case MirNil
+                let first = unbox(head)
+                isPlainScalarType(first.valueType) and not (isFloatingScalarType(first.valueType) and not isFloatingScalarType(targetType))
+              else
+                false
+            end
+          case MirNil
+            false
+        end
+      case Some(rawKind)
+        return match arguments
+          case MirCons(firstHead, firstTail)
+            match unbox(firstTail)
+              case MirCons(secondHead, secondTail)
+                match unbox(secondTail)
+                  case MirNil
+                    isTotalRawPair(rawKind, unbox(firstHead), unbox(secondHead))
+                  else
+                    false
+                end
+              case MirNil
+                false
+            end
+          case MirNil
+            false
+        end
+      case None
+        return false
+    end
+  end
+
+  private function allCalleesMatch(scan: FunctionTotalScan, flags: List<Bool>) returns Bool
+  do
+    if scan.hasUnknownCallee
+      return false
+    end
+    for position in 0..listLength(scan.callees)
+      let calleeIndex = listGet(scan.callees, position)
+      if not listGet(flags, calleeIndex)
+        return false
+      end
+    end
+    return true
+  end
+
+  private function queryForScan(scan: FunctionTotalScan, calleesTotal: Bool) returns TotalQuery
+  do
+    return TotalQuery(
+      isPure: scan.isPure,
+      factsCurrent: true,
+      hasRequires: scan.hasRequires,
+      isClone: scan.isClone,
+      plainScalar: scan.plainScalar,
+      terminates: scan.terminates,
+      allSitesCertified: scan.allSitesCertified,
+      allCalleesTotal: calleesTotal,
+    )
+  end
+
+  private function computeSpeculatableFlags(scans: List<FunctionTotalScan>, totalFlags: List<Bool>) returns List<Bool>
+    effects [alloc]
+  do
+    let count = listLength(totalFlags)
+    var speculatable: List<Bool> = listNew()
+    for _ in 0..count
+      listPush(edit speculatable, false)
+    end
+    var changed = true
+    while changed
+      changed = false
+      for index in 0..count
+        if not listGet(speculatable, index) and listGet(totalFlags, index)
+          let scan = listGet(scans, index)
+          if not scan.hasBranches and allCalleesMatch(scan, speculatable)
+            let _ = listSet(edit speculatable, index, true)
+            changed = true
+          end
+        end
+      end
+    end
+    return speculatable
+  end
+
+  -- Least-fixpoint totality analysis over MIR functions, delegating every
+  -- decision directly to Lean-proved `kernels::elide::decideTotal`.
+  -- Tier 2: total + branch-free (`#2`, with `speculatable`).
+  -- Tier 1: total + branching (`#3`, without `speculatable` for LLVM poison safety).
+  -- Tier 0: non-total or duplicate name (`#0`).
+  function analyzeTotalFunctions(module: MirModule) returns MirNameIndex<Int> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var functionIndices = newTextIndex()
+    var duplicateNames = newTextIndex()
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if textPosition(functionIndices, routine.name) >= 0
+            let _ = indexFirstText(edit duplicateNames, routine.name, 1)
+          else
+            let _ = indexFirstText(edit functionIndices, routine.name, listLength(names))
+          end
+          listPush(edit names, routine.name)
+          cursor = unbox(tail)
+      end
+    end
+    let lookup = TotalScanLookup(functionIndices, duplicateNames, indexExterns(module.externs))
+    var scans: List<FunctionTotalScan> = listNew()
+    var status: List<Bool> = listNew()
+    cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit scans, scanTotalRoutine(lookup, unbox(head)))
+          listPush(edit status, false)
+          cursor = unbox(tail)
+      end
+    end
+    let count = listLength(names)
+    var changed = true
+    while changed
+      changed = false
+      for index in 0..count
+        if not listGet(status, index) and textPosition(duplicateNames, listGet(names, index)) < 0
+          let scan = listGet(scans, index)
+          let query = queryForScan(scan, allCalleesMatch(scan, status))
+          let decision = decideTotal(query)
+          if decision.allow
+            let _ = listSet(edit status, index, true)
+            changed = true
+          end
+        end
+      end
+    end
+    let speculatable = computeSpeculatableFlags(scans, status)
+    var totalTable: MirNameIndex<Int> = MirNameEmpty
+    var foundSpeculatable = 0
+    var foundBranching = 0
+    for index in 0..count
+      let name = listGet(names, index)
+      let tier = if textPosition(duplicateNames, name) >= 0
+        0
+      else if listGet(speculatable, index)
+        2
+      else if listGet(status, index)
+        1
+      else
+        0
+      end
+      if tier == 2
+        foundSpeculatable = 1
+      else if tier == 1
+        foundBranching = 1
+      end
+      indexName(edit totalTable, name, own(tier))
+    end
+    indexName(edit totalTable, "$has_speculatable", own(foundSpeculatable))
+    indexName(edit totalTable, "$has_branching_total", own(foundBranching))
+    return totalTable
+  end
+
+  function attachTotalFunctions(edit lookup: LlvmIndex, module: MirModule) effects [alloc]
+  do
+    let computed = analyzeTotalFunctions(module)
+    var checked: MirNameIndex<Int> = MirNameEmpty
+    var foundSpeculatable = 0
+    var foundBranching = 0
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let name = unbox(head).name
+          let candidate = unwrapOr(indexedName(computed, name), 0)
+          let stickyBlocked = match indexedName(lookup.canSetSticky, name)
+            case Some(sticky)
+              sticky
+            case None
+              false
+          end
+          let tier = if stickyBlocked
+            0
+          else
+            candidate
+          end
+          if tier == 2
+            foundSpeculatable = 1
+          else if tier == 1
+            foundBranching = 1
+          end
+          indexName(edit checked, name, own(tier))
+          cursor = unbox(tail)
+      end
+    end
+    indexName(edit checked, "$has_speculatable", own(foundSpeculatable))
+    indexName(edit checked, "$has_branching_total", own(foundBranching))
+    lookup.totalFunctions = checked
+  end
+
+  function functionTotalTier(table: MirNameIndex<Int>, name: String) returns Int effects [alloc]
+  do
+    return unwrapOr(indexedName(table, name), 0)
+  end
+
+  function isFunctionTotal(table: MirNameIndex<Int>, name: String) returns Bool effects [alloc]
+  do
+    return functionTotalTier(table, name) > 0
+  end
+
+  function isFunctionSpeculatable(table: MirNameIndex<Int>, name: String) returns Bool effects [alloc]
+  do
+    return functionTotalTier(table, name) == 2
+  end
+
+  function hasAnyTotalFunction(table: MirNameIndex<Int>) returns Bool effects [alloc]
+  do
+    return unwrapOr(indexedName(table, "$has_speculatable"), 0) > 0 or unwrapOr(indexedName(table, "$has_branching_total"), 0) > 0
+  end
+
+  function totalAttributeGroup(table: MirNameIndex<Int>, name: String) returns String effects [alloc]
+  do
+    let tier = functionTotalTier(table, name)
+    if tier == 2
+      return " #2"
+    end
+    if tier == 1
+      return " #3"
+    end
+    return " #0"
+  end
+
+  function totalAttributesSection(
+    table: MirNameIndex<Int>,
+    unwindAttributes: String,
+    targetFeaturesText: String
+  ) returns String
+    effects [alloc]
+  do
+    var text = ""
+    if unwrapOr(indexedName(table, "$has_speculatable"), 0) > 0
+      text = text + "attributes #2 = { nounwind willreturn speculatable memory(none)" + unwindAttributes + targetFeaturesText + " }\n"
+    end
+    if unwrapOr(indexedName(table, "$has_branching_total"), 0) > 0
+      text = text + "attributes #3 = { nounwind willreturn memory(none)" + unwindAttributes + targetFeaturesText + " }\n"
+    end
+    return text
+  end
+
+  function recordTrapUsage(edit usage: TrapUsage, code: String)
+  do
+    if code == ""
+      return
+    end
+    if not usage.usesAbort and containsText(code, "@sal_rt_abort_on_trap")
+      usage.usesAbort = true
+    end
+    if not usage.usesSetTrap and containsText(code, "@sal_rt_set_trap")
+      usage.usesSetTrap = true
+    end
+    if not usage.usesLlvmTrap and containsText(code, "@llvm.trap")
+      usage.usesLlvmTrap = true
+    end
+  end
+
+  function recordOwnedRoutineTraps(edit usage: TrapUsage, definition: String, routineTotal: Bool)
+  do
+    if not routineTotal
+      usage.allOwnedTotal = false
+    end
+    if definition == ""
+      if not routineTotal
+        usage.usesAbort = true
+        usage.usesSetTrap = true
+        usage.usesLlvmTrap = true
+      end
+      return
+    end
+    recordTrapUsage(edit usage, definition)
+  end
+
+  function stripUnusedTrapDeclarations(headerText: String, usage: TrapUsage) returns String effects [alloc]
+  do
+    var text = headerText
+    if not usage.usesAbort
+      text = joinText(splitText(text, "declare void @sal_rt_abort_on_trap()\n"), "")
+    end
+    if not usage.usesSetTrap
+      text = joinText(splitText(text, "declare i64 @sal_rt_set_trap(i64)\n"), "")
+      if usage.allOwnedTotal
+        text = joinText(splitText(text, "define internal i64 @sal_rt_set_trap(i64 %code) alwaysinline #0 {\nentry:\n  call void @llvm.trap()\n  unreachable\n}\n"), "")
+      end
+    end
+    if usage.allOwnedTotal and not usage.usesSetTrap and not usage.usesLlvmTrap
+      text = joinText(splitText(text, "declare void @llvm.trap() cold noreturn nounwind\n"), "")
+    end
+    return text
+  end
+end

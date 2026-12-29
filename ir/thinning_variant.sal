@@ -1,0 +1,281 @@
+namespace ir.thinning_variant
+  use types::mir
+
+  use types::facts
+
+  use util::text
+
+  use kernels::thinning
+
+  use ir::mir_util
+
+  use ir::thinning_secret
+
+  -- Wave 4A: Proof-driven variant / Err / None erasure via `kernels::thinning::decideVariantErase`.
+  -- Keys variant facts on 1-based preorder `MirMatch` ordinal (`matchOrdinal > 0`), matching
+  -- `prove::facts_bridge::appendThinningFacts` (`FirExpressionMatch` ordinal) 1-to-1 and
+  -- preserving later match ordinals across pruned arms.
+  record VariantThinResult
+    moduleValue: MirModule
+    erasedVariants: Int
+  end
+
+  private record VariantWalk
+    functionName: String
+    facts: List<FactRecord>
+    allowSmt: Bool
+    matchOrdinal: Int
+    erasedVariants: Int
+  end
+
+  private record VariantEvidence
+    hasCertified: Bool
+    hasSmt: Bool
+  end
+
+  private function countArmsMatches(arms: MirSeq<MirArm>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + countPreorderMatches(unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countPreorderMatches(body: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirIf(_, thenBody, elseBody)
+              total = total + countPreorderMatches(thenBody) + countPreorderMatches(elseBody)
+            case MirWhile(_, loopBody)
+              total = total + countPreorderMatches(loopBody)
+            case MirForRange(_, _, _, _, loopBody)
+              total = total + countPreorderMatches(loopBody)
+            case MirMatch(_, arms)
+              total = total + 1 + countArmsMatches(arms)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function collectVariantEvidence(walk: VariantWalk, choiceName: String, wantError: Bool) returns VariantEvidence
+    effects [alloc]
+  do
+    var certified = false
+    var smt = false
+    let count = listLength(walk.facts)
+    for index in 0..count
+      let entry = listGet(walk.facts, index)
+      if entry.functionName == walk.functionName
+        let kindMatch = if wantError
+          entry.kind == FactUnreachableError
+        else
+          entry.kind == FactUnreachableNone
+        end
+        let siteMatch = entry.siteIndex > 0 and entry.siteIndex == walk.matchOrdinal
+        let subjectMatch = entry.subject == "" or choiceName == "" or entry.subject == choiceName
+        if kindMatch and siteMatch and subjectMatch
+          match entry.trust
+            case TrustCertified
+              certified = true
+            case TrustSmt
+              smt = true
+          end
+        end
+      end
+    end
+    return VariantEvidence(certified, smt)
+  end
+
+  private function canEraseVariantArm(walk: VariantWalk, choiceName: String, arm: MirArm) returns Bool effects [alloc]
+  do
+    match arm.pattern
+      case MirPatternVariant(name, _, _)
+        let isErrorArm = name == "Err" or name == "Error" or endsWith(name, "__Err") or endsWith(name, "__Error") or endsWith(name, "::Err") or endsWith(name, "::Error")
+        let isNoneArm = name == "None" or endsWith(name, "__None") or endsWith(name, "::None")
+        if not isErrorArm and not isNoneArm
+          return false
+        end
+        let evidence = collectVariantEvidence(walk, choiceName, isErrorArm)
+        let reachable = not evidence.hasCertified and not evidence.hasSmt
+        let query = VariantEraseQuery(reachable, evidence.hasCertified, walk.allowSmt, evidence.hasSmt)
+        return decideVariantErase(query) == 1
+      else
+        return false
+    end
+  end
+
+  private function countArms(arms: MirSeq<MirArm>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(_, tail)
+          total = total + 1
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function choiceNameOf(valueType: MirType) returns String
+  do
+    return match valueType
+      case MirTypeChoice(name)
+        name
+      else
+        ""
+    end
+  end
+
+  private function thinArms(edit walk: VariantWalk, choiceName: String, arms: MirSeq<MirArm>) returns MirSeq<MirArm>
+    effects [alloc]
+  do
+    let initialCount = countArms(arms)
+    if initialCount < 2
+      return rewriteArmBodies(edit walk, arms)
+    end
+    let matchSite = walk
+    var keptCount = 0
+    var scan = arms
+    while true
+      match scan
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not canEraseVariantArm(matchSite, choiceName, unbox(head))
+            keptCount = keptCount + 1
+          end
+          scan = unbox(tail)
+      end
+    end
+    if keptCount == 0 or keptCount == initialCount
+      return rewriteArmBodies(edit walk, arms)
+    end
+    var reverse: MirSeq<MirArm> = MirNil
+    var remaining = arms
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          if canEraseVariantArm(matchSite, choiceName, arm)
+            walk.matchOrdinal = walk.matchOrdinal + countPreorderMatches(arm.body)
+            walk.erasedVariants = walk.erasedVariants + 1
+          else
+            let updatedBody = thinStatementBlock(edit walk, arm.body)
+            reverse = MirCons(own(MirArm(arm.pattern, updatedBody)), own(reverse))
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteArmBodies(edit walk: VariantWalk, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reverse: MirSeq<MirArm> = MirNil
+    var remaining = arms
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let updatedBody = thinStatementBlock(edit walk, arm.body)
+          reverse = MirCons(own(MirArm(arm.pattern, updatedBody)), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function thinStatement(edit walk: VariantWalk, statement: MirStatement) returns MirStatement effects [alloc]
+  do
+    return match statement
+      case MirIf(condition, thenBody, elseBody)
+        MirIf(condition, thinStatementBlock(edit walk, thenBody), thinStatementBlock(edit walk, elseBody))
+      case MirWhile(condition, body)
+        MirWhile(condition, thinStatementBlock(edit walk, body))
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        MirForRange(loopVariable, valueType, rangeStart, rangeEnd, thinStatementBlock(edit walk, body))
+      case MirMatch(scrutinee, arms)
+        walk.matchOrdinal = walk.matchOrdinal + 1
+        MirMatch(scrutinee, thinArms(edit walk, choiceNameOf(scrutinee.valueType), arms))
+      else
+        statement
+    end
+  end
+
+  private function thinStatementBlock(edit walk: VariantWalk, body: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = thinStatement(edit walk, unbox(head))
+          reverse = MirCons(own(updated), own(reverse))
+          remaining = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function thinVariants(moduleValue: MirModule, facts: List<FactRecord>, allowSmt: Bool) returns VariantThinResult
+    effects [alloc]
+  do
+    if listLength(facts) == 0
+      return VariantThinResult(moduleValue, 0)
+    end
+    let duplicates = ir::thinning_secret::duplicateMirFunctionNames(moduleValue.functions)
+    var totalErased = 0
+    var reverse: MirSeq<MirFunction> = MirNil
+    var remaining = moduleValue.functions
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let skip = mapHas(duplicates, routine.name) or ir::thinning_secret::routineContainsSecret(routine)
+          if skip
+            reverse = MirCons(own(routine), own(reverse))
+          else
+            var walk = VariantWalk(routine.name, facts, allowSmt, 0, 0)
+            let updatedBody = thinStatementBlock(edit walk, routine.body)
+            totalErased = totalErased + walk.erasedVariants
+            let updated = MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, updatedBody, routine.span)
+            reverse = MirCons(own(updated), own(reverse))
+          end
+          remaining = unbox(tail)
+      end
+    end
+    let updatedModule = MirModule(moduleValue.records, moduleValue.choices, moduleValue.externs, orderedMir(reverse), moduleValue.trapSites)
+    return VariantThinResult(updatedModule, totalErased)
+  end
+end

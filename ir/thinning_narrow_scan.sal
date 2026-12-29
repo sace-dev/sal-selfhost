@@ -1,0 +1,354 @@
+namespace ir.thinning_narrow_scan
+  use types::mir
+
+  use types::facts
+
+  use kernels::thinning
+
+  -- Wave 4C scanner: enforces single-assignment immutable `MirLet` locals with exact preorder
+  -- `siteIndex` matching (or function-wide `siteIndex == 0`), disqualifies reassignments,
+  -- bit-sensitive ops, aliases, and parameters, then queries `kernels::thinning::decideIntegerNarrow`.
+  record NarrowCandidate
+    name: String
+    originalWidth: MirIntegerWidth
+    narrowWidth: MirIntegerWidth
+    siteIndex: Int
+  end
+
+  private record LocalWidthScan
+    candidates: MirSeq<NarrowCandidate>
+    definitions: Map<String, Int>
+    disqualified: Map<String, Bool>
+    parameters: Map<String, Bool>
+    statementIndex: Int
+  end
+
+  private record RangeQuery
+    functionName: String
+    localName: String
+    siteIndex: Int
+  end
+
+  private record RangeEvidence
+    found: Bool
+    conflict: Bool
+    lowerBound: Int
+    upperBound: Int
+    hasCertified: Bool
+    hasSmt: Bool
+  end
+
+  private function widthForBits(bits: Int, isSigned: Bool) returns Option<MirIntegerWidth>
+  do
+    if isSigned
+      if bits == 8
+        return Some(MirInt8)
+      else if bits == 16
+        return Some(MirInt16)
+      else if bits == 32
+        return Some(MirInt32)
+      end
+      return None
+    end
+    if bits == 8
+      return Some(MirUInt8)
+    else if bits == 16
+      return Some(MirUInt16)
+    else if bits == 32
+      return Some(MirUInt32)
+    end
+    return None
+  end
+
+  private function collectRangeEvidence(facts: List<FactRecord>, query: RangeQuery) returns RangeEvidence effects [alloc]
+  do
+    var found = false
+    var conflict = false
+    var lowerValue = 0
+    var upperValue = 0
+    var certified = false
+    var smt = false
+    for index in 0..listLength(facts)
+      let entry = listGet(facts, index)
+      let siteMatch = entry.siteIndex == query.siteIndex or entry.siteIndex == 0
+      if entry.functionName == query.functionName and entry.subject == query.localName and siteMatch
+        match entry.kind
+          case FactValueRange(lowerBound, upperBound)
+            if not found
+              found = true
+              lowerValue = lowerBound
+              upperValue = upperBound
+            else if lowerValue != lowerBound or upperValue != upperBound
+              conflict = true
+            end
+            match entry.trust
+              case TrustCertified
+                certified = true
+              case TrustSmt
+                smt = true
+            end
+          else
+        end
+      end
+    end
+    return RangeEvidence(found, conflict, lowerValue, upperValue, certified, smt)
+  end
+
+  private function bumpNarrowDefinition(edit table: Map<String, Int>, name: String) effects [alloc]
+  do
+    let prior = if mapHas(table, name)
+      mapGet(table, name)
+    else
+      0
+    end
+    mapSet(edit table, name, prior + 1)
+  end
+
+  private function narrowPlaceRoot(place: MirPlace) returns String effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        name
+      case PlaceField(base, _, _)
+        narrowPlaceRoot(unbox(base))
+    end
+  end
+
+  private function isBitSensitiveOperator(operator: MirBinaryOperator) returns Bool
+  do
+    return operator == MirOperatorBitAnd or operator == MirOperatorBitOr or operator == MirOperatorBitXor or operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+  end
+
+  private function disqualifyNarrowExpression(edit scan: LocalWidthScan, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        mapSet(edit scan.disqualified, name, true)
+      case MirExpressionField(base, _)
+        disqualifyNarrowExpression(edit scan, unbox(base))
+      case MirExpressionUnary(_, operand)
+        disqualifyNarrowExpression(edit scan, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        disqualifyNarrowExpression(edit scan, unbox(left))
+        disqualifyNarrowExpression(edit scan, unbox(right))
+      case MirExpressionCast(operand)
+        disqualifyNarrowExpression(edit scan, unbox(operand))
+      case MirExpressionRotate(_, value, count)
+        disqualifyNarrowExpression(edit scan, unbox(value))
+        disqualifyNarrowExpression(edit scan, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        disqualifyNarrowExpression(edit scan, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        disqualifyNarrowExpression(edit scan, unbox(left))
+        disqualifyNarrowExpression(edit scan, unbox(right))
+      else
+        return
+    end
+  end
+
+  private function scanNarrowSequence(edit scan: LocalWidthScan, items: MirSeq<MirExpression>) effects [alloc]
+  do
+    var remaining = items
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanNarrowExpression(edit scan, unbox(head))
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  private function scanNarrowExpression(edit scan: LocalWidthScan, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionField(base, _)
+        scanNarrowExpression(edit scan, unbox(base))
+      case MirExpressionUnary(operator, operand)
+        if operator == MirOperatorBitNot
+          disqualifyNarrowExpression(edit scan, unbox(operand))
+        else
+          scanNarrowExpression(edit scan, unbox(operand))
+        end
+      case MirExpressionBinary(operator, left, right)
+        if isBitSensitiveOperator(operator)
+          disqualifyNarrowExpression(edit scan, unbox(left))
+          disqualifyNarrowExpression(edit scan, unbox(right))
+        else
+          scanNarrowExpression(edit scan, unbox(left))
+          scanNarrowExpression(edit scan, unbox(right))
+        end
+      case MirExpressionCast(operand)
+        scanNarrowExpression(edit scan, unbox(operand))
+      case MirExpressionRotate(_, value, count)
+        disqualifyNarrowExpression(edit scan, unbox(value))
+        disqualifyNarrowExpression(edit scan, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        disqualifyNarrowExpression(edit scan, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        disqualifyNarrowExpression(edit scan, unbox(left))
+        disqualifyNarrowExpression(edit scan, unbox(right))
+      case MirExpressionCall(_, arguments)
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(value)
+                  scanNarrowExpression(edit scan, value)
+                case MirArgumentPlace(place)
+                  mapSet(edit scan.disqualified, narrowPlaceRoot(place), true)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionRuntime(_, arguments, _)
+        scanNarrowSequence(edit scan, arguments)
+      case MirExpressionArrayLiteral(elements)
+        scanNarrowSequence(edit scan, elements)
+      case MirExpressionArrayGet(array, index)
+        scanNarrowExpression(edit scan, unbox(array))
+        scanNarrowExpression(edit scan, unbox(index))
+      case MirExpressionView(_, arguments)
+        scanNarrowSequence(edit scan, arguments)
+      case MirExpressionOwnNew(value)
+        scanNarrowExpression(edit scan, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        scanNarrowExpression(edit scan, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        scanNarrowExpression(edit scan, unbox(value))
+      else
+        return
+    end
+  end
+
+  private function scanNarrowBlock(edit scan: LocalWidthScan, body: MirSeq<MirStatement>, atTopLevel: Bool) effects [alloc]
+  do
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scan.statementIndex = scan.statementIndex + 1
+          let currentSite = scan.statementIndex
+          match unbox(head)
+            case MirLet(name, valueType, value)
+              bumpNarrowDefinition(edit scan.definitions, name)
+              if atTopLevel and not mapHas(scan.parameters, name)
+                match valueType
+                  case MirTypeInteger(width)
+                    if width == MirInt64 or width == MirUInt64
+                      scan.candidates = MirCons(own(NarrowCandidate(name, width, width, currentSite)), own(scan.candidates))
+                    end
+                  else
+                end
+              else
+                mapSet(edit scan.disqualified, name, true)
+              end
+              scanNarrowExpression(edit scan, value)
+            case MirAssign(place, value)
+              mapSet(edit scan.disqualified, narrowPlaceRoot(place), true)
+              scanNarrowExpression(edit scan, value)
+            case MirArraySet(place, index, value)
+              mapSet(edit scan.disqualified, narrowPlaceRoot(place), true)
+              scanNarrowExpression(edit scan, index)
+              scanNarrowExpression(edit scan, value)
+            case MirIf(condition, thenBody, elseBody)
+              scanNarrowExpression(edit scan, condition)
+              scanNarrowBlock(edit scan, thenBody, false)
+              scanNarrowBlock(edit scan, elseBody, false)
+            case MirWhile(condition, loopBody)
+              scanNarrowExpression(edit scan, condition)
+              scanNarrowBlock(edit scan, loopBody, false)
+            case MirForRange(loopVariable, _, rangeStart, rangeEnd, loopBody)
+              mapSet(edit scan.disqualified, loopVariable, true)
+              scanNarrowExpression(edit scan, rangeStart)
+              scanNarrowExpression(edit scan, rangeEnd)
+              scanNarrowBlock(edit scan, loopBody, false)
+            case MirMatch(scrutinee, arms)
+              scanNarrowExpression(edit scan, scrutinee)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    scanNarrowBlock(edit scan, unbox(armHead).body, false)
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  scanNarrowExpression(edit scan, returned)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              scanNarrowExpression(edit scan, expression)
+            case MirTrapIf(condition, _, _)
+              scanNarrowExpression(edit scan, condition)
+            case MirDrop(place)
+              mapSet(edit scan.disqualified, narrowPlaceRoot(place), true)
+            else
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function selectRoutineNarrowTargets(
+    routine: MirFunction,
+    facts: List<FactRecord>,
+    allowSmt: Bool
+  ) returns MirSeq<NarrowCandidate>
+    effects [alloc]
+  do
+    var parameters: Map<String, Bool> = mapNew()
+    var cursor = routine.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          mapSet(edit parameters, unbox(head).name, true)
+          cursor = unbox(tail)
+      end
+    end
+    var scan = LocalWidthScan(MirNil, mapNew(), mapNew(), parameters, 0)
+    scanNarrowBlock(edit scan, routine.body, true)
+    var selected: MirSeq<NarrowCandidate> = MirNil
+    var remaining = scan.candidates
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let candidate = unbox(head)
+          let count = if mapHas(scan.definitions, candidate.name)
+            mapGet(scan.definitions, candidate.name)
+          else
+            0
+          end
+          if count == 1 and not mapHas(scan.disqualified, candidate.name)
+            let evidence = collectRangeEvidence(facts, RangeQuery(routine.name, candidate.name, candidate.siteIndex))
+            let trustAllowed = evidence.found and not evidence.conflict and not (evidence.hasCertified and evidence.hasSmt) and (evidence.hasCertified or allowSmt and evidence.hasSmt)
+            if trustAllowed
+              let signed = mirIntegerSigned(candidate.originalWidth)
+              let bits = decideIntegerNarrow(IntegerNarrowQuery(evidence.lowerBound, evidence.upperBound, signed))
+              match widthForBits(bits, signed)
+                case Some(narrowWidth)
+                  selected = MirCons(own(NarrowCandidate(candidate.name, candidate.originalWidth, narrowWidth, candidate.siteIndex)), own(selected))
+                case None
+              end
+            end
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return selected
+  end
+end

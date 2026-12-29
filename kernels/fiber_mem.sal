@@ -1,8 +1,6 @@
 namespace kernels.fiber_mem
   -- ROLE: Standalone bounded proof model (2-slot, 2-worker Lean 4 + Quint --mbt/replay; not imported by compiler/runtime).
-  -- Fiber-runtime microkernel: write/drop/recycle decisions for blocks shared across workers
-  -- (`SAL_FLAG_SHARED`) and a 2-slot, 2-worker machine (Lean 4 kernel-proved; Quint `--mbt` + replay).
-  -- A step is one atomic runtime operation; memory orderings are not modeled.
+  -- Fiber-runtime microkernel: 2-state signed RC and 2-slot, 2-worker machine (Lean 4 + Quint --mbt/replay).
   choice SharedWriteAction
     WriteInPlace
     DetachShared
@@ -21,8 +19,7 @@ namespace kernels.fiber_mem
     RecycleRemote
   end
 
-  -- Write through one reference: the count alone decides, so a stale flag can never allow a write in
-  -- place. `isShared` only tells the caller whether that count needs an atomic load.
+  -- Write through one reference: count alone decides; `isShared` only selects atomic loads.
   function decideSharedWrite(referenceCount: Int, isShared: Bool) returns SharedWriteAction
     ensures result == WriteInPlace == (referenceCount == 1)
     ensures result == DetachShared == (referenceCount > 1)
@@ -93,9 +90,38 @@ namespace kernels.fiber_mem
     ensures promoteSharedFlag(promoteSharedFlag(alreadyShared)) == promoteSharedFlag(alreadyShared)
   end
 
-  -- The slab of one worker: its owner, its block, and where that block is when it is free, either in
-  -- the owner's pool (`localFree`) or on the owner's remote-free queue (`remotePending`). A free
-  -- block keeps `value` and `isSecret` as the residue of its last use.
+  function signedCountEncode(referenceCount: Int, isShared: Bool) returns Int
+    requires referenceCount >= 0 and referenceCount <= 1000000000
+    ensures referenceCount == 0 implies result == 0
+    ensures referenceCount > 0 and not isShared implies result == referenceCount
+    ensures referenceCount > 0 and isShared implies result == 0 - referenceCount
+  do
+    if referenceCount == 0
+      return 0
+    else if isShared
+      return 0 - referenceCount
+    end
+    return referenceCount
+  end
+
+  function signedCountMarkShared(signedCount: Int) returns Int
+    requires signedCount >= -1000000000 and signedCount <= 1000000000
+    ensures signedCount > 0 implies result == 0 - signedCount
+    ensures signedCount <= 0 implies result == signedCount
+  do
+    if signedCount > 0
+      return 0 - signedCount
+    end
+    return signedCount
+  end
+
+  law signedCountMarkSharedRefines(referenceCount: Int, isShared: Bool)
+    requires referenceCount >= 1 and referenceCount <= 1000000000
+    ensures signedCountMarkShared(signedCountEncode(referenceCount, isShared)) == signedCountEncode(referenceCount, promoteSharedFlag(isShared))
+    ensures isShared implies signedCountEncode(referenceCount, isShared) != 1
+  end
+
+  -- One worker slab: owner, block, free location (`localFree`/`remotePending`), and last-use residue.
   record FiberSlab
     ownerWorker: Int
     localFree: Int
@@ -107,8 +133,7 @@ namespace kernels.fiber_mem
     scrubbed: Bool
   end
 
-  -- Slot 0 is the slab of worker 0 and slot 1 that of worker 1. `detached` and `drained` record that
-  -- a detach and a nonempty drain have happened.
+  -- Slot 0/1 belong to workers 0/1; `detached` and `drained` record non-empty detach/drain events.
   record FiberMemState
     slab0: FiberSlab
     slab1: FiberSlab
@@ -116,8 +141,7 @@ namespace kernels.fiber_mem
     drained: Bool
   end
 
-  -- The block is live, pooled or queued, and only one of them. Several references imply the flag, and
-  -- a free block holds no secret.
+  -- Each block is exclusively live, pooled, or queued; >1 refs imply shared; freed secrets are wiped.
   function slabValid(slab: FiberSlab) returns Bool
   do
     if slab.referenceCount == 0
@@ -133,8 +157,7 @@ namespace kernels.fiber_mem
     return slabValid(state.slab0) and slabValid(state.slab1) and state.slab0.ownerWorker == 0 and state.slab1.ownerWorker == 1
   end
 
-  -- One step on one slab: while several references exist, the flag, the payload and its secrecy stay;
-  -- a secret that is freed has been scrubbed.
+  -- Step invariant: shared multi-ref blocks stay intact; freed secrets are scrubbed.
   function slabStepValid(before: FiberSlab, after: FiberSlab) returns Bool
   do
     if before.referenceCount > 1
@@ -250,8 +273,7 @@ namespace kernels.fiber_mem
     nextValue: Int
   end
 
-  -- `DetachShared`: the writer gives up its reference and fills a private copy, equally secret, from
-  -- its own pool. The old block keeps its payload and its flag.
+  -- `DetachShared`: writer drops its ref and fills a private copy from its own pool.
   function detachShared(state: FiberMemState, request: SharedWrite) returns FiberMemState
     requires request.slot == 0 and request.worker == 1 or request.slot == 1 and request.worker == 0
     requires invariantAll(state)
@@ -266,9 +288,7 @@ namespace kernels.fiber_mem
     return FiberMemState(written.slab0, written.slab1, true, written.drained)
   end
 
-  -- Write via `decideSharedWrite`. A unique block is written in place and is private again; a shared
-  -- one detaches, or stays as it is when the writer's pool is empty.
-  -- Clearing `isShared` at count 1 models `reclaim_shared` in `runtime/c_shim/sal_rt_storage.inc`.
+  -- Write via `decideSharedWrite`: unique writes in place (reclaiming private); shared detaches.
   function writeShared(state: FiberMemState, request: SharedWrite) returns FiberMemState
     requires request.slot == 0 or request.slot == 1
     requires request.worker == 0 or request.worker == 1
@@ -289,9 +309,7 @@ namespace kernels.fiber_mem
     return state
   end
 
-  -- One reference dropped on `worker` via `decideSharedDrop`. The last one frees the block: only a
-  -- secret is wiped, and `decideRecycle` picks the owner's pool or, from another worker, its queue.
-  -- Both counters of a live slab are 0, so each free sets one of them to 1.
+  -- Drop one ref via `decideSharedDrop`: last drop wipes secrets and recycles locally or remotely.
   function droppedSlab(slab: FiberSlab, worker: Int) returns FiberSlab
     requires slabValid(slab)
     ensures slabValid(result) and slabStepValid(slab, result) and result.ownerWorker == slab.ownerWorker
@@ -352,6 +370,7 @@ namespace kernels.fiber_mem
     assert(decideSharedDrop(1, true, true) == ZeroizeAndFree and decideSharedDrop(1, false, false) == FreePlain and decideSharedDrop(2, true, true) == DecrementOnly and decideSharedDrop(7, false, false) == DecrementOnly)
     assert(decideSharedDrop(0, true, true) == SharedInvalid and decideSharedDrop(-1, false, false) == SharedInvalid)
     assert(decideRecycle(1, 1) == RecycleLocal and decideRecycle(0, 1) == RecycleRemote and decideRecycle(1, 0) == RecycleRemote and promoteSharedFlag(false) and promoteSharedFlag(true))
+    assert(signedCountMarkShared(2) == -2 and signedCountMarkShared(-2) == -2 and signedCountEncode(1, true) == -1)
   end
 
   test "machine: no-ops, saturation, detach both ways, scrub, remote free and drain" effects none

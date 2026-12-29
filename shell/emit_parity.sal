@@ -1,0 +1,271 @@
+namespace shell.emit_parity
+  use types::fir
+
+  use types::mir
+
+  use util::text
+
+  use backends::formal::lean
+
+  use backends::formal::output
+
+  use backends::formal::quint
+
+  use backends::text::c11
+
+  use backends::wasm::encode
+
+  use backends::wasm::wasm_emit
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  use shell::law_tests
+
+  use shell::outcome
+
+  record WasmExportPolicy
+    demotePrivate: Bool
+    exportedNames: List<String>
+  end
+
+  private function pushUniqueName(edit names: List<String>, candidate: String) effects [alloc]
+  do
+    if candidate != "" and not listHas(names, candidate)
+      listPush(edit names, candidate)
+    end
+  end
+
+  -- Builds an explicit WASM export policy from `FlatIndex`. Retains `main` whenever the module
+  -- defines a non-extern `main` function, keeps all non-private functions and explicit `--entry`
+  -- names, and disables demotion only when `--no-dead-strip` is set.
+  function wasmExportPolicyForProgram(index: FlatIndex, command: ShellCommand) returns WasmExportPolicy effects [alloc]
+  do
+    if command.parity.noDeadStrip
+      return WasmExportPolicy(false, listNew())
+    end
+    var exported: List<String> = listNew()
+    for position in 1..listLength(index.declarations)
+      let row = listGet(index.declarations, position)
+      if declarationKind(row) == declaredFunction() and not declarationHas(row, declarationExtern()) and not declarationHas(row, declarationDuplicate())
+        let qualifiedName = pathName(index.types, row.path, "::")
+        if not declarationHas(row, declarationPrivate()) or qualifiedName == "main"
+          pushUniqueName(edit exported, qualifiedName)
+        end
+      end
+    end
+    let requested = allRequestedEntries(command)
+    for entryIndex in 0..listLength(requested)
+      pushUniqueName(edit exported, listGet(requested, entryIndex))
+    end
+    return WasmExportPolicy(true, exported)
+  end
+
+  -- Translates `WasmExportPolicy` into the `WasmEmitOptions.exportedNames` allowlist.
+  -- When demotion is active and no public/main/entry routine exists, passes `[""]` (an impossible
+  -- SAL identifier) so private helpers never leak and no valid user function name can collide.
+  function wasmExportNamesForProgram(index: FlatIndex, command: ShellCommand) returns List<String> effects [alloc]
+  do
+    let policy = wasmExportPolicyForProgram(index, command)
+    if not policy.demotePrivate
+      return listNew()
+    end
+    if listLength(policy.exportedNames) == 0
+      var emptyAllowlist: List<String> = listNew()
+      listPush(edit emptyAllowlist, "")
+      return emptyAllowlist
+    end
+    return policy.exportedNames
+  end
+
+  function wasmOptionsForCommand(index: FlatIndex, command: ShellCommand) returns WasmEmitOptions effects [alloc]
+  do
+    let pages = if command.parity.wasmMemoryPages > 0
+      command.parity.wasmMemoryPages
+    else
+      1
+    end
+    return wasmOptionsWithExports(pages, wasmExportNamesForProgram(index, command))
+  end
+
+  function emitWasmHexWithParity(
+    index: FlatIndex,
+    module: MirModule,
+    command: ShellCommand
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let options = wasmOptionsForCommand(index, command)
+    let problem = validateWasmOptions(options)
+    if problem != ""
+      return Err(problem)
+    end
+    return match emitWasmBytesWithOptions(module, options)
+      case Ok(content)
+        Ok(bytesHex(content))
+      case Err(reason)
+        Err(reason)
+    end
+  end
+
+  function emitC11WithParity(module: MirModule, command: ShellCommand, canonicalName: String) returns ShellOutcome
+    effects [alloc]
+  do
+    if command.parity.c11EnableHeap
+      let heapOptions = C11HeapOptions(true, c11OptionsForCommand(command))
+      return match emitC11WithHeapOptions(module, heapOptions)
+        case Err(reason)
+          shellEmission(Emission("", listNew(), splitText(reason, "\n")), command.outputJson)
+        case Ok(artifacts)
+          var outcome = combineShellOutcomes(shellLine(artifacts.source, 0), shellLine(artifacts.heapRuntimeHeader, 0))
+          if command.emitHeader
+            outcome = combineShellOutcomes(outcome, shellLine(artifacts.header, 0))
+          end
+          outcome
+      end
+    end
+    return match emitC11Command(module, command)
+      case Err(reason)
+        shellEmission(Emission("", listNew(), splitText(reason, "\n")), command.outputJson)
+      case Ok(artifacts)
+        if canonicalName == "c-header"
+          shellLine(artifacts.header, 0)
+        else if command.emitHeader
+          combineShellOutcomes(shellLine(artifacts.source, 0), shellLine(artifacts.header, 0))
+        else
+          shellLine(artifacts.source, 0)
+        end
+    end
+  end
+
+  private function emissionFromFormal(output: FormalOutput) returns Emission effects [alloc]
+  do
+    var warnings: List<String> = listNew()
+    for index in 0..listLength(output.skipped)
+      let skipped = listGet(output.skipped, index)
+      listPush(edit warnings, "not modeled: " + skipped.name + ": " + skipped.reason)
+    end
+    return Emission(output.text, warnings, listNew())
+  end
+
+  private function singleFormalFailure(reason: String) returns Emission effects [alloc]
+  do
+    var problems: List<String> = listNew()
+    listPush(edit problems, reason)
+    return Emission("", listNew(), problems)
+  end
+
+  private record TextReplacement
+    needle: String
+    replacement: String
+  end
+
+  private function replaceAllText(source: String, change: TextReplacement) returns String effects [alloc]
+  do
+    if change.needle == "" or not containsText(source, change.needle)
+      return source
+    end
+    return joinText(splitText(source, change.needle), change.replacement)
+  end
+
+  private function emitQuintMbtWithOptions(moduleValue: FirModule, options: QuintEmitOptions) returns Emission effects [alloc]
+  do
+    let validated = match validateQuintEmitOptions(options)
+      case Err(reason)
+        return singleFormalFailure(reason)
+      case Ok(clean)
+        clean
+    end
+    let machineName = if validated.moduleName == "sal"
+      ""
+    else
+      validated.moduleName
+    end
+    let output = emitQuintStateMachineNamed(moduleValue, machineName)
+    var rendered = output.text
+    if validated.hasIntegerDomain
+      let signedDomain = match quintIntegerSampleDomain(validated, FirInt64)
+        case Err(reason)
+          return singleFormalFailure(reason)
+        case Ok(domainText)
+          domainText
+      end
+      rendered = replaceAllText(rendered, TextReplacement("(-4).to(4)", signedDomain))
+      if containsText(rendered, "0.to(8)")
+        let unsignedDomain = match quintIntegerSampleDomain(validated, FirUInt64)
+          case Err(reason)
+            return singleFormalFailure(reason)
+          case Ok(domainText)
+            domainText
+        end
+        rendered = replaceAllText(rendered, TextReplacement("0.to(8)", unsignedDomain))
+      end
+    end
+    var emission = emissionFromFormal(output)
+    emission.text = rendered
+    return emission
+  end
+
+  function emitFormalWithParity(sources: List<String>, command: ShellCommand) returns Emission effects [alloc]
+  do
+    let targetName = command.targetName
+    if targetName == "lean" and (command.parity.leanProveMode != "" or command.parity.leanAllowUnproved)
+      let lowered = prove::source::prepareFormalFirFromSources(sources)
+      if listLength(lowered.errors) > 0
+        return Emission("", listNew(), lowered.errors)
+      end
+      let mode = if command.parity.leanProveMode == ""
+        LeanProveNone
+      else
+        match parseLeanProveMode(command.parity.leanProveMode)
+          case Err(reason)
+            return singleFormalFailure(reason)
+          case Ok(parsed)
+            parsed
+        end
+      end
+      let leanOptions = LeanEmitOptions(mode, command.parity.leanAllowUnproved, listNew())
+      return match emitLeanModuleChecked(lowered.module, leanOptions)
+        case Err(reason)
+          singleFormalFailure(reason)
+        case Ok(output)
+          emissionFromFormal(output)
+      end
+    end
+    if targetName == "quint" and (command.parity.quintModuleName != "" or command.parity.quintIntegerDomain != "")
+      let lowered = prove::source::prepareFormalFirFromSources(sources)
+      if listLength(lowered.errors) > 0
+        return Emission("", listNew(), lowered.errors)
+      end
+      var quintOptions = defaultQuintEmitOptions()
+      if command.parity.quintIntegerDomain != ""
+        quintOptions = match parseQuintIntegerDomain(command.parity.quintIntegerDomain)
+          case Err(reason)
+            return singleFormalFailure(reason)
+          case Ok(parsedDomain)
+            parsedDomain
+        end
+      end
+      if command.parity.quintModuleName != ""
+        quintOptions.moduleName = command.parity.quintModuleName
+      end
+      if command.emitMbt
+        return emitQuintMbtWithOptions(lowered.module, quintOptions)
+      end
+      return match emitQuintModuleWithOptions(lowered.module, quintOptions)
+        case Err(reason)
+          singleFormalFailure(reason)
+        case Ok(output)
+          emissionFromFormal(output)
+      end
+    end
+    return emitFormalTargetWithMbt(sources, targetName, command.emitMbt)
+  end
+end

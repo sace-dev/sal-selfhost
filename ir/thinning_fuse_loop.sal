@@ -1,0 +1,407 @@
+namespace ir.thinning_fuse_loop
+  use types::mir
+
+  use types::facts
+
+  use ir::mir_util
+
+  use ir::thinning_secret
+
+  -- Wave 4D (Loop Fusion): Fuses adjacent pure non-trapping `MirForRange` loops with
+  -- identical proven bounds and strictly disjoint read/write/declaration sets.
+  record LoopFuseResult
+    moduleValue: MirModule
+    fusedLoops: Int
+  end
+
+  private record LoopAccessSummary
+    reads: List<String>
+    writes: List<String>
+    declarations: List<String>
+    readLookup: Map<String, Bool>
+    writeLookup: Map<String, Bool>
+    declarationLookup: Map<String, Bool>
+    pureBody: Bool
+  end
+
+  private record LoopPairCheck
+    firstVariable: String
+    secondVariable: String
+    firstStart: MirExpression
+    firstEnd: MirExpression
+    firstBody: MirSeq<MirStatement>
+    secondBody: MirSeq<MirStatement>
+    allowCheckedArithmetic: Bool
+  end
+
+  private record RenamePair
+    sourceName: String
+    targetName: String
+  end
+
+  private record LoopFuseWalk
+    allowCheckedArithmetic: Bool
+    fusedLoops: Int
+  end
+
+  private function emptyLoopSummary() returns LoopAccessSummary effects [alloc]
+  do
+    return LoopAccessSummary(listNew(), listNew(), listNew(), mapNew(), mapNew(), mapNew(), true)
+  end
+
+  private function recordNameOnce(edit items: List<String>, edit lookup: Map<String, Bool>, name: String) effects [alloc]
+  do
+    if not mapHas(lookup, name)
+      mapSet(edit lookup, name, true)
+      listPush(edit items, name)
+    end
+  end
+
+  private function loopPlaceRoot(place: MirPlace) returns String effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        name
+      case PlaceField(base, _, _)
+        loopPlaceRoot(unbox(base))
+    end
+  end
+
+  private function isNonTrappingBinary(operator: MirBinaryOperator, allowCheckedArithmetic: Bool) returns Bool
+  do
+    if operator == MirOperatorEqual or operator == MirOperatorNotEqual or operator == MirOperatorLess or operator == MirOperatorLessEqual or operator == MirOperatorGreater or operator == MirOperatorGreaterEqual
+      return true
+    end
+    if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies or operator == MirOperatorBitAnd or operator == MirOperatorBitOr or operator == MirOperatorBitXor
+      return true
+    end
+    return allowCheckedArithmetic and (operator == MirOperatorAdd or operator == MirOperatorSubtract or operator == MirOperatorMultiply)
+  end
+
+  private function analyzeLoopFields(
+    edit summary: LoopAccessSummary,
+    fields: MirSeq<MirFieldInitializer>,
+    allowCheckedArithmetic: Bool
+  )
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          analyzeLoopExpression(edit summary, unbox(head).value, allowCheckedArithmetic)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function analyzeLoopExpression(edit summary: LoopAccessSummary, expression: MirExpression, allowCheckedArithmetic: Bool)
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionInteger(_)
+      case MirExpressionFloat(_)
+      case MirExpressionBool(_)
+      case MirExpressionZero
+      case MirExpressionLocal(name)
+        recordNameOnce(edit summary.reads, edit summary.readLookup, name)
+      case MirExpressionField(base, _)
+        analyzeLoopExpression(edit summary, unbox(base), allowCheckedArithmetic)
+      case MirExpressionUnary(operator, operand)
+        if operator == MirOperatorNot or operator == MirOperatorBitNot
+          analyzeLoopExpression(edit summary, unbox(operand), allowCheckedArithmetic)
+        else
+          summary.pureBody = false
+        end
+      case MirExpressionBinary(operator, left, right)
+        if not isNonTrappingBinary(operator, allowCheckedArithmetic)
+          summary.pureBody = false
+        else
+          analyzeLoopExpression(edit summary, unbox(left), allowCheckedArithmetic)
+          analyzeLoopExpression(edit summary, unbox(right), allowCheckedArithmetic)
+        end
+      case MirExpressionWrapping(_, left, right)
+        analyzeLoopExpression(edit summary, unbox(left), allowCheckedArithmetic)
+        analyzeLoopExpression(edit summary, unbox(right), allowCheckedArithmetic)
+      case MirExpressionRecord(_, fields)
+        analyzeLoopFields(edit summary, fields, allowCheckedArithmetic)
+      case MirExpressionVariant(_, _, fields)
+        analyzeLoopFields(edit summary, fields, allowCheckedArithmetic)
+      else
+        summary.pureBody = false
+    end
+  end
+
+  private function analyzeLoopBlock(edit summary: LoopAccessSummary, body: MirSeq<MirStatement>, allowCheckedArithmetic: Bool)
+    effects [alloc]
+  do
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(name, _, value)
+              recordNameOnce(edit summary.declarations, edit summary.declarationLookup, name)
+              analyzeLoopExpression(edit summary, value, allowCheckedArithmetic)
+            case MirAssign(place, value)
+              recordNameOnce(edit summary.writes, edit summary.writeLookup, loopPlaceRoot(place))
+              analyzeLoopExpression(edit summary, value, allowCheckedArithmetic)
+            case MirIf(condition, thenBody, elseBody)
+              analyzeLoopExpression(edit summary, condition, allowCheckedArithmetic)
+              analyzeLoopBlock(edit summary, thenBody, allowCheckedArithmetic)
+              analyzeLoopBlock(edit summary, elseBody, allowCheckedArithmetic)
+            case MirExpressionStatement(expression)
+              analyzeLoopExpression(edit summary, expression, allowCheckedArithmetic)
+            else
+              summary.pureBody = false
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  private function listsDisjoint(names: List<String>, lookup: Map<String, Bool>) returns Bool
+  do
+    for index in 0..listLength(names)
+      if mapHas(lookup, listGet(names, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  private function renameLoopFields(fields: MirSeq<MirFieldInitializer>, pair: RenamePair) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          reverse = MirCons(own(MirFieldInitializer(field.name, renameLoopExpression(field.value, pair))), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function renameLoopExpression(expression: MirExpression, pair: RenamePair) returns MirExpression effects [alloc]
+  do
+    if pair.sourceName == pair.targetName
+      return expression
+    end
+    let kind = match expression.kind
+      case MirExpressionLocal(name)
+        if name == pair.sourceName
+          MirExpressionLocal(pair.targetName)
+        else
+          MirExpressionLocal(name)
+        end
+      case MirExpressionField(base, field)
+        MirExpressionField(own(renameLoopExpression(unbox(base), pair)), field)
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(renameLoopExpression(unbox(operand), pair)))
+      case MirExpressionBinary(operator, left, right)
+        MirExpressionBinary(operator, own(renameLoopExpression(unbox(left), pair)), own(renameLoopExpression(unbox(right), pair)))
+      case MirExpressionWrapping(operator, left, right)
+        MirExpressionWrapping(operator, own(renameLoopExpression(unbox(left), pair)), own(renameLoopExpression(unbox(right), pair)))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, renameLoopFields(fields, pair))
+      case MirExpressionVariant(choiceName, tag, fields)
+        MirExpressionVariant(choiceName, tag, renameLoopFields(fields, pair))
+      else
+        expression.kind
+    end
+    return MirExpression(kind, expression.valueType)
+  end
+
+  private function renameLoopBlock(body: MirSeq<MirStatement>, pair: RenamePair) returns MirSeq<MirStatement> effects [alloc]
+  do
+    if pair.sourceName == pair.targetName
+      return body
+    end
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, valueType, renameLoopExpression(value, pair))
+            case MirAssign(place, value)
+              MirAssign(place, renameLoopExpression(value, pair))
+            case MirIf(condition, thenBody, elseBody)
+              MirIf(renameLoopExpression(condition, pair), renameLoopBlock(thenBody, pair), renameLoopBlock(elseBody, pair))
+            case MirExpressionStatement(expression)
+              MirExpressionStatement(renameLoopExpression(expression, pair))
+            else
+              unbox(head)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function canFuseLoopPair(check: LoopPairCheck) returns Bool effects [alloc]
+  do
+    var boundSummary = emptyLoopSummary()
+    analyzeLoopExpression(edit boundSummary, check.firstStart, check.allowCheckedArithmetic)
+    analyzeLoopExpression(edit boundSummary, check.firstEnd, check.allowCheckedArithmetic)
+    var firstSummary = emptyLoopSummary()
+    analyzeLoopBlock(edit firstSummary, check.firstBody, check.allowCheckedArithmetic)
+    var secondSummary = emptyLoopSummary()
+    analyzeLoopBlock(edit secondSummary, check.secondBody, check.allowCheckedArithmetic)
+    if not boundSummary.pureBody or not firstSummary.pureBody or not secondSummary.pureBody
+      return false
+    end
+    if mapHas(firstSummary.declarationLookup, check.firstVariable) or mapHas(firstSummary.declarationLookup, check.secondVariable) or mapHas(secondSummary.declarationLookup, check.secondVariable) or mapHas(secondSummary.declarationLookup, check.firstVariable)
+      return false
+    end
+    if check.secondVariable != check.firstVariable
+      if mapHas(secondSummary.readLookup, check.firstVariable) or mapHas(secondSummary.writeLookup, check.firstVariable)
+        return false
+      end
+    end
+    if mapHas(firstSummary.writeLookup, check.firstVariable) or mapHas(secondSummary.writeLookup, check.secondVariable)
+      return false
+    end
+    if not listsDisjoint(boundSummary.reads, firstSummary.writeLookup) or not listsDisjoint(boundSummary.reads, secondSummary.writeLookup)
+      return false
+    end
+    let disjointWrites = listsDisjoint(firstSummary.writes, secondSummary.readLookup) and listsDisjoint(firstSummary.writes, secondSummary.writeLookup) and listsDisjoint(secondSummary.writes, firstSummary.readLookup)
+    let disjointDeclarations = listsDisjoint(firstSummary.declarations, secondSummary.declarationLookup) and listsDisjoint(firstSummary.declarations, secondSummary.readLookup) and listsDisjoint(firstSummary.declarations, secondSummary.writeLookup) and listsDisjoint(secondSummary.declarations, firstSummary.readLookup) and listsDisjoint(secondSummary.declarations, firstSummary.writeLookup)
+    return disjointWrites and disjointDeclarations
+  end
+
+  private function fuseNestedStatement(edit walk: LoopFuseWalk, statement: MirStatement) returns MirStatement effects [alloc]
+  do
+    return match statement
+      case MirIf(condition, thenBody, elseBody)
+        MirIf(condition, fuseStatementBlock(edit walk, thenBody), fuseStatementBlock(edit walk, elseBody))
+      case MirWhile(condition, loopBody)
+        MirWhile(condition, fuseStatementBlock(edit walk, loopBody))
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, loopBody)
+        MirForRange(loopVariable, valueType, rangeStart, rangeEnd, fuseStatementBlock(edit walk, loopBody))
+      case MirMatch(scrutinee, arms)
+        var armReverse: MirSeq<MirArm> = MirNil
+        var cursor = arms
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let arm = unbox(head)
+              armReverse = MirCons(own(MirArm(arm.pattern, fuseStatementBlock(edit walk, arm.body))), own(armReverse))
+              cursor = unbox(tail)
+          end
+        end
+        MirMatch(scrutinee, orderedMir(armReverse))
+      else
+        statement
+    end
+  end
+
+  private function fuseStatementBlock(edit walk: LoopFuseWalk, body: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var remaining = body
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var current = fuseNestedStatement(edit walk, unbox(head))
+          remaining = unbox(tail)
+          var merged = true
+          while merged
+            merged = false
+            match current
+              case MirForRange(firstVariable, firstType, firstStart, firstEnd, firstBody)
+                match remaining
+                  case MirCons(nextHead, nextTail)
+                    let nextStatement = fuseNestedStatement(edit walk, unbox(nextHead))
+                    match nextStatement
+                      case MirForRange(secondVariable, secondType, secondStart, secondEnd, secondBody)
+                        if firstType == secondType and firstStart == secondStart and firstEnd == secondEnd
+                          let check = LoopPairCheck(firstVariable, secondVariable, firstStart, firstEnd, firstBody, secondBody, walk.allowCheckedArithmetic)
+                          if canFuseLoopPair(check)
+                            let renamed = renameLoopBlock(secondBody, RenamePair(secondVariable, firstVariable))
+                            current = MirForRange(firstVariable, firstType, firstStart, firstEnd, reverseOnto(orderedMir(firstBody), renamed))
+                            walk.fusedLoops = walk.fusedLoops + 1
+                            remaining = unbox(nextTail)
+                            merged = true
+                          end
+                        end
+                      else
+                    end
+                  case MirNil
+                end
+              else
+            end
+          end
+          reverse = MirCons(own(current), own(reverse))
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function routineHasTotalFact(facts: List<FactRecord>, functionName: String, allowSmt: Bool) returns Bool
+  do
+    var certified = false
+    var smt = false
+    for index in 0..listLength(facts)
+      let entry = listGet(facts, index)
+      if entry.functionName == functionName and entry.kind == FactTotalFunction
+        match entry.trust
+          case TrustCertified
+            certified = true
+          case TrustSmt
+            smt = true
+        end
+      end
+    end
+    return certified and not smt or not certified and allowSmt and smt
+  end
+
+  function fusePureLoops(moduleValue: MirModule, facts: List<FactRecord>, allowSmt: Bool) returns LoopFuseResult
+    effects [alloc]
+  do
+    let duplicates = duplicateMirFunctionNames(moduleValue.functions)
+    var totalFused = 0
+    var reverse: MirSeq<MirFunction> = MirNil
+    var remaining = moduleValue.functions
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if mapHas(duplicates, routine.name)
+            reverse = MirCons(own(routine), own(reverse))
+          else
+            let allowChecked = routineHasTotalFact(facts, routine.name, allowSmt)
+            var walk = LoopFuseWalk(allowChecked, 0)
+            let updatedBody = fuseStatementBlock(edit walk, routine.body)
+            totalFused = totalFused + walk.fusedLoops
+            let updated = MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, updatedBody, routine.span)
+            reverse = MirCons(own(updated), own(reverse))
+          end
+          remaining = unbox(tail)
+      end
+    end
+    let updatedModule = MirModule(moduleValue.records, moduleValue.choices, moduleValue.externs, orderedMir(reverse), moduleValue.trapSites)
+    return LoopFuseResult(updatedModule, totalFused)
+  end
+end

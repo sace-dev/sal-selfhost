@@ -1,0 +1,254 @@
+namespace stdlib.http
+  -- Errors produced while formatting or streaming Server-Sent Events (RFC 8895 / WHATWG).
+  choice SseError
+    HeaderInjection
+    InvalidRetry
+    WriterClosed
+    TransportError(cause: HttpError)
+  end
+
+  -- A single Server-Sent Event frame with optional event name, event identifier, and retry delay.
+  record SseEvent
+    eventName: String
+    data: String
+    eventId: String
+    retryMilliseconds: Option<Int64>
+  end
+
+  -- Buffered Server-Sent Events stream writer targeting HTTP responses and live exchanges.
+  record SseWriter
+    headers: List<Header>
+    payload: Bytes
+    eventCount: Int
+    commentCount: Int
+    closed: Bool
+  end
+
+  -- Constructs a default Server-Sent Event carrying only a data payload.
+  function sseEvent(data: String) returns SseEvent
+  do
+    return SseEvent(eventName: "", data: data, eventId: "", retryMilliseconds: None)
+  end
+
+  -- Constructs a named Server-Sent Event with empty event identifier and no retry override.
+  function sseNamedEvent(eventName: String, data: String) returns SseEvent
+  do
+    return SseEvent(eventName: eventName, data: data, eventId: "", retryMilliseconds: None)
+  end
+
+  -- Returns standard HTTP response headers required for an RFC 8895 / WHATWG event stream.
+  function sseResponseHeaders() returns List<Header> effects [alloc]
+  do
+    var headers: List<Header> = listNew()
+    listPush(edit headers, Header(name: "Content-Type", value: "text/event-stream"))
+    listPush(edit headers, Header(name: "Cache-Control", value: "no-cache"))
+    listPush(edit headers, Header(name: "Connection", value: "keep-alive"))
+    return headers
+  end
+
+  private function sseContainsControlBreak(text: String) returns Bool
+  do
+    let total = stringLength(text)
+    for cursor in 0..total
+      let byteValue = stringByteAt(text, cursor)
+      if byteValue == 0 or byteValue == 10 or byteValue == 13
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Validates an HTTP header name and value to prevent CRLF, LF, or NUL header injection.
+  function sseValidateHeader(header: Header) returns Result<Unit, SseError>
+  do
+    let nameLength = stringLength(header.name)
+    if nameLength == 0
+      return Err(SseError::HeaderInjection)
+    end
+    for cursor in 0..nameLength
+      let byteValue = stringByteAt(header.name, cursor)
+      if byteValue <= 32 or byteValue >= 127 or byteValue == 58
+        return Err(SseError::HeaderInjection)
+      end
+    end
+    if sseContainsControlBreak(header.value)
+      return Err(SseError::HeaderInjection)
+    end
+    return Ok()
+  end
+
+  private function isConnectionHeaderName(name: String) returns Bool effects [alloc]
+  do
+    return stringEquals(stdlib::text::toLowerAscii(name), "connection")
+  end
+
+  private function appendDataLines(edit buffer: Bytes, data: String) effects [alloc]
+  do
+    let total = stringLength(data)
+    var lineStart = 0
+    var cursor = 0
+    while cursor < total
+      let byteValue = stringByteAt(data, cursor)
+      if byteValue == 10 or byteValue == 13
+        bytesAppend(edit buffer, bytesFromString("data: "))
+        bytesAppend(edit buffer, bytesFromString(stringSlice(data, lineStart, cursor)))
+        bytesPush(edit buffer, 10 as UInt8)
+        if byteValue == 13 and cursor + 1 < total and stringByteAt(data, cursor + 1) == 10
+          cursor = cursor + 2
+        else
+          cursor = cursor + 1
+        end
+        lineStart = cursor
+      else
+        cursor = cursor + 1
+      end
+    end
+    bytesAppend(edit buffer, bytesFromString("data: "))
+    bytesAppend(edit buffer, bytesFromString(stringSlice(data, lineStart, total)))
+    bytesPush(edit buffer, 10 as UInt8)
+  end
+
+  -- Formats a single Server-Sent Event frame, splitting multi-line data and rejecting injection.
+  function formatSseEvent(event: SseEvent) returns Result<String, SseError> effects [alloc]
+  do
+    if sseContainsControlBreak(event.eventName) or sseContainsControlBreak(event.eventId)
+      return Err(SseError::HeaderInjection)
+    end
+    var buffer = bytesNew()
+    if stringLength(event.eventName) > 0
+      bytesAppend(edit buffer, bytesFromString("event: "))
+      bytesAppend(edit buffer, bytesFromString(event.eventName))
+      bytesPush(edit buffer, 10 as UInt8)
+    end
+    if stringLength(event.eventId) > 0
+      bytesAppend(edit buffer, bytesFromString("id: "))
+      bytesAppend(edit buffer, bytesFromString(event.eventId))
+      bytesPush(edit buffer, 10 as UInt8)
+    end
+    match event.retryMilliseconds
+      case Some(milliseconds)
+        if milliseconds < 0
+          return Err(SseError::InvalidRetry)
+        end
+        bytesAppend(edit buffer, bytesFromString("retry: "))
+        bytesAppend(edit buffer, bytesFromString(stdlib::text::formatInt64(milliseconds)))
+        bytesPush(edit buffer, 10 as UInt8)
+      case None
+        let _ = 0
+    end
+    appendDataLines(edit buffer, event.data)
+    bytesPush(edit buffer, 10 as UInt8)
+    return Ok(bytesToString(buffer))
+  end
+
+  -- Formats a Server-Sent Events keepalive comment line, rejecting CR, LF, and NUL injection.
+  function formatSseComment(comment: String) returns Result<String, SseError> effects [alloc]
+  do
+    if sseContainsControlBreak(comment)
+      return Err(SseError::HeaderInjection)
+    end
+    if stringLength(comment) == 0
+      return Ok(":\n")
+    end
+    return Ok(stringConcat(stringConcat(": ", comment), "\n"))
+  end
+
+  -- Creates a new Server-Sent Events writer pre-populated with standard SSE response headers.
+  function sseWriterNew() returns SseWriter effects [alloc]
+  do
+    return SseWriter(headers: sseResponseHeaders(), payload: bytesNew(), eventCount: 0, commentCount: 0, closed: false)
+  end
+
+  -- Creates an SSE writer with additional validated response headers, rejecting header injection.
+  function sseWriterWithHeaders(extraHeaders: List<Header>) returns Result<SseWriter, SseError> effects [alloc]
+  do
+    var headers = sseResponseHeaders()
+    let total = listLength(extraHeaders)
+    for index in 0..total
+      let extra = listGet(extraHeaders, index)
+      let _ = try sseValidateHeader(extra)
+      listPush(edit headers, extra)
+    end
+    return Ok(SseWriter(headers: headers, payload: bytesNew(), eventCount: 0, commentCount: 0, closed: false))
+  end
+
+  -- Encodes and appends one SSE event frame to the writer stream.
+  function sseWriterSendEvent(edit writer: SseWriter, event: SseEvent) returns Result<Unit, SseError> effects [alloc]
+  do
+    if writer.closed
+      return Err(SseError::WriterClosed)
+    end
+    let formatted = try formatSseEvent(event)
+    bytesAppend(edit writer.payload, bytesFromString(formatted))
+    writer.eventCount = writer.eventCount + 1
+    return Ok()
+  end
+
+  -- Encodes and appends one SSE comment keepalive line to the writer stream.
+  function sseWriterSendComment(edit writer: SseWriter, comment: String) returns Result<Unit, SseError> effects [alloc]
+  do
+    if writer.closed
+      return Err(SseError::WriterClosed)
+    end
+    let formatted = try formatSseComment(comment)
+    bytesAppend(edit writer.payload, bytesFromString(formatted))
+    writer.commentCount = writer.commentCount + 1
+    return Ok()
+  end
+
+  -- Marks the SSE writer as closed so subsequent writes fail closed.
+  function sseWriterClose(edit writer: SseWriter)
+  do
+    writer.closed = true
+  end
+
+  -- Returns a copy of the formatted UTF-8 SSE byte stream accumulated in the writer.
+  function sseWriterBytes(writer: SseWriter) returns Bytes effects [alloc]
+  do
+    return bytesSlice(writer.payload, 0, bytesLength(writer.payload))
+  end
+
+  -- Encodes the complete HTTP/1.1 200 SSE wire response (headers + CRLF + event stream body).
+  function sseWriterHttpWire(writer: SseWriter) returns Bytes effects [alloc]
+  do
+    var wire = bytesFromString("HTTP/1.1 200 OK\r\n")
+    let total = listLength(writer.headers)
+    for index in 0..total
+      let header = listGet(writer.headers, index)
+      bytesAppend(edit wire, bytesFromString(header.name))
+      bytesAppend(edit wire, bytesFromString(": "))
+      bytesAppend(edit wire, bytesFromString(header.value))
+      bytesAppend(edit wire, bytesFromString("\r\n"))
+    end
+    bytesAppend(edit wire, bytesFromString("\r\n"))
+    bytesAppend(edit wire, writer.payload)
+    return wire
+  end
+
+  -- Converts the accumulated SSE writer stream into an HTTP 200 reply for stdlib.http exchanges.
+  function sseWriterToReply(writer: SseWriter) returns HttpReply effects [alloc]
+  do
+    var filtered: List<Header> = listNew()
+    let total = listLength(writer.headers)
+    for index in 0..total
+      let header = listGet(writer.headers, index)
+      if not isConnectionHeaderName(header.name)
+        listPush(edit filtered, header)
+      end
+    end
+    return HttpReply(status: 200, headers: filtered, body: sseWriterBytes(writer))
+  end
+
+  -- Streams the accumulated SSE response over a live HTTP server exchange.
+  function sseWriterRespond(take writer: SseWriter, take exchange: HttpExchange) returns Result<Unit, SseError>
+    effects [alloc, io, net]
+  do
+    let reply = sseWriterToReply(writer)
+    return match respond(take exchange, reply)
+      case Ok(_)
+        Ok()
+      case Err(problem)
+        Err(SseError::TransportError(cause: problem))
+    end
+  end
+end

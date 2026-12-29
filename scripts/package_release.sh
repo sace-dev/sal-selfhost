@@ -155,7 +155,7 @@ done
     runtime/sal/rt_collections_*.sal -o "$work/objects/sal_rt_group_collections.ll"
 "$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
     runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$work/objects/sal_rt_group_values.ll"
-os_files=()
+os_files=("runtime/sal/epoch_wake.sal" "runtime/sal/host_interface.sal")
 for f in runtime/sal/rt_os_*.sal; do
     [[ $f == *_tests.sal ]] && continue
     if [[ $host_triple == *windows* || $host_triple == *mingw* || $host_triple == *msvc* ]]; then
@@ -191,7 +191,7 @@ strip -S "$stage/lib/libsal_stdlib_ffi.a"
 for abi in "${abi_modules[@]}"; do
     cp "runtime/sal/${abi}_abi.sal" "$stage/share/sal/runtime/sal/"
 done
-cp runtime/sal/rt_core_*.sal runtime/sal/rt_collections_*.sal \
+cp runtime/sal/epoch_wake.sal runtime/sal/host_interface.sal runtime/sal/rt_core_*.sal runtime/sal/rt_collections_*.sal \
    runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal \
    runtime/sal/rt_os_*.sal runtime/sal/rt_test_runner.sal \
    "$stage/share/sal/runtime/sal/"

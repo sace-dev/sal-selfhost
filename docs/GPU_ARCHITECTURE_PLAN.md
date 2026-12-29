@@ -63,5 +63,5 @@ flowchart TD
 | **G5 — Mobile Packaging (iOS & Android)** | **SHIPPED** | iOS MetalKit harness, manifest validation & bundler; Android NDK Vulkan 1.3 harness, bundler, tests & docs |
 
 ### Remaining Hardening Follow-Ups
-1. **CLI Emitter Wiring:** Expose `spirv` and `msl` directly in `shell/emit_targets.sal` (`sal emit spirv` / `sal emit msl`) alongside `wgsl` and `glsl` (currently invoked via `emitSpirv*` / `emitMsl*` library APIs).
+1. **CLI Emitter Wiring (Shipped):** `sal emit spirv` and `sal emit msl` are wired directly in `shell/emit_targets.sal` alongside `wgsl` and `glsl` (validated by `shell/bundle_build_tests.sal`).
 2. **Real-Device GPU CI:** Pair existing software/emitter validation tests with hardware Vulkan/Metal/mobile simulator runner coverage.

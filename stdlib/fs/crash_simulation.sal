@@ -1,0 +1,380 @@
+namespace stdlib.fs
+  -- Deterministic POSIX-model filesystem operations with numeric inode identity.
+  -- Renames preserve inode identity; unlink+recreate allocates a fresh inode;
+  -- file sync flushes inode data only and directory sync flushes directory entries only.
+  private function takeNextSequence(edit storage: CrashFileSystem) returns UInt64
+  do
+    let sequence = storage.nextSequence
+    storage.nextSequence = wrappingAdd(storage.nextSequence, 1 as UInt64)
+    return sequence
+  end
+
+  private function takeNextInodeNumber(edit storage: CrashFileSystem) returns Int
+  do
+    let allocated = storage.nextInodeNumber
+    storage.nextInodeNumber = storage.nextInodeNumber + 1
+    return allocated
+  end
+
+  private function hasCachedDirectory(storage: CrashFileSystem, path: String) returns Bool
+  do
+    return mapHas(storage.cachedDirectories, path) and mapGet(storage.cachedDirectories, path)
+  end
+
+  function crashFileSystemNew() returns CrashFileSystem effects [alloc]
+  do
+    var persistedDirectories: Map<String, Bool> = mapNew()
+    mapSet(edit persistedDirectories, "/", true)
+    var persistedDirectoryKeys: List<String> = listNew()
+    listPush(edit persistedDirectoryKeys, "/")
+    var cachedDirectories: Map<String, Bool> = mapNew()
+    mapSet(edit cachedDirectories, "/", true)
+    let disk = DurableDiskState(
+      persistedEntries: mapNew(),
+      persistedEntryKeys: listNew(),
+      persistedDirectories: persistedDirectories,
+      persistedDirectoryKeys: persistedDirectoryKeys,
+      persistedInodes: mapNew(),
+      persistedInodeKeys: listNew(),
+    )
+    return CrashFileSystem(
+      disk: disk,
+      cachedEntries: mapNew(),
+      cachedInodes: mapNew(),
+      cachedDirectories: cachedDirectories,
+      pendingWrites: listNew(),
+      pendingMetadata: listNew(),
+      nextInodeNumber: 1,
+      nextSequence: 1 as UInt64,
+    )
+  end
+
+  function crashCreateDirectory(edit storage: CrashFileSystem, rawPath: String) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        if path == "/" or mapHas(storage.cachedEntries, path)
+          return false
+        end
+        if hasCachedDirectory(storage, path)
+          return true
+        end
+        let parent = crashParentDirectory(path)
+        if not hasCachedDirectory(storage, parent)
+          return false
+        end
+        mapSet(edit storage.cachedDirectories, path, true)
+        let sequence = takeNextSequence(edit storage)
+        listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+          sequence: sequence,
+          directoryPath: parent,
+          operationKind: 1 as UInt64,
+          primaryPath: path,
+          secondaryPath: "",
+          inodeNumber: 0,
+        ))
+        return true
+    end
+  end
+
+  function crashWriteFile(edit storage: CrashFileSystem, rawPath: String, content: Bytes) returns Bool effects [alloc]
+  do
+    if bytesLength(content) > crashMaximumFileBytes()
+      return false
+    end
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        if path == "/" or hasCachedDirectory(storage, path)
+          return false
+        end
+        let parent = crashParentDirectory(path)
+        if not hasCachedDirectory(storage, parent)
+          return false
+        end
+        let existed = mapHas(storage.cachedEntries, path)
+        let inodeNumber = if existed
+          mapGet(storage.cachedEntries, path)
+        else
+          takeNextInodeNumber(edit storage)
+        end
+        mapSet(edit storage.cachedEntries, path, inodeNumber)
+        mapSet(edit storage.cachedInodes, inodeNumber, crashCloneBytes(content))
+        if not existed
+          let entrySequence = takeNextSequence(edit storage)
+          listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+            sequence: entrySequence,
+            directoryPath: parent,
+            operationKind: 2 as UInt64,
+            primaryPath: path,
+            secondaryPath: "",
+            inodeNumber: inodeNumber,
+          ))
+        end
+        let writeSequence = takeNextSequence(edit storage)
+        listPush(edit storage.pendingWrites, PendingFileWrite(
+          sequence: writeSequence,
+          inodeNumber: inodeNumber,
+          writeKind: 1 as UInt64,
+          byteOffset: 0,
+          data: crashCloneBytes(content),
+          targetLength: bytesLength(content),
+        ))
+        return true
+    end
+  end
+
+  function crashWriteOffset(edit storage: CrashFileSystem, request: OffsetWriteRequest) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(request.path)
+      case None
+        return false
+      case Some(path)
+        if path == "/" or hasCachedDirectory(storage, path)
+          return false
+        end
+        let parent = crashParentDirectory(path)
+        if not hasCachedDirectory(storage, parent)
+          return false
+        end
+        let existed = mapHas(storage.cachedEntries, path)
+        let base = if existed
+          mapGet(storage.cachedInodes, mapGet(storage.cachedEntries, path))
+        else
+          bytesNew()
+        end
+        match crashApplyOffsetBytes(base, request.byteOffset, request.data)
+          case None
+            return false
+          case Some(updated)
+            let inodeNumber = if existed
+              mapGet(storage.cachedEntries, path)
+            else
+              takeNextInodeNumber(edit storage)
+            end
+            mapSet(edit storage.cachedEntries, path, inodeNumber)
+            mapSet(edit storage.cachedInodes, inodeNumber, updated)
+            if not existed
+              let entrySequence = takeNextSequence(edit storage)
+              listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+                sequence: entrySequence,
+                directoryPath: parent,
+                operationKind: 2 as UInt64,
+                primaryPath: path,
+                secondaryPath: "",
+                inodeNumber: inodeNumber,
+              ))
+            end
+            let writeSequence = takeNextSequence(edit storage)
+            listPush(edit storage.pendingWrites, PendingFileWrite(
+              sequence: writeSequence,
+              inodeNumber: inodeNumber,
+              writeKind: 2 as UInt64,
+              byteOffset: request.byteOffset,
+              data: crashCloneBytes(request.data),
+              targetLength: bytesLength(updated),
+            ))
+            return true
+        end
+    end
+  end
+
+  function crashTruncate(edit storage: CrashFileSystem, rawPath: String, newLength: Int) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        if not mapHas(storage.cachedEntries, path)
+          return false
+        end
+        let inodeNumber = mapGet(storage.cachedEntries, path)
+        let current = mapGet(storage.cachedInodes, inodeNumber)
+        match crashApplyTruncateBytes(current, newLength)
+          case None
+            return false
+          case Some(truncated)
+            mapSet(edit storage.cachedInodes, inodeNumber, truncated)
+            let writeSequence = takeNextSequence(edit storage)
+            listPush(edit storage.pendingWrites, PendingFileWrite(
+              sequence: writeSequence,
+              inodeNumber: inodeNumber,
+              writeKind: 3 as UInt64,
+              byteOffset: 0,
+              data: bytesNew(),
+              targetLength: newLength,
+            ))
+            return true
+        end
+    end
+  end
+
+  function crashRename(edit storage: CrashFileSystem, paths: RenamePaths) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(paths.sourcePath)
+      case None
+        return false
+      case Some(sourcePath)
+        match crashNormalizePath(paths.targetPath)
+          case None
+            return false
+          case Some(targetPath)
+            if sourcePath == "/" or targetPath == "/" or not mapHas(storage.cachedEntries, sourcePath) or hasCachedDirectory(storage, targetPath)
+              return false
+            end
+            let targetParent = crashParentDirectory(targetPath)
+            if not hasCachedDirectory(storage, targetParent)
+              return false
+            end
+            if sourcePath == targetPath
+              return true
+            end
+            let inodeNumber = mapGet(storage.cachedEntries, sourcePath)
+            mapSet(edit storage.cachedEntries, targetPath, inodeNumber)
+            let _ = mapRemove(edit storage.cachedEntries, sourcePath)
+            let sourceParent = crashParentDirectory(sourcePath)
+            if sourceParent == targetParent
+              let sequence = takeNextSequence(edit storage)
+              listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+                sequence: sequence,
+                directoryPath: targetParent,
+                operationKind: 3 as UInt64,
+                primaryPath: sourcePath,
+                secondaryPath: targetPath,
+                inodeNumber: inodeNumber,
+              ))
+            else
+              let insertSequence = takeNextSequence(edit storage)
+              listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+                sequence: insertSequence,
+                directoryPath: targetParent,
+                operationKind: 2 as UInt64,
+                primaryPath: targetPath,
+                secondaryPath: "",
+                inodeNumber: inodeNumber,
+              ))
+              let removeSequence = takeNextSequence(edit storage)
+              listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+                sequence: removeSequence,
+                directoryPath: sourceParent,
+                operationKind: 4 as UInt64,
+                primaryPath: sourcePath,
+                secondaryPath: "",
+                inodeNumber: inodeNumber,
+              ))
+            end
+            return true
+        end
+    end
+  end
+
+  function crashUnlink(edit storage: CrashFileSystem, rawPath: String) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        if path == "/" or not mapHas(storage.cachedEntries, path)
+          return false
+        end
+        let inodeNumber = mapGet(storage.cachedEntries, path)
+        let _ = mapRemove(edit storage.cachedEntries, path)
+        let sequence = takeNextSequence(edit storage)
+        listPush(edit storage.pendingMetadata, PendingMetadataOperation(
+          sequence: sequence,
+          directoryPath: crashParentDirectory(path),
+          operationKind: 4 as UInt64,
+          primaryPath: path,
+          secondaryPath: "",
+          inodeNumber: inodeNumber,
+        ))
+        return true
+    end
+  end
+
+  function crashSyncFile(edit storage: CrashFileSystem, rawPath: String) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        if not mapHas(storage.cachedEntries, path)
+          return false
+        end
+        let inodeNumber = mapGet(storage.cachedEntries, path)
+        let durableBytes = crashCloneBytes(mapGet(storage.cachedInodes, inodeNumber))
+        mapSet(edit storage.disk.persistedInodes, inodeNumber, durableBytes)
+        crashEnsureInodeTracked(edit storage.disk.persistedInodeKeys, inodeNumber)
+        var remaining: List<PendingFileWrite> = listNew()
+        let count = listLength(storage.pendingWrites)
+        for index in 0..count
+          let entry = listGet(storage.pendingWrites, index)
+          if entry.inodeNumber != inodeNumber
+            listPush(edit remaining, entry)
+          end
+        end
+        storage.pendingWrites = remaining
+        return true
+    end
+  end
+
+  function crashSyncDirectory(edit storage: CrashFileSystem, rawDirectoryPath: String) effects [alloc]
+  do
+    match crashNormalizePath(rawDirectoryPath)
+      case None
+        return
+      case Some(directoryPath)
+        var remaining: List<PendingMetadataOperation> = listNew()
+        let count = listLength(storage.pendingMetadata)
+        for index in 0..count
+          let operation = listGet(storage.pendingMetadata, index)
+          if operation.directoryPath == directoryPath
+            crashApplyDurableMetadata(edit storage.disk, operation)
+          else
+            listPush(edit remaining, operation)
+          end
+        end
+        storage.pendingMetadata = remaining
+    end
+  end
+
+  function crashReadFile(storage: CrashFileSystem, rawPath: String) returns Option<Bytes> effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return None
+      case Some(path)
+        if not mapHas(storage.cachedEntries, path)
+          return None
+        end
+        let inodeNumber = mapGet(storage.cachedEntries, path)
+        if not mapHas(storage.cachedInodes, inodeNumber)
+          return Some(bytesNew())
+        end
+        return Some(crashCloneBytes(mapGet(storage.cachedInodes, inodeNumber)))
+    end
+  end
+
+  function crashFileExists(storage: CrashFileSystem, rawPath: String) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        return mapHas(storage.cachedEntries, path)
+    end
+  end
+
+  function crashDirectoryExists(storage: CrashFileSystem, rawPath: String) returns Bool effects [alloc]
+  do
+    match crashNormalizePath(rawPath)
+      case None
+        return false
+      case Some(path)
+        return hasCachedDirectory(storage, path)
+    end
+  end
+end
