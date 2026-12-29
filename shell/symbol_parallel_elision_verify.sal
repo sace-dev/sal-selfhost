@@ -1,0 +1,247 @@
+namespace shell.symbol_parallel
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use ir::verify
+
+  use ir::verify_calls
+
+  use ir::verify_state
+
+  use kernels::effect
+
+  use types::mir
+
+  use util::text
+
+  private record WorkerVerifyBatch
+    workerSlot: Int
+    rejectedNames: List<String>
+  end
+
+  private record VerifyPoolInput
+    functions: List<Own<MirFunction>>
+    baseChecks: Verification
+    workerCount: Int
+  end
+
+  private function clauseParametersForProof(source: MirFunction, isPromise: Bool) returns MirSeq<MirParameter> effects [alloc]
+  do
+    var reversed: MirSeq<MirParameter> = MirNil
+    var previousValues: MirSeq<MirParameter> = MirNil
+    var cursor = source.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          reversed = MirCons(own(MirParameter(parameter.name, parameter.valueType, MirModeRead)), own(reversed))
+          if isPromise and parameter.mode == MirModeEdit
+            previousValues = MirCons(own(MirParameter("old$" + parameter.name, parameter.valueType, MirModeRead)), own(previousValues))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if isPromise
+      reversed = reverseOnto(previousValues, reversed)
+      reversed = MirCons(own(MirParameter("result", source.returnType, MirModeRead)), own(reversed))
+    end
+    return orderedMir(reversed)
+  end
+
+  private function prependClauseFunctions(
+    source: MirFunction,
+    predicates: MirSeq<PredicateBody>,
+    others: MirSeq<MirFunction>
+  ) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    var functions = others
+    var cursor = predicates
+    var ordinal = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let predicate = unbox(head)
+          let clause = MirFunction(
+            name: source.name + "$clause" + integerText(ordinal),
+            parameters: clauseParametersForProof(source, predicate.isPromise),
+            returnType: MirTypeBool,
+            effectMask: effectNone(),
+            body: predicate.body,
+            span: Some(predicate.span),
+          )
+          functions = MirCons(own(clause), own(functions))
+          ordinal = ordinal + 1
+          cursor = unbox(tail)
+      end
+    end
+    return functions
+  end
+
+  private function contractFunctionsForProof(lowered: LoweredProgram) returns MirSeq<MirFunction> effects [alloc]
+  do
+    var sources: MirNameIndex<MirFunction> = MirNameEmpty
+    var functions = lowered.module.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          indexName(edit sources, unbox(head).name, head)
+          functions = unbox(tail)
+      end
+    end
+    functions = lowered.module.functions
+    var contracts = lowered.contracts
+    while true
+      match contracts
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let input = unbox(head)
+          match indexedName(sources, input.name)
+            case Some(source)
+              functions = prependClauseFunctions(source, input.predicates, functions)
+            case None
+          end
+          contracts = unbox(tail)
+      end
+    end
+    return functions
+  end
+
+  private function insertSortedUniqueText(edit items: List<String>, name: String) effects [alloc]
+  do
+    var position = 0
+    while position < listLength(items) and listGet(items, position) < name
+      position = position + 1
+    end
+    if position < listLength(items) and listGet(items, position) == name
+      return
+    end
+    listPush(edit items, name)
+    var cursor = listLength(items) - 1
+    while cursor > position
+      let prior = listGet(items, cursor - 1)
+      listSet(edit items, cursor, prior)
+      cursor = cursor - 1
+    end
+    listSet(edit items, position, name)
+  end
+
+  private function runProofVerifyWorker(input: VerifyPoolInput, workerSlot: Int) returns WorkerVerifyBatch effects [alloc]
+  do
+    var localChecks = input.baseChecks
+    localChecks.report = MirVerifyReport(listNew())
+    let count = listLength(input.functions)
+    var index = workerSlot
+    while index < count
+      verifyRoutine(edit localChecks, unbox(listGet(input.functions, index)))
+      index = index + input.workerCount
+    end
+    var rejected: List<String> = listNew()
+    for errorIndex in 0..listLength(localChecks.report.errors)
+      let name = listGet(localChecks.report.errors, errorIndex).functionName
+      insertSortedUniqueText(edit rejected, listGet(splitText(name, "$"), 0))
+    end
+    return WorkerVerifyBatch(workerSlot, rejected)
+  end
+
+  private function collectVerifyBatches(poolInput: VerifyPoolInput) returns List<Option<WorkerVerifyBatch>>
+    effects [alloc, concurrent, ffi]
+  do
+    let workers = poolInput.workerCount
+    let ownsScheduler = acquireParallelScheduler(workers)
+    var batches: List<Option<WorkerVerifyBatch>> = listNew()
+    for _ in 0..workers
+      listPush(edit batches, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<WorkerVerifyBatch>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<WorkerVerifyBatch>> = ChannelReceiver(handle: channel)
+    var collected = 0
+    scope verifyGroup do
+      for workerSlot in 0..workers
+        var workerSender = cloneParallelSender(edit sender)
+        spawn(edit verifyGroup, take workerSender) do
+          let produced = own(runProofVerifyWorker(poolInput, workerSlot))
+          select
+            case send(edit workerSender, take produced)
+            case closed
+            case cancelled
+          end
+          closeParallelSender(take workerSender)
+        end
+      end
+      closeParallelSender(take sender)
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let batch = unbox(boxed)
+            listSet(edit batches, batch.workerSlot, Some(batch))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeParallelReceiver(take receiver)
+    releaseParallelScheduler(ownsScheduler)
+    return batches
+  end
+
+  -- Verifies every proof-MIR function and contract clause in parallel, returning sorted rejected owner names.
+  function parallelVerifyProofMir(
+    lowered: LoweredProgram,
+    target: TargetCapabilities,
+    workerCount: Int
+  ) returns List<String>
+    effects [alloc, concurrent, ffi]
+  do
+    let allFunctions = contractFunctionsForProof(lowered)
+    let routines = RoutineSet(allFunctions, lowered.module.externs, lowered.module.choices, lowered.module.records)
+    let baseChecks = prepareVerification(routines, StageLowered, target)
+    var rejected: List<String> = listNew()
+    for errorIndex in 0..listLength(baseChecks.report.errors)
+      let name = listGet(baseChecks.report.errors, errorIndex).functionName
+      insertSortedUniqueText(edit rejected, listGet(splitText(name, "$"), 0))
+    end
+    let flatFunctions = flattenMirFunctions(allFunctions)
+    let count = listLength(flatFunctions)
+    if count == 0
+      return rejected
+    end
+    let workers = clampWorkerCount(workerCount, count)
+    let poolInput = VerifyPoolInput(flatFunctions, baseChecks, workers)
+    if workers <= 1
+      let serialBatch = runProofVerifyWorker(poolInput, 0)
+      for itemIndex in 0..listLength(serialBatch.rejectedNames)
+        insertSortedUniqueText(edit rejected, listGet(serialBatch.rejectedNames, itemIndex))
+      end
+      return rejected
+    end
+    let batches = collectVerifyBatches(poolInput)
+    for slot in 0..workers
+      match listGet(batches, slot)
+        case None
+          insertSortedUniqueText(edit rejected, "<parallel-proof-verify-incomplete>")
+        case Some(batch)
+          for itemIndex in 0..listLength(batch.rejectedNames)
+            insertSortedUniqueText(edit rejected, listGet(batch.rejectedNames, itemIndex))
+          end
+      end
+    end
+    return rejected
+  end
+end

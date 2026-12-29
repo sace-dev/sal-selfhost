@@ -6,7 +6,7 @@
 
 <!-- List the commands you ran and anything you could not run. -->
 
-- [ ] `python3 tests/oracle/check_style.py && python3 tests/oracle/check_naming.py`
+- [ ] `bash tests/ci/run_style_check.sh ./build/sal3`
 - [ ] The affected suites from `sace.toml`
 - [ ] For compiler changes: `bash tests/bootstrap/bootstrap.sh`
 

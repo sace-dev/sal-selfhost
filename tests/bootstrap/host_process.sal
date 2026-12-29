@@ -1,0 +1,198 @@
+namespace tests.bootstrap.host_support
+  use util::text
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function system(commandAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function clock_gettime(clockId: Int32, timestampAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function getrusage(who: Int32, usageAddress: UInt64) returns Int32 effects [ffi]
+
+  record CommandCapture
+    exitCode: Int
+    output: String
+  end
+
+  record TimedMeasurement
+    exitCode: Int
+    elapsedMicros: Int
+    peakRssRaw: Int
+  end
+
+  function decodeWaitStatus(rawStatus: Int32) returns Int
+  do
+    let status = rawStatus as Int
+    if status < 0
+      return 1
+    end
+    let signal = status % 128
+    if signal == 0
+      return status / 256 % 256
+    end
+    return 128 + signal
+  end
+
+  function runShellCapture(command: String) returns CommandCapture effects [alloc, ffi, hw]
+  do
+    let commandAddress = toCString(command)
+    if commandAddress == 0 as UInt64
+      return CommandCapture(1, "")
+    end
+    let modeAddress = toCString("r")
+    if modeAddress == 0 as UInt64
+      free(commandAddress)
+      return CommandCapture(1, "")
+    end
+    let stream = popen(commandAddress, modeAddress)
+    free(commandAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return CommandCapture(127, "")
+    end
+    var buffer = bytesNew()
+    while true
+      let code = fgetc(stream)
+      if code < 0 as Int32
+        break
+      end
+      bytesPush(edit buffer, code as UInt8)
+    end
+    let hadError = ferror(stream) != 0 as Int32
+    let rawStatus = pclose(stream)
+    if hadError
+      return CommandCapture(1, "")
+    end
+    return CommandCapture(decodeWaitStatus(rawStatus), bytesToString(buffer))
+  end
+
+  function runShellStatus(command: String) returns Int effects [alloc, ffi, hw]
+  do
+    let commandAddress = toCString(command)
+    if commandAddress == 0 as UInt64
+      return 1
+    end
+    let rawStatus = system(commandAddress)
+    free(commandAddress)
+    return decodeWaitStatus(rawStatus)
+  end
+
+  function wrapWithTimeout(timeoutSeconds: Int, command: String) returns String effects [alloc]
+  do
+    let limit = integerText(timeoutSeconds)
+    let quoted = shellQuote(command)
+    let fallback = "set -m; limit=$1; body=$2; child=\"\"; watchdog=\"\"; flag=$(mktemp \"${TMPDIR:-/tmp}/sal_to.XXXXXX\"); rm -f \"$flag\"; cleanup() { if [ -n \"$watchdog\" ]; then kill -TERM -- -\"$watchdog\" 2>/dev/null || kill -TERM \"$watchdog\" 2>/dev/null || true; kill -KILL -- -\"$watchdog\" 2>/dev/null || kill -KILL \"$watchdog\" 2>/dev/null || true; fi; if [ -n \"$child\" ]; then kill -TERM -- -\"$child\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; kill -KILL -- -\"$child\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true; fi; rm -f \"$flag\"; }; trap cleanup EXIT INT TERM; bash -c \"$body\" & child=$!; ( sleep \"$limit\"; : > \"$flag\"; kill -TERM -- -\"$child\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; sleep 5; kill -KILL -- -\"$child\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true ) & watchdog=$!; set +e; wait \"$child\"; rc=$?; set -e; kill -TERM -- -\"$child\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; kill -KILL -- -\"$child\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true; kill -TERM -- -\"$watchdog\" 2>/dev/null || kill -TERM \"$watchdog\" 2>/dev/null || true; kill -KILL -- -\"$watchdog\" 2>/dev/null || kill -KILL \"$watchdog\" 2>/dev/null || true; wait \"$watchdog\" 2>/dev/null || true; timed_out=0; if [ -e \"$flag\" ]; then timed_out=1; fi; rm -f \"$flag\"; trap - EXIT INT TERM; if [ \"$timed_out\" -eq 1 ]; then exit 124; fi; exit \"$rc\""
+    return "if command -v timeout >/dev/null 2>&1; then timeout -k 5 " + limit + " bash -c " + quoted + "; elif command -v gtimeout >/dev/null 2>&1; then gtimeout -k 5 " + limit + " bash -c " + quoted + "; else bash -c " + shellQuote(fallback) + " _ " + limit + " " + quoted + "; fi"
+  end
+
+  function monotonicMicros() returns Option<Int> effects [ffi, hw]
+  do
+    let address = malloc(16 as UInt64)
+    if address == 0 as UInt64
+      return None
+    end
+    let clockId = if targetOs() == "darwin"
+      6 as Int32
+    else
+      1 as Int32
+    end
+    if clock_gettime(clockId, address) != 0 as Int32
+      free(address)
+      return None
+    end
+    let seconds = unsafe do
+      -- Safety: `struct timespec` places 64-bit `tv_sec` at offset 0 on 64-bit Linux and macOS.
+      atomicLoad<Int64>(address, Relaxed)
+    end
+    let nanoseconds = unsafe do
+      -- Safety: `struct timespec` places 64-bit `tv_nsec` at offset 8 on 64-bit Linux and macOS.
+      atomicLoad<Int64>(wrappingAdd(address, 8 as UInt64), Relaxed)
+    end
+    free(address)
+    return Some(seconds as Int * 1000000 + nanoseconds as Int / 1000)
+  end
+
+  function childPeakRssRaw() returns Option<Int> effects [ffi, hw]
+  do
+    let address = malloc(256 as UInt64)
+    if address == 0 as UInt64
+      return None
+    end
+    if getrusage(-1 as Int32, address) != 0 as Int32
+      free(address)
+      return None
+    end
+    let rawValue = unsafe do
+      -- Safety: `struct rusage` places 64-bit `ru_maxrss` at byte offset 32 on 64-bit Linux and macOS.
+      atomicLoad<Int64>(wrappingAdd(address, 32 as UInt64), Relaxed)
+    end
+    free(address)
+    return Some(rawValue as Int)
+  end
+
+  function measureShellCommand(command: String) returns Option<TimedMeasurement> effects [alloc, ffi, hw]
+  do
+    let started = match monotonicMicros()
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let exitCode = runShellStatus(command)
+    let finished = match monotonicMicros()
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let peakRss = match childPeakRssRaw()
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let elapsed = if finished > started
+      finished - started
+    else
+      1
+    end
+    return Some(TimedMeasurement(exitCode, elapsed, peakRss))
+  end
+
+  function isDarwinHost() returns Bool
+  do
+    return targetOs() == "darwin"
+  end
+
+  function resolveCompiler(fallbackName: String) returns String effects [alloc, ffi, hw]
+  do
+    match readEnvironment("SAL3_BIN")
+      case Some(configured)
+        if configured != ""
+          return configured
+        end
+      case None
+        let _ = 0
+    end
+    let located = runShellCapture("command -v " + shellQuote(fallbackName) + " 2>/dev/null || true")
+    let lines = splitText(located.output, "\n")
+    if listLength(lines) > 0
+      let trimmed = trimWhitespace(listGet(lines, 0))
+      if trimmed != ""
+        return trimmed
+      end
+    end
+    match readEnvironment("HOME")
+      case Some(homeFolder)
+        let candidate = homeFolder + "/.local/bin/" + fallbackName
+        if fileExists(candidate)
+          return candidate
+        end
+      case None
+        let _ = 0
+    end
+    return "./build/sal3"
+  end
+end

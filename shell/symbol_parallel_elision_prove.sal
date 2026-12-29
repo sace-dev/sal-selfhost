@@ -1,0 +1,360 @@
+namespace shell.symbol_parallel
+  use frontend::flat_check::table
+
+  use ir::check_lower
+
+  use ir::elide_apply
+
+  use ir::mir_util
+
+  use prove::cache
+
+  use prove::driver
+
+  use prove::elision
+
+  use prove::hmac
+
+  use prove::invariant_elision
+
+  use prove::keys
+
+  use prove::tier0
+
+  use prove::types
+
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  private record IndexedProvedFacts
+    functionIndex: Int
+    facts: List<ProvedFact>
+  end
+
+  private record WorkerTier0Batch
+    workerSlot: Int
+    entries: List<IndexedProvedFacts>
+  end
+
+  private record Tier0PoolInput
+    functions: List<Own<FirFunction>>
+    index: MirNameIndex<FirFunction>
+    workerCount: Int
+  end
+
+  -- Shared input for assembling release elision facts from a proved FIR module.
+  record ParallelFactsInput
+    index: FlatIndex
+    moduleValue: FirModule
+    report: ProveReport
+    executable: MirModule
+  end
+
+  private function parallelElisionSecret() returns String
+  do
+    return "sal3-release-elision-v4"
+  end
+
+  private function flattenFirFunctions(functions: FirSeq<FirFunction>) returns List<Own<FirFunction>> effects [alloc]
+  do
+    var items: List<Own<FirFunction>> = listNew()
+    var cursor = functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          listPush(edit items, head)
+          cursor = unbox(tail)
+      end
+    end
+    return items
+  end
+
+  private function firSitesHaveObligation(sites: FirSeq<ObligationSite>) returns Bool effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          if siteIsObligation(OwnerFunction, unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function runTier0Worker(input: Tier0PoolInput, workerSlot: Int) returns WorkerTier0Batch effects [alloc]
+  do
+    let count = listLength(input.functions)
+    var entries: List<IndexedProvedFacts> = listNew()
+    var index = workerSlot
+    while index < count
+      let concrete = unbox(listGet(input.functions, index))
+      if not concrete.hasTargetOverrides and firSitesHaveObligation(concrete.sites)
+        let verdicts = tier0Function(input.index, concrete)
+        let facts = provedFacts(ProofOwner(OwnerFunction, concrete.name), concrete.sites, verdicts)
+        if listLength(facts) > 0
+          listPush(edit entries, IndexedProvedFacts(index, facts))
+        end
+      end
+      index = index + input.workerCount
+    end
+    return WorkerTier0Batch(workerSlot, entries)
+  end
+
+  private function reassembleTier0Report(batches: List<Option<WorkerTier0Batch>>, count: Int) returns Option<ProveReport>
+    effects [alloc]
+  do
+    var perFunction: List<List<ProvedFact>> = listNew()
+    for _ in 0..count
+      let emptyFacts: List<ProvedFact> = listNew()
+      listPush(edit perFunction, emptyFacts)
+    end
+    for slot in 0..listLength(batches)
+      match listGet(batches, slot)
+        case None
+          return None
+        case Some(batch)
+          for entryIndex in 0..listLength(batch.entries)
+            let item = listGet(batch.entries, entryIndex)
+            listSet(edit perFunction, item.functionIndex, item.facts)
+          end
+      end
+    end
+    var allFacts: List<ProvedFact> = listNew()
+    for functionIndex in 0..count
+      let facts = listGet(perFunction, functionIndex)
+      for factIndex in 0..listLength(facts)
+        listPush(edit allFacts, listGet(facts, factIndex))
+      end
+    end
+    return Some(ProveReport(listNew(), allFacts, listNew(), listNew(), listNew(), listNew(), newProofCache("")))
+  end
+
+  -- Runs deterministic Tier 0 proving across all FIR functions in parallel, preserving exact module fact order.
+  function parallelProveTier0Module(moduleValue: FirModule, workerCount: Int) returns Option<ProveReport>
+    effects [alloc, concurrent, ffi]
+  do
+    let flatFunctions = flattenFirFunctions(moduleValue.functions)
+    let count = listLength(flatFunctions)
+    if count == 0
+      return Some(ProveReport(listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), newProofCache("")))
+    end
+    let workers = clampWorkerCount(workerCount, count)
+    if workers <= 1
+      return Some(proveTier0Module(moduleValue))
+    end
+    let functionIndex = indexFirFunctions(moduleValue.functions)
+    let poolInput = Tier0PoolInput(flatFunctions, functionIndex, workers)
+    let ownsScheduler = acquireParallelScheduler(workers)
+    var batches: List<Option<WorkerTier0Batch>> = listNew()
+    for _ in 0..workers
+      listPush(edit batches, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<WorkerTier0Batch>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<WorkerTier0Batch>> = ChannelReceiver(handle: channel)
+    var collected = 0
+    scope proveGroup do
+      for workerSlot in 0..workers
+        var workerSender = cloneParallelSender(edit sender)
+        spawn(edit proveGroup, take workerSender) do
+          let produced = own(runTier0Worker(poolInput, workerSlot))
+          select
+            case send(edit workerSender, take produced)
+            case closed
+            case cancelled
+          end
+          closeParallelSender(take workerSender)
+        end
+      end
+      closeParallelSender(take sender)
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let batch = unbox(boxed)
+            listSet(edit batches, batch.workerSlot, Some(batch))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeParallelReceiver(take receiver)
+    releaseParallelScheduler(ownsScheduler)
+    if collected != workers
+      return None
+    end
+    return reassembleTier0Report(batches, count)
+  end
+
+  private function hasOriginText(origins: MirSeq<String>, target: String) returns Bool effects [alloc]
+  do
+    var cursor = origins
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head) == target
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function routineCertifiedOriginsForReport(concrete: FirFunction, facts: List<ProvedFact>) returns MirSeq<String>
+    effects [alloc]
+  do
+    let isGeneric = containsText(concrete.name, "<") or startsWith(concrete.name, "__sal_m_")
+    let index = buildRoutineElisionIndex(facts, concrete.sites)
+    if listLength(facts) == 0 or isGeneric or not index.proofOnlyCertified
+      return MirNil
+    end
+    var origins: MirSeq<String> = MirNil
+    var cursor = concrete.sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let isArithmeticOrCast = startsWith(site.origin, "arith:") or startsWith(site.origin, "cast:")
+          if isArithmeticOrCast and not hasOriginText(origins, site.origin)
+            let certified = indexedOriginCertifiedCount(index, site.origin, Overflow) > 0 or indexedOriginCertifiedCount(index, site.origin, DivZero) > 0 or indexedOriginCertifiedCount(index, site.origin, Cast) > 0
+            if certified
+              origins = MirCons(head: own(site.origin), tail: own(origins))
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return origins
+  end
+
+  -- Extracts certified arithmetic and cast origins from a Tier 0 proof report.
+  function certifiedOriginsFromReport(
+    moduleValue: FirModule,
+    report: ProveReport
+  ) returns MirSeq<CertifiedFunctionOrigins>
+    effects [alloc]
+  do
+    var factCursor = FactCursor(listClone(report.facts), 0)
+    var entries: MirSeq<CertifiedFunctionOrigins> = MirNil
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          let ownedFacts = takeRoutineFacts(edit factCursor, concrete.name)
+          let origins = routineCertifiedOriginsForReport(concrete, ownedFacts)
+          match origins
+            case MirCons(_, _)
+              entries = MirCons(head: own(CertifiedFunctionOrigins(concrete.name, origins)), tail: own(entries))
+            case MirNil
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return entries
+  end
+
+  private function hasProvedSiteAt(sites: MirSeq<ProvedSite>, functionName: String, statementIndex: Int) returns Bool
+    effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if site.functionName == functionName and site.statementIndex == statementIndex
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function mergeExtraElisionSites(base: ProvedFactSet, extraSites: MirSeq<ProvedSite>) returns ProvedFactSet
+    effects [alloc]
+  do
+    match extraSites
+      case MirNil
+        return base
+      else
+    end
+    var sites = base.sites
+    var places: List<String> = listNew()
+    var existing = sites
+    while true
+      match existing
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          listPush(edit places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          existing = unbox(tail)
+      end
+    end
+    var cursor = extraSites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if not hasProvedSiteAt(sites, site.functionName, site.statementIndex)
+            sites = MirCons(own(site), own(sites))
+            listPush(edit places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(places) == 0
+      return base
+    end
+    let hash = if base.currentHash != ""
+      base.currentHash
+    else
+      framedField("invariant", "sealed")
+    end
+    let signature = hmacText(parallelElisionSecret(), "SAL-FACT-MAC\n" + hash + joinText(places, ""))
+    return ProvedFactSet(hash, hash, signature, Some(signature), sites)
+  end
+
+  -- Builds the complete signed release elision fact set for a proved FIR module.
+  function releaseFactsFromParallelReport(input: ParallelFactsInput) returns ProvedFactSet effects [alloc]
+  do
+    let baseFacts = elisionFacts(ElisionInputs(input.moduleValue, input.report, input.executable), parallelElisionSecret())
+    let invariantSites = collectInvariantElisionSites(InvariantElisionInputs(input.index, input.moduleValue, input.report, input.executable))
+    let withInvariants = mergeExtraElisionSites(baseFacts, invariantSites)
+    let gpuSites = prove::gpu_elision::collectGpuBoundsSitesForIndex(input.index, input.executable)
+    return mergeExtraElisionSites(withInvariants, gpuSites)
+  end
+
+  -- Builds GPU-only bounds elision facts when full FIR preparation falls back.
+  function gpuOnlyFactsForModule(index: FlatIndex, executable: MirModule) returns ProvedFactSet effects [alloc]
+  do
+    let gpuSites = prove::gpu_elision::collectGpuBoundsSitesForIndex(index, executable)
+    return mergeExtraElisionSites(noProvedFacts(), gpuSites)
+  end
+end

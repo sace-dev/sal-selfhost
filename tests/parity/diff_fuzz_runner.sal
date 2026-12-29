@@ -1,0 +1,422 @@
+namespace tests.parity.diff_fuzz_runner
+  use tests::parity::conformance_text
+
+  use tests::parity::conformance_system
+
+  use tests::parity::conformance_process
+
+  use tests::parity::conformance_paths
+
+  use tests::parity::conformance_types
+
+  use tests::parity::conformance_fixtures
+
+  use tests::parity::conformance_c11_runtime
+
+  use tests::parity::conformance_hosts
+
+  use tests::parity::diff_fuzz_generator
+
+  -- Seeded multi-backend differential fuzzer for SAL (100% pure SAL).
+  record FuzzOptions
+    errorMessage: String
+    seed: Int
+    caseCount: Int
+    hasOnly: Bool
+    onlyIndex: Int
+    targets: List<String>
+    compiler: String
+    timeoutSeconds: Int
+    profileMode: String
+    optimizeEquivalence: Bool
+    verifyMir: Bool
+    requireTools: Bool
+  end
+
+  record RowTally
+    name: String
+    passed: Int
+    unsupported: Int
+    toolMissing: Int
+    mismatch: Int
+    failed: Int
+  end
+
+  record FailureDetail
+    backend: String
+    verdict: String
+    detail: String
+  end
+
+  record CaseFailure
+    fuzzCase: FuzzCase
+    problems: List<FailureDetail>
+  end
+
+  record FuzzRunContext
+    compiler: String
+    targets: List<String>
+    rootTemporary: String
+    devCacheDirectory: String
+    releaseCacheDirectory: String
+    runtimeObjectPath: String
+    timeoutSeconds: Int
+    verifyMir: Bool
+    optimizeEquivalence: Bool
+  end
+
+  private function defaultFuzzTargets() returns List<String> effects [alloc]
+  do
+    var items: List<String> = listNew()
+    listPush(edit items, "vm")
+    listPush(edit items, "native-dev")
+    listPush(edit items, "native-release")
+    listPush(edit items, "wasm")
+    listPush(edit items, "js")
+    listPush(edit items, "rust")
+    listPush(edit items, "c11")
+    return items
+  end
+
+  private function defaultCompilerPath() returns String effects [alloc, ffi, hw]
+  do
+    match findExecutableOnPath("sal3")
+      case Some(found)
+        return found
+      case None
+        let home = unwrapOr(readEnvironmentVariable("HOME"), "")
+        return home + "/.local/bin/sal3"
+    end
+  end
+
+  private function applyValueOption(edit options: FuzzOptions, flag: String, value: String) effects [alloc]
+  do
+    if flag == "--seed"
+      let parsed = parseSignedInteger(value)
+      if not parsed.isValid
+        options.errorMessage = "invalid --seed integer: " + value
+      else
+        options.seed = parsed.value
+      end
+    else if flag == "--cases" or flag == "--count"
+      let parsed = parseSignedInteger(value)
+      if not parsed.isValid or parsed.value < 0
+        options.errorMessage = "invalid " + flag + " integer: " + value
+      else
+        options.caseCount = parsed.value
+      end
+    else if flag == "--only"
+      let parsed = parseSignedInteger(value)
+      if not parsed.isValid or parsed.value < 0 or parsed.value >= 9223372036854775807
+        options.errorMessage = "invalid --only integer: " + value
+      else
+        options.hasOnly = true
+        options.onlyIndex = parsed.value
+      end
+    else if flag == "--targets" or flag == "--backends"
+      let parsedTargets = parseCommaSeparatedTokens(value)
+      let targetError = validateBackendTargets(parsedTargets)
+      if targetError != ""
+        options.errorMessage = targetError
+      else
+        options.targets = parsedTargets
+      end
+    else if flag == "--compiler"
+      options.compiler = value
+    else if flag == "--timeout"
+      let parsed = parseSignedInteger(value)
+      if not parsed.isValid or parsed.value <= 0 or parsed.value > 86400
+        options.errorMessage = "invalid --timeout integer: " + value + " (expected 1..86400)"
+      else
+        options.timeoutSeconds = parsed.value
+      end
+    else if flag == "--profile"
+      if value != "core" and value != "extended" and value != "auto"
+        options.errorMessage = "invalid --profile value: " + value + " (expected core, extended, or auto)"
+      else
+        options.profileMode = value
+      end
+    end
+  end
+
+  private function parseFuzzOptions(arguments: List<String>) returns FuzzOptions effects [alloc, ffi, hw]
+  do
+    var options = FuzzOptions("", 42, 30, false, 0, defaultFuzzTargets(), defaultCompilerPath(), defaultTimeoutSeconds(), "auto", false, false, false)
+    var index = 1
+    let count = listLength(arguments)
+    while index < count and options.errorMessage == ""
+      let token = listGet(arguments, index)
+      if token == "--seed" or token == "--cases" or token == "--count" or token == "--only" or token == "--targets" or token == "--backends" or token == "--compiler" or token == "--timeout" or token == "--profile"
+        if index + 1 >= count or startsWithText(listGet(arguments, index + 1), "--")
+          options.errorMessage = "missing argument for " + token
+        else
+          applyValueOption(edit options, token, listGet(arguments, index + 1))
+        end
+        index = index + 2
+      else if token == "--opt-equiv"
+        options.optimizeEquivalence = true
+        index = index + 1
+      else if token == "--verify-mir"
+        options.verifyMir = true
+        index = index + 1
+      else if token == "--require-tools"
+        options.requireTools = true
+        index = index + 1
+      else
+        options.errorMessage = "unknown argument: " + token
+      end
+    end
+    if options.errorMessage == "" and options.optimizeEquivalence
+      if not listContainsString(options.targets, "native-dev")
+        listPush(edit options.targets, "native-dev")
+      end
+      if not listContainsString(options.targets, "native-release")
+        listPush(edit options.targets, "native-release")
+      end
+    end
+    return options
+  end
+
+  private function findTargetPosition(targets: List<String>, target: String) returns Int
+  do
+    for index in 0..listLength(targets)
+      if listGet(targets, index) == target
+        return index
+      end
+    end
+    return -1
+  end
+
+  private function recordRowVerdict(edit tallies: List<RowTally>, rowIndex: Int, verdict: String) effects [alloc]
+  do
+    var row = listGet(tallies, rowIndex)
+    if verdict == "PASS"
+      row.passed = row.passed + 1
+    else if verdict == "UNSUPPORTED_EXPLICIT"
+      row.unsupported = row.unsupported + 1
+    else if verdict == "TOOL_MISSING"
+      row.toolMissing = row.toolMissing + 1
+    else if verdict == "MISMATCH"
+      row.mismatch = row.mismatch + 1
+    else
+      row.failed = row.failed + 1
+    end
+    listSet(edit tallies, rowIndex, row)
+  end
+
+  private function evaluateFuzzCase(fuzzCase: FuzzCase, context: FuzzRunContext) returns List<VerdictReport>
+    effects [alloc, ffi, hw]
+  do
+    let caseDirectory = context.rootTemporary + "/case_" + intToString(fuzzCase.caseIndex)
+    createDirectory(caseDirectory)
+    let sourcePath = caseDirectory + "/case_" + intToString(fuzzCase.caseIndex) + ".sal"
+    let _ = writeTextFile(sourcePath, fuzzCase.source)
+    var checkArguments: List<String> = listNew()
+    listPush(edit checkArguments, context.compiler)
+    listPush(edit checkArguments, "check")
+    if context.verifyMir
+      listPush(edit checkArguments, "--verify-mir")
+    end
+    listPush(edit checkArguments, sourcePath)
+    let checkResult = runConformanceCommand(CommandRequest(checkArguments, context.timeoutSeconds, ""))
+    let rowCount = listLength(context.targets) + (if context.optimizeEquivalence
+      1
+    else
+      0
+    end)
+    if checkResult.exitCode != 0
+      let detail = "sal check failed: " + shortDetailText(checkResult.standardOutput + checkResult.standardError, 160)
+      let failOutcome = makeStatusOutcome("FAIL", detail)
+      var failedReports: List<VerdictReport> = listNew()
+      for _ in 0..rowCount
+        listPush(edit failedReports, VerdictReport("FAIL", detail, failOutcome))
+      end
+      return failedReports
+    end
+    var entries: List<EntrySpecification> = listNew()
+    listPush(edit entries, EntrySpecification("fuzzEntry", 0))
+    var outcomes: List<BackendOutcome> = listNew()
+    for index in 0..listLength(context.targets)
+      let backend = listGet(context.targets, index)
+      let backendDirectory = caseDirectory + "/" + backend
+      createDirectory(backendDirectory)
+      let request = BackendRunRequest(context.compiler, sourcePath, entries, backendDirectory, context.devCacheDirectory, context.releaseCacheDirectory, context.runtimeObjectPath, context.timeoutSeconds)
+      let resultList = dispatchBackend(backend, request)
+      listPush(edit outcomes, listGet(resultList, 0))
+    end
+    let vmPosition = findTargetPosition(context.targets, "vm")
+    let devPosition = findTargetPosition(context.targets, "native-dev")
+    let referenceIndex = if vmPosition >= 0
+      vmPosition
+    else if devPosition >= 0
+      devPosition
+    else
+      0
+    end
+    let reference = listGet(outcomes, referenceIndex)
+    var reports: List<VerdictReport> = listNew()
+    for index in 0..listLength(context.targets)
+      let backend = listGet(context.targets, index)
+      let observed = listGet(outcomes, index)
+      listPush(edit reports, matchesReference(ReferenceMatchQuery(backend, observed, reference, 0, true)))
+    end
+    if context.optimizeEquivalence
+      let releasePosition = findTargetPosition(context.targets, "native-release")
+      let releaseOutcome = listGet(outcomes, releasePosition)
+      let devOutcome = listGet(outcomes, devPosition)
+      listPush(edit reports, matchesReference(ReferenceMatchQuery("opt-equiv", releaseOutcome, devOutcome, 0, true)))
+    end
+    return reports
+  end
+
+  private function printFuzzSummary(options: FuzzOptions, tallies: List<RowTally>, familyCounts: Map<String, Int>)
+    effects [alloc, io]
+  do
+    let executed = if options.hasOnly
+      1
+    else
+      options.caseCount
+    end
+    let optText = if options.optimizeEquivalence
+      "true"
+    else
+      "false"
+    end
+    let mirText = if options.verifyMir
+      "true"
+    else
+      "false"
+    end
+    printText("Differential Fuzz Summary (seed=" + intToString(options.seed) + ", cases=" + intToString(executed) + ", opt_equiv=" + optText + ", verify_mir=" + mirText + ")")
+    let header = padRight("Backend", 16) + padRight("PASS", 8) + padRight("UNSUP", 8) + padRight("TOOL_MISSING", 14) + padRight("MISMATCH", 10) + padRight("FAIL", 8)
+    printText(header)
+    printText(repeatCharacter(45, stringLength(header)))
+    for index in 0..listLength(tallies)
+      let row = listGet(tallies, index)
+      printText(padRight(row.name, 16) + padRight(intToString(row.passed), 8) + padRight(intToString(row.unsupported), 8) + padRight(intToString(row.toolMissing), 14) + padRight(intToString(row.mismatch), 10) + padRight(intToString(row.failed), 8))
+    end
+    let allFamilies = allFuzzFamilies()
+    var covered: List<String> = listNew()
+    for index in 0..listLength(allFamilies)
+      let family = listGet(allFamilies, index)
+      if mapHas(familyCounts, family)
+        let seen = mapGet(familyCounts, family)
+        if seen > 0
+          listPush(edit covered, family + ":" + intToString(seen))
+        end
+      end
+    end
+    printText("Families covered: " + intToString(listLength(covered)) + "/" + intToString(listLength(allFamilies)) + " (" + joinStrings(covered, ", ") + ")")
+  end
+
+  function diffFuzzMain() returns Int effects [alloc, ffi, hw, io]
+  do
+    let options = parseFuzzOptions(readCommandLineArguments())
+    if options.errorMessage != ""
+      printText("error: " + options.errorMessage)
+      return 2
+    end
+    if listLength(options.targets) == 0
+      printText("error: target list must not be empty")
+      return 2
+    end
+    if options.verifyMir
+      setEnvironmentVariable("SAL_VERIFY_MIR", "strict")
+    end
+    var rowNames = listClone(options.targets)
+    if options.optimizeEquivalence
+      listPush(edit rowNames, "opt-equiv")
+    end
+    var tallies: List<RowTally> = listNew()
+    for index in 0..listLength(rowNames)
+      listPush(edit tallies, RowTally(listGet(rowNames, index), 0, 0, 0, 0, 0))
+    end
+    var familyCounts: Map<String, Int> = mapNew()
+    var failures: List<CaseFailure> = listNew()
+    let compiler = resolveExecutablePath(options.compiler)
+    let rootTemporary = createTemporaryDirectory("/tmp", "sal-diff-fuzz-")
+    if rootTemporary == ""
+      return 1
+    end
+    let devCache = rootTemporary + "/cache_dev"
+    let releaseCache = rootTemporary + "/cache_release"
+    createDirectory(devCache)
+    createDirectory(releaseCache)
+    let runtimeObject = if listContainsString(options.targets, "c11")
+      ensureRuntimeObject(compiler, devCache, options.timeoutSeconds)
+    else
+      ""
+    end
+    let context = FuzzRunContext(compiler, options.targets, rootTemporary, devCache, releaseCache, runtimeObject, options.timeoutSeconds, options.verifyMir, options.optimizeEquivalence)
+    let startIndex = if options.hasOnly
+      options.onlyIndex
+    else
+      0
+    end
+    let endIndex = if options.hasOnly
+      options.onlyIndex + 1
+    else
+      options.caseCount
+    end
+    var caseIndex = startIndex
+    while caseIndex < endIndex
+      let fuzzCase = generateFuzzCase(options.seed, caseIndex, options.profileMode)
+      for familyIndex in 0..listLength(fuzzCase.families)
+        let family = listGet(fuzzCase.families, familyIndex)
+        let prior = if mapHas(familyCounts, family)
+          mapGet(familyCounts, family)
+        else
+          0
+        end
+        mapSet(edit familyCounts, family, prior + 1)
+      end
+      let verdicts = evaluateFuzzCase(fuzzCase, context)
+      var caseProblems: List<FailureDetail> = listNew()
+      for rowIndex in 0..listLength(verdicts)
+        let report = listGet(verdicts, rowIndex)
+        recordRowVerdict(edit tallies, rowIndex, report.verdict)
+        if report.verdict == "FAIL" or report.verdict == "MISMATCH"
+          listPush(edit caseProblems, FailureDetail(listGet(rowNames, rowIndex), report.verdict, report.detail))
+        end
+      end
+      if listLength(caseProblems) > 0
+        listPush(edit failures, CaseFailure(fuzzCase, caseProblems))
+      end
+      caseIndex = caseIndex + 1
+    end
+    removeDirectoryTree(rootTemporary)
+    printFuzzSummary(options, tallies, familyCounts)
+    var missingBackends: List<String> = listNew()
+    for index in 0..listLength(options.targets)
+      if listGet(tallies, index).toolMissing > 0
+        listPush(edit missingBackends, listGet(options.targets, index))
+      end
+    end
+    if options.requireTools and listLength(missingBackends) > 0
+      printText("\nFAIL: missing toolchain(s) under --require-tools: " + joinStrings(missingBackends, ", "))
+    end
+    if listLength(failures) > 0
+      printText("\n=== DIVERGENCES / FAILURES (" + intToString(listLength(failures)) + " case(s)) ===")
+      let limit = if listLength(failures) < 5
+        listLength(failures)
+      else
+        5
+      end
+      for index in 0..limit
+        let item = listGet(failures, index)
+        printText("\n--- Case " + intToString(item.fuzzCase.caseIndex) + " (seed=" + intToString(item.fuzzCase.seed) + ", profile=" + item.fuzzCase.profile + ", families=" + joinStrings(item.fuzzCase.families, ",") + ") ---")
+        printText("Replay: diff_fuzz_runner --seed " + intToString(item.fuzzCase.seed) + " --only " + intToString(item.fuzzCase.caseIndex) + " --targets " + joinStrings(options.targets, ","))
+        for problemIndex in 0..listLength(item.problems)
+          let problem = listGet(item.problems, problemIndex)
+          printText("  [" + problem.verdict + "] " + problem.backend + ": " + problem.detail)
+        end
+        printText("Reproducer .sal:\n" + item.fuzzCase.source)
+      end
+      return 1
+    end
+    if options.requireTools and listLength(missingBackends) > 0
+      return 1
+    end
+    return 0
+  end
+end

@@ -60,7 +60,9 @@ chmod +x build/sal3
 ./build/sal3 build --release examples/hello_sal.sal -o "$RUNNER_TEMP/hello_rel"
 (rc=0; "$RUNNER_TEMP/hello_rel" || rc=$?; test "$rc" -eq 188)
 
-python3 tests/parity/run_conformance.py \
+./build/sal3 build --entry tests::parity::conformance_runner::conformanceMain \
+  tests/parity/conformance_*.sal -o "$RUNNER_TEMP/conformance_runner"
+"$RUNNER_TEMP/conformance_runner" \
   --require-tools --compiler ./build/sal3 \
   --targets vm,native-dev,native-release,wasm,c11,rust,js,swift
 

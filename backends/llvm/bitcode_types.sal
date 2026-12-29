@@ -1,0 +1,396 @@
+namespace backends.llvm.bitcode_types
+  use types::mir
+
+  use util::text
+
+  use util::text_index
+
+  use backends::llvm::bitcode_stream
+
+  -- LLVM 18-21 opaque-pointer module type table, string table, record layouts,
+  -- global C-string table, and module-level block emitters.
+
+  record StringSliceRange
+    offset: UInt64
+    length: UInt64
+  end
+
+  choice BitcodeTypeKind
+    TypeVoid
+    TypeInteger(bitWidth: UInt64)
+    TypeFloat32
+    TypeFloat64
+    TypeOpaquePointer
+    TypeArray(elementCount: UInt64, elementTypeId: UInt64)
+    TypeNamedStruct(name: String, isPacked: Bool, fieldTypeIds: List<UInt64>)
+    TypeFunction(isVariadic: Bool, returnTypeId: UInt64, parameterTypeIds: List<UInt64>)
+  end
+
+  record BitcodeRecordLayout
+    name: String
+    typeId: UInt64
+    fieldNames: List<String>
+    fieldTypes: List<MirType>
+    fieldTypeIds: List<UInt64>
+    alignCode: UInt64
+  end
+
+  record BitcodeGlobalString
+    symbolName: String
+    text: String
+    arrayTypeId: UInt64
+    valueId: UInt64
+    constantId: UInt64
+  end
+
+  record BitcodeFunctionSlot
+    salName: String
+    symbolName: String
+    functionTypeId: UInt64
+    returnTypeId: UInt64
+    returnMirType: MirType
+    parameterTypes: List<MirType>
+    parameterModes: List<MirParameterMode>
+    isPrototype: Bool
+    valueId: UInt64
+  end
+
+  record BitcodeModuleIndex
+    types: List<BitcodeTypeKind>
+    typeLookup: TextIndex
+    records: List<BitcodeRecordLayout>
+    recordLookup: TextIndex
+    globals: List<BitcodeGlobalString>
+    globalLookup: TextIndex
+    functions: List<BitcodeFunctionSlot>
+    functionLookup: TextIndex
+    exportLookup: TextIndex
+    exportNames: List<String>
+    stringTable: Bytes
+    voidTypeId: UInt64
+    boolTypeId: UInt64
+    byteTypeId: UInt64
+    word32TypeId: UInt64
+    word64TypeId: UInt64
+    float32TypeId: UInt64
+    float64TypeId: UInt64
+    pointerTypeId: UInt64
+    moduleValueCount: UInt64
+    needsRuntimeTrap: Bool
+  end
+
+  function alignCodeFromBytes(alignBytes: UInt64) returns UInt64
+  do
+    if alignBytes <= 1 as UInt64
+      return 1 as UInt64
+    end
+    if alignBytes <= 2 as UInt64
+      return 2 as UInt64
+    end
+    if alignBytes <= 4 as UInt64
+      return 3 as UInt64
+    end
+    if alignBytes <= 8 as UInt64
+      return 4 as UInt64
+    end
+    return 5 as UInt64
+  end
+
+  function alignCodeForMirType(moduleIndex: BitcodeModuleIndex, valueType: MirType) returns UInt64
+  do
+    return match valueType
+      case MirTypeBool
+        1 as UInt64
+      case MirTypeInteger(width)
+        let bits = mirIntegerBits(width) as Int
+        if bits <= 8
+          1 as UInt64
+        else if bits <= 16
+          2 as UInt64
+        else if bits <= 32
+          3 as UInt64
+        else if bits <= 64
+          4 as UInt64
+        else
+          5 as UInt64
+        end
+      case MirTypeFloat32
+        3 as UInt64
+      case MirTypeFloat64
+        4 as UInt64
+      case MirTypeString
+        4 as UInt64
+      case MirTypeRecord(name)
+        let position = textPosition(moduleIndex.recordLookup, name)
+        if position >= 0
+          listGet(moduleIndex.records, position).alignCode
+        else
+          4 as UInt64
+        end
+      case MirTypeArray(element, _)
+        alignCodeForMirType(moduleIndex, unbox(element))
+      else
+        4 as UInt64
+    end
+  end
+
+  function appendStringTable(edit moduleIndex: BitcodeModuleIndex, text: String) returns StringSliceRange effects [alloc]
+  do
+    let startOffset = bytesLength(moduleIndex.stringTable) as UInt64
+    let count = stringLength(text)
+    for index in 0..count
+      bytesPush(edit moduleIndex.stringTable, stringByteAt(text, index) as UInt8)
+    end
+    return StringSliceRange(startOffset, count as UInt64)
+  end
+
+  function registerTypeWithKey(edit moduleIndex: BitcodeModuleIndex, key: String, entry: BitcodeTypeKind) returns UInt64
+    effects [alloc]
+  do
+    let existing = textPosition(moduleIndex.typeLookup, key)
+    if existing >= 0
+      return existing as UInt64
+    end
+    let assigned = listLength(moduleIndex.types)
+    let _ = indexFirstText(edit moduleIndex.typeLookup, key, assigned)
+    listPush(edit moduleIndex.types, entry)
+    return assigned as UInt64
+  end
+
+  function internIntegerType(edit moduleIndex: BitcodeModuleIndex, bitWidth: UInt64) returns UInt64 effects [alloc]
+  do
+    return registerTypeWithKey(edit moduleIndex, "i" + unsignedText(bitWidth as UInt128), TypeInteger(bitWidth))
+  end
+
+  function internArrayType(
+    edit moduleIndex: BitcodeModuleIndex,
+    elementCount: UInt64,
+    elementTypeId: UInt64
+  ) returns UInt64
+    effects [alloc]
+  do
+    let key = "array:" + unsignedText(elementCount as UInt128) + ":" + unsignedText(elementTypeId as UInt128)
+    return registerTypeWithKey(edit moduleIndex, key, TypeArray(elementCount, elementTypeId))
+  end
+
+  function internFunctionType(
+    edit moduleIndex: BitcodeModuleIndex,
+    returnTypeId: UInt64,
+    parameterTypeIds: List<UInt64>
+  ) returns UInt64
+    effects [alloc]
+  do
+    var key = "function:" + unsignedText(returnTypeId as UInt128) + "("
+    for index in 0..listLength(parameterTypeIds)
+      if index > 0
+        key = key + ","
+      end
+      key = key + unsignedText(listGet(parameterTypeIds, index) as UInt128)
+    end
+    key = key + ")"
+    return registerTypeWithKey(edit moduleIndex, key, TypeFunction(false, returnTypeId, parameterTypeIds))
+  end
+
+  function newBitcodeModuleIndex() returns BitcodeModuleIndex effects [alloc]
+  do
+    var moduleIndex = BitcodeModuleIndex(listNew(), newTextIndex(), listNew(), newTextIndex(), listNew(), newTextIndex(), listNew(), newTextIndex(), newTextIndex(), listNew(), bytesNew(), 0 as UInt64, 0 as UInt64, 0 as UInt64, 0 as UInt64, 0 as UInt64, 0 as UInt64, 0 as UInt64, 0 as UInt64, 0 as UInt64, false)
+    moduleIndex.voidTypeId = registerTypeWithKey(edit moduleIndex, "void", TypeVoid)
+    moduleIndex.boolTypeId = internIntegerType(edit moduleIndex, 1 as UInt64)
+    moduleIndex.byteTypeId = internIntegerType(edit moduleIndex, 8 as UInt64)
+    moduleIndex.word32TypeId = internIntegerType(edit moduleIndex, 32 as UInt64)
+    moduleIndex.word64TypeId = internIntegerType(edit moduleIndex, 64 as UInt64)
+    moduleIndex.float32TypeId = registerTypeWithKey(edit moduleIndex, "float", TypeFloat32)
+    moduleIndex.float64TypeId = registerTypeWithKey(edit moduleIndex, "double", TypeFloat64)
+    moduleIndex.pointerTypeId = registerTypeWithKey(edit moduleIndex, "pointer", TypeOpaquePointer)
+    return moduleIndex
+  end
+
+  function lowerMirTypeId(edit moduleIndex: BitcodeModuleIndex, valueType: MirType) returns Result<UInt64, String>
+    effects [alloc]
+  do
+    return match valueType
+      case MirTypeUnit
+        Ok(moduleIndex.voidTypeId)
+      case MirTypeBool
+        Ok(moduleIndex.boolTypeId)
+      case MirTypeInteger(width)
+        let bits = mirIntegerBits(width) as UInt64
+        if bits == 8 as UInt64 or bits == 16 as UInt64 or bits == 32 as UInt64 or bits == 64 as UInt64
+          Ok(internIntegerType(edit moduleIndex, bits))
+        else
+          Err("bitcode backend does not yet support integer width: i" + unsignedText(bits as UInt128))
+        end
+      case MirTypeFloat32
+        Ok(moduleIndex.float32TypeId)
+      case MirTypeFloat64
+        Ok(moduleIndex.float64TypeId)
+      case MirTypeString
+        Ok(moduleIndex.pointerTypeId)
+      case MirTypeRecord(name)
+        let position = textPosition(moduleIndex.recordLookup, name)
+        if position >= 0
+          Ok(listGet(moduleIndex.records, position).typeId)
+        else
+          Err("bitcode backend cannot find record declaration: " + name)
+        end
+      case MirTypeArray(element, length)
+        let elementId = try lowerMirTypeId(edit moduleIndex, unbox(element))
+        Ok(internArrayType(edit moduleIndex, length as UInt64, elementId))
+      case MirTypeSecret(_)
+        Err("bitcode backend does not yet support Secret<T> type")
+      case MirTypeChoice(name)
+        Err("bitcode backend does not yet support choice type: " + name)
+      case MirTypeOwn(_)
+        Err("bitcode backend does not yet support Own<T> type")
+      case MirTypeContainer(name, _)
+        Err("bitcode backend does not yet support container type: " + name)
+      case MirTypeDecimal
+        Err("bitcode backend does not yet support Decimal type")
+      case MirTypeBytes
+        Err("bitcode backend does not yet support Bytes type")
+      case MirTypeHandle
+        Err("bitcode backend does not yet support Handle type")
+      case MirTypeSlice(_)
+        Err("bitcode backend does not yet support Slice<T> type")
+      case MirTypeStringSlice
+        Err("bitcode backend does not yet support StrSlice type")
+    end
+  end
+
+  function registerGlobalString(edit moduleIndex: BitcodeModuleIndex, text: String) returns UInt64 effects [alloc]
+  do
+    let existing = textPosition(moduleIndex.globalLookup, text)
+    if existing >= 0
+      return existing as UInt64
+    end
+    let assigned = listLength(moduleIndex.globals)
+    let _ = indexFirstText(edit moduleIndex.globalLookup, text, assigned)
+    let arrayLength = (stringLength(text) + 1) as UInt64
+    let byteTypeId = moduleIndex.byteTypeId
+    let arrayTypeId = internArrayType(edit moduleIndex, arrayLength, byteTypeId)
+    let symbolName = ".sal.str." + integerText(assigned)
+    listPush(edit moduleIndex.globals, BitcodeGlobalString(symbolName, text, arrayTypeId, assigned as UInt64, 0 as UInt64))
+    return assigned as UInt64
+  end
+
+  function emitIdentificationBlock(edit stream: BitcodeStream, producer: String) effects [alloc]
+  do
+    enterBlock(edit stream, blockIdIdentification(), 3)
+    emitRecordFromText(edit stream, 1 as UInt64, producer)
+    emitSingleRecord(edit stream, 2 as UInt64, 0 as UInt64)
+    exitBlock(edit stream)
+  end
+
+  function emitTypeBlock(edit stream: BitcodeStream, moduleIndex: BitcodeModuleIndex) effects [alloc]
+  do
+    enterBlock(edit stream, blockIdTypeNew(), 4)
+    let count = listLength(moduleIndex.types)
+    emitSingleRecord(edit stream, 1 as UInt64, count as UInt64)
+    for index in 0..count
+      match listGet(moduleIndex.types, index)
+        case TypeVoid
+          emitEmptyRecord(edit stream, 2 as UInt64)
+        case TypeInteger(bitWidth)
+          emitSingleRecord(edit stream, 7 as UInt64, bitWidth)
+        case TypeFloat32
+          emitEmptyRecord(edit stream, 3 as UInt64)
+        case TypeFloat64
+          emitEmptyRecord(edit stream, 4 as UInt64)
+        case TypeOpaquePointer
+          emitSingleRecord(edit stream, 25 as UInt64, 0 as UInt64)
+        case TypeArray(elementCount, elementTypeId)
+          var operands: List<UInt64> = listNew()
+          listPush(edit operands, elementCount)
+          listPush(edit operands, elementTypeId)
+          emitRecord(edit stream, 11 as UInt64, operands)
+        case TypeNamedStruct(name, isPacked, fieldTypeIds)
+          emitRecordFromText(edit stream, 19 as UInt64, name)
+          var operands: List<UInt64> = listNew()
+          let packedFlag = if isPacked
+            1 as UInt64
+          else
+            0 as UInt64
+          end
+          listPush(edit operands, packedFlag)
+          for fieldIndex in 0..listLength(fieldTypeIds)
+            listPush(edit operands, listGet(fieldTypeIds, fieldIndex))
+          end
+          emitRecord(edit stream, 20 as UInt64, operands)
+        case TypeFunction(isVariadic, returnTypeId, parameterTypeIds)
+          var operands: List<UInt64> = listNew()
+          let variadicFlag = if isVariadic
+            1 as UInt64
+          else
+            0 as UInt64
+          end
+          listPush(edit operands, variadicFlag)
+          listPush(edit operands, returnTypeId)
+          for parameterIndex in 0..listLength(parameterTypeIds)
+            listPush(edit operands, listGet(parameterTypeIds, parameterIndex))
+          end
+          emitRecord(edit stream, 21 as UInt64, operands)
+      end
+    end
+    exitBlock(edit stream)
+  end
+
+  function emitModuleDeclarations(edit stream: BitcodeStream, edit moduleIndex: BitcodeModuleIndex) effects [alloc]
+  do
+    for index in 0..listLength(moduleIndex.globals)
+      let globalEntry = listGet(moduleIndex.globals, index)
+      let slice = appendStringTable(edit moduleIndex, globalEntry.symbolName)
+      var operands: List<UInt64> = listNew()
+      listPush(edit operands, slice.offset)
+      listPush(edit operands, slice.length)
+      listPush(edit operands, globalEntry.arrayTypeId)
+      listPush(edit operands, 3 as UInt64)
+      listPush(edit operands, globalEntry.constantId + 1 as UInt64)
+      listPush(edit operands, 9 as UInt64)
+      listPush(edit operands, 1 as UInt64)
+      for _ in 0..9
+        listPush(edit operands, 0 as UInt64)
+      end
+      emitRecord(edit stream, 7 as UInt64, operands)
+    end
+    for index in 0..listLength(moduleIndex.functions)
+      let slot = listGet(moduleIndex.functions, index)
+      let slice = appendStringTable(edit moduleIndex, slot.symbolName)
+      var operands: List<UInt64> = listNew()
+      listPush(edit operands, slice.offset)
+      listPush(edit operands, slice.length)
+      listPush(edit operands, slot.functionTypeId)
+      listPush(edit operands, 0 as UInt64)
+      let prototypeFlag = if slot.isPrototype
+        1 as UInt64
+      else
+        0 as UInt64
+      end
+      listPush(edit operands, prototypeFlag)
+      for _ in 0..14
+        listPush(edit operands, 0 as UInt64)
+      end
+      emitRecord(edit stream, 8 as UInt64, operands)
+    end
+  end
+
+  function emitModuleConstantsBlock(edit stream: BitcodeStream, moduleIndex: BitcodeModuleIndex) effects [alloc]
+  do
+    let count = listLength(moduleIndex.globals)
+    if count == 0
+      return
+    end
+    enterBlock(edit stream, blockIdConstants(), 4)
+    for index in 0..count
+      let globalEntry = listGet(moduleIndex.globals, index)
+      emitSingleRecord(edit stream, 1 as UInt64, globalEntry.arrayTypeId)
+      var byteOperands: List<UInt64> = listNew()
+      let textLength = stringLength(globalEntry.text)
+      for position in 0..textLength
+        listPush(edit byteOperands, stringByteAt(globalEntry.text, position) as UInt64)
+      end
+      listPush(edit byteOperands, 0 as UInt64)
+      emitRecord(edit stream, 8 as UInt64, byteOperands)
+    end
+    exitBlock(edit stream)
+  end
+end

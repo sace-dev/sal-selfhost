@@ -1,0 +1,342 @@
+namespace backends.llvm.builder
+  use types::mir
+
+  -- Fuses `bytesAppend(edit buffer, bytesFromString(text))` patterns into a single
+  -- zero-temporary `@sal_rt_bytes_append_str(buffer, text)` call during LLVM lowering.
+  -- Verifies fused temporaries are dead after the append (except their own `MirDrop`)
+  -- and preserves `Secret<String>` boundaries untouched.
+  private function isPlainStringLeaf(expression: MirExpression) returns Bool
+  do
+    if expression.valueType != MirTypeString
+      return false
+    end
+    match expression.kind
+      case MirExpressionLocal(_)
+        return true
+      case MirExpressionString(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  private function isLocalNamed(expression: MirExpression, targetName: String) returns Bool
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        return name == targetName
+      else
+        return false
+    end
+  end
+
+  private function isSafeDestinationExpression(expression: MirExpression) returns Bool
+  do
+    match expression.kind
+      case MirExpressionLocal(_)
+        return true
+      case MirExpressionField(base, _)
+        return isSafeDestinationExpression(unbox(base))
+      else
+        return false
+    end
+  end
+
+  private function unaryRuntimeArgument(expression: MirExpression, targetSymbol: String) returns Option<MirExpression>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol != targetSymbol
+          return None
+        end
+        match arguments
+          case MirCons(first, rest)
+            match unbox(rest)
+              case MirNil
+                return Some(unbox(first))
+              else
+                return None
+            end
+          case MirNil
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  private record AppendMatch
+    buffer: MirExpression
+    source: MirExpression
+    resultBinding: String
+    resultType: MirType
+    hasBinding: Bool
+    checked: Bool
+  end
+
+  private function matchBytesAppendStatement(statement: MirStatement) returns Option<AppendMatch> effects [alloc]
+  do
+    match statement
+      case MirExpressionStatement(expression)
+        return matchBytesAppendExpression(expression, "", MirTypeUnit)
+      case MirLet(bindingName, bindingType, expression)
+        return matchBytesAppendExpression(expression, bindingName, bindingType)
+      else
+        return None
+    end
+  end
+
+  private function matchBytesAppendExpression(
+    expression: MirExpression,
+    bindingName: String,
+    bindingType: MirType
+  ) returns Option<AppendMatch>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if symbol != "sal_rt_bytes_append"
+          return None
+        end
+        match arguments
+          case MirCons(first, rest)
+            match unbox(rest)
+              case MirCons(second, afterSecond)
+                match unbox(afterSecond)
+                  case MirNil
+                    let hasBinding = stringLength(bindingName) > 0
+                    return Some(AppendMatch(unbox(first), unbox(second), bindingName, bindingType, hasBinding, checked))
+                  else
+                    return None
+                end
+              else
+                return None
+            end
+          case MirNil
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  private function buildFusedAppend(matched: AppendMatch, textSource: MirExpression) returns MirStatement effects [alloc]
+  do
+    let arguments = MirCons(own(matched.buffer), own(MirCons(own(textSource), own(MirNil))))
+    let callExpression = MirExpression(MirExpressionRuntime("sal_rt_bytes_append_str", arguments, matched.checked), matched.resultType)
+    if matched.hasBinding
+      return MirLet(matched.resultBinding, matched.resultType, callExpression)
+    end
+    return MirExpressionStatement(callExpression)
+  end
+
+  private function unwrapSimpleStringTemporary(value: MirExpression) returns Option<MirExpression> effects [alloc]
+  do
+    if value.valueType != MirTypeString
+      return None
+    end
+    match value.kind
+      case MirExpressionString(_)
+        return Some(value)
+      else
+        match unaryRuntimeArgument(value, "sal_rt_str_clone")
+          case Some(inner)
+            if isPlainStringLeaf(inner)
+              return Some(inner)
+            end
+            return None
+          case None
+            return None
+        end
+    end
+  end
+
+  private function tryFuseWrappedAppend(sequence: MirSeq<MirStatement>) returns Option<MirSeq<MirStatement>> effects [alloc]
+  do
+    match sequence
+      case MirCons(stepOne, restOne)
+        match unbox(stepOne)
+          case MirLet(textName, MirTypeString, textValue)
+            let unwrapped = match unwrapSimpleStringTemporary(textValue)
+              case Some(inner)
+                inner
+              case None
+                return None
+            end
+            match unbox(restOne)
+              case MirCons(stepTwo, restTwo)
+                match unbox(stepTwo)
+                  case MirLet(bytesName, MirTypeBytes, bytesValue)
+                    if bytesName == textName
+                      return None
+                    end
+                    let fromArgument = match unaryRuntimeArgument(bytesValue, "sal_rt_bytes_from_str")
+                      case Some(inner)
+                        inner
+                      case None
+                        return None
+                    end
+                    if not isLocalNamed(fromArgument, textName)
+                      return None
+                    end
+                    match unbox(restTwo)
+                      case MirCons(stepThree, restThree)
+                        let matched = match matchBytesAppendStatement(unbox(stepThree))
+                          case Some(found)
+                            found
+                          case None
+                            return None
+                        end
+                        if not isLocalNamed(matched.source, bytesName)
+                          return None
+                        end
+                        if not isSafeDestinationExpression(matched.buffer)
+                          return None
+                        end
+                        if expressionMentionsLocal(matched.buffer, bytesName) or expressionMentionsLocal(matched.buffer, textName)
+                          return None
+                        end
+                        if matched.resultBinding == bytesName or matched.resultBinding == textName
+                          return None
+                        end
+                        let remaining = unbox(restThree)
+                        if blockMentionsLocalOutsideDrop(remaining, bytesName) or blockMentionsLocalOutsideDrop(remaining, textName)
+                          return None
+                        end
+                        let stripped = stripDropOfLocal(stripDropOfLocal(remaining, bytesName), textName)
+                        let fused = buildFusedAppend(matched, unwrapped)
+                        return Some(MirCons(own(fused), own(fuseBlock(stripped))))
+                      case MirNil
+                        return None
+                    end
+                  else
+                    return None
+                end
+              case MirNil
+                return None
+            end
+          else
+            return None
+        end
+      case MirNil
+        return None
+    end
+  end
+
+  private function tryFuseDirectAppend(sequence: MirSeq<MirStatement>) returns Option<MirSeq<MirStatement>> effects [alloc]
+  do
+    match sequence
+      case MirCons(stepOne, restOne)
+        match unbox(stepOne)
+          case MirLet(bytesName, MirTypeBytes, bytesValue)
+            let textSource = match unaryRuntimeArgument(bytesValue, "sal_rt_bytes_from_str")
+              case Some(inner)
+                inner
+              case None
+                return None
+            end
+            if not isPlainStringLeaf(textSource)
+              return None
+            end
+            match unbox(restOne)
+              case MirCons(stepTwo, restTwo)
+                let matched = match matchBytesAppendStatement(unbox(stepTwo))
+                  case Some(found)
+                    found
+                  case None
+                    return None
+                end
+                if not isLocalNamed(matched.source, bytesName)
+                  return None
+                end
+                if not isSafeDestinationExpression(matched.buffer)
+                  return None
+                end
+                if expressionMentionsLocal(matched.buffer, bytesName) or matched.resultBinding == bytesName
+                  return None
+                end
+                let remaining = unbox(restTwo)
+                if blockMentionsLocalOutsideDrop(remaining, bytesName)
+                  return None
+                end
+                let stripped = stripDropOfLocal(remaining, bytesName)
+                let fused = buildFusedAppend(matched, textSource)
+                return Some(MirCons(own(fused), own(fuseBlock(stripped))))
+              case MirNil
+                return None
+            end
+          else
+            return None
+        end
+      case MirNil
+        return None
+    end
+  end
+
+  private function fuseNestedStatement(statement: MirStatement) returns MirStatement effects [alloc]
+  do
+    match matchBytesAppendStatement(statement)
+      case Some(matched)
+        match unaryRuntimeArgument(matched.source, "sal_rt_bytes_from_str")
+          case Some(textSource)
+            if isPlainStringLeaf(textSource) and isSafeDestinationExpression(matched.buffer)
+              return buildFusedAppend(matched, textSource)
+            end
+          case None
+        end
+      case None
+    end
+    match statement
+      case MirIf(condition, thenBody, elseBody)
+        return MirIf(condition, fuseBlock(thenBody), fuseBlock(elseBody))
+      case MirWhile(condition, loopBody)
+        return MirWhile(condition, fuseBlock(loopBody))
+      case MirMatch(scrutinee, arms)
+        return MirMatch(scrutinee, fuseArms(arms))
+      else
+        return statement
+    end
+  end
+
+  private function fuseArms(arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    match arms
+      case MirNil
+        return MirNil
+      case MirCons(head, tail)
+        let arm = unbox(head)
+        let updated = MirArm(arm.pattern, fuseBlock(arm.body))
+        return MirCons(own(updated), own(fuseArms(unbox(tail))))
+    end
+  end
+
+  private function fuseBlock(body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    match body
+      case MirNil
+        return MirNil
+      case MirCons(head, tail)
+        match tryFuseWrappedAppend(body)
+          case Some(rewritten)
+            return rewritten
+          case None
+        end
+        match tryFuseDirectAppend(body)
+          case Some(rewritten)
+            return rewritten
+          case None
+        end
+        let updated = fuseNestedStatement(unbox(head))
+        return MirCons(own(updated), own(fuseBlock(unbox(tail))))
+    end
+  end
+
+  function fuseBytesAppendStrings(body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    if not blockUsesBytesFromString(body)
+      return body
+    end
+    return fuseBlock(body)
+  end
+end

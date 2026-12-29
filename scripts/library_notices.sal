@@ -1,0 +1,246 @@
+namespace scripts.library_notices
+  use util::text
+
+  use util::text_index
+
+  use stdlib::json
+
+  use tests::bootstrap::host_support
+
+  use scripts::notice_collector
+
+  private function runInCrate(command: String) returns Option<String> effects [alloc, ffi, hw]
+  do
+    let capture = runShellCapture("cd runtime/stdlib_ffi && " + command)
+    if capture.exitCode != 0
+      writeStderrLine("library_notices: command failed (" + integerText(capture.exitCode) + "): " + command)
+      return None
+    end
+    return Some(capture.output)
+  end
+
+  private function detectRustHost() returns Option<String> effects [alloc, ffi, hw]
+  do
+    let output = match runInCrate("rustc -vV")
+      case Some(text)
+        text
+      case None
+        return None
+    end
+    let lines = splitText(output, "\n")
+    for index in 0..listLength(lines)
+      let line = trimWhitespace(listGet(lines, index))
+      if startsWith(line, "host: ")
+        return Some(trimWhitespace(sliceTextBounds(line, 6, stringLength(line))))
+      end
+    end
+    writeStderrLine("library_notices: rustc -vV missing host line")
+    return None
+  end
+
+  private function jsonStringField(document: JsonDoc, objectId: Int, fieldName: String) returns String effects [alloc]
+  do
+    match objectGet(document, objectId, fieldName)
+      case Some(valueId)
+        match asString(document, valueId)
+          case Some(text)
+            return text
+          case None
+            return ""
+        end
+      case None
+        return ""
+    end
+  end
+
+  private function parsePackageHasExternalSource(document: JsonDoc, packageId: Int, label: String) returns Option<Bool>
+    effects [alloc, ffi, hw]
+  do
+    let sourceId = match objectGet(document, packageId, "source")
+      case Some(identifier)
+        identifier
+      case None
+        writeStderrLine("library_notices: cargo metadata package missing required source field: " + label)
+        return None
+    end
+    match kind(document, sourceId)
+      case Some(JsonKind::Null)
+        return Some(false)
+      case Some(JsonKind::Str)
+        return Some(true)
+      else
+        writeStderrLine("library_notices: cargo metadata package has unexpected source type: " + label)
+        return None
+    end
+  end
+
+  private function collectLinkedCrates(hostTriple: String) returns Option<List<CrateRecord>> effects [alloc, ffi, hw]
+  do
+    let treeOutput = match runInCrate("cargo tree --locked --target " + shellQuote(hostTriple) + " --edges normal,no-proc-macro --prefix none --format '{p}'")
+      case Some(text)
+        text
+      case None
+        return None
+    end
+    var linkedKeys: List<String> = listNew()
+    let treeLines = splitText(treeOutput, "\n")
+    for index in 0..listLength(treeLines)
+      let parts = words(listGet(treeLines, index))
+      if listLength(parts) >= 2
+        insertSortedUnique(edit linkedKeys, listGet(parts, 0) + " " + listGet(parts, 1))
+      end
+    end
+    let metadataText = match runInCrate("cargo metadata --locked --filter-platform " + shellQuote(hostTriple) + " --format-version 1")
+      case Some(text)
+        text
+      case None
+        return None
+    end
+    let document = match parse(metadataText)
+      case Ok(parsed)
+        parsed
+      case Err(_)
+        writeStderrLine("library_notices: failed to parse cargo metadata JSON")
+        return None
+    end
+    let packagesId = match objectGet(document, root(document), "packages")
+      case Some(identifier)
+        identifier
+      case None
+        writeStderrLine("library_notices: cargo metadata missing packages")
+        return None
+    end
+    let packageCount = match arrayLen(document, packagesId)
+      case Some(count)
+        count
+      case None
+        return None
+    end
+    var allCrates: List<CrateRecord> = listNew()
+    var crateIndex = newTextIndex()
+    var hasSource: List<Bool> = listNew()
+    for index in 0..packageCount
+      match stdlib::json::arrayGet(document, packagesId, index)
+        case Some(packageId)
+          let name = jsonStringField(document, packageId, "name")
+          let version = jsonStringField(document, packageId, "version")
+          let key = name + " v" + version
+          let externalSource = match parsePackageHasExternalSource(document, packageId, key)
+            case Some(flag)
+              flag
+            case None
+              return None
+          end
+          let position = listLength(allCrates)
+          let _ = indexFirstText(edit crateIndex, key, position)
+          listPush(edit allCrates, CrateRecord(name, version, jsonStringField(document, packageId, "license"), jsonStringField(document, packageId, "repository"), jsonStringField(document, packageId, "manifest_path"), jsonStringField(document, packageId, "license_file")))
+          listPush(edit hasSource, externalSource)
+        case None
+          let _ = 0
+      end
+    end
+    var selected: List<CrateRecord> = listNew()
+    for index in 0..listLength(linkedKeys)
+      let key = listGet(linkedKeys, index)
+      let foundPosition = textPosition(crateIndex, key)
+      if foundPosition < 0
+        writeStderrLine("library_notices: cargo metadata does not know " + key)
+        return None
+      end
+      if listGet(hasSource, foundPosition)
+        listPush(edit selected, listGet(allCrates, foundPosition))
+      end
+    end
+    return Some(selected)
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    let arguments = cliArguments()
+    if listLength(arguments) != 2
+      writeStderrLine("usage: library_notices FOLDER")
+      return 1
+    end
+    let folder = listGet(arguments, 1)
+    let hostTriple = match detectRustHost()
+      case Some(triple)
+        triple
+      case None
+        return 1
+    end
+    let crates = match collectLinkedCrates(hostTriple)
+      case Some(items)
+        items
+      case None
+        return 1
+    end
+    let groups = match buildNoticeGroups(crates)
+      case Some(items)
+        items
+      case None
+        return 1
+    end
+    let sqlite = extractSqliteNotice(crates)
+    if sqlite.errorMessage != ""
+      writeStderrLine("library_notices: " + sqlite.errorMessage)
+      return 1
+    end
+    let rule = repeatText("=", 80)
+    var lines: List<String> = listNew()
+    listPush(edit lines, "libsal_stdlib_ffi.a, the Rust library behind the hosted standard library of SAL, contains:")
+    listPush(edit lines, "")
+    for index in 0..listLength(crates)
+      let crate = listGet(crates, index)
+      let suffix = if crate.repository != ""
+        " " + crate.repository
+      else
+        ""
+      end
+      listPush(edit lines, "  " + crate.name + " " + crate.version + ": " + crate.license + suffix)
+    end
+    listPush(edit lines, "  " + sqlite.heading)
+    listPush(edit lines, "  the Rust standard library: see rust-standard-library.html")
+    listPush(edit lines, "")
+    for index in 0..listLength(groups)
+      let group = listGet(groups, index)
+      listPush(edit lines, rule)
+      listPush(edit lines, "For " + joinText(group.labels, ", ") + ":")
+      listPush(edit lines, "")
+      listPush(edit lines, group.text)
+      listPush(edit lines, "")
+    end
+    listPush(edit lines, rule)
+    listPush(edit lines, "For " + sqlite.heading + ":")
+    listPush(edit lines, "")
+    listPush(edit lines, sqlite.dedication)
+    listPush(edit lines, "")
+    let sysrootText = match runInCrate("rustc --print sysroot")
+      case Some(text)
+        trimWhitespace(listGet(splitText(text, "\n"), 0))
+      case None
+        return 1
+    end
+    let standardPath = sysrootText + "/share/doc/rust/COPYRIGHT-library.html"
+    let standardBytes = match readFileBytes(standardPath)
+      case Some(data)
+        data
+      case None
+        writeStderrLine("library_notices: the Rust toolchain has no COPYRIGHT-library.html")
+        return 1
+    end
+    if runShellStatus("mkdir -p " + shellQuote(folder)) != 0
+      writeStderrLine("library_notices: cannot create " + folder)
+      return 1
+    end
+    if not writeFileText(folder + "/crates.txt", joinText(lines, "\n"))
+      writeStderrLine("library_notices: cannot write " + folder + "/crates.txt")
+      return 1
+    end
+    if not writeFileBytes(folder + "/rust-standard-library.html", standardBytes)
+      writeStderrLine("library_notices: cannot write " + folder + "/rust-standard-library.html")
+      return 1
+    end
+    printText("library_notices: " + integerText(listLength(crates)) + " crates, " + integerText(listLength(groups)) + " texts")
+    return 0
+  end
+end

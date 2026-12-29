@@ -1,0 +1,329 @@
+namespace tests.ci.check_perf_gate
+  use util::text
+
+  use tests::bootstrap::host_support
+
+  use tests::ci::shard_determinism
+
+  private record GateOptions
+    compiler: String
+    trials: Int
+    minimumLinesMilliPerSecond: Int
+    minimumTokensMilliPerSecond: Int
+    minimumSingleLinesMilliPerSecond: Int
+    minimumEmitLinesMilliPerSecond: Int
+    maximumRssMilliMib: Int
+    maximumEmitRssMilliMib: Int
+    measureChildMode: Bool
+    measureJobs: String
+    measureCommand: String
+    usageError: String
+  end
+
+  private record ChildRunRequest
+    jobsSetting: String
+    innerCommand: String
+  end
+
+  private record RunMetrics
+    elapsedMicros: Int
+    rssBytes: Int
+  end
+
+  private function invalidOptions(message: String) returns GateOptions
+  do
+    return GateOptions("", 0, 0, 0, 0, 0, 0, 0, false, "", "", message)
+  end
+
+  private function parseGateOptions(arguments: List<String>) returns GateOptions effects [alloc, ffi, hw]
+  do
+    var compiler = resolveCompiler("sal3")
+    var trials = 3
+    var minimumLines = 100000000
+    var minimumTokens = 700000000
+    var minimumSingleLines = 50000000
+    var minimumEmitLines = 10000000
+    var maximumRss = 768000
+    var maximumEmitRss = 1536000
+    let total = listLength(arguments)
+    if total >= 2 and listGet(arguments, 1) == "--measure-child"
+      if total != 4
+        return invalidOptions("--measure-child requires exactly 2 arguments")
+      end
+      return GateOptions(compiler, trials, minimumLines, minimumTokens, minimumSingleLines, minimumEmitLines, maximumRss, maximumEmitRss, true, listGet(arguments, 2), listGet(arguments, 3), "")
+    end
+    var index = 1
+    while index < total
+      let flag = listGet(arguments, index)
+      if index + 1 >= total
+        return invalidOptions("missing value for " + flag)
+      end
+      let value = listGet(arguments, index + 1)
+      if flag == "--compiler"
+        compiler = value
+      else if flag == "--trials"
+        match parseNonNegativeInteger(value)
+          case Some(parsed)
+            if parsed <= 0
+              return invalidOptions("--trials must be positive")
+            end
+            trials = parsed
+          case None
+            return invalidOptions("invalid integer for --trials: " + value)
+        end
+      else
+        let scaled = match parseScaledThreshold(value)
+          case Some(parsed)
+            parsed
+          case None
+            return invalidOptions("invalid numeric value for " + flag + ": " + value)
+        end
+        if flag == "--min-lines-per-sec"
+          minimumLines = scaled
+        else if flag == "--min-tokens-per-sec"
+          minimumTokens = scaled
+        else if flag == "--min-single-lines-per-sec"
+          minimumSingleLines = scaled
+        else if flag == "--min-emit-lines-per-sec"
+          minimumEmitLines = scaled
+        else if flag == "--max-rss-mib"
+          maximumRss = scaled
+        else if flag == "--max-emit-rss-mib"
+          maximumEmitRss = scaled
+        else
+          return invalidOptions("unknown option: " + flag)
+        end
+      end
+
+      index = index + 2
+    end
+    return GateOptions(compiler, trials, minimumLines, minimumTokens, minimumSingleLines, minimumEmitLines, maximumRss, maximumEmitRss, false, "", "", "")
+  end
+
+  private function collectBootstrapSources() returns Option<List<String>> effects [alloc, ffi, hw]
+  do
+    let capture = runShellCapture("bash tests/bootstrap/bootstrap.sh --dry-run")
+    if capture.exitCode != 0
+      writeStderrLine("FAIL perf-gate: bootstrap.sh --dry-run exited " + integerText(capture.exitCode))
+      return None
+    end
+    var files: List<String> = listNew()
+    let lines = splitText(capture.output, "\n")
+    for index in 0..listLength(lines)
+      let line = trimWhitespace(listGet(lines, index))
+      if line != ""
+        listPush(edit files, line)
+      end
+    end
+    return Some(files)
+  end
+
+  private function measureCommandIsolated(selfPath: String, request: ChildRunRequest) returns Option<RunMetrics>
+    effects [alloc, ffi, hw]
+  do
+    let wrapped = shellQuote(selfPath) + " --measure-child " + shellQuote(request.jobsSetting) + " " + shellQuote(request.innerCommand)
+    let capture = runShellCapture(wrapWithTimeout(195, wrapped))
+    if capture.exitCode != 0
+      writeStderrLine("FAIL perf-gate: command exited " + integerText(capture.exitCode) + "\n" + trimWhitespace(capture.output))
+      return None
+    end
+    let cleaned = trimWhitespace(capture.output)
+    let rawLines = splitText(cleaned, "\n")
+    var lastLine = ""
+    for index in 0..listLength(rawLines)
+      let candidate = trimWhitespace(listGet(rawLines, index))
+      if candidate != ""
+        lastLine = candidate
+      end
+    end
+    let fields = words(lastLine)
+    if listLength(fields) < 2
+      writeStderrLine("FAIL perf-gate: malformed child measurement output: " + lastLine)
+      return None
+    end
+    match parseNonNegativeInteger(listGet(fields, 0))
+      case Some(elapsedMicros)
+        match parseNonNegativeInteger(listGet(fields, 1))
+          case Some(rssRaw)
+            let rssBytes = if isDarwinHost()
+              rssRaw
+            else
+              rssRaw * 1024
+            end
+            return Some(RunMetrics(elapsedMicros, rssBytes))
+          case None
+            return None
+        end
+      case None
+        return None
+    end
+  end
+
+  private record RateSample
+    count: Int
+    elapsedMicros: Int
+  end
+
+  private function rateBelowThreshold(sample: RateSample, minimumMilliPerSecond: Int) returns Bool
+  do
+    let leftSide: Int128 = sample.count as Int128 * 1000000000 as Int128
+    let rightSide: Int128 = minimumMilliPerSecond as Int128 * sample.elapsedMicros as Int128
+    return leftSide < rightSide
+  end
+
+  private function rssAboveThreshold(rssBytes: Int, maximumMilliMib: Int) returns Bool
+  do
+    let leftSide: Int128 = rssBytes as Int128 * 1000 as Int128
+    let rightSide: Int128 = maximumMilliMib as Int128 * 1048576 as Int128
+    return leftSide > rightSide
+  end
+
+  private function runGateBenchmarks(options: GateOptions, selfPath: String) returns Int effects [alloc, ffi, hw, io]
+  do
+    let files = match collectBootstrapSources()
+      case Some(items)
+        items
+      case None
+        return 1
+    end
+    if listLength(files) == 0
+      writeStderrLine("FAIL perf-gate: bootstrap.sh --dry-run returned no files")
+      return 1
+    end
+    var totalLines = 0
+    var totalTokens = 0
+    for index in 0..listLength(files)
+      let filePath = listGet(files, index)
+      match readFileText(filePath)
+        case Some(content)
+          let counts = countFileTokens(content)
+          totalLines = totalLines + counts.lines
+          totalTokens = totalTokens + counts.tokens
+        case None
+          writeStderrLine("FAIL perf-gate: cannot read source file " + filePath)
+          return 1
+      end
+    end
+    let quotedFiles = joinQuotedPaths(files)
+    let checkCommand = shellQuote(options.compiler) + " check" + quotedFiles
+    let warmup = match measureCommandIsolated(selfPath, ChildRunRequest("auto", checkCommand))
+      case Some(metrics)
+        metrics
+      case None
+        return 1
+    end
+    var bestAutoMicros = 999999999999
+    var peakCheckRssBytes = warmup.rssBytes
+    for trial in 0..options.trials
+      let sample = match measureCommandIsolated(selfPath, ChildRunRequest("auto", checkCommand))
+        case Some(metrics)
+          metrics
+        case None
+          return 1
+      end
+      if sample.elapsedMicros < bestAutoMicros
+        bestAutoMicros = sample.elapsedMicros
+      end
+      if sample.rssBytes > peakCheckRssBytes
+        peakCheckRssBytes = sample.rssBytes
+      end
+    end
+    let singleRun = match measureCommandIsolated(selfPath, ChildRunRequest("1", shellQuote(options.compiler) + " check -j 1" + quotedFiles))
+      case Some(metrics)
+        metrics
+      case None
+        return 1
+    end
+    if singleRun.rssBytes > peakCheckRssBytes
+      peakCheckRssBytes = singleRun.rssBytes
+    end
+    let emitRun = match measureCommandIsolated(selfPath, ChildRunRequest("auto", shellQuote(options.compiler) + " emit llvm --shards 64" + quotedFiles))
+      case Some(metrics)
+        metrics
+      case None
+        return 1
+    end
+    let linesPerSec = totalLines * 1000000 / bestAutoMicros
+    let tokensPerSec = totalTokens * 1000000 / bestAutoMicros
+    let singleLinesPerSec = totalLines * 1000000 / singleRun.elapsedMicros
+    let emitLinesPerSec = totalLines * 1000000 / emitRun.elapsedMicros
+    let checkRssMibTenths = peakCheckRssBytes * 10 / 1048576
+    let emitRssMibTenths = emitRun.rssBytes * 10 / 1048576
+    printText("PERF sal3 (" + integerText(listLength(files)) + " files, " + integerText(totalLines) + " lines, " + integerText(totalTokens) + " tok): auto=" + integerText(bestAutoMicros / 1000) + "ms (" + integerText(linesPerSec) + " l/s, " + integerText(tokensPerSec) + " t/s), j1=" + integerText(singleRun.elapsedMicros / 1000) + "ms (" + integerText(singleLinesPerSec) + " l/s), emit64=" + integerText(emitRun.elapsedMicros / 1000) + "ms (" + integerText(emitLinesPerSec) + " l/s), check_rss=" + integerText(checkRssMibTenths / 10) + "." + integerText(checkRssMibTenths % 10) + " MiB, emit_rss=" + integerText(emitRssMibTenths / 10) + "." + integerText(emitRssMibTenths % 10) + " MiB")
+    var failures: List<String> = listNew()
+    if rateBelowThreshold(RateSample(totalLines, bestAutoMicros), options.minimumLinesMilliPerSecond)
+      listPush(edit failures, "auto l/s " + integerText(linesPerSec) + " < " + integerText(options.minimumLinesMilliPerSecond / 1000))
+    end
+    if rateBelowThreshold(RateSample(totalTokens, bestAutoMicros), options.minimumTokensMilliPerSecond)
+      listPush(edit failures, "auto t/s " + integerText(tokensPerSec) + " < " + integerText(options.minimumTokensMilliPerSecond / 1000))
+    end
+    if rateBelowThreshold(RateSample(totalLines, singleRun.elapsedMicros), options.minimumSingleLinesMilliPerSecond)
+      listPush(edit failures, "j1 l/s " + integerText(singleLinesPerSec) + " < " + integerText(options.minimumSingleLinesMilliPerSecond / 1000))
+    end
+    if rateBelowThreshold(RateSample(totalLines, emitRun.elapsedMicros), options.minimumEmitLinesMilliPerSecond)
+      listPush(edit failures, "emit64 l/s " + integerText(emitLinesPerSec) + " < " + integerText(options.minimumEmitLinesMilliPerSecond / 1000))
+    end
+    if rssAboveThreshold(peakCheckRssBytes, options.maximumRssMilliMib)
+      listPush(edit failures, "check_rss " + integerText(checkRssMibTenths / 10) + "." + integerText(checkRssMibTenths % 10) + " MiB > " + integerText(options.maximumRssMilliMib / 1000) + " MiB")
+    end
+    if rssAboveThreshold(emitRun.rssBytes, options.maximumEmitRssMilliMib)
+      listPush(edit failures, "emit_rss " + integerText(emitRssMibTenths / 10) + "." + integerText(emitRssMibTenths % 10) + " MiB > " + integerText(options.maximumEmitRssMilliMib / 1000) + " MiB")
+    end
+    if not checkShardDeterminism(options.compiler)
+      return 1
+    end
+    if listLength(failures) > 0
+      writeStderrLine("FAIL perf-gate: " + joinText(failures, "; "))
+      return 1
+    end
+    printText("PASS perf-gate: auto, -j 1, emit --shards 64, check/emit RSS, and shard determinism within thresholds")
+    return 0
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    let arguments = cliArguments()
+    let options = parseGateOptions(arguments)
+    if options.usageError != ""
+      writeStderrLine("FAIL perf-gate: " + options.usageError)
+      return 2
+    end
+    if options.measureChildMode
+      let wrapped = "SAL_JOBS=" + shellQuote(options.measureJobs) + " LC_ALL=C " + options.measureCommand + " >/dev/null"
+      match measureShellCommand(wrapWithTimeout(180, wrapped))
+        case None
+          writeStderrLine("FAIL perf-gate: failed to collect monotonic time or peak RSS")
+          return 1
+        case Some(measured)
+          if measured.exitCode != 0
+            return measured.exitCode
+          end
+          printText(integerText(measured.elapsedMicros) + " " + integerText(measured.peakRssRaw))
+          return 0
+      end
+    end
+    let selfPath = if listLength(arguments) > 0
+      listGet(arguments, 0)
+    else
+      "check_perf_gate"
+    end
+    return runGateBenchmarks(options, selfPath)
+  end
+
+  test "check_perf_gate tokenizes 1..10 cleanly and rejects malformed numeric flags" effects [alloc]
+  do
+    let counts = countFileTokens("for index in 1..10\n")
+    assertEq(counts.lines, 1)
+    assertEq(counts.tokens, 7)
+    assert(isNone(parseScaledThreshold("abc")))
+    assert(isNone(parseScaledThreshold("12.")))
+    assert(isNone(parseScaledThreshold("768.1234")))
+    assert(isNone(parseScaledThreshold("9223372036854775.808")))
+    assertEq(parseScaledThreshold("9223372036854775.807"), Some(9223372036854775807))
+    assert(isNone(parseNonNegativeInteger("99999999999999999999")))
+    assertEq(parseNonNegativeInteger("9223372036854775807"), Some(9223372036854775807))
+    assertEq(parseScaledThreshold("768.5"), Some(768500))
+    assert(rssAboveThreshold(768 * 1048576 + 1, 768000))
+    assert(not rssAboveThreshold(768 * 1048576, 768000))
+  end
+end

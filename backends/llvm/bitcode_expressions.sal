@@ -1,0 +1,376 @@
+namespace backends.llvm.bitcode_expressions
+  use types::mir
+
+  use util::text
+
+  use util::text_index
+
+  use backends::llvm::bitcode_types
+
+  use backends::llvm::bitcode_instructions
+
+  use backends::llvm::bitcode_guards
+
+  use backends::llvm::bitcode_operations
+
+  -- MIR expression and place lowering to buffered LLVM bitcode instructions.
+
+  record PlaceAddress
+    pointerValue: BitcodeValue
+    valueType: MirType
+    typeId: UInt64
+    alignCode: UInt64
+  end
+
+  private function lookupFieldIndex(layout: BitcodeRecordLayout, fieldName: String) returns Int
+  do
+    for index in 0..listLength(layout.fieldNames)
+      if listGet(layout.fieldNames, index) == fieldName
+        return index
+      end
+    end
+    return -1
+  end
+
+  private function findRecordLayout(
+    moduleIndex: BitcodeModuleIndex,
+    valueType: MirType
+  ) returns Result<BitcodeRecordLayout, String>
+    effects [alloc]
+  do
+    return match valueType
+      case MirTypeRecord(name)
+        let position = textPosition(moduleIndex.recordLookup, name)
+        if position >= 0
+          Ok(listGet(moduleIndex.records, position))
+        else
+          Err("bitcode backend missing record layout for: " + name)
+        end
+      else
+        Err("bitcode backend expected record type for field access")
+    end
+  end
+
+  function lowerPlaceAddress(
+    edit moduleIndex: BitcodeModuleIndex,
+    edit draft: BitcodeFunctionDraft,
+    place: MirPlace
+  ) returns Result<PlaceAddress, String>
+    effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, _)
+        match backends::llvm::bitcode_guards::lookupLocalSlot(draft, name)
+          case Some(slot)
+            return Ok(PlaceAddress(slot.slotValue, slot.valueType, slot.typeId, slot.alignCode))
+          case None
+            return Err("bitcode backend cannot resolve local place: " + name)
+        end
+      case PlaceField(baseBox, fieldName, fieldValueType)
+        let baseAddress = try lowerPlaceAddress(edit moduleIndex, edit draft, unbox(baseBox))
+        let layout = try findRecordLayout(moduleIndex, baseAddress.valueType)
+        let fieldIndex = lookupFieldIndex(layout, fieldName)
+        if fieldIndex < 0
+          return Err("bitcode backend cannot find field `" + fieldName + "` in record `" + layout.name + "`")
+        end
+        let zeroIndex = internConstant(edit draft, moduleIndex.word32TypeId, ConstantSignedInteger(0 as Int64))
+        let fieldOffset = internConstant(edit draft, moduleIndex.word32TypeId, ConstantSignedInteger(fieldIndex as Int64))
+        var indices: List<BitcodeValue> = listNew()
+        listPush(edit indices, zeroIndex)
+        listPush(edit indices, fieldOffset)
+        let pointerValue = appendInstruction(edit draft, GetElementPointerInstruction(layout.typeId, baseAddress.pointerValue, indices))
+        let fieldTypeId = listGet(layout.fieldTypeIds, fieldIndex)
+        let fieldAlign = alignCodeForMirType(moduleIndex, fieldValueType)
+        return Ok(PlaceAddress(pointerValue, fieldValueType, fieldTypeId, fieldAlign))
+    end
+  end
+
+  private function lowerRecordExpression(
+    edit moduleIndex: BitcodeModuleIndex,
+    edit draft: BitcodeFunctionDraft,
+    expression: MirExpression
+  ) returns Result<BitcodeValue, String>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRecord(name, fields)
+        let position = textPosition(moduleIndex.recordLookup, name)
+        if position < 0
+          return Err("bitcode backend unknown record constructor: " + name)
+        end
+        let layout = listGet(moduleIndex.records, position)
+        var aggregate = internConstant(edit draft, layout.typeId, ConstantNull)
+        var cursor = fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let fieldItem = unbox(head)
+              let fieldIndex = lookupFieldIndex(layout, fieldItem.name)
+              if fieldIndex < 0
+                return Err("bitcode backend unknown field in constructor: " + fieldItem.name)
+              end
+              let fieldValue = try lowerExpression(edit moduleIndex, edit draft, fieldItem.value)
+              aggregate = appendInstruction(edit draft, InsertValueInstruction(aggregate, fieldValue, fieldIndex as UInt64))
+              cursor = unbox(tail)
+          end
+        end
+        return Ok(aggregate)
+      else
+        return Err("bitcode backend expected record constructor")
+    end
+  end
+
+  private function lowerArrayLiteralExpression(
+    edit moduleIndex: BitcodeModuleIndex,
+    edit draft: BitcodeFunctionDraft,
+    expression: MirExpression
+  ) returns Result<BitcodeValue, String>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionArrayLiteral(elements)
+        let arrayTypeId = try lowerMirTypeId(edit moduleIndex, expression.valueType)
+        var aggregate = internConstant(edit draft, arrayTypeId, ConstantNull)
+        var elementIndex = 0 as UInt64
+        var cursor = elements
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let elementValue = try lowerExpression(edit moduleIndex, edit draft, unbox(head))
+              aggregate = appendInstruction(edit draft, InsertValueInstruction(aggregate, elementValue, elementIndex))
+              elementIndex = elementIndex + 1 as UInt64
+              cursor = unbox(tail)
+          end
+        end
+        return Ok(aggregate)
+      else
+        return Err("bitcode backend expected array literal")
+    end
+  end
+
+  private function lowerArrayGetExpression(
+    edit moduleIndex: BitcodeModuleIndex,
+    edit draft: BitcodeFunctionDraft,
+    expression: MirExpression
+  ) returns Result<BitcodeValue, String>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionArrayGet(arrayBox, indexBox)
+        let arrayExpression = unbox(arrayBox)
+        let indexExpression = unbox(indexBox)
+        let arrayLength = match arrayExpression.valueType
+          case MirTypeArray(elementBox, length)
+            if unbox(elementBox) != expression.valueType
+              return Err("bitcode backend array element type mismatch")
+            end
+            length
+          else
+            return Err("bitcode backend array index requires fixed array type")
+        end
+        let arrayTypeId = try lowerMirTypeId(edit moduleIndex, arrayExpression.valueType)
+        let elementTypeId = try lowerMirTypeId(edit moduleIndex, expression.valueType)
+        let elementAlign = alignCodeForMirType(moduleIndex, expression.valueType)
+        let rawIndex = try lowerExpression(edit moduleIndex, edit draft, indexExpression)
+        let checkedIndex = try emitArrayBoundsCheck(edit moduleIndex, edit draft, BitcodeBoundsCheck(rawIndex, indexExpression.valueType, arrayLength))
+        let basePointer = match arrayExpression.kind
+          case MirExpressionLocal(localName)
+            match lookupLocalSlot(draft, localName)
+              case Some(slot)
+                slot.slotValue
+              case None
+                return Err("bitcode backend unresolved array local: " + localName)
+            end
+          else
+            let loweredArray = try lowerExpression(edit moduleIndex, edit draft, arrayExpression)
+            let arrayAlign = alignCodeForMirType(moduleIndex, arrayExpression.valueType)
+            let spillSlot = appendEntryAlloca(edit draft, arrayTypeId, arrayAlign)
+            let _ = appendInstruction(edit draft, StoreInstruction(spillSlot, loweredArray, arrayAlign))
+            spillSlot
+        end
+        let zeroIndex = internConstant(edit draft, moduleIndex.word32TypeId, ConstantSignedInteger(0 as Int64))
+        var indices: List<BitcodeValue> = listNew()
+        listPush(edit indices, zeroIndex)
+        listPush(edit indices, checkedIndex)
+        let elementPointer = appendInstruction(edit draft, GetElementPointerInstruction(arrayTypeId, basePointer, indices))
+        return Ok(appendInstruction(edit draft, LoadInstruction(elementPointer, elementTypeId, elementAlign)))
+      else
+        return Err("bitcode backend expected array index expression")
+    end
+  end
+
+  private function lowerCallExpression(
+    edit moduleIndex: BitcodeModuleIndex,
+    edit draft: BitcodeFunctionDraft,
+    expression: MirExpression
+  ) returns Result<BitcodeValue, String>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(callee, arguments)
+        let position = textPosition(moduleIndex.functionLookup, callee)
+        if position < 0
+          return Err("bitcode backend cannot resolve call target: " + callee)
+        end
+        let slot = listGet(moduleIndex.functions, position)
+        if expression.valueType != slot.returnMirType
+          return Err("bitcode backend call return type mismatch for: " + callee)
+        end
+        let expectedCount = listLength(slot.parameterTypes)
+        var argumentValues: List<BitcodeValue> = listNew()
+        var argumentIndex = 0
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if argumentIndex >= expectedCount
+                return Err("bitcode backend too many arguments in call to: " + callee)
+              end
+              let expectedType = listGet(slot.parameterTypes, argumentIndex)
+              let expectedMode = listGet(slot.parameterModes, argumentIndex)
+              match unbox(head)
+                case MirArgumentValue(valueExpression)
+                  if expectedMode == MirModeEdit
+                    return Err("bitcode backend call passes value for edit parameter in: " + callee)
+                  end
+                  if valueExpression.valueType != expectedType
+                    return Err("bitcode backend call argument type mismatch in: " + callee)
+                  end
+                  let lowered = try lowerExpression(edit moduleIndex, edit draft, valueExpression)
+                  listPush(edit argumentValues, lowered)
+                case MirArgumentPlace(place)
+                  if expectedMode != MirModeEdit
+                    return Err("bitcode backend call passes edit place for read parameter in: " + callee)
+                  end
+                  let placeAddress = try lowerPlaceAddress(edit moduleIndex, edit draft, place)
+                  if placeAddress.valueType != expectedType
+                    return Err("bitcode backend call edit argument type mismatch in: " + callee)
+                  end
+                  listPush(edit argumentValues, placeAddress.pointerValue)
+              end
+              argumentIndex = argumentIndex + 1
+              cursor = unbox(tail)
+          end
+        end
+        if argumentIndex != expectedCount
+          return Err("bitcode backend too few arguments in call to: " + callee)
+        end
+        let isVoid = slot.returnTypeId == moduleIndex.voidTypeId
+        return Ok(appendInstruction(edit draft, CallInstruction(slot.functionTypeId, ModuleValue(slot.valueId), argumentValues, isVoid)))
+      else
+        return Err("bitcode backend expected call expression")
+    end
+  end
+
+  function lowerExpression(
+    edit moduleIndex: BitcodeModuleIndex,
+    edit draft: BitcodeFunctionDraft,
+    expression: MirExpression
+  ) returns Result<BitcodeValue, String>
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionInteger(rawValue)
+        let typeId = try lowerMirTypeId(edit moduleIndex, expression.valueType)
+        if isSignedMirType(expression.valueType)
+          return Ok(internConstant(edit draft, typeId, ConstantSignedInteger(rawValue as Int64)))
+        end
+        return Ok(internConstant(edit draft, typeId, ConstantUnsignedInteger(rawValue as UInt64)))
+      case MirExpressionFloat(value)
+        if expression.valueType == MirTypeFloat32
+          return Ok(internConstant(edit draft, moduleIndex.float32TypeId, ConstantFloat32(float32ToBits(value as Float32))))
+        end
+        if expression.valueType == MirTypeFloat64
+          return Ok(internConstant(edit draft, moduleIndex.float64TypeId, ConstantFloat64(float64ToBits(value))))
+        end
+        return Err("bitcode backend float literal requires Float32 or Float64 type")
+      case MirExpressionBool(flag)
+        let rawBit = if flag
+          1 as UInt64
+        else
+          0 as UInt64
+        end
+        return Ok(internConstant(edit draft, moduleIndex.boolTypeId, ConstantUnsignedInteger(rawBit)))
+      case MirExpressionString(text)
+        let position = textPosition(moduleIndex.globalLookup, text)
+        if position < 0
+          return Err("bitcode backend unregistered string constant")
+        end
+        return Ok(ModuleValue(listGet(moduleIndex.globals, position).valueId))
+      case MirExpressionZero
+        let typeId = try lowerMirTypeId(edit moduleIndex, expression.valueType)
+        return Ok(internConstant(edit draft, typeId, ConstantNull))
+      case MirExpressionLocal(name)
+        match lookupLocalSlot(draft, name)
+          case Some(slot)
+            return Ok(appendInstruction(edit draft, LoadInstruction(slot.slotValue, slot.typeId, slot.alignCode)))
+          case None
+            return Err("bitcode backend unresolved local variable: " + name)
+        end
+      case MirExpressionField(baseBox, fieldName)
+        let baseExpression = unbox(baseBox)
+        let baseValue = try lowerExpression(edit moduleIndex, edit draft, baseExpression)
+        let layout = try findRecordLayout(moduleIndex, baseExpression.valueType)
+        let fieldIndex = lookupFieldIndex(layout, fieldName)
+        if fieldIndex < 0
+          return Err("bitcode backend unknown record field: " + fieldName)
+        end
+        return Ok(appendInstruction(edit draft, ExtractValueInstruction(baseValue, fieldIndex as UInt64)))
+      case MirExpressionRecord(_, _)
+        return lowerRecordExpression(edit moduleIndex, edit draft, expression)
+      case MirExpressionArrayLiteral(_)
+        return lowerArrayLiteralExpression(edit moduleIndex, edit draft, expression)
+      case MirExpressionArrayGet(_, _)
+        return lowerArrayGetExpression(edit moduleIndex, edit draft, expression)
+      case MirExpressionUnary(operator, operandBox)
+        let operandValue = try lowerExpression(edit moduleIndex, edit draft, unbox(operandBox))
+        return emitUnaryOperation(edit moduleIndex, edit draft, UnaryOperationInput(operator, expression.valueType, operandValue))
+      case MirExpressionBinary(operator, leftBox, rightBox)
+        let leftExpression = unbox(leftBox)
+        let rightExpression = unbox(rightBox)
+        if leftExpression.valueType != rightExpression.valueType
+          return Err("bitcode backend binary operand type mismatch")
+        end
+        let leftValue = try lowerExpression(edit moduleIndex, edit draft, leftExpression)
+        let rightValue = try lowerExpression(edit moduleIndex, edit draft, rightExpression)
+        return emitBinaryOperation(edit moduleIndex, edit draft, BinaryOperationInput(operator, leftExpression.valueType, leftValue, rightValue))
+      case MirExpressionWrapping(operator, leftBox, rightBox)
+        let leftExpression = unbox(leftBox)
+        let rightExpression = unbox(rightBox)
+        if leftExpression.valueType != rightExpression.valueType
+          return Err("bitcode backend wrapping operand type mismatch")
+        end
+        match leftExpression.valueType
+          case MirTypeInteger(_)
+          else
+            return Err("bitcode backend wrapping arithmetic requires integer operand type")
+        end
+        let _ = try lowerMirTypeId(edit moduleIndex, leftExpression.valueType)
+        let leftValue = try lowerExpression(edit moduleIndex, edit draft, leftExpression)
+        let rightValue = try lowerExpression(edit moduleIndex, edit draft, rightExpression)
+        let operationCode = match operator
+          case MirWrappingAdd
+            0 as UInt64
+          case MirWrappingSubtract
+            1 as UInt64
+          case MirWrappingMultiply
+            2 as UInt64
+        end
+        return Ok(appendInstruction(edit draft, BinaryInstruction(leftValue, rightValue, operationCode)))
+      case MirExpressionCast(operandBox)
+        let operand = unbox(operandBox)
+        let sourceValue = try lowerExpression(edit moduleIndex, edit draft, operand)
+        return emitCastOperation(edit moduleIndex, edit draft, CastOperationInput(operand.valueType, expression.valueType, sourceValue))
+      case MirExpressionCall(_, _)
+        return lowerCallExpression(edit moduleIndex, edit draft, expression)
+      else
+        return Err("bitcode backend does not yet support this MIR expression kind")
+    end
+  end
+end

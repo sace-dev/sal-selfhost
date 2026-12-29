@@ -1,0 +1,379 @@
+namespace tests.bootstrap.incremental_test_select
+  use util::text
+
+  use util::text_index
+
+  use util::sha256
+
+  use tests::bootstrap::host_support
+
+  private record RunConfig
+    compiler: String
+    runner: String
+    cacheFolder: String
+    paths: List<String>
+  end
+
+  private record ExecutionContext
+    config: RunConfig
+    rows: List<SourceRow>
+    snapshots: List<Bytes>
+    graph: List<List<Int>>
+  end
+
+  private function parentModuleName(moduleName: String) returns String effects [alloc]
+  do
+    let parts = splitText(moduleName, "::")
+    if listLength(parts) <= 1
+      return ""
+    end
+    var prefix: List<String> = listNew()
+    for index in 0..listLength(parts) - 1
+      listPush(edit prefix, listGet(parts, index))
+    end
+    return joinText(prefix, "::")
+  end
+
+  private function moduleHasPrefix(candidate: String, target: String) returns Bool effects [alloc]
+  do
+    return candidate == target or startsWith(candidate, target + "::")
+  end
+
+  private function rowDependsOn(consumer: SourceRow, provider: SourceRow) returns Bool effects [alloc]
+  do
+    if consumer.path == provider.path
+      return false
+    end
+    for moduleIndex in 0..listLength(provider.modules)
+      let provided = listGet(provider.modules, moduleIndex)
+      if provided == "."
+        return true
+      end
+      for ownIndex in 0..listLength(consumer.modules)
+        var cursor = listGet(consumer.modules, ownIndex)
+        while cursor != ""
+          if cursor == provided
+            return true
+          end
+          cursor = parentModuleName(cursor)
+        end
+      end
+      for referenceIndex in 0..listLength(consumer.references)
+        var cursor = listGet(consumer.references, referenceIndex)
+        while cursor != ""
+          if cursor == provided
+            return true
+          end
+          cursor = parentModuleName(cursor)
+        end
+      end
+      for importIndex in 0..listLength(consumer.imports)
+        if moduleHasPrefix(provided, listGet(consumer.imports, importIndex))
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function computeAdjacency(rows: List<SourceRow>) returns List<List<Int>> effects [alloc]
+  do
+    let count = listLength(rows)
+    var graph: List<List<Int>> = listNew()
+    for index in 0..count
+      var edges: List<Int> = listNew()
+      let consumer = listGet(rows, index)
+      for other in 0..count
+        if rowDependsOn(consumer, listGet(rows, other))
+          listPush(edit edges, other)
+        end
+      end
+      listPush(edit graph, edges)
+    end
+    return graph
+  end
+
+  private function computeClosure(adjacency: List<List<Int>>, seeds: List<Bool>) returns List<Bool> effects [alloc]
+  do
+    var reached = seeds
+    var stack: List<Int> = listNew()
+    for index in 0..listLength(seeds)
+      if listGet(reached, index)
+        listPush(edit stack, index)
+      end
+    end
+    while listLength(stack) > 0
+      let current = match listPop(edit stack)
+        case Some(value)
+          value
+        case None
+          break
+      end
+      let neighbors = listGet(adjacency, current)
+      for edgeIndex in 0..listLength(neighbors)
+        let nextNode = listGet(neighbors, edgeIndex)
+        if not listGet(reached, nextNode)
+          listSet(edit reached, nextNode, true)
+          listPush(edit stack, nextNode)
+        end
+      end
+    end
+    return reached
+  end
+
+  private function reverseAdjacency(graph: List<List<Int>>) returns List<List<Int>> effects [alloc]
+  do
+    let count = listLength(graph)
+    var reversed: List<List<Int>> = listNew()
+    for _ in 0..count
+      var empty: List<Int> = listNew()
+      listPush(edit reversed, empty)
+    end
+    for fromIndex in 0..count
+      let edges = listGet(graph, fromIndex)
+      for edgeIndex in 0..listLength(edges)
+        let toIndex = listGet(edges, edgeIndex)
+        var target = listGet(reversed, toIndex)
+        listPush(edit target, fromIndex)
+        listSet(edit reversed, toIndex, target)
+      end
+    end
+    return reversed
+  end
+
+  private function selectAffected(
+    rows: List<SourceRow>,
+    previous: Option<List<PreviousEntry>>,
+    graph: List<List<Int>>
+  ) returns List<Bool>
+    effects [alloc]
+  do
+    let count = listLength(rows)
+    var allTrue: List<Bool> = listNew()
+    for _ in 0..count
+      listPush(edit allTrue, true)
+    end
+    let entries = match previous
+      case Some(items)
+        items
+      case None
+        return allTrue
+    end
+    if listLength(entries) != count
+      return allTrue
+    end
+    var changed: List<Bool> = listNew()
+    for index in 0..count
+      let row = listGet(rows, index)
+      let entry = listGet(entries, index)
+      if entry.path != row.path or entry.header != sha256Hex(row.header)
+        return allTrue
+      end
+      listPush(edit changed, entry.contentHash != row.contentHash)
+    end
+    return computeClosure(reverseAdjacency(graph), changed)
+  end
+
+  private function stripTestRanges(source: Bytes, ranges: List<TestRange>) returns Bytes effects [alloc]
+  do
+    var copy = bytesNew()
+    for index in 0..bytesLength(source)
+      bytesPush(edit copy, bytesGet(source, index))
+    end
+    for rangeIndex in 0..listLength(ranges)
+      let item = listGet(ranges, rangeIndex)
+      for offset in item.startOffset..item.endOffset
+        if bytesGet(copy, offset) != 10 as UInt8
+          bytesSet(edit copy, offset, 32 as UInt8)
+        end
+      end
+    end
+    return copy
+  end
+
+  private function runAllTests(runner: String, paths: List<String>) returns Int effects [alloc, ffi, hw]
+  do
+    var command = shellQuote(runner) + " test"
+    for index in 0..listLength(paths)
+      command = command + " " + shellQuote(listGet(paths, index))
+    end
+    return runShellStatus(command)
+  end
+
+  private function computeIdentity(config: RunConfig) returns Option<String> effects [alloc, ffi, hw]
+  do
+    let compilerBytes = match readFileBytes(config.compiler)
+      case Some(data)
+        data
+      case None
+        return None
+    end
+    let runnerBytes = match readFileBytes(config.runner)
+      case Some(data)
+        data
+      case None
+        return None
+    end
+    return Some("v2|" + sha256HexBytes(compilerBytes) + "|" + sha256HexBytes(runnerBytes) + "|" + config.compiler + "|" + config.runner + "|" + joinText(config.paths, "|"))
+  end
+
+  private function snapshotPaths(paths: List<String>) returns Option<List<Bytes>> effects [alloc, ffi, hw]
+  do
+    var snapshots: List<Bytes> = listNew()
+    for index in 0..listLength(paths)
+      match readFileBytes(listGet(paths, index))
+        case Some(data)
+          listPush(edit snapshots, data)
+        case None
+          return None
+      end
+    end
+    return Some(snapshots)
+  end
+
+  private function snapshotsMatch(left: List<Bytes>, right: List<Bytes>) returns Bool
+  do
+    if listLength(left) != listLength(right)
+      return false
+    end
+    for index in 0..listLength(left)
+      if not bytesEqual(listGet(left, index), listGet(right, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  private function runSelectedSuites(context: ExecutionContext, affected: List<Bool>) returns Int effects [alloc, ffi, hw, io]
+  do
+    var suites: List<Bool> = listNew()
+    var suiteCount = 0
+    var affectedCount = 0
+    for index in 0..listLength(context.rows)
+      let isAffected = listGet(affected, index)
+      if isAffected
+        affectedCount = affectedCount + 1
+      end
+      let hasSuite = isAffected and listLength(listGet(context.rows, index).testRanges) > 0
+      if hasSuite
+        suiteCount = suiteCount + 1
+      end
+      listPush(edit suites, hasSuite)
+    end
+    if suiteCount == 0
+      printText("No affected test suites")
+      return 0
+    end
+    if suiteCount == 1
+      printText("Running 1 affected suite")
+    else
+      printText("Running " + integerText(suiteCount) + " affected suites")
+    end
+    if affectedCount == listLength(context.rows)
+      return runAllTests(context.config.runner, context.config.paths)
+    end
+    let needed = computeClosure(context.graph, suites)
+    let scratch = context.config.cacheFolder + "/selected_work"
+    let _ = runShellStatus("rm -rf " + shellQuote(scratch) + " && mkdir -p " + shellQuote(scratch))
+    var selectedPaths: List<String> = listNew()
+    for position in 0..listLength(context.rows)
+      if listGet(needed, position)
+        let row = listGet(context.rows, position)
+        if listGet(suites, position) or listLength(row.testRanges) == 0
+          listPush(edit selectedPaths, row.path)
+        else
+          let copyPath = scratch + "/" + integerText(position) + ".sal"
+          let _ = writeFileBytes(copyPath, stripTestRanges(listGet(context.snapshots, position), row.testRanges))
+          listPush(edit selectedPaths, copyPath)
+        end
+      end
+    end
+    let status = runAllTests(context.config.runner, selectedPaths)
+    let _ = runShellStatus("rm -rf " + shellQuote(scratch))
+    return status
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    let arguments = cliArguments()
+    if listLength(arguments) < 5
+      writeStderrLine("usage: incremental_test_select <compiler> <runner> <cache-dir> <file...>")
+      return 2
+    end
+    var paths: List<String> = listNew()
+    var seen = newTextIndex()
+    for index in 4..listLength(arguments)
+      let filePath = listGet(arguments, index)
+      if textPosition(seen, filePath) >= 0
+        writeStderrLine("expected a nonempty list of distinct input files")
+        return 1
+      end
+      let _ = indexFirstText(edit seen, filePath, index)
+      listPush(edit paths, filePath)
+    end
+    let config = RunConfig(listGet(arguments, 1), listGet(arguments, 2), listGet(arguments, 3), paths)
+    let beforeSnapshots = match snapshotPaths(paths)
+      case Some(items)
+        items
+      case None
+        writeStderrLine("incremental_test_select: unable to read input sources")
+        return 1
+    end
+    var checkCommand = shellQuote(config.compiler) + " check --cache-dir " + shellQuote(config.cacheFolder)
+    for index in 0..listLength(paths)
+      checkCommand = checkCommand + " " + shellQuote(listGet(paths, index))
+    end
+    let checkStatus = runShellStatus(checkCommand)
+    if checkStatus != 0
+      return checkStatus
+    end
+    let rows = match parseVerifiedRows(config.cacheFolder, paths, beforeSnapshots)
+      case Some(items)
+        items
+      case None
+        printText("No usable graph, running all tests")
+        return runAllTests(config.runner, paths)
+    end
+    let identity = match computeIdentity(config)
+      case Some(value)
+        value
+      case None
+        writeStderrLine("incremental_test_select: unable to hash compiler or runner")
+        return 1
+    end
+    let graph = computeAdjacency(rows)
+    let affected = selectAffected(rows, readPreviousIndex(config.cacheFolder, identity), graph)
+    let status = runSelectedSuites(ExecutionContext(config, rows, beforeSnapshots, graph), affected)
+    if status != 0
+      return status
+    end
+    let afterSnapshots = match snapshotPaths(paths)
+      case Some(items)
+        items
+      case None
+        writeStderrLine("inputs changed during tests")
+        return 1
+    end
+    if not snapshotsMatch(beforeSnapshots, afterSnapshots)
+      writeStderrLine("inputs changed during tests")
+      return 1
+    end
+    if not saveTestIndex(config.cacheFolder, identity, rows)
+      writeStderrLine("incremental_test_select: unable to write test.index")
+      return 1
+    end
+    return 0
+  end
+
+  test "incremental_test_select strips test ranges and computes reverse dependency closure" effects [alloc]
+  do
+    let sample = bytesFromString("fn a()\ntest \"x\"\n  assert(true)\nend\n")
+    var ranges: List<TestRange> = listNew()
+    listPush(edit ranges, TestRange("T", 7, 35))
+    let stripped = bytesToString(stripTestRanges(sample, ranges))
+    assertEq(stringLength(stripped), bytesLength(sample))
+    assert(startsWith(stripped, "fn a()\n"))
+    assert(not containsText(stripped, "assert"))
+    assertEq(fnv1aUnsignedText(bytesFromString("abc"), 0), "16654208175385433931")
+  end
+end

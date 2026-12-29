@@ -1,0 +1,297 @@
+namespace tests.fibers.thread_local
+  use tests::fibers::harness
+
+  use util::text
+
+  use util::text_index
+
+  record ThreadLocalFinding
+    functionName: String
+    instruction: String
+  end
+
+  private record LlvmFunctionBody
+    name: String
+    lines: List<String>
+  end
+
+  private function isLlvmSymbolByte(code: Int) returns Bool
+  do
+    return code >= 65 and code <= 90 or code >= 97 and code <= 122 or code >= 48 and code <= 57 or code == 95 or code == 36 or code == 46 or code == 45
+  end
+
+  private function extractAtSymbol(line: String, startOffset: Int) returns String effects [alloc]
+  do
+    let length = stringLength(line)
+    if startOffset >= length or stringByteAt(line, startOffset) != 64
+      return ""
+    end
+    var cursor = startOffset + 1
+    while cursor < length and isLlvmSymbolByte(stringByteAt(line, cursor))
+      cursor = cursor + 1
+    end
+    if cursor == startOffset + 1
+      return ""
+    end
+    return stringSlice(line, startOffset + 1, cursor)
+  end
+
+  private function extractThreadLocalGlobal(line: String) returns String effects [alloc]
+  do
+    if not startsWith(line, "@") or not containsText(line, "thread_local")
+      return ""
+    end
+    let symbolName = extractAtSymbol(line, 0)
+    if symbolName == ""
+      return ""
+    end
+    let afterSymbol = trimWhitespace(stringSlice(line, stringLength(symbolName) + 1, stringLength(line)))
+    if not startsWith(afterSymbol, "=")
+      return ""
+    end
+    return "@" + symbolName
+  end
+
+  private function extractDefinedFunction(line: String) returns String effects [alloc]
+  do
+    if not startsWith(line, "define ") and not startsWith(line, "define\t")
+      return ""
+    end
+    let length = stringLength(line)
+    for index in 6..length
+      if stringByteAt(line, index) == 64
+        let symbolName = extractAtSymbol(line, index)
+        let afterIndex = index + 1 + stringLength(symbolName)
+        if symbolName != "" and afterIndex < length and stringByteAt(line, afterIndex) == 40
+          return symbolName
+        end
+      end
+    end
+    return ""
+  end
+
+  private function collectCalledSymbols(line: String, edit targets: List<String>) effects [alloc]
+  do
+    if not containsText(line, "call ") and not containsText(line, "invoke ")
+      return
+    end
+    let length = stringLength(line)
+    for index in 0..length
+      if stringByteAt(line, index) == 64
+        let symbolName = extractAtSymbol(line, index)
+        let afterIndex = index + 1 + stringLength(symbolName)
+        if symbolName != "" and afterIndex < length and stringByteAt(line, afterIndex) == 40
+          listPush(edit targets, symbolName)
+        end
+      end
+    end
+  end
+
+  private function lineContainsExactSymbol(line: String, token: String) returns Bool
+  do
+    let lineLength = stringLength(line)
+    let tokenLength = stringLength(token)
+    if tokenLength == 0 or lineLength < tokenLength
+      return false
+    end
+    for offset in 0..lineLength - tokenLength + 1
+      if matchAt(line, offset, token)
+        let nextIndex = offset + tokenLength
+        if nextIndex == lineLength or not isLlvmSymbolByte(stringByteAt(line, nextIndex))
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function suspendRootIndex() returns TextIndex effects [alloc]
+  do
+    var roots = newTextIndex()
+    let names = words("leave_fiber sal_rt_select sal_rt_fiber_park sal_rt_fiber_yield sal_rt_chan_recv sal_rt_chan_send sal_rt_scope_exit")
+    for index in 0..listLength(names)
+      let _ = indexFirstText(edit roots, listGet(names, index), index)
+    end
+    return roots
+  end
+
+  private function propagateSuspendingFunctions(bodies: List<LlvmFunctionBody>, callLists: List<List<String>>) returns TextIndex
+    effects [alloc]
+  do
+    var suspending = suspendRootIndex()
+    var changed = true
+    while changed
+      changed = false
+      for index in 0..listLength(bodies)
+        let name = listGet(bodies, index).name
+        if textPosition(suspending, name) < 0
+          let callees = listGet(callLists, index)
+          for callIndex in 0..listLength(callees)
+            if textPosition(suspending, listGet(callees, callIndex)) >= 0
+              let _ = indexFirstText(edit suspending, name, index)
+              changed = true
+              break
+            end
+          end
+        end
+      end
+    end
+    return suspending
+  end
+
+  private function lineTouchesThreadLocal(line: String, threadGlobals: List<String>) returns Bool
+  do
+    if lineContainsExactSymbol(line, "@llvm.threadlocal.address")
+      return true
+    end
+    for index in 0..listLength(threadGlobals)
+      if lineContainsExactSymbol(line, listGet(threadGlobals, index))
+        return true
+      end
+    end
+    return false
+  end
+
+  function unsafeLlvmFunctions(llvmText: String) returns List<ThreadLocalFinding> effects [alloc]
+  do
+    var threadGlobals: List<String> = listNew()
+    var bodies: List<LlvmFunctionBody> = listNew()
+    let lines = splitText(llvmText, "\n")
+    var currentName = ""
+    var currentLines: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      let globalName = extractThreadLocalGlobal(line)
+      if globalName != ""
+        insertSortedUnique(edit threadGlobals, globalName)
+      end
+      let defined = extractDefinedFunction(line)
+      if defined != ""
+        if currentName != ""
+          listPush(edit bodies, LlvmFunctionBody(currentName, currentLines))
+        end
+        currentName = defined
+        currentLines = listNew()
+      else if currentName != ""
+        if line == "}"
+          listPush(edit bodies, LlvmFunctionBody(currentName, currentLines))
+          currentName = ""
+          currentLines = listNew()
+        else
+          listPush(edit currentLines, line)
+        end
+      end
+    end
+    if currentName != ""
+      listPush(edit bodies, LlvmFunctionBody(currentName, currentLines))
+    end
+    var callLists: List<List<String>> = listNew()
+    for index in 0..listLength(bodies)
+      let body = listGet(bodies, index)
+      var targets: List<String> = listNew()
+      for lineIndex in 0..listLength(body.lines)
+        collectCalledSymbols(listGet(body.lines, lineIndex), edit targets)
+      end
+      listPush(edit callLists, targets)
+    end
+    let suspending = propagateSuspendingFunctions(bodies, callLists)
+    var findings: List<ThreadLocalFinding> = listNew()
+    for index in 0..listLength(bodies)
+      let body = listGet(bodies, index)
+      if body.name != "main" and textPosition(suspending, body.name) >= 0
+        for lineIndex in 0..listLength(body.lines)
+          let line = listGet(body.lines, lineIndex)
+          if lineTouchesThreadLocal(line, threadGlobals)
+            listPush(edit findings, ThreadLocalFinding(body.name, trimWhitespace(line)))
+            break
+          end
+        end
+      end
+    end
+    return findings
+  end
+
+  function verifyOptimizedLlvm(modulePath: String) returns List<ThreadLocalFinding> effects [alloc, ffi, hw]
+  do
+    let folder = createScratchDirectory("sal-llvm-tls-")
+    let outputPath = folder + "/optimized.ll"
+    var commandWords = words("clang -x ir -O2 -S -emit-llvm -Wno-override-module")
+    listPush(edit commandWords, modulePath)
+    listPush(edit commandWords, "-o")
+    listPush(edit commandWords, outputPath)
+    let result = runCommand(CommandRequest(commandWords, listNew(), ""))
+    assertEq(result.exitCode, 0)
+    let findings = unsafeLlvmFunctions(readTextFile(outputPath))
+    removeDirectoryTree(folder)
+    return findings
+  end
+
+  private function plantedViolationLlvm(attributeSuffix: String) returns String effects [alloc]
+  do
+    var text = "@planted_tls = thread_local global i64 0, align 8\n"
+    text = text + "declare void @leave_fiber()\n"
+    text = text + "define i64 @sal_rt_planted_tls_read() {\n"
+    text = text + "  %v = load i64, ptr @planted_tls, align 8\n"
+    text = text + "  ret i64 %v\n"
+    text = text + "}\n"
+    text = text + "define i64 @sal_fn_suspending_bad() {\n"
+    text = text + "  call void @leave_fiber() noinline\n"
+    text = text + "  %v = call i64 @sal_rt_planted_tls_read()" + attributeSuffix + "\n"
+    text = text + "  ret i64 %v\n"
+    text = text + "}\n"
+    return text
+  end
+
+  function verifyPlantedLlvmViolation() returns String effects [alloc, ffi, hw]
+  do
+    let folder = createScratchDirectory("sal-llvm-planted-")
+    let brokenPath = folder + "/bad.ll"
+    let guardedPath = folder + "/good.ll"
+    assert(writeTextFile(brokenPath, plantedViolationLlvm("")))
+    assert(writeTextFile(guardedPath, plantedViolationLlvm(" noinline")))
+    let brokenFindings = verifyOptimizedLlvm(brokenPath)
+    let guardedFindings = verifyOptimizedLlvm(guardedPath)
+    removeDirectoryTree(folder)
+    var caught = false
+    for index in 0..listLength(brokenFindings)
+      if listGet(brokenFindings, index).functionName == "sal_fn_suspending_bad"
+        caught = true
+      end
+    end
+    if not caught
+      return "planted thread-local violation was NOT caught"
+    end
+    if listLength(guardedFindings) > 0
+      return "guarded LLVM IR reported false violation: " + listGet(guardedFindings, 0).functionName
+    end
+    return ""
+  end
+
+  function checkLlvmThreadLocals(modulePath: String) returns Int effects [alloc, ffi, hw, io]
+  do
+    let failure = verifyPlantedLlvmViolation()
+    let findings = if failure == ""
+      verifyOptimizedLlvm(modulePath)
+    else
+      listNew()
+    end
+    let failed = failure != "" or listLength(findings) > 0
+    let status = if failed
+      "FAIL"
+    else
+      "PASS"
+    end
+    let _ = printText(status + " final-IR TLS verifier: planted violation + -O2 program IR")
+    if failure != ""
+      let _ = printText(failure)
+    end
+    for index in 0..listLength(findings)
+      let finding = listGet(findings, index)
+      let _ = printText(finding.functionName + " may wait, but final IR touches TLS: " + finding.instruction)
+    end
+    if failed
+      return 1
+    end
+    return 0
+  end
+end

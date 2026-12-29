@@ -97,7 +97,7 @@ Law        ::= "law" Ident "(" [ Param { "," Param } ] ")" { "requires" Expr } {
 | 12 | Leaking/comparing `Secret<T>` (All) | `if a == b` / `printText(secret)` | Never branch/compare on `Secret<T>` or pass to `io`/`log`/`net`/`hw`/`ffi` | Compile-time info-flow error; zeroized on drop |
 | 13 | Float money & raw unit ints (All) | `0.1 + 0.2` / `cents + basis` | `Decimal` (`decimalFromScaled`) & `unit Cents: Int` (`100 Cents`) | Nominal units forbid mixing; `Decimal` avoids binary float drift |
 | 14 | `impl` / traits / `#ifdef` (Rust/C/TS) | `impl Foo { fn m(&self) }` / `#[cfg(...)]` | Free functions in `namespace a.b`; `default ... target(native) ... end` | No classes, methods, traits, or preprocessor macros |
-| 15 | Long param lists & abbreviations (C/Go) | `function f(a: Int, b: Int, c: Int)` | Group into typed `record`; full descriptive identifiers | `check_style.py` (<= 3 params, no 3 same-primitive) & `check_naming.py` |
+| 15 | Long param lists & abbreviations (C/Go) | `function f(a: Int, b: Int, c: Int)` | Group into typed `record`; full descriptive identifiers | `shell/native_style_tests.sal` (<= 3 params, no 3 same-primitive, full names) |
 
 ---
 
@@ -113,4 +113,4 @@ Law        ::= "law" Ident "(" [ Param { "," Param } ] ")" { "requires" Expr } {
   1. **Check:** `sal3 check --json --no-hints [--stdlib=stdlib] <files>` — parse stderr JSONL (`file`, `line`, `col`, `message`, `hint`/`suggestion`).
   2. **Lookup:** grep [`docs/SAL_STDLIB_INDEX.md`](./SAL_STDLIB_INDEX.md) / `docs/stdlib_index/` (`rg 'stdlib\.json::' docs/stdlib_index/`) for exact parameter modes (`read`/`edit`/`take`), return types, and `effects [...]`; verify syntax against §2/§4 above.
   3. **Patch & Re-check:** apply minimal edit and loop step 1 until stdout is `[]` (exit `0`).
-  4. **Format, Test & Style-Gate:** run `sal3 fmt --check <files>`, `sal3 test --native [--stdlib=stdlib] <files>`, `python3 tests/oracle/check_style.py <files>`, `python3 tests/oracle/check_naming.py <files>` (and `sal3 prove --solver auto <files>` for contracted kernels).
+  4. **Format, Test & Style-Gate:** run `sal3 fmt --check <files>`, `sal3 test --native [--stdlib=stdlib] <files>`, `bash tests/ci/run_style_check.sh ./build/sal3` (and `sal3 prove --solver auto <files>` for contracted kernels).

@@ -1,0 +1,297 @@
+namespace tests.ci.shard_determinism
+  use util::text
+
+  use util::text_index
+
+  use util::sha256
+
+  use tests::bootstrap::host_support
+
+  record FunctionTable
+    names: List<String>
+    bodies: List<String>
+    lookup: TextIndex
+  end
+
+  record SourceCounts
+    lines: Int
+    tokens: Int
+  end
+
+  private record ShardRequest
+    shards: Int
+    jobsSetting: String
+  end
+
+  function sliceTextRange(text: String, startOffset: Int, endOffset: Int) returns String effects [alloc]
+  do
+    var buffer = bytesNew()
+    for index in startOffset..endOffset
+      bytesPush(edit buffer, byteAt(text, index) as UInt8)
+    end
+    return bytesToString(buffer)
+  end
+
+  function joinQuotedPaths(files: List<String>) returns String effects [alloc]
+  do
+    var joined = ""
+    for index in 0..listLength(files)
+      joined = joined + " " + shellQuote(listGet(files, index))
+    end
+    return joined
+  end
+
+  -- Parses a strict non-negative decimal (digits, optional '.' + digits) scaled by 1000.
+  function parseScaledThreshold(raw: String) returns Option<Int>
+  do
+    let length = stringLength(raw)
+    if length == 0
+      return None
+    end
+    var whole = 0
+    var fraction = 0
+    var fractionDigits = 0
+    var sawWholeDigit = false
+    var sawDot = false
+    var sawFractionDigit = false
+    for index in 0..length
+      let code = byteAt(raw, index)
+      if code == 46
+        if sawDot
+          return None
+        end
+        sawDot = true
+      else
+        if not isDigitByte(code)
+          return None
+        end
+        let digit = code - 48
+        if not sawDot
+          sawWholeDigit = true
+          if whole > 922337203685477 or whole == 922337203685477 and digit > 5
+            return None
+          end
+          whole = whole * 10 + digit
+        else
+          sawFractionDigit = true
+          if fractionDigits >= 3
+            return None
+          end
+          fraction = fraction * 10 + digit
+          fractionDigits = fractionDigits + 1
+        end
+      end
+    end
+    if not sawWholeDigit or sawDot and not sawFractionDigit
+      return None
+    end
+    while fractionDigits < 3
+      fraction = fraction * 10
+      fractionDigits = fractionDigits + 1
+    end
+    if whole == 9223372036854775 and fraction > 807
+      return None
+    end
+    return Some(whole * 1000 + fraction)
+  end
+
+  private function isIdentifierStart(code: Int) returns Bool
+  do
+    return code >= 65 and code <= 90 or code >= 97 and code <= 122 or code == 95
+  end
+
+  private function isIdentifierPart(code: Int) returns Bool
+  do
+    return isIdentifierStart(code) or isDigitByte(code)
+  end
+
+  function countFileTokens(text: String) returns SourceCounts
+  do
+    let length = stringLength(text)
+    var lines = 0
+    var tokens = 0
+    var lineHasNonSpace = false
+    var index = 0
+    while index < length
+      let code = byteAt(text, index)
+      if code == 10
+        if lineHasNonSpace
+          lines = lines + 1
+          lineHasNonSpace = false
+        end
+        index = index + 1
+      else if isSpaceByte(code) or code == 13
+        index = index + 1
+      else
+        lineHasNonSpace = true
+        tokens = tokens + 1
+        if isIdentifierStart(code)
+          index = index + 1
+          while index < length and isIdentifierPart(byteAt(text, index))
+            index = index + 1
+          end
+        else if isDigitByte(code)
+          index = index + 1
+          while index < length
+            let nextCode = byteAt(text, index)
+            if isDigitByte(nextCode)
+              index = index + 1
+            else if (nextCode == 46 or nextCode == 95) and index + 1 < length and isDigitByte(byteAt(text, index + 1))
+              index = index + 2
+            else
+              break
+            end
+          end
+        else if code == 34
+          index = index + 1
+          while index < length and byteAt(text, index) != 34 and byteAt(text, index) != 10
+            index = index + 1
+          end
+          if index < length and byteAt(text, index) == 34
+            index = index + 1
+          end
+        else
+          index = index + 1
+        end
+      end
+    end
+
+    if lineHasNonSpace
+      lines = lines + 1
+    end
+    return SourceCounts(lines, tokens)
+  end
+
+  function extractLlvmDefines(irText: String) returns FunctionTable effects [alloc]
+  do
+    let lines = splitText(irText, "\n")
+    var names: List<String> = listNew()
+    var bodies: List<String> = listNew()
+    var lookup = newTextIndex()
+    var index = 0
+    let total = listLength(lines)
+    while index < total
+      let line = listGet(lines, index)
+      if startsWith(line, "define ") or startsWith(line, "define\t")
+        var atPosition = -1
+        for charIndex in 0..stringLength(line)
+          if byteAt(line, charIndex) == 64
+            atPosition = charIndex
+            break
+          end
+        end
+        if atPosition >= 0
+          var nameEnd = atPosition + 1
+          while nameEnd < stringLength(line) and byteAt(line, nameEnd) != 40 and not isSpaceByte(byteAt(line, nameEnd))
+            nameEnd = nameEnd + 1
+          end
+          let functionName = sliceTextRange(line, atPosition + 1, nameEnd)
+          var blockLines: List<String> = listNew()
+          listPush(edit blockLines, line)
+          while index + 1 < total and listGet(lines, index) != "}"
+            index = index + 1
+            listPush(edit blockLines, listGet(lines, index))
+          end
+          let position = listLength(names)
+          let _ = indexFirstText(edit lookup, functionName, position)
+          listPush(edit names, functionName)
+          listPush(edit bodies, joinText(blockLines, "\n"))
+        end
+      end
+      index = index + 1
+    end
+    return FunctionTable(names, bodies, lookup)
+  end
+
+  function functionTablesEqual(left: FunctionTable, right: FunctionTable) returns Bool
+  do
+    let total = listLength(left.names)
+    if total == 0 or total != listLength(right.names)
+      return false
+    end
+    for index in 0..total
+      let name = listGet(left.names, index)
+      let rightIndex = textPosition(right.lookup, name)
+      if rightIndex < 0 or listGet(left.bodies, index) != listGet(right.bodies, rightIndex)
+        return false
+      end
+    end
+    return true
+  end
+
+  private function emitShardBundle(compiler: String, quotedFiles: String, request: ShardRequest) returns Option<String>
+    effects [alloc, ffi, hw]
+  do
+    let command = "SAL_JOBS=" + shellQuote(request.jobsSetting) + " LC_ALL=C " + shellQuote(compiler) + " emit llvm --shards " + integerText(request.shards) + quotedFiles
+    let capture = runShellCapture(wrapWithTimeout(180, command))
+    if capture.exitCode != 0
+      writeStderrLine("FAIL shard-emit (--shards " + integerText(request.shards) + "): rc=" + integerText(capture.exitCode))
+      return None
+    end
+    return Some(capture.output)
+  end
+
+  function checkShardDeterminism(compiler: String) returns Bool effects [alloc, ffi, hw, io]
+  do
+    let capture = runShellCapture("find util diag frontend/flat frontend/fmt -maxdepth 1 -name '*.sal'")
+    if capture.exitCode != 0
+      writeStderrLine("FAIL shard-determinism: find failed while collecting shard sources")
+      return false
+    end
+    var files = words("types/span.sal types/diag.sal kernels/scan.sal kernels/utf8.sal")
+    var sortedExtras: List<String> = listNew()
+    let extras = splitText(capture.output, "\n")
+    for index in 0..listLength(extras)
+      let line = trimWhitespace(listGet(extras, index))
+      if line != ""
+        insertSortedUnique(edit sortedExtras, line)
+      end
+    end
+    for index in 0..listLength(sortedExtras)
+      listPush(edit files, listGet(sortedExtras, index))
+    end
+    let quotedFiles = joinQuotedPaths(files)
+    let shard8Single = match emitShardBundle(compiler, quotedFiles, ShardRequest(8, "1"))
+      case Some(text)
+        text
+      case None
+        return false
+    end
+    let shard8Parallel = match emitShardBundle(compiler, quotedFiles, ShardRequest(8, "4"))
+      case Some(text)
+        text
+      case None
+        return false
+    end
+    if shard8Single != shard8Parallel
+      writeStderrLine("FAIL shard-determinism: --shards 8 differs between SAL_JOBS=1 and SAL_JOBS=4")
+      return false
+    end
+    let shard16Single = match emitShardBundle(compiler, quotedFiles, ShardRequest(16, "1"))
+      case Some(text)
+        text
+      case None
+        return false
+    end
+    let shard16Parallel = match emitShardBundle(compiler, quotedFiles, ShardRequest(16, "4"))
+      case Some(text)
+        text
+      case None
+        return false
+    end
+    if shard16Single != shard16Parallel
+      writeStderrLine("FAIL shard-determinism: --shards 16 differs between SAL_JOBS=1 and SAL_JOBS=4")
+      return false
+    end
+    let defs8 = extractLlvmDefines(shard8Single)
+    let defs16 = extractLlvmDefines(shard16Single)
+    if not functionTablesEqual(defs8, defs16)
+      writeStderrLine("FAIL shard-determinism: --shards 8 (" + integerText(listLength(defs8.names)) + " fns) != --shards 16 (" + integerText(listLength(defs16.names)) + " fns)")
+      return false
+    end
+    let hash8 = sliceTextRange(sha256Hex(shard8Single), 0, 12)
+    let hash16 = sliceTextRange(sha256Hex(shard16Single), 0, 12)
+    printText("PASS shard-determinism: --shards 8 (" + hash8 + ") == --shards 16 (" + hash16 + "), " + integerText(listLength(defs8.names)) + " bit-identical fns")
+    return true
+  end
+end

@@ -1,0 +1,378 @@
+namespace shell.symbol_parallel
+  use backends::caps
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use ir::verify_raw
+
+  use ir::verify_state
+
+  use kernels::mir_verify
+
+  use types::mir
+
+  use util::text
+
+  private record UsedCertificateWalk
+    functionName: String
+    target: TargetCapabilities
+    certificates: CertifiedRawTable
+    statementIndex: Int
+    expressionOrdinal: Int
+    usedSlots: MirNameIndex<Bool>
+  end
+
+  -- Verifies that `originalFunctions` and `candidateFunctions` have identical length,
+  -- unique function names, and exact 1-to-1 positional name agreement.
+  function hasUniqueMatchingRoutines(
+    originalFunctions: List<Own<MirFunction>>,
+    candidateFunctions: List<Own<MirFunction>>
+  ) returns Bool
+    effects [alloc]
+  do
+    let count = listLength(originalFunctions)
+    if count != listLength(candidateFunctions)
+      return false
+    end
+    var seenNames: MirNameIndex<Bool> = MirNameEmpty
+    for index in 0..count
+      let originalName = unbox(listGet(originalFunctions, index)).name
+      let candidateName = unbox(listGet(candidateFunctions, index)).name
+      if originalName != candidateName
+        return false
+      end
+      if isSome(indexedName(seenNames, originalName))
+        return false
+      end
+      indexName(edit seenNames, originalName, own(true))
+    end
+    return true
+  end
+
+  -- Merges deduplicated certificate keys into `table`, preserving first-seen order.
+  function mergeCertificateKeys(edit table: CertifiedRawTable, keys: List<String>) effects [alloc]
+  do
+    for index in 0..listLength(keys)
+      let key = listGet(keys, index)
+      if isNone(indexedName(table.slots, key))
+        indexName(edit table.slots, key, own(true))
+        listPush(edit table.keys, key)
+      end
+    end
+  end
+
+  function certificatesForSingleFunction(
+    allCertificates: CertifiedRawTable,
+    routineName: String
+  ) returns CertifiedRawTable
+    effects [alloc]
+  do
+    var isolated = emptyCertifiedRawTable()
+    isolated.allowGuardedRaw = allCertificates.allowGuardedRaw
+    let prefix = routineName + "#"
+    for index in 0..listLength(allCertificates.keys)
+      let key = listGet(allCertificates.keys, index)
+      if startsWith(key, prefix)
+        indexName(edit isolated.slots, key, own(true))
+        listPush(edit isolated.keys, key)
+      end
+    end
+    return isolated
+  end
+
+  private function recordUsedRawSite(edit walk: UsedCertificateWalk, status: Int, symbol: String) effects [alloc]
+  do
+    if status != 1
+      return
+    end
+    let site = CertifiedRawSite(walk.functionName, walk.statementIndex, walk.expressionOrdinal, symbol)
+    if isCertifiedRawSite(walk.certificates, site)
+      let key = certifiedRawKey(site)
+      if isNone(indexedName(walk.usedSlots, key))
+        indexName(edit walk.usedSlots, key, own(true))
+      end
+    end
+  end
+
+  private function collectUsedRawValues(edit walk: UsedCertificateWalk, edit path: LivePath, values: MirSeq<MirExpression>)
+    effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectUsedRawExpression(edit walk, edit path, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectUsedRawInitializers(
+    edit walk: UsedCertificateWalk,
+    edit path: LivePath,
+    fields: MirSeq<MirFieldInitializer>
+  )
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectUsedRawExpression(edit walk, edit path, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectUsedCallArguments(
+    edit walk: UsedCertificateWalk,
+    edit path: LivePath,
+    arguments: MirSeq<MirArgument>
+  ) returns Bool
+    effects [alloc]
+  do
+    var hasPlace = false
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              collectUsedRawExpression(edit walk, edit path, value)
+            case MirArgumentPlace(_)
+              hasPlace = true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return hasPlace
+  end
+
+  private function collectUsedRawExpression(edit walk: UsedCertificateWalk, edit path: LivePath, value: MirExpression)
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionField(base, _)
+        collectUsedRawExpression(edit walk, edit path, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        collectUsedRawValues(edit walk, edit path, elements)
+      case MirExpressionUnary(_, operand)
+        collectUsedRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        collectUsedRawExpression(edit walk, edit path, unbox(left))
+        collectUsedRawExpression(edit walk, edit path, unbox(right))
+      case MirExpressionCast(operand)
+        collectUsedRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        collectUsedRawExpression(edit walk, edit path, unbox(operand))
+        collectUsedRawExpression(edit walk, edit path, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        collectUsedRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        collectUsedRawExpression(edit walk, edit path, unbox(left))
+        collectUsedRawExpression(edit walk, edit path, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        collectUsedRawValues(edit walk, edit path, arguments)
+      case MirExpressionRecord(_, fields)
+        collectUsedRawInitializers(edit walk, edit path, fields)
+      case MirExpressionVariant(_, _, fields)
+        collectUsedRawInitializers(edit walk, edit path, fields)
+      case MirExpressionArrayGet(array, index)
+        collectUsedRawExpression(edit walk, edit path, unbox(array))
+        collectUsedRawExpression(edit walk, edit path, unbox(index))
+      case MirExpressionView(_, arguments)
+        collectUsedRawValues(edit walk, edit path, arguments)
+      case MirExpressionCall(callee, arguments)
+        let hasPlace = collectUsedCallArguments(edit walk, edit path, arguments)
+        if startsWith(callee, rawPrefix())
+          walk.expressionOrdinal = walk.expressionOrdinal + 1
+          let status = if classifyRaw(callee) == Some(RawStore) and value.valueType == MirTypeUnit
+            validRawStoreStatus(path, walk.target, arguments)
+          else
+            0
+          end
+          recordUsedRawSite(edit walk, status, callee)
+        end
+        if hasPlace
+          path.excluded = MirNil
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        if startsWith(symbol, rawPrefix())
+          walk.expressionOrdinal = walk.expressionOrdinal + 1
+          let status = validRawShapeAndGuard(path, walk.target, value)
+          recordUsedRawSite(edit walk, status, symbol)
+        end
+        collectUsedRawValues(edit walk, edit path, arguments)
+      case MirExpressionOwnNew(operand)
+        collectUsedRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        collectUsedRawExpression(edit walk, edit path, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        collectUsedRawExpression(edit walk, edit path, unbox(operand))
+      else
+    end
+  end
+
+  private function collectUsedRawArms(edit walk: UsedCertificateWalk, path: LivePath, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var armPath = path
+          let _ = collectUsedRawBlock(edit walk, edit armPath, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectUsedRawStatement(
+    edit walk: UsedCertificateWalk,
+    edit path: LivePath,
+    statement: MirStatement
+  ) returns Bool
+    effects [alloc]
+  do
+    match statement
+      case MirLet(_, _, value)
+        collectUsedRawExpression(edit walk, edit path, value)
+        path.excluded = MirNil
+      case MirAssign(_, value)
+        collectUsedRawExpression(edit walk, edit path, value)
+        path.excluded = MirNil
+      case MirArraySet(_, index, value)
+        collectUsedRawExpression(edit walk, edit path, index)
+        collectUsedRawExpression(edit walk, edit path, value)
+        path.excluded = MirNil
+      case MirExpressionStatement(value)
+        collectUsedRawExpression(edit walk, edit path, value)
+        path.excluded = MirNil
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            collectUsedRawExpression(edit walk, edit path, value)
+          case None
+        end
+        path.excluded = MirNil
+        return false
+      case MirTrapIf(condition, _, _)
+        collectUsedRawExpression(edit walk, edit path, condition)
+        if expressionMutatesPlace(condition)
+          path.excluded = MirNil
+        else
+          excludeCondition(edit path, condition)
+        end
+        match condition.kind
+          case MirExpressionBool(always)
+            if always
+              return false
+            end
+          else
+        end
+      case MirIf(condition, thenBody, elseBody)
+        collectUsedRawExpression(edit walk, edit path, condition)
+        let mutatesCondition = expressionMutatesPlace(condition)
+        if mutatesCondition
+          path.excluded = MirNil
+        end
+        var thenPath = path
+        var elsePath = path
+        if not mutatesCondition
+          assumeBranch(edit thenPath, edit elsePath, condition)
+        end
+        let thenFalls = collectUsedRawBlock(edit walk, edit thenPath, thenBody)
+        let elseFalls = collectUsedRawBlock(edit walk, edit elsePath, elseBody)
+        if not mutatesCondition and not thenFalls and not hasItems(elseBody)
+          path.excluded = elsePath.excluded
+        else
+          path.excluded = MirNil
+        end
+        if not thenFalls and not elseFalls
+          return false
+        end
+      case MirWhile(condition, inner)
+        var loopPath = emptyPath()
+        collectUsedRawExpression(edit walk, edit loopPath, condition)
+        let _ = collectUsedRawBlock(edit walk, edit loopPath, inner)
+        path.excluded = MirNil
+      case MirForRange(_, _, lower, upper, inner)
+        collectUsedRawExpression(edit walk, edit path, lower)
+        collectUsedRawExpression(edit walk, edit path, upper)
+        var loopPath = emptyPath()
+        let _ = collectUsedRawBlock(edit walk, edit loopPath, inner)
+        path.excluded = MirNil
+      case MirMatch(scrutinee, arms)
+        collectUsedRawExpression(edit walk, edit path, scrutinee)
+        collectUsedRawArms(edit walk, path, arms)
+        path.excluded = MirNil
+      case MirBreak
+        path.excluded = MirNil
+        return false
+      case MirContinue
+        path.excluded = MirNil
+        return false
+      case MirDrop(_)
+        path.excluded = MirNil
+    end
+    return true
+  end
+
+  private function collectUsedRawBlock(
+    edit walk: UsedCertificateWalk,
+    edit path: LivePath,
+    body: MirSeq<MirStatement>
+  ) returns Bool
+    effects [alloc]
+  do
+    var fallsThrough = true
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          walk.statementIndex = walk.statementIndex + 1
+          walk.expressionOrdinal = 0
+          if not collectUsedRawStatement(edit walk, edit path, unbox(head))
+            fallsThrough = false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return fallsThrough
+  end
+
+  -- Prunes a routine's certificate table down to only keys corresponding to actual unguarded `$raw.*`
+  -- sites present in `candidate`, preserving deterministic key order and stripping any unused or stale keys.
+  function retainUsedRoutineCertificates(
+    candidate: MirFunction,
+    target: TargetCapabilities,
+    certificates: CertifiedRawTable
+  ) returns CertifiedRawTable
+    effects [alloc]
+  do
+    var walk = UsedCertificateWalk(candidate.name, target, certificates, 0, 0, MirNameEmpty)
+    var path = emptyPath()
+    let _ = collectUsedRawBlock(edit walk, edit path, candidate.body)
+    var pruned = emptyCertifiedRawTable()
+    pruned.allowGuardedRaw = certificates.allowGuardedRaw
+    for index in 0..listLength(certificates.keys)
+      let key = listGet(certificates.keys, index)
+      if isSome(indexedName(walk.usedSlots, key)) and isNone(indexedName(pruned.slots, key))
+        indexName(edit pruned.slots, key, own(true))
+        listPush(edit pruned.keys, key)
+      end
+    end
+    return pruned
+  end
+end

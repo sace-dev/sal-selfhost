@@ -60,15 +60,21 @@ for k in "${kernels[@]}"; do
     echo "FAIL quint ${k}: ${count} traces, want ${TRACES}" >&2
     exit 1
   fi
-  wcount=0
-  for w in $(grep -oE 'val[[:space:]]+NotYet[A-Za-z0-9_]*' "$drv" | awk '{print $2}'); do
+  witness_list=$(grep -oE 'val[[:space:]]+NotYet[A-Za-z0-9_]*' "$drv" | awk '{print $2}' || true)
+  found=0
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    found=$((found + 1))
     # A run that fails for another reason, such as a broken model, is no witness.
     if quint run "$work/${k}_mbt.qnt" "${RUN[@]}" --invariant="$w" >"$work/witness.log" 2>&1 || ! grep -q '\[violation\]' "$work/witness.log"; then
       echo "FAIL quint ${k}: planted witness ${w} was NOT violated!" >&2
       cat "$work/witness.log" >&2
       exit 1
     fi
-    wcount=$((wcount + 1))
-  done
-  echo "PASS quint ${k}: InvAll ok, ${count}/${TRACES} ITF traces replayed, ${wcount}/${wcount} witnesses violated"
+  done <<< "$witness_list"
+  if [ "$found" -eq 0 ]; then
+    echo "FAIL quint ${k}: no planted NotYet* witnesses found in ${drv}" >&2
+    exit 1
+  fi
+  echo "PASS quint ${k}: InvAll ok, ${count}/${TRACES} ITF traces replayed, ${found}/${found} witnesses violated"
 done

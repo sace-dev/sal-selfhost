@@ -1,0 +1,197 @@
+namespace shell.symbol_parallel
+  use backends::llvm::ir_emit
+
+  use ir::fir_lower
+
+  use ir::fir_types
+
+  use ir::lower_request
+
+  use types::fir
+
+  use types::mir
+
+  use util::text
+
+  private record WorkerFirBatch
+    chunkIndex: Int
+    result: FirResult
+  end
+
+  private record FirChunkInput
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<MirChoiceDeclaration>
+    externs: MirSeq<MirExtern>
+    contracts: MirSeq<ProofInput>
+    trapSites: List<types::span::TrapSite>
+    functions: List<Own<MirFunction>>
+    chunkCount: Int
+  end
+
+  private function sliceMirFunctions(functions: List<Own<MirFunction>>, start: Int, finish: Int) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    var sequence: MirSeq<MirFunction> = MirNil
+    var index = finish
+    while index > start
+      index = index - 1
+      sequence = MirCons(listGet(functions, index), own(sequence))
+    end
+    return sequence
+  end
+
+  private function lowerFirChunk(input: FirChunkInput, chunkIndex: Int) returns WorkerFirBatch effects [alloc]
+  do
+    let count = listLength(input.functions)
+    let start = chunkIndex * count / input.chunkCount
+    let finish = (chunkIndex + 1) * count / input.chunkCount
+    let slice = sliceMirFunctions(input.functions, start, finish)
+    let chunkModule = MirModule(input.records, input.choices, input.externs, slice, input.trapSites)
+    let lowered = prepareCanonicalFir(LoweredProgram(chunkModule, input.contracts, listNew()))
+    return WorkerFirBatch(chunkIndex, lowered)
+  end
+
+  private function findFirRecordNamed(
+    records: FirSeq<FirRecordDeclaration>,
+    targetName: String
+  ) returns Option<FirRecordDeclaration>
+    effects [alloc]
+  do
+    var cursor = records
+    while true
+      match cursor
+        case FirNil
+          return None
+        case FirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.name == targetName
+            return Some(declaration)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function prependMissingFirRecord(
+    records: FirSeq<FirRecordDeclaration>,
+    candidate: Option<FirRecordDeclaration>,
+    targetName: String
+  ) returns FirSeq<FirRecordDeclaration>
+    effects [alloc]
+  do
+    return match candidate
+      case None
+        records
+      case Some(declaration)
+        if isSome(findFirRecordNamed(records, targetName))
+          records
+        else
+          FirCons(own(declaration), own(records))
+        end
+    end
+  end
+
+  private function mergeFirChunkResults(batches: List<Option<WorkerFirBatch>>, chunkCount: Int) returns FirResult effects [alloc]
+  do
+    var errors: List<String> = listNew()
+    var reversedFunctions: FirSeq<FirFunction> = FirNil
+    var records: FirSeq<FirRecordDeclaration> = FirNil
+    var choices: FirSeq<FirChoiceDeclaration> = FirNil
+    var memoryRecord: Option<FirRecordDeclaration> = None
+    var emptySlotRecord: Option<FirRecordDeclaration> = None
+    var hasBase = false
+    for slot in 0..chunkCount
+      match listGet(batches, slot)
+        case None
+          listPush(edit errors, "parallel FIR lowering worker did not complete")
+        case Some(batch)
+          if not hasBase
+            records = batch.result.module.records
+            choices = batch.result.module.choices
+            hasBase = true
+          end
+          if isNone(memoryRecord)
+            memoryRecord = findFirRecordNamed(batch.result.module.records, "Memory")
+          end
+          if isNone(emptySlotRecord)
+            emptySlotRecord = findFirRecordNamed(batch.result.module.records, "EmptySlot")
+          end
+          for errorIndex in 0..listLength(batch.result.errors)
+            listPush(edit errors, listGet(batch.result.errors, errorIndex))
+          end
+          var cursor = batch.result.module.functions
+          while true
+            match cursor
+              case FirNil
+                break
+              case FirCons(head, tail)
+                reversedFunctions = FirCons(head, own(reversedFunctions))
+                cursor = unbox(tail)
+            end
+          end
+      end
+    end
+    records = prependMissingFirRecord(records, memoryRecord, "Memory")
+    records = prependMissingFirRecord(records, emptySlotRecord, "EmptySlot")
+    return FirResult(FirModule(records, choices, orderedFir(reversedFunctions), FirNil), errors)
+  end
+
+  -- Lowers proof MIR functions into canonical FIR in parallel deterministic chunks.
+  function parallelLowerCanonicalFir(program: LoweredProgram, workerCount: Int) returns FirResult
+    effects [alloc, concurrent, ffi]
+  do
+    if listLength(program.errors) > 0
+      return FirResult(FirModule(FirNil, FirNil, FirNil, FirNil), listClone(program.errors))
+    end
+    let flatFunctions = flattenMirFunctions(program.module.functions)
+    let count = listLength(flatFunctions)
+    let workers = clampWorkerCount(workerCount, count)
+    if count == 0 or workers <= 1
+      return prepareCanonicalFir(program)
+    end
+    let chunkInput = FirChunkInput(program.module.records, program.module.choices, program.module.externs, program.contracts, program.module.trapSites, flatFunctions, workers)
+    let ownsScheduler = acquireParallelScheduler(workers)
+    var batches: List<Option<WorkerFirBatch>> = listNew()
+    for _ in 0..workers
+      listPush(edit batches, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<WorkerFirBatch>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<WorkerFirBatch>> = ChannelReceiver(handle: channel)
+    var collected = 0
+    scope lowerGroup do
+      for workerSlot in 0..workers
+        var workerSender = cloneParallelSender(edit sender)
+        spawn(edit lowerGroup, take workerSender) do
+          let produced = own(lowerFirChunk(chunkInput, workerSlot))
+          select
+            case send(edit workerSender, take produced)
+            case closed
+            case cancelled
+          end
+          closeParallelSender(take workerSender)
+        end
+      end
+      closeParallelSender(take sender)
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let batch = unbox(boxed)
+            listSet(edit batches, batch.chunkIndex, Some(batch))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeParallelReceiver(take receiver)
+    releaseParallelScheduler(ownsScheduler)
+    if collected != workers
+      return FirResult(FirModule(FirNil, FirNil, FirNil, FirNil), words("parallel FIR lowering did not complete"))
+    end
+    return mergeFirChunkResults(batches, workers)
+  end
+end

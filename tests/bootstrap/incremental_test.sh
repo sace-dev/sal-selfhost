@@ -2,304 +2,179 @@
 # The native checker owns the parser, graph extraction and header boundary.
 # Only the given compiler runs, unless SAL_TEST_BIN names another one for the tests.
 set -euo pipefail
+cd "$(dirname "$0")/../.."
+export LC_ALL=C
+
 verify_check_cache() {
-python3 -B - "$1" <<'PYTHON'
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
+  local compiler=$1 work cache manifest
+  compiler=$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")
+  work=$(mktemp -d "${TMPDIR:-/tmp}/sal-check-cache.XXXXXX")
+  trap 'rm -rf "$work"' RETURN
+  (
+    cd "$work"
+    cache="cache"; manifest="cache/check.manifest"
+    local integer=$'namespace leaf\nfunction value() returns Int do return 7 end\nend'
+    local boolean=$'namespace leaf\nfunction value() returns Bool do return true end\nend'
+    local caller=$'namespace middle\nuse leaf\nfunction amount() returns Int do return value() end\nend'
+    local consumer=$'namespace client\nuse middle\nfunction total() returns Int do return amount() end\nend'
+    printf '%s' "$integer" > leaf.sal
+    printf '%s' "$caller" > middle.sal
+    printf '%s' "$consumer" > client.sal
+    printf '%s' $'namespace other\nfunction unrelated() do end\nend' > other.sal
+    local paths=(leaf.sal middle.sal client.sal other.sal)
 
-compiler = Path(sys.argv[1]).resolve()
-with tempfile.TemporaryDirectory() as directory:
-    os.chdir(directory)
-    cache = Path("cache")
-    manifest = cache / "check.manifest"
-    leaf, middle, client, other = paths = [Path(name + ".sal") for name in ("leaf", "middle", "client", "other")]
-    integer = "namespace leaf\nfunction value() returns Int do return 7 end\nend"
-    boolean = "namespace leaf\nfunction value() returns Bool do return true end\nend"
-    caller = "namespace middle\nuse leaf\nfunction amount() returns Int do return value() end\nend"
-    consumer = "namespace client\nuse middle\nfunction total() returns Int do return amount() end\nend"
-    leaf.write_text(integer)
-    middle.write_text(caller)
-    client.write_text(consumer)
-    other.write_text("namespace other\nfunction unrelated() do end\nend")
+    probe() {
+      local label=$1 failure=$2 strict=$3
+      shift 3
+      local files=("$@")
+      if ((${#files[@]} == 0)); then files=("${paths[@]}"); fi
+      local extra=()
+      ((strict == 1)) && extra=(--strict-imports)
+      local had_prior=0
+      if [[ -f $manifest ]]; then cp "$manifest" "$work/prior.manifest"; had_prior=1; fi
+      local rc_cold=0 rc_cached=0
+      "$compiler" check --json "${extra[@]+"${extra[@]}"}" "${files[@]}" > "$work/cold.out" 2> "$work/cold.err" || rc_cold=$?
+      "$compiler" check --json "${extra[@]+"${extra[@]}"}" --cache-dir "$cache" "${files[@]}" > "$work/cached.out" 2> "$work/cached.err" || rc_cached=$?
+      [[ $rc_cold -eq $rc_cached ]] || { echo "FAIL $label: rc cold=$rc_cold cached=$rc_cached" >&2; exit 1; }
+      cmp -s "$work/cold.out" "$work/cached.out" && cmp -s "$work/cold.err" "$work/cached.err" || { echo "FAIL $label: output mismatch" >&2; exit 1; }
+      if [[ -n $failure ]]; then
+        [[ $rc_cached -eq 1 ]] || { echo "FAIL $label: expected rc=1, got $rc_cached" >&2; exit 1; }
+        grep -qF "$failure" "$work/cached.err" || { echo "FAIL $label: stderr missing '$failure'" >&2; exit 1; }
+        if ((had_prior == 1)); then cmp -s "$manifest" "$work/prior.manifest" || { echo "FAIL $label: manifest mutated on failure" >&2; exit 1; }; fi
+      else
+        [[ $rc_cached -eq 0 && -f $manifest ]] || { echo "FAIL $label: expected rc=0 and manifest" >&2; exit 1; }
+      fi
+      echo "PASS $label"
+    }
 
-    def probe(label, failure=None, strict=False, files=paths):
-        args = [compiler, "check", "--json", *(["--strict-imports"] if strict else [])]
-        prior = manifest.read_bytes() if manifest.exists() else None
-        cold = subprocess.run([*args, *files], capture_output=True)
-        cached = subprocess.run([*args, "--cache-dir", cache, *files], capture_output=True)
-        assert (cached.returncode, cached.stdout, cached.stderr) == (
-            cold.returncode, cold.stdout, cold.stderr), (label, cached, cold)
-        if failure:
-            assert cached.returncode == 1 and failure in cached.stderr, (label, cached)
-            assert manifest.read_bytes() == prior, label
-        else:
-            assert cached.returncode == 0 and manifest.is_file(), (label, cached)
-        print("PASS", label)
-
-    probe("cold")
-    stamp = manifest.stat()
-    probe("warm")
-    assert manifest.stat().st_ino == stamp.st_ino
-    leaf.write_text(integer.replace("7", "127 + 2"))
-    probe("wider edit")
-    prior = leaf.stat()
-    leaf.write_text(leaf.read_text().replace("127", "128"))
-    os.utime(leaf, ns=(prior.st_atime_ns, prior.st_mtime_ns))
-    probe("same-width restored mtime")
-    leaf.write_text(integer.replace("7", "false"))
-    probe("bad body", b"leaf.sal")
-    probe("repeated failure", b"leaf.sal")
-    leaf.write_text(integer)
-    probe("repair")
-    (cache / "sources/1.source").write_bytes(b"corrupt")
-    probe("copy corruption")
-    assert (cache / "sources/1.source").read_bytes() == middle.read_bytes()
-    manifest.write_bytes(manifest.read_bytes()[:-1])
-    probe("truncated manifest")
-    (cache / "sources/0.source").unlink()
-    probe("missing copy")
-    probe("reordered inputs", files=paths[::-1])
-    probe("restored order")
-    leaf.write_text(boolean)
-    probe("signature", b"middle.sal")
-    leaf.write_text("namespace leaf\nfunction value(")
-    probe("invalid syntax", b"leaf.sal")
-    leaf.write_text(integer)
-    middle.write_text(caller.replace("use leaf\n", "").replace("value()", "leaf::value()"))
-    probe("ambient qualified call")
-    probe("strict rejects non-strict snapshot", b"3015", True)
-    middle.write_text(caller)
-    probe("strict cold", strict=True)
-    assert b"SAL-STRICT-3" in manifest.read_bytes()
-    probe("strict warm", strict=True)
-    leaf.write_text(boolean)
-    probe("strict leaf breaks middle", b"middle.sal", True)
-    middle.write_text(caller.replace("Int", "Bool"))
-    probe("strict middle breaks client", b"client.sal", True)
-    client.write_text(consumer.replace("Int", "Bool"))
-    probe("strict repaired chain", strict=True)
-    middle.write_text(caller.replace("Int", "Bool").replace("value()", "other::unrelated()"))
-    probe("strict body requires an import", b"3015", True)
-    middle.write_text(caller.replace("Int", "Bool"))
-    leaf.write_text(boolean.replace("true", "false"))
-    probe("strict body edit", strict=True)
-    probe("default after strict")
-    assert b"SAL-INDEX-3" in manifest.read_bytes()
-PYTHON
+    local ino_before ino_after
+    probe "cold" "" 0
+    ino_before=$(ls -i "$manifest" | awk '{print $1}')
+    probe "warm" "" 0
+    ino_after=$(ls -i "$manifest" | awk '{print $1}')
+    [[ $ino_before == "$ino_after" ]] || { echo "FAIL warm: manifest inode changed ($ino_before -> $ino_after)" >&2; exit 1; }
+    printf '%s' "${integer/7/127 + 2}" > leaf.sal
+    probe "wider edit" "" 0
+    cp -p leaf.sal "$work/leaf.ref"
+    printf '%s' "${integer/7/128 + 2}" > leaf.sal
+    touch -r "$work/leaf.ref" leaf.sal
+    probe "same-width restored mtime" "" 0
+    printf '%s' "${integer/7/false}" > leaf.sal
+    probe "bad body" "leaf.sal" 0
+    probe "repeated failure" "leaf.sal" 0
+    printf '%s' "$integer" > leaf.sal
+    probe "repair" "" 0
+    printf 'corrupt' > "$cache/sources/1.source"
+    probe "copy corruption" "" 0
+    cmp -s "$cache/sources/1.source" middle.sal || { echo "FAIL copy corruption: source copy not restored" >&2; exit 1; }
+    local msize; msize=$(wc -c < "$manifest" | tr -d ' ')
+    head -c $((msize - 1)) "$manifest" > "$work/trunc.manifest" && mv -f "$work/trunc.manifest" "$manifest"
+    probe "truncated manifest" "" 0
+    rm -f "$cache/sources/0.source"
+    probe "missing copy" "" 0
+    probe "reordered inputs" "" 0 other.sal client.sal middle.sal leaf.sal
+    probe "restored order" "" 0
+    printf '%s' "$boolean" > leaf.sal
+    probe "signature" "middle.sal" 0
+    printf 'namespace leaf\nfunction value(' > leaf.sal
+    probe "invalid syntax" "leaf.sal" 0
+    printf '%s' "$integer" > leaf.sal
+    printf 'namespace middle\nfunction amount() returns Int do return leaf::value() end\nend' > middle.sal
+    probe "ambient qualified call" "" 0
+    probe "strict rejects non-strict snapshot" "3015" 1
+    printf '%s' "$caller" > middle.sal
+    probe "strict cold" "" 1
+    grep -qaE 'SAL-STRICT-[34]' "$manifest" || { echo "FAIL strict cold: missing SAL-STRICT header" >&2; exit 1; }
+    probe "strict warm" "" 1
+    printf '%s' "$boolean" > leaf.sal
+    probe "strict leaf breaks middle" "middle.sal" 1
+    printf '%s' "${caller/Int/Bool}" > middle.sal
+    probe "strict middle breaks client" "client.sal" 1
+    printf '%s' "${consumer/Int/Bool}" > client.sal
+    probe "strict repaired chain" "" 1
+    printf 'namespace middle\nuse leaf\nfunction amount() returns Bool do return other::unrelated() end\nend' > middle.sal
+    probe "strict body requires an import" "3015" 1
+    printf '%s' "${caller/Int/Bool}" > middle.sal
+    printf '%s' "${boolean/true/false}" > leaf.sal
+    probe "strict body edit" "" 1
+    probe "default after strict" "" 0
+    grep -qaE 'SAL-INDEX-[34]' "$manifest" || { echo "FAIL default after strict: missing SAL-INDEX header" >&2; exit 1; }
+  )
 }
 
-read_test_graph() {
-cat <<'PYTHON'
-import fcntl
-import hashlib
-import json
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import sys
-import tempfile
-
-if len(sys.argv) < 4:
-    sys.exit("usage: incremental_test.sh <sal-bin> <cache-dir> [files...]")
-sys.path.insert(0, sys.argv[1])
-from incremental_units import source_paths
-
-compiler = sys.argv[2]
-cache = Path(sys.argv[3])
-paths = sys.argv[4:] or source_paths()
-runner = os.environ.get("SAL_TEST_BIN") or compiler
-if not paths or len(set(paths)) != len(paths):
-    sys.exit("expected a nonempty list of distinct input files")
-cache.mkdir(parents=True, exist_ok=True)
-lock = (cache / "test.lock").open("a")
-fcntl.flock(lock, fcntl.LOCK_EX)
-index = cache / "test.index"
-manifest = cache / "check.manifest"
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def command(*args):
-    status = subprocess.run(args).returncode
-    if status:
-        sys.exit(status)
-
-
-def verified_rows():
-    # One indexed frame per compiler input, in file-id order. Refuse a
-    # previous manifest left in place by a failed optional cache write.
-    data = manifest.read_bytes()
-    cursor = 0
-
-    def frame():
-        nonlocal cursor
-        colon = data.index(b":", cursor, cursor + 21)
-        size = int(data[cursor:colon])
-        cursor = colon + 1 + size
-        if size < 0 or cursor > len(data):
-            raise ValueError("bad frame")
-        return data[colon + 1:cursor].decode()
-
-    seal = frame()
-    checksum = 14695981039346656037
-    for byte in data[cursor:]:
-        checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
-    version = b"SAL-INDEX-3\n"
-    if seal != str(checksum) or not data.startswith(version, cursor):
-        raise ValueError("invalid check manifest")
-    cursor += len(version)
-    rows = {}
-    for position, path in enumerate(paths):
-        name, stamp, content, header, copy_stamp, summary = (frame() for _ in range(6))
-        if name != path or (cache / "sources" / f"{position}.source").read_bytes() != sources[path]:
-            raise ValueError("stale source")
-        names, imports, references, ranges = summary.split("|")
-        if ranges == "*":
-            raise ValueError("unknown test boundary")
-        tests = []
-        for value in ranges.split():
-            start, finish = map(int, value[1:].split("-"))
-            if not (0 <= start < finish <= len(sources[path])) or value[0] not in "TL":
-                raise ValueError("invalid declaration range")
-            tests.append([value[0], start, finish])
-        rows[path] = dict(hash=digest(sources[path]), header=header, modules=names.split(),
-                          imports=imports.split(), references=references.split(), tests=tests)
-    frame()  # The hints for all files.
-    if cursor != len(data):
-        raise ValueError("extra rows")
-    return rows
-
-
-def read_index():
-    try:
-        checksum, body = index.read_bytes().split(b"\n", 1)
-        if checksum == digest(body).encode():
-            state = json.loads(body)
-            if state["identity"] == identity:
-                return state["files"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return {}
-
-PYTHON
+acquire_test_lock() {
+  local base=$1 lockdir="$1/test.lock.d" reclaim="$1/test.lock.reclaim" owner empty_ticks=0
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$base/test.lock"
+    flock 9
+    return 0
+  fi
+  while true; do
+    if mkdir "$reclaim" 2>/dev/null; then
+      if mkdir "$lockdir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lockdir/pid.tmp" && mv -f "$lockdir/pid.tmp" "$lockdir/pid"
+        rmdir "$reclaim" 2>/dev/null || true
+        return 0
+      fi
+      owner=$(cat "$lockdir/pid" 2>/dev/null || true)
+      if { [[ -n $owner ]] && ! kill -0 "$owner" 2>/dev/null; } || { [[ -z $owner ]] && ((empty_ticks >= 30)); }; then
+        rm -rf "$lockdir" && mkdir "$lockdir" && printf '%s\n' "$$" > "$lockdir/pid.tmp" && mv -f "$lockdir/pid.tmp" "$lockdir/pid"
+        rmdir "$reclaim" 2>/dev/null || true
+        return 0
+      fi
+      [[ -n $owner ]] && empty_ticks=0 || empty_ticks=$((empty_ticks + 1))
+      rmdir "$reclaim" 2>/dev/null || true
+    elif [[ -d $reclaim ]] && find "$reclaim" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .; then
+      rmdir "$reclaim" 2>/dev/null || true
+    fi
+    sleep 0.1
+  done
 }
 
-select_and_run_tests() {
-cat <<'PYTHON'
-
-def dependency_graph(rows):
-    owners = {}
-    for path, row in rows.items():
-        for module in row["modules"]:
-            owners.setdefault(module, set()).add(path)
-    imports = {}
-    for module, files in owners.items():
-        while module:
-            imports.setdefault(module, set()).update(files)
-            module = module.rpartition("::")[0]
-    graph = {}
-    for path, row in rows.items():
-        # Split namespaces share all declarations. A parent use may open
-        # descendants, and a qualified choice path includes the owner type.
-        dependencies = set(owners.get(".", ()))
-        for module in row["modules"] + row["references"]:
-            while module:
-                dependencies.update(owners.get(module, ()))
-                module = module.rpartition("::")[0]
-        for target in row["imports"]:
-            dependencies.update(imports.get(target, ()))
-        graph[path] = dependencies - {path}
-    return graph
-
-
-def closure(graph, roots):
-    reached = set(roots)
-    pending = list(reached)
-    while pending:
-        for dependency in graph[pending.pop()] - reached:
-            reached.add(dependency)
-            pending.append(dependency)
-    return reached
-
-
-def test_selection(previous, rows, graph):
-    if previous.keys() != rows.keys() or any(previous[p]["header"] != rows[p]["header"] for p in paths):
-        return set(paths)
-    changed = {p for p in paths if previous[p]["hash"] != rows[p]["hash"]}
-    reverse = {p: set() for p in paths}
-    for path, dependencies in graph.items():
-        for target in dependencies:
-            reverse[target].add(path)
-    return closure(reverse, changed)
-
-
-def run_selected(rows, graph, affected):
-    suites = {p for p in affected if rows[p]["tests"]}
-    if not suites:
-        print("No affected test suites")
-        return
-    print("Running 1 affected suite" if len(suites) == 1 else f"Running {len(suites)} affected suites", flush=True)
-    if affected == set(paths):
-        command(runner, "test", *paths)
-        return
-    needed = closure(graph, suites)
-    # Keep supporting definitions, excluding tests in forward-only
-    # dependencies. Use parser byte offsets so strings and nested end
-    # tokens never change the selection. Preserve diagnostic line numbers.
-    with tempfile.TemporaryDirectory(dir=cache) as work:
-        inputs = []
-        for position, path in enumerate(paths):
-            if path not in needed:
-                continue
-            if path in suites or not rows[path]["tests"]:
-                inputs.append(path)
-                continue
-            body = bytearray(sources[path])
-            for kind, start, finish in rows[path]["tests"]:
-                body[start:finish] = bytes(10 if byte == 10 else 32 for byte in body[start:finish])
-            copy = Path(work) / f"{position}.sal"
-            copy.write_bytes(body)
-            inputs.append(copy)
-        command(runner, "test", *inputs)
-
-
-def snapshot():
-    return {path: Path(path).read_bytes() for path in paths}
-
-
-sources = snapshot()
-command(compiler, "check", "--cache-dir", cache, *paths)
-try:
-    rows = verified_rows()
-except (OSError, ValueError):
-    print("No usable graph, running all tests", flush=True)
-    command(runner, "test", *paths)
-    sys.exit(0)
-executables = {name: digest(Path(shutil.which(name) or name).read_bytes()) for name in {compiler, runner}}
-identity = [2, executables, compiler, runner, paths]
-graph = dependency_graph(rows)
-affected = test_selection(read_index(), rows, graph)
-run_selected(rows, graph, affected)
-if sources != snapshot() or (len(sys.argv) == 4 and source_paths() != paths):
-    sys.exit("inputs changed during tests")
-state = dict(identity=identity, files=rows)
-body = json.dumps(state, separators=(",", ":"), sort_keys=True).encode()
-with tempfile.TemporaryDirectory(dir=cache) as work:
-    staged = Path(work) / "index"
-    staged.write_bytes(digest(body).encode() + b"\n" + body)
-    staged.replace(index)
-PYTHON
+release_test_lock() {
+  if command -v flock >/dev/null 2>&1; then return 0; fi
+  local lockdir="$1/test.lock.d" reclaim="$1/test.lock.reclaim" attempt=0
+  while ! mkdir "$reclaim" 2>/dev/null; do
+    attempt=$((attempt + 1)); ((attempt >= 50)) && return 0
+    sleep 0.05
+  done
+  if [[ $(cat "$lockdir/pid" 2>/dev/null || true) == "$$" ]]; then
+    rm -rf "$lockdir"
+  fi
+  rmdir "$reclaim" 2>/dev/null || true
 }
 
 if [[ ${1:-} == --verify-cache && $# == 2 ]]; then
-    verify_check_cache "$2"
-    exit
+  verify_check_cache "$2"
+  exit 0
 fi
 
-{ read_test_graph; select_and_run_tests; } | python3 -B - "$(dirname "$0")" "$@"
+(($# >= 2)) || { echo "usage: bash tests/bootstrap/incremental_test.sh <sal-bin> <cache-dir> [files...]" >&2; exit 2; }
+compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+cache=$2; shift 2
+runner=${SAL_TEST_BIN:-$compiler}
+if [[ $runner == */* ]]; then runner=$(cd "$(dirname "$runner")" && pwd)/$(basename "$runner"); else runner=$(command -v "$runner"); fi
+
+mkdir -p "$cache"
+acquire_test_lock "$cache"
+work=$(mktemp -d "$cache/work.XXXXXX")
+trap 'rm -rf "$work"; release_test_lock "$cache"' EXIT
+
+paths=("$@")
+if ((${#paths[@]} == 0)); then
+  "$compiler" build --entry tests::bootstrap::incremental_units::main \
+    kernels/utf8.sal util/text.sal util/text_helpers.sal util/intern.sal util/text_index.sal util/sha256.sal \
+    tests/bootstrap/host_support.sal tests/bootstrap/host_process.sal \
+    tests/bootstrap/incremental_cache.sal tests/bootstrap/incremental_units.sal \
+    -o "$work/incremental_units" >/dev/null
+  while IFS= read -r line; do
+    [[ -n $line ]] && paths+=("$line")
+  done < <("$work/incremental_units" --sources)
+fi
+((${#paths[@]} > 0)) || { echo "incremental_test: expected nonempty input files" >&2; exit 1; }
+
+"$compiler" build --entry tests::bootstrap::incremental_test_select::main \
+  kernels/utf8.sal util/text.sal util/text_helpers.sal util/intern.sal util/text_index.sal util/sha256.sal \
+  tests/bootstrap/host_support.sal tests/bootstrap/host_process.sal \
+  tests/bootstrap/incremental_manifest.sal tests/bootstrap/incremental_test_select.sal -o "$work/incremental_test_select" >/dev/null
+"$work/incremental_test_select" "$compiler" "$runner" "$cache" "${paths[@]}"

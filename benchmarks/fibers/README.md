@@ -3,8 +3,9 @@
 Two programs in pure SAL that measure `scope`, `spawn`, `select` and channels in compiled code. From the root:
 
 ```sh
-python3 benchmarks/fibers/run_bench.py                         # needs build/sal3, Clang and /usr/bin/time
-python3 benchmarks/fibers/run_bench.py --compiler PATH --workers 1 8 --sanitize   # also ASan with UBSan, and TSan
+sal3 build benchmarks/benchmark_host.sal benchmarks/benchmark_text.sal benchmarks/benchmark_timing.sal benchmarks/fibers/fiber_sanitizers.sal benchmarks/fibers/fiber_benchmark.sal --entry benchmarks::fibers::runner::main -o build/fiber_benchmark
+SAL_BENCH_COMPILER=build/sal3 ./build/fiber_benchmark
+SAL_BENCH_COMPILER=PATH SAL_BENCH_WORKERS="1 8" ./build/fiber_benchmark
 ```
 
 - `worth_snapshot.sal` builds a snapshot of a CAD assembly with 1,000,000 features: two lists and a map of 65,536 densities. It asks 128 rounds of overlap questions about it, first in a plain loop and then from 256 fibers that read the same snapshot. Each fiber sends one cell of a ledger through a channel. The parent settles the ledger in the order of its cells, and the checksum depends on that order.

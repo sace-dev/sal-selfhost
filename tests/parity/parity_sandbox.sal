@@ -1,0 +1,422 @@
+namespace tests.parity.sandbox
+  use tests::parity::program
+
+  use tests::parity::host
+
+  -- Pure-SAL parity sandbox: host triple, pure-SAL runtime build, VM run, and native execution.
+
+  record ExecutionOutcome
+    output: String
+    trap: Int
+    failure: String
+  end
+
+  record NativeRuntimeBundle
+    triple: String
+    objects: List<String>
+    sanitize: Bool
+    failure: String
+  end
+
+  function detectHostTriple() returns String effects [alloc, ffi, hw]
+  do
+    let probed = capturePipe("clang -x c -S -emit-llvm -o - - </dev/null 2>/dev/null")
+    if probed.exitCode == 0
+      let lines = splitByNewline(probed.text)
+      for index in 0..listLength(lines)
+        let line = listGet(lines, index)
+        if stringLength(line) > 16 and stringSlice(line, 0, 15) == "target triple ="
+          var firstQuote = -1
+          var secondQuote = -1
+          for offset in 0..stringLength(line)
+            if stringByteAt(line, offset) == 34
+              if firstQuote < 0
+                firstQuote = offset
+              else
+                secondQuote = offset
+                break
+              end
+            end
+          end
+          if firstQuote >= 0 and secondQuote > firstQuote
+            return stringSlice(line, firstQuote + 1, secondQuote)
+          end
+        end
+      end
+    end
+    let machine = capturePipe("clang -dumpmachine")
+    if machine.exitCode != 0
+      return ""
+    end
+    return trimWhitespace(machine.text)
+  end
+
+  private function driverSource() returns String
+  do
+    return "#include <stdint.h>\nextern int64_t sal_rt_take_arith_error(void), sal_rt_str_len(int64_t), sal_rt_str_data(int64_t), sal_rt_live_allocations(void);\nextern void sal_rt_handle_release(int64_t, int64_t), sal_rt_reset_runtime(void);\n#include <inttypes.h>\n#include <stdio.h>\n\nextern int64_t sal_fn_main(void);\n\nint main(void) {\n    int64_t text = sal_fn_main();\n    int64_t fault = sal_rt_take_arith_error();\n    if (!fault) {\n        int64_t length = sal_rt_str_len(text);\n        fwrite((const char *)sal_rt_str_data(text), 1, (size_t)length, stdout);\n        if (text > 0) sal_rt_handle_release(text, 0);\n    }\n    fprintf(stderr, \"trap=%\" PRId64 \" live=%\" PRId64 \"\\n\", fault, sal_rt_live_allocations());\n    sal_rt_reset_runtime();\n    return 0;\n}\n"
+  end
+
+  private function appendClangFlags(edit command: List<String>, sanitize: Bool) effects [alloc]
+  do
+    listPush(edit command, "clang")
+    listPush(edit command, "-O2")
+    listPush(edit command, "-Wno-override-module")
+    if sanitize
+      listPush(edit command, "-fsanitize=address,undefined")
+      listPush(edit command, "-fno-sanitize-recover=all")
+    end
+  end
+
+  private function patchSanitizeAddress(llvmText: String) returns String effects [alloc]
+  do
+    let lines = splitByNewline(llvmText)
+    var updated: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if stringLength(line) > 14 and stringSlice(line, 0, 12) == "attributes #"
+        var brace = -1
+        for offset in 0..stringLength(line)
+          if stringByteAt(line, offset) == 123
+            brace = offset
+            break
+          end
+        end
+        if brace >= 0
+          let prefix = stringSlice(line, 0, brace + 1)
+          let suffix = stringSlice(line, brace + 1, stringLength(line))
+          listPush(edit updated, prefix + " sanitize_address" + suffix)
+        else
+          listPush(edit updated, line)
+        end
+      else
+        listPush(edit updated, line)
+      end
+    end
+    return joinLines(updated, "\n") + "\n"
+  end
+
+  private function listRuntimeGlob(pattern: String) returns List<String> effects [alloc, ffi, hw]
+  do
+    let raw = capturePipe("find runtime/sal -maxdepth 1 -name " + shellQuote(pattern) + " | LC_ALL=C sort")
+    var paths: List<String> = listNew()
+    if raw.exitCode != 0
+      return paths
+    end
+    let lines = splitByNewline(raw.text)
+    for index in 0..listLength(lines)
+      let line = trimWhitespace(listGet(lines, index))
+      if line != ""
+        listPush(edit paths, line)
+      end
+    end
+    return paths
+  end
+
+  private function buildOneRuntimeUnit(compiler: String, unitSources: List<String>, unitPaths: List<String>) returns String
+    effects [alloc, ffi, hw]
+  do
+    let triple = listGet(unitPaths, 0)
+    let llvmPath = listGet(unitPaths, 1)
+    let objectPath = listGet(unitPaths, 2)
+    let scratchFolder = listGet(unitPaths, 3)
+    let sanitize = listGet(unitPaths, 4) == "1"
+    let paths = SandboxPaths(scratchFolder, scratchFolder + "/build.out", scratchFolder + "/build.err")
+    var emitCommand: List<String> = listNew()
+    listPush(edit emitCommand, compiler)
+    listPush(edit emitCommand, "emit")
+    listPush(edit emitCommand, "llvm")
+    listPush(edit emitCommand, "--elide-proved")
+    listPush(edit emitCommand, "--triple")
+    listPush(edit emitCommand, triple)
+    for index in 0..listLength(unitSources)
+      listPush(edit emitCommand, listGet(unitSources, index))
+    end
+    listPush(edit emitCommand, "-o")
+    listPush(edit emitCommand, llvmPath)
+    let emitted = invokeCommand(emitCommand, paths)
+    if emitted.timedOut
+      return "timeout (120s) emitting runtime unit: " + llvmPath
+    end
+    if emitted.crashed or emitted.exitCode != 0
+      return "emit runtime failed: " + tailText(emitted.standardOutput + emitted.standardError, 900)
+    end
+    if sanitize
+      let patched = patchSanitizeAddress(readTextFile(llvmPath))
+      if not writeTextFile(llvmPath, patched)
+        return "failed to write instrumented runtime IR: " + llvmPath
+      end
+    end
+    var compileCommand: List<String> = listNew()
+    appendClangFlags(edit compileCommand, sanitize)
+    listPush(edit compileCommand, "-x")
+    listPush(edit compileCommand, "ir")
+    listPush(edit compileCommand, "-c")
+    listPush(edit compileCommand, llvmPath)
+    listPush(edit compileCommand, "-o")
+    listPush(edit compileCommand, objectPath)
+    let compiled = invokeCommand(compileCommand, paths)
+    if compiled.timedOut
+      return "timeout (120s) compiling runtime unit: " + objectPath
+    end
+    if compiled.crashed or compiled.exitCode != 0
+      return "clang runtime failed: " + tailText(compiled.standardOutput + compiled.standardError, 900)
+    end
+    return ""
+  end
+
+  private function filterOsRuntimeSources(triple: String) returns List<String> effects [alloc, ffi, hw]
+  do
+    let rawOsSources = listRuntimeGlob("rt_os_*.sal")
+    let isWindows = containsSubstring(triple, "windows") or containsSubstring(triple, "mingw") or containsSubstring(triple, "msvc")
+    let isApple = containsSubstring(triple, "apple") or containsSubstring(triple, "darwin")
+    var osSources: List<String> = listNew()
+    for index in 0..listLength(rawOsSources)
+      let path = listGet(rawOsSources, index)
+      if containsSubstring(path, "_tests.sal")
+        continue
+      end
+      if isWindows
+        if containsSubstring(path, "poller_epoll") or containsSubstring(path, "poller_kqueue")
+          continue
+        end
+      else if isApple
+        if containsSubstring(path, "rt_os_windows") or containsSubstring(path, "poller_epoll")
+          continue
+        end
+      else if containsSubstring(path, "rt_os_windows") or containsSubstring(path, "poller_kqueue")
+        continue
+      end
+
+      listPush(edit osSources, path)
+    end
+    return osSources
+  end
+
+  private function buildAbiObjects(compiler: String, edit bundle: NativeRuntimeBundle, scratchFolder: String) returns String
+    effects [alloc, ffi, hw]
+  do
+    let sanitizeFlag = if bundle.sanitize
+      "1"
+    else
+      "0"
+    end
+    let abiNames = splitByNewline("slab\nglue\nfiber\ncontainers\nfiber_ctx\nchannel\nscope\nreactor\nvalues\nslots")
+    for index in 0..listLength(abiNames)
+      let name = listGet(abiNames, index)
+      var unitSources: List<String> = listNew()
+      listPush(edit unitSources, "runtime/sal/" + name + "_abi.sal")
+      let stem = scratchFolder + "/sal_rt_" + name + "_sal"
+      let unitPaths = splitByNewline(bundle.triple + "\n" + stem + ".ll\n" + stem + ".o\n" + scratchFolder + "\n" + sanitizeFlag)
+      let failure = buildOneRuntimeUnit(compiler, unitSources, unitPaths)
+      if failure != ""
+        return failure
+      end
+      listPush(edit bundle.objects, stem + ".o")
+    end
+    return ""
+  end
+
+  private function buildRuntimeGroups(compiler: String, edit bundle: NativeRuntimeBundle, scratchFolder: String) returns String
+    effects [alloc, ffi, hw]
+  do
+    let sanitizeFlag = if bundle.sanitize
+      "1"
+    else
+      "0"
+    end
+    let coreSources = listRuntimeGlob("rt_core_*.sal")
+    let collectionsSources = listRuntimeGlob("rt_collections_*.sal")
+    let valuesSources = splitByNewline("runtime/sal/rt_values_dec.sal\nruntime/sal/rt_values_queue.sal")
+    let osSources = filterOsRuntimeSources(bundle.triple)
+    let groupNames = splitByNewline("sal_rt_group_core\nsal_rt_group_collections\nsal_rt_group_values\nsal_rt_group_os")
+    for groupIndex in 0..4
+      let groupName = listGet(groupNames, groupIndex)
+      let sources = if groupIndex == 0
+        coreSources
+      else if groupIndex == 1
+        collectionsSources
+      else if groupIndex == 2
+        valuesSources
+      else
+        osSources
+      end
+      let stem = scratchFolder + "/" + groupName
+      let unitPaths = splitByNewline(bundle.triple + "\n" + stem + ".ll\n" + stem + ".o\n" + scratchFolder + "\n" + sanitizeFlag)
+      let failure = buildOneRuntimeUnit(compiler, sources, unitPaths)
+      if failure != ""
+        return failure
+      end
+      listPush(edit bundle.objects, stem + ".o")
+    end
+    return ""
+  end
+
+  function buildPureSalRuntime(compiler: String, scratchFolder: String, sanitize: Bool) returns NativeRuntimeBundle
+    effects [alloc, ffi, hw]
+  do
+    let triple = detectHostTriple()
+    var bundle = NativeRuntimeBundle(triple, listNew(), sanitize, "")
+    if triple == ""
+      bundle.failure = "failed to detect host target triple via clang"
+      return bundle
+    end
+    let driverPath = scratchFolder + "/driver.c"
+    let driverObject = scratchFolder + "/driver.o"
+    if not writeTextFile(driverPath, driverSource())
+      bundle.failure = "failed to write native driver source: " + driverPath
+      return bundle
+    end
+    let driverPaths = SandboxPaths(scratchFolder, scratchFolder + "/driver.out", scratchFolder + "/driver.err")
+    var driverCommand: List<String> = listNew()
+    appendClangFlags(edit driverCommand, sanitize)
+    listPush(edit driverCommand, "-std=c11")
+    listPush(edit driverCommand, "-c")
+    listPush(edit driverCommand, driverPath)
+    listPush(edit driverCommand, "-o")
+    listPush(edit driverCommand, driverObject)
+    let builtDriver = invokeCommand(driverCommand, driverPaths)
+    if builtDriver.timedOut
+      bundle.failure = "timeout (120s) compiling native driver"
+      return bundle
+    end
+    if builtDriver.crashed or builtDriver.exitCode != 0
+      bundle.failure = "driver build failed: " + tailText(builtDriver.standardOutput + builtDriver.standardError, 900)
+      return bundle
+    end
+    listPush(edit bundle.objects, driverObject)
+    let abiFailure = buildAbiObjects(compiler, edit bundle, scratchFolder)
+    if abiFailure != ""
+      bundle.failure = abiFailure
+      return bundle
+    end
+    let groupFailure = buildRuntimeGroups(compiler, edit bundle, scratchFolder)
+    if groupFailure != ""
+      bundle.failure = groupFailure
+      return bundle
+    end
+    return bundle
+  end
+
+  function runVmCase(compiler: String, sourcePath: String, paths: SandboxPaths) returns ExecutionOutcome
+    effects [alloc, ffi, hw]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, compiler)
+    listPush(edit command, "run")
+    listPush(edit command, sourcePath)
+    listPush(edit command, "main")
+    let ran = invokeCommand(command, paths)
+    if ran.timedOut
+      return ExecutionOutcome("", 0, "timeout (120s) in VM run: " + sourcePath)
+    end
+    if ran.crashed
+      return ExecutionOutcome("", 0, "crash in VM run: exit " + intToString(ran.exitCode) + " " + tailText(ran.standardError, 500))
+    end
+    let prefix = "main([]) = "
+    if ran.exitCode == 0 and ran.standardError == "" and stringLength(ran.standardOutput) >= 12
+      if stringSlice(ran.standardOutput, 0, 11) == prefix and stringByteAt(ran.standardOutput, stringLength(ran.standardOutput) - 1) == 10
+        return ExecutionOutcome(stringSlice(ran.standardOutput, 11, stringLength(ran.standardOutput) - 1), 0, "")
+      end
+    end
+    if ran.exitCode == 1
+      let lines = splitByNewline(ran.standardError)
+      for index in 0..listLength(lines)
+        let line = listGet(lines, index)
+        if stringLength(line) >= 13 and stringSlice(line, 0, 11) == "main: trap " and stringByteAt(line, 12) == 58
+          let code = stringByteAt(line, 11) - 48
+          if code >= 1 and code <= 6
+            return ExecutionOutcome("", code, "")
+          end
+        end
+      end
+    end
+    return ExecutionOutcome("", 0, "unexpected VM result: exit " + intToString(ran.exitCode) + " " + tailText(ran.standardOutput + ran.standardError, 500))
+  end
+
+  function runNativeCase(compiler: String, sourcePath: String, bundle: NativeRuntimeBundle) returns ExecutionOutcome
+    effects [alloc, ffi, hw]
+  do
+    let stem = stringSlice(sourcePath, 0, stringLength(sourcePath) - 4)
+    let modulePath = stem + ".ll"
+    let binaryPath = stem + ".bin"
+    let paths = SandboxPaths("", stem + ".out", stem + ".err")
+    var emitCommand: List<String> = listNew()
+    listPush(edit emitCommand, compiler)
+    listPush(edit emitCommand, "emit")
+    listPush(edit emitCommand, "llvm")
+    listPush(edit emitCommand, "--triple")
+    listPush(edit emitCommand, bundle.triple)
+    listPush(edit emitCommand, "-o")
+    listPush(edit emitCommand, modulePath)
+    listPush(edit emitCommand, sourcePath)
+    let emitted = invokeCommand(emitCommand, paths)
+    if emitted.timedOut
+      return ExecutionOutcome("", 0, "timeout (120s) in emit llvm: " + sourcePath)
+    end
+    if emitted.crashed or emitted.exitCode != 0
+      return ExecutionOutcome("", 0, "emit llvm failed: " + tailText(emitted.standardOutput + emitted.standardError, 900))
+    end
+    if bundle.sanitize
+      let patchedModule = patchSanitizeAddress(readTextFile(modulePath))
+      if not writeTextFile(modulePath, patchedModule)
+        return ExecutionOutcome("", 0, "failed to write instrumented module IR: " + modulePath)
+      end
+    end
+    var linkCommand: List<String> = listNew()
+    appendClangFlags(edit linkCommand, bundle.sanitize)
+    listPush(edit linkCommand, modulePath)
+    for index in 0..listLength(bundle.objects)
+      listPush(edit linkCommand, listGet(bundle.objects, index))
+    end
+    listPush(edit linkCommand, "-lm")
+    listPush(edit linkCommand, "-o")
+    listPush(edit linkCommand, binaryPath)
+    let linked = invokeCommand(linkCommand, paths)
+    if linked.timedOut
+      return ExecutionOutcome("", 0, "timeout (120s) in clang link: " + binaryPath)
+    end
+    if linked.crashed or linked.exitCode != 0
+      return ExecutionOutcome("", 0, "clang failed: " + tailText(linked.standardOutput + linked.standardError, 900))
+    end
+    var runCommand: List<String> = listNew()
+    listPush(edit runCommand, binaryPath)
+    listPush(edit runCommand, "native")
+    let ran = invokeCommand(runCommand, paths)
+    if ran.timedOut
+      return ExecutionOutcome("", 0, "timeout (120s) in native run: " + binaryPath)
+    end
+    if ran.crashed or ran.exitCode != 0
+      return ExecutionOutcome("", 0, "native run failed: " + tailText(ran.standardOutput + ran.standardError, 900))
+    end
+    let statusLine = trimWhitespace(ran.standardError)
+    if stringLength(statusLine) < 12 or stringSlice(statusLine, 0, 5) != "trap="
+      return ExecutionOutcome("", 0, "unexpected native stderr: " + statusLine)
+    end
+    var spaceOffset = -1
+    for offset in 5..stringLength(statusLine)
+      if stringByteAt(statusLine, offset) == 32
+        spaceOffset = offset
+        break
+      end
+    end
+    if spaceOffset < 6 or stringLength(statusLine) <= spaceOffset + 6 or stringSlice(statusLine, spaceOffset + 1, spaceOffset + 6) != "live="
+      return ExecutionOutcome("", 0, "unexpected native stderr: " + statusLine)
+    end
+    let trapParsed = parseSignedInteger(stringSlice(statusLine, 5, spaceOffset))
+    let liveParsed = parseSignedInteger(stringSlice(statusLine, spaceOffset + 6, stringLength(statusLine)))
+    match trapParsed
+      case None
+        return ExecutionOutcome("", 0, "unexpected native trap value: " + statusLine)
+      case Some(trapCode)
+        match liveParsed
+          case None
+            return ExecutionOutcome("", 0, "unexpected native live value: " + statusLine)
+          case Some(liveCount)
+            if liveCount != 0
+              return ExecutionOutcome("", 0, "leak: " + intToString(liveCount) + " live allocations before reset")
+            end
+            return ExecutionOutcome(ran.standardOutput, trapCode, "")
+        end
+    end
+  end
+end

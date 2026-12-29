@@ -1,0 +1,248 @@
+namespace scripts.notice_collector
+  use util::text
+
+  use util::text_index
+
+  use tests::bootstrap::host_support
+
+  use scripts::accepted_licenses
+
+  record CrateRecord
+    name: String
+    version: String
+    license: String
+    repository: String
+    manifestPath: String
+    licenseFile: String
+  end
+
+  record NoticeGroup
+    text: String
+    labels: List<String>
+  end
+
+  record SqliteNotice
+    heading: String
+    dedication: String
+    errorMessage: String
+  end
+
+  function sliceTextBounds(text: String, startOffset: Int, endOffset: Int) returns String effects [alloc]
+  do
+    var buffer = bytesNew()
+    for index in startOffset..endOffset
+      bytesPush(edit buffer, byteAt(text, index) as UInt8)
+    end
+    return bytesToString(buffer)
+  end
+
+  function stripOuterNewlines(text: String) returns String effects [alloc]
+  do
+    let length = stringLength(text)
+    var startOffset = 0
+    while startOffset < length and byteAt(text, startOffset) == 10
+      startOffset = startOffset + 1
+    end
+    var endOffset = length
+    while endOffset > startOffset and byteAt(text, endOffset - 1) == 10
+      endOffset = endOffset - 1
+    end
+    return sliceTextBounds(text, startOffset, endOffset)
+  end
+
+  function parentDirectory(path: String) returns String effects [alloc]
+  do
+    var lastSlash = -1
+    for index in 0..stringLength(path)
+      if byteAt(path, index) == 47
+        lastSlash = index
+      end
+    end
+    if lastSlash <= 0
+      return "."
+    end
+    return sliceTextBounds(path, 0, lastSlash)
+  end
+
+  private function isNoticeFilename(filename: String) returns Bool effects [alloc]
+  do
+    let lowered = asciiLower(filename)
+    return startsWith(lowered, "license") or startsWith(lowered, "licence") or startsWith(lowered, "copying") or startsWith(lowered, "copyright") or startsWith(lowered, "notice") or startsWith(lowered, "unlicense")
+  end
+
+  private function collectNoticeFiles(crate: CrateRecord) returns Option<List<String>> effects [alloc, ffi, hw]
+  do
+    let folder = parentDirectory(crate.manifestPath)
+    let capture = runShellCapture("find " + shellQuote(folder) + " -maxdepth 1 -type f")
+    if capture.exitCode != 0
+      writeStderrLine("library_notices: find failed in " + folder + " (rc=" + integerText(capture.exitCode) + ")")
+      return None
+    end
+    var paths: List<String> = listNew()
+    let lines = splitText(capture.output, "\n")
+    for index in 0..listLength(lines)
+      let fullPath = trimWhitespace(listGet(lines, index))
+      if fullPath != ""
+        var lastSlash = -1
+        for charIndex in 0..stringLength(fullPath)
+          if byteAt(fullPath, charIndex) == 47
+            lastSlash = charIndex
+          end
+        end
+        let baseName = sliceTextBounds(fullPath, lastSlash + 1, stringLength(fullPath))
+        if isNoticeFilename(baseName)
+          insertSortedUnique(edit paths, fullPath)
+        end
+      end
+    end
+    if crate.licenseFile != ""
+      insertSortedUnique(edit paths, folder + "/" + crate.licenseFile)
+    end
+    return Some(paths)
+  end
+
+  function extractSqliteNotice(crates: List<CrateRecord>) returns SqliteNotice effects [alloc, ffi, hw]
+  do
+    var headerPath = ""
+    for index in 0..listLength(crates)
+      let crate = listGet(crates, index)
+      if crate.name == "libsqlite3-sys"
+        headerPath = parentDirectory(crate.manifestPath) + "/sqlite3/sqlite3.h"
+      end
+    end
+    if headerPath == ""
+      return SqliteNotice("", "", "libsqlite3-sys package not found")
+    end
+    let header = match readFileText(headerPath)
+      case Some(text)
+        text
+      case None
+        return SqliteNotice("", "", "cannot read " + headerPath)
+    end
+    let lines = splitText(header, "\n")
+    var version = ""
+    var inDedication = false
+    var dedicationLines: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if version == "" and startsWith(line, "#define SQLITE_VERSION")
+        var firstQuote = -1
+        var secondQuote = -1
+        for charIndex in 0..stringLength(line)
+          if byteAt(line, charIndex) == 34
+            if firstQuote < 0
+              firstQuote = charIndex
+            else
+              secondQuote = charIndex
+              break
+            end
+          end
+        end
+        if firstQuote >= 0 and secondQuote > firstQuote
+          version = sliceTextBounds(line, firstQuote + 1, secondQuote)
+        end
+      end
+      if not inDedication and listLength(dedicationLines) == 0 and startsWith(line, "** The author disclaims copyright")
+        inDedication = true
+      end
+      if inDedication
+        if startsWith(line, "********************")
+          inDedication = false
+        else
+          let stripped = if startsWith(line, "** ")
+            sliceTextBounds(line, 3, stringLength(line))
+          else if startsWith(line, "**")
+            sliceTextBounds(line, 2, stringLength(line))
+          else
+            line
+          end
+
+          listPush(edit dedicationLines, stripped)
+        end
+      end
+    end
+    if version == "" or listLength(dedicationLines) == 0
+      return SqliteNotice("", "", "sqlite3.h has no version or no public domain dedication")
+    end
+    let heading = "SQLite " + version + ", public domain (https://www.sqlite.org/copyright.html)"
+    return SqliteNotice(heading, stripOuterNewlines(joinText(dedicationLines, "\n")), "")
+  end
+
+  function buildNoticeGroups(crates: List<CrateRecord>) returns Option<List<NoticeGroup>> effects [alloc, ffi, hw]
+  do
+    var groups: List<NoticeGroup> = listNew()
+    var textLookup = newTextIndex()
+    var bareLabels: List<String> = listNew()
+    var bareLicenses: List<String> = listNew()
+    for index in 0..listLength(crates)
+      let crate = listGet(crates, index)
+      let label = crate.name + " " + crate.version
+      match evaluateSpdx(crate.license)
+        case Err(reason)
+          writeStderrLine("library_notices: " + label + " has invalid SPDX expression '" + crate.license + "': " + reason)
+          return None
+        case Ok(accepted)
+          if not accepted
+            writeStderrLine("library_notices: " + label + " has a license that is not accepted yet: " + crate.license)
+            return None
+          end
+      end
+      let files = match collectNoticeFiles(crate)
+        case Some(items)
+          items
+        case None
+          return None
+      end
+      if listLength(files) == 0
+        listPush(edit bareLabels, label)
+        listPush(edit bareLicenses, crate.license)
+      end
+      for fileIndex in 0..listLength(files)
+        let noticePath = listGet(files, fileIndex)
+        match readFileText(noticePath)
+          case None
+            writeStderrLine("library_notices: cannot read notice file " + noticePath)
+            return None
+          case Some(rawText)
+            let cleaned = stripOuterNewlines(rawText)
+            let existing = textPosition(textLookup, cleaned)
+            if existing >= 0
+              var group = listGet(groups, existing)
+              insertSortedUnique(edit group.labels, label)
+              listSet(edit groups, existing, group)
+            else
+              var labels: List<String> = listNew()
+              listPush(edit labels, label)
+              let _ = indexFirstText(edit textLookup, cleaned, listLength(groups))
+              listPush(edit groups, NoticeGroup(cleaned, labels))
+            end
+        end
+      end
+    end
+    var apacheIndex = -1
+    var apacheCount = -1
+    for index in 0..listLength(groups)
+      let group = listGet(groups, index)
+      if containsText(group.text, "END OF TERMS AND CONDITIONS") and containsText(group.text, "APPENDIX")
+        if listLength(group.labels) > apacheCount
+          apacheCount = listLength(group.labels)
+          apacheIndex = index
+        end
+      end
+    end
+    var apacheOnly: List<String> = listNew()
+    listPush(edit apacheOnly, "Apache-2.0")
+    for index in 0..listLength(bareLabels)
+      let label = listGet(bareLabels, index)
+      let expression = listGet(bareLicenses, index)
+      if apacheIndex < 0 or not isAcceptedWith(expression, apacheOnly)
+        writeStderrLine("library_notices: " + label + " comes without the text of its license: " + expression)
+        return None
+      end
+      var group = listGet(groups, apacheIndex)
+      insertSortedUnique(edit group.labels, label)
+      listSet(edit groups, apacheIndex, group)
+    end
+    return Some(groups)
+  end
+end

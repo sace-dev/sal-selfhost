@@ -42,8 +42,8 @@ Measured on real hardware — Apple M5 Pro (macOS `arm64`) and Intel Core i9-139
 | Parallel self-check (`sal3 check`) | **34.4 ms** (**6.76M nonblank LOC/s**) | Apple M5 Pro, multi-core flat frontend |
 | 64-shard deterministic LLVM emit | **1.12 s** | Apple M5 Pro, byte-identical fixed point |
 | Warm no-op incremental build | **53 ms** (up to **56.2x** 1-symbol speedup) | Cached `--cache-dir` / [`docs/INCREMENTAL.md`](./docs/INCREMENTAL.md) |
-| Cross-backend differential conformance | **9+ backends, 0 mismatches** | Strict parity + fuzz suite ([`tests/parity/known_gaps.py`](./tests/parity/known_gaps.py)) |
-| Live GPU hardware parity | **Apple M5 Pro Metal 3** verified | Live hardware compute & concurrency parity ([`tests/gpu_hardware/`](./tests/gpu_hardware/run_metal_parity.py)) |
+| Cross-backend differential conformance | **9+ backends, 0 mismatches** | Strict parity + fuzz suite ([`tests/parity/parity_program.sal`](./tests/parity/parity_program.sal)) |
+| Live GPU hardware parity | **Apple M5 Pro Metal 3** verified | Live hardware compute & concurrency parity ([`tests/gpu_hardware/`](./tests/gpu_hardware/metal_parity_runner.sal)) |
 | Formal Lean 4 & Quint proofs | **100+ Lean 4 theorems (0 `sorry`, 0 custom axioms)** | 17/17 kernels (**1,815/1,815** Lean obligations), 44/44 `Memory<item>` theorems, 6/6 Quint models |
 
 ## One SAL File → Five Production Outputs
@@ -151,8 +151,8 @@ Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) are explored b
 
 ### Tested, not proved
 
-- **Frontend, lowering, MIR, and backends:** unit tests, spec fixtures, seeded differential parity/fuzzing across backends ([`tests/parity/run_parity.py`](./tests/parity/run_parity.py)), and live Metal 3 hardware parity.
-- **Pure-SAL runtime:** `runtime/sal/` runs under ASan, UBSan, LSan, and TSan via `tests/runtime/run_sanitizers.py`.
+- **Frontend, lowering, MIR, and backends:** unit tests, spec fixtures, seeded differential parity/fuzzing across backends ([`tests/parity/run_parity.sal`](./tests/parity/run_parity.sal)), and live Metal 3 hardware parity.
+- **Pure-SAL runtime:** `runtime/sal/` runs under ASan, UBSan, LSan, and TSan via `tests/ci/run_runtime_sanitizers.sh` (`tests/runtime/run_sanitizers.sal`).
 - **Standard library:** SAL `test` and `law` blocks plus Rust integration tests for hosted FFI.
 - **Self-hosting:** byte-identical fixed-point bootstrap proves determinism and stability, not compiler correctness.
 
@@ -165,11 +165,11 @@ Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) are explored b
 [`ci.yml`](./.github/workflows/ci.yml) runs style/naming gates, runtime sanitizers, hosted Rust FFI checks, fixed-point bootstrap, oracle, parity, and examples. Lean proofs, Quint models, and fine-grained SAL unit suites run via `sace.toml`.
 
 ```bash
-python3 tests/runtime/run_sanitizers.py ./build/sal3          # pure-SAL runtime under ASan/UBSan/LSan/TSan
-python3 tests/parity/run_parity.py                            # differential parity & fuzz suite
+bash tests/ci/run_runtime_sanitizers.sh                       # pure-SAL runtime under ASan/UBSan/LSan/TSan
+./build/sal3 build --entry tests::parity::runner::main tests/parity/run_parity.sal tests/parity/parity_*.sal -o /tmp/sal_parity && /tmp/sal_parity
 bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3
 ./build/sal3 test --stdlib=stdlib                             # stdlib tests & laws (after build_archive.sh)
-python3 benchmarks/run_1m_bench.py --compiler ./build/sal3 --trials 3 --stdlib
+SAL_BENCH_COMPILER=./build/sal3 SAL_BENCH_TRIALS=3 SAL_BENCH_STDLIB=1 ./build/throughput_benchmark
 ```
 
 See [`benchmarks/README.md`](./benchmarks/README.md), [`benchmarks/RESULTS.md`](./benchmarks/RESULTS.md), and [`docs/ROADMAP.md`](./docs/ROADMAP.md).

@@ -1,0 +1,401 @@
+namespace tests.parity.host
+  use tests::parity::program
+
+  -- Pure-SAL + libc host utilities: files, environment, pipes, and 120s timeout subprocess capture.
+
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function getenv(nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fputc(byteValue: Int32, stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function system(commandAddress: UInt64) returns Int32 effects [ffi]
+
+  record PipeResult
+    text: String
+    exitCode: Int
+  end
+
+  record CommandResult
+    exitCode: Int
+    crashed: Bool
+    timedOut: Bool
+    standardOutput: String
+    standardError: String
+  end
+
+  record SandboxPaths
+    scratchFolder: String
+    outputPath: String
+    errorPath: String
+  end
+
+  private function toCString(text: String) returns UInt64 effects [ffi, hw]
+  do
+    let count = stringLength(text)
+    let address = malloc((count + 1) as UInt64)
+    assert(address != 0 as UInt64)
+    for index in 0..count
+      let byteValue = stringByteAt(text, index) as UInt8
+      -- Safety: `address` has `count + 1` writable bytes from `malloc`.
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(address, index as UInt64), byteValue, Relaxed)
+      end
+    end
+    -- Safety: NUL-terminate at `address + count`.
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(address, count as UInt64), 0 as UInt8, Relaxed)
+    end
+    return address
+  end
+
+  private function decodeWaitStatus(rawStatus: Int) returns Int
+  do
+    if rawStatus < 0
+      return 1
+    end
+    let signal = rawStatus % 128
+    if signal != 0
+      return 128 + signal
+    end
+    return rawStatus >> 8 & 255
+  end
+
+  private function decodeLossyUtf8(data: Bytes) returns String effects [alloc]
+  do
+    let total = bytesLength(data)
+    var clean = bytesNew()
+    var index = 0
+    while index < total
+      let lead = bytesGet(data, index) as Int
+      if lead < 128
+        bytesPush(edit clean, lead as UInt8)
+        index = index + 1
+      else if lead >= 194 and lead <= 223 and index + 1 < total
+        let second = bytesGet(data, index + 1) as Int
+        if second >= 128 and second <= 191
+          bytesPush(edit clean, lead as UInt8)
+          bytesPush(edit clean, second as UInt8)
+          index = index + 2
+        else
+          bytesPush(edit clean, 63 as UInt8)
+          index = index + 1
+        end
+      else if lead >= 224 and lead <= 239 and index + 2 < total
+        let second = bytesGet(data, index + 1) as Int
+        let third = bytesGet(data, index + 2) as Int
+        if second >= 128 and second <= 191 and third >= 128 and third <= 191
+          bytesPush(edit clean, lead as UInt8)
+          bytesPush(edit clean, second as UInt8)
+          bytesPush(edit clean, third as UInt8)
+          index = index + 3
+        else
+          bytesPush(edit clean, 63 as UInt8)
+          index = index + 1
+        end
+      else if lead >= 240 and lead <= 244 and index + 3 < total
+        let second = bytesGet(data, index + 1) as Int
+        let third = bytesGet(data, index + 2) as Int
+        let fourth = bytesGet(data, index + 3) as Int
+        if second >= 128 and second <= 191 and third >= 128 and third <= 191 and fourth >= 128 and fourth <= 191
+          bytesPush(edit clean, lead as UInt8)
+          bytesPush(edit clean, second as UInt8)
+          bytesPush(edit clean, third as UInt8)
+          bytesPush(edit clean, fourth as UInt8)
+          index = index + 4
+        else
+          bytesPush(edit clean, 63 as UInt8)
+          index = index + 1
+        end
+      else
+        bytesPush(edit clean, 63 as UInt8)
+        index = index + 1
+      end
+    end
+    return bytesToString(clean)
+  end
+
+  private function readCString(address: UInt64) returns String effects [alloc, ffi, hw]
+  do
+    if address == 0 as UInt64
+      return ""
+    end
+    var data = bytesNew()
+    var offset: UInt64 = 0 as UInt64
+    while true
+      -- Safety: caller guarantees `address` is a valid NUL-terminated C string.
+      let byteValue = unsafe do
+        atomicLoad<UInt8>(wrappingAdd(address, offset), Relaxed)
+      end
+      if byteValue == 0 as UInt8
+        break
+      end
+      bytesPush(edit data, byteValue)
+      offset = wrappingAdd(offset, 1 as UInt64)
+    end
+    return decodeLossyUtf8(data)
+  end
+
+  function readEnvironmentVariable(name: String) returns String effects [alloc, ffi, hw]
+  do
+    let nameAddress = toCString(name)
+    let raw = getenv(nameAddress)
+    free(nameAddress)
+    return readCString(raw)
+  end
+
+  function shellQuote(text: String) returns String effects [alloc]
+  do
+    var quoted = "'"
+    let count = stringLength(text)
+    var chunkStart = 0
+    for index in 0..count
+      if stringByteAt(text, index) == 39
+        if index > chunkStart
+          quoted = quoted + stringSlice(text, chunkStart, index)
+        end
+        quoted = quoted + "'\\''"
+        chunkStart = index + 1
+      end
+    end
+    if chunkStart < count
+      quoted = quoted + stringSlice(text, chunkStart, count)
+    end
+    return quoted + "'"
+  end
+
+  function writeTextFile(path: String, content: String) returns Bool effects [ffi, hw]
+  do
+    let pathAddress = toCString(path)
+    let modeAddress = toCString("wb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return false
+    end
+    let count = stringLength(content)
+    for index in 0..count
+      if fputc(stringByteAt(content, index) as Int32, stream) < 0 as Int32
+        let _ = fclose(stream)
+        return false
+      end
+    end
+    return fclose(stream) == 0 as Int32
+  end
+
+  function readTextFile(path: String) returns String effects [alloc, ffi, hw]
+  do
+    let pathAddress = toCString(path)
+    let modeAddress = toCString("rb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return ""
+    end
+    var data = bytesNew()
+    while true
+      let nextByte = fgetc(stream)
+      if nextByte < 0 as Int32
+        break
+      end
+      bytesPush(edit data, nextByte as UInt8)
+    end
+    let _ = fclose(stream)
+    return decodeLossyUtf8(data)
+  end
+
+  function capturePipe(command: String) returns PipeResult effects [alloc, ffi, hw]
+  do
+    let commandAddress = toCString(command)
+    let modeAddress = toCString("r")
+    let stream = popen(commandAddress, modeAddress)
+    free(commandAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return PipeResult("", 1)
+    end
+    var data = bytesNew()
+    while true
+      let nextByte = fgetc(stream)
+      if nextByte < 0 as Int32
+        break
+      end
+      bytesPush(edit data, nextByte as UInt8)
+    end
+    let rawStatus = pclose(stream) as Int
+    return PipeResult(decodeLossyUtf8(data), decodeWaitStatus(rawStatus))
+  end
+
+  function trimWhitespace(text: String) returns String effects [alloc]
+  do
+    var start = 0
+    var finish = stringLength(text)
+    while start < finish
+      let byteValue = stringByteAt(text, start)
+      if byteValue == 32 or byteValue == 10 or byteValue == 13 or byteValue == 9
+        start = start + 1
+      else
+        break
+      end
+    end
+    while finish > start
+      let byteValue = stringByteAt(text, finish - 1)
+      if byteValue == 32 or byteValue == 10 or byteValue == 13 or byteValue == 9
+        finish = finish - 1
+      else
+        break
+      end
+    end
+    return stringSlice(text, start, finish)
+  end
+
+  private function matchesBytesAt(haystack: String, needle: String, offset: Int) returns Bool
+  do
+    let needleLength = stringLength(needle)
+    for index in 0..needleLength
+      if stringByteAt(haystack, offset + index) != stringByteAt(needle, index)
+        return false
+      end
+    end
+    return true
+  end
+
+  function containsSubstring(haystack: String, needle: String) returns Bool
+  do
+    let hayLength = stringLength(haystack)
+    let needleLength = stringLength(needle)
+    if needleLength == 0
+      return true
+    end
+    if needleLength > hayLength
+      return false
+    end
+    for offset in 0..hayLength - needleLength + 1
+      if matchesBytesAt(haystack, needle, offset)
+        return true
+      end
+    end
+    return false
+  end
+
+  function splitByNewline(text: String) returns List<String> effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    let length = stringLength(text)
+    var start = 0
+    for index in 0..length
+      if stringByteAt(text, index) == 10
+        listPush(edit lines, stringSlice(text, start, index))
+        start = index + 1
+      end
+    end
+    if start < length
+      listPush(edit lines, stringSlice(text, start, length))
+    end
+    return lines
+  end
+
+  function createScratchFolder() returns String effects [alloc, ffi, hw]
+  do
+    let created = capturePipe("mktemp -d \"${TMPDIR:-/tmp}/sal-parity-XXXXXX\"")
+    if created.exitCode != 0
+      return ""
+    end
+    return trimWhitespace(created.text)
+  end
+
+  function removeScratchFolder(folder: String) returns Bool effects [alloc, ffi, hw]
+  do
+    if folder == ""
+      return true
+    end
+    let commandAddress = toCString("rm -rf " + shellQuote(folder))
+    let rawStatus = system(commandAddress) as Int
+    free(commandAddress)
+    return decodeWaitStatus(rawStatus) == 0
+  end
+
+  private function wrapWithTimeout(innerCommand: String, paths: SandboxPaths) returns String effects [alloc]
+  do
+    let marker = shellQuote(paths.outputPath + ".timeout")
+    let redirect = " > " + shellQuote(paths.outputPath) + " 2> " + shellQuote(paths.errorPath)
+    let watchdogBody = "\"$@\" & child=$!; (trap \"exit 0\" TERM INT; ticks=0; while [ \"$ticks\" -lt 120 ]; do kill -0 \"$child\" 2>/dev/null || exit 0; sleep 1; ticks=$((ticks + 1)); done; touch \"$0\"; kill -TERM \"$child\" 2>/dev/null || true; grace=0; while [ \"$grace\" -lt 5 ]; do kill -0 \"$child\" 2>/dev/null || exit 0; sleep 1; grace=$((grace + 1)); done; kill -KILL \"$child\" 2>/dev/null || true) & watcher=$!; wait \"$child\"; code=$?; kill \"$watcher\" 2>/dev/null || true; wait \"$watcher\" 2>/dev/null || true; if [ -f \"$0\" ]; then rm -f \"$0\"; exit 124; fi; exit \"$code\""
+    let fallback = "sh -c " + shellQuote(watchdogBody) + " " + marker + " " + innerCommand + redirect
+    return "if command -v timeout >/dev/null 2>&1; then timeout -k 5 120 " + innerCommand + redirect + "; elif command -v gtimeout >/dev/null 2>&1; then gtimeout -k 5 120 " + innerCommand + redirect + "; else " + fallback + "; fi"
+  end
+
+  function invokeCommand(arguments: List<String>, paths: SandboxPaths) returns CommandResult effects [alloc, ffi, hw]
+  do
+    var pieces: List<String> = listNew()
+    for index in 0..listLength(arguments)
+      listPush(edit pieces, shellQuote(listGet(arguments, index)))
+    end
+    let fullCommand = wrapWithTimeout(joinLines(pieces, " "), paths)
+    let commandAddress = toCString(fullCommand)
+    let rawStatus = system(commandAddress) as Int
+    free(commandAddress)
+    let standardOutput = readTextFile(paths.outputPath)
+    let standardError = readTextFile(paths.errorPath)
+    let exitCode = decodeWaitStatus(rawStatus)
+    let timedOut = exitCode == 124
+    let crashed = rawStatus < 0 or rawStatus % 128 != 0 or exitCode > 127 or containsSubstring(standardError, "bootstrap runtime trap")
+    return CommandResult(exitCode, crashed, timedOut, standardOutput, standardError)
+  end
+
+  function tailText(text: String, limit: Int) returns String effects [alloc]
+  do
+    let count = stringLength(text)
+    if count <= limit
+      return text
+    end
+    var start = count - limit
+    while start < count and stringByteAt(text, start) & 192 == 128
+      start = start + 1
+    end
+    return stringSlice(text, start, count)
+  end
+
+  function parseSignedInteger(text: String) returns Option<Int>
+  do
+    let count = stringLength(text)
+    if count == 0
+      return None
+    end
+    var index = 0
+    var negative = false
+    if stringByteAt(text, 0) == 45
+      negative = true
+      index = 1
+      if count == 1
+        return None
+      end
+    end
+    var total = 0
+    while index < count
+      let digit = stringByteAt(text, index) - 48
+      if digit < 0 or digit > 9
+        return None
+      end
+      total = total * 10 + digit
+      index = index + 1
+    end
+    if negative
+      return Some(-total)
+    end
+    return Some(total)
+  end
+end

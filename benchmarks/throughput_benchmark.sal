@@ -1,0 +1,311 @@
+namespace benchmarks.throughput_benchmark
+  use benchmarks::host
+
+  use benchmarks::corpus_generator
+
+  record ThroughputOptions
+    compilerPath: String
+    corpusFolder: String
+    trialCount: Int
+    includeStdlib: Bool
+  end
+
+  record WorkloadReport
+    label: String
+    workerJobs: Int
+    lineCount: Int
+    summary: TrialSummary
+  end
+
+  private function shardTargetCount() returns Int
+  do
+    return 64
+  end
+
+  private function collectCompilerSources(rootFolder: String) returns List<String> effects [alloc, ffi, hw]
+  do
+    let outcome = runShellCommand("cd " + shellQuote(rootFolder) + " && bash tests/bootstrap/bootstrap.sh --dry-run")
+    var paths: List<String> = listNew()
+    if outcome.exitCode != 0
+      return paths
+    end
+    let lines = splitLines(outcome.outputText)
+    for index in 0..listLength(lines)
+      let line = trimText(listGet(lines, index))
+      if line != ""
+        listPush(edit paths, line)
+      end
+    end
+    return paths
+  end
+
+  private function collectStdlibSources(rootFolder: String) returns List<String> effects [alloc, ffi, hw]
+  do
+    let outcome = runShellCommand("cd " + shellQuote(rootFolder) + " && find stdlib -name '*.sal' -type f | LC_ALL=C sort")
+    var paths: List<String> = listNew()
+    let lines = splitLines(outcome.outputText)
+    for index in 0..listLength(lines)
+      let line = trimText(listGet(lines, index))
+      if line != ""
+        listPush(edit paths, line)
+      end
+    end
+    return paths
+  end
+
+  private function countTotalSourceLines(rootFolder: String, relativePaths: List<String>) returns Int effects [alloc, ffi, hw]
+  do
+    var total = 0
+    for index in 0..listLength(relativePaths)
+      let fullPath = rootFolder + "/" + listGet(relativePaths, index)
+      match readTextFile(fullPath)
+        case Some(content)
+          total = total + countNonblankLines(content)
+        case None
+      end
+    end
+    return total
+  end
+
+  private function quotedPathArguments(paths: List<String>) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(paths)
+      listPush(edit parts, shellQuote(listGet(paths, index)))
+    end
+    return joinList(parts, " ")
+  end
+
+  private function measureEmitOnce(
+    compilerPath: String,
+    corpusFolder: String,
+    workerJobs: Int
+  ) returns Result<TrialSample, String>
+    effects [alloc, ffi, hw]
+  do
+    let shardFolder = makeScratchFolder("sal_emit_")
+    if shardFolder == ""
+      return Err("failed to create temporary shard folder")
+    end
+    let command = shellQuote(compilerPath) + " emit llvm --shards " + intToString(shardTargetCount()) + " --out-dir " + shellQuote(shardFolder) + " f*.sal"
+    let timed = measureCommandOnce(TimedCommandRequest(command, corpusFolder, workerJobs))
+    let writtenOutcome = runShellCommand("find " + shellQuote(shardFolder) + " -name 'shard_*.ll' -size +0c | wc -l")
+    let writtenCount = match parseInteger(writtenOutcome.outputText)
+      case Some(count)
+        count
+      case None
+        0
+    end
+    removeFolderTree(shardFolder)
+    match timed
+      case Err(problem)
+        return Err(problem)
+      case Ok(sample)
+        if writtenCount != shardTargetCount()
+          return Err("expected " + intToString(shardTargetCount()) + " LLVM shards, found " + intToString(writtenCount))
+        end
+        return Ok(sample)
+    end
+  end
+
+  private function measureEmitTrials(
+    options: ThroughputOptions,
+    corpusFolder: String,
+    workerJobs: Int
+  ) returns Result<TrialSummary, String>
+    effects [alloc, ffi, hw]
+  do
+    match measureEmitOnce(options.compilerPath, corpusFolder, workerJobs)
+      case Err(problem)
+        return Err(problem)
+      case Ok(_)
+    end
+    var walls: List<Float64> = listNew()
+    var highestPeak = 0.0
+    for _ in 0..options.trialCount
+      match measureEmitOnce(options.compilerPath, corpusFolder, workerJobs)
+        case Err(problem)
+          return Err(problem)
+        case Ok(sample)
+          listPush(edit walls, sample.wallSeconds)
+          if sample.peakMegabytes > highestPeak
+            highestPeak = sample.peakMegabytes
+          end
+      end
+    end
+    return Ok(TrialSummary(walls, medianFloat(walls), highestPeak))
+  end
+
+  private function printWorkloadRow(report: WorkloadReport) effects [alloc, io]
+  do
+    var trialTexts: List<String> = listNew()
+    for index in 0..listLength(report.summary.wallSamples)
+      listPush(edit trialTexts, formatFixed(listGet(report.summary.wallSamples, index), 3))
+    end
+    let linesPerSecond = if report.summary.medianSeconds > 0.0
+      (report.lineCount as Float64 / report.summary.medianSeconds + 0.5) as Int
+    else
+      0
+    end
+    let row = "| " + report.label + " | " + intToString(report.workerJobs) + " | " + formatFixed(report.summary.medianSeconds, 3) + " | " + joinList(trialTexts, ", ") + " | " + formatThousands(linesPerSecond) + " | " + formatFixed(report.summary.peakMegabytes, 1) + " |"
+    let _ = printText(row)
+  end
+
+  private function printSuiteHeader(options: ThroughputOptions, corpus: CorpusDescription) effects [alloc, ffi, hw, io]
+  do
+    let host = detectHostEnvironment()
+    let rawDigest = sha256FileHex(options.compilerPath)
+    let compilerDigest = if rawDigest == ""
+      "unreadable"
+    else
+      rawDigest
+    end
+    let pinNote = if singleCorePinPrefix() != ""
+      "pinned to CPU 0"
+    else
+      "SAL_JOBS=1, not pinned"
+    end
+    let _ = printText("Host:     " + host.operatingSystem + " (" + host.architecture + "), " + host.processor + ", " + intToString(host.logicalCores) + " logical CPUs, " + intToString(host.memoryGigabytes) + " GiB RAM")
+    let _ = printText("Compiler: sha256 " + compilerDigest)
+    let _ = printText("Corpus:   " + formatThousands(corpus.fileCount) + " files, " + formatThousands(corpus.nonblankLines) + " nonblank lines, sha256 " + corpus.digestHex)
+    let _ = printText("Method:   " + intToString(options.trialCount) + " trials after 1 warm-up; median wall, highest peak RSS; 1-core runs " + pinNote)
+    let _ = printText("")
+    let _ = printText("| Workload | Jobs | Median s | Trials s | Lines/s | Peak RSS MiB |")
+    let _ = printText("|---|---:|---:|---|---:|---:|")
+  end
+
+  private function runCheckWorkload(label: String, request: TimedCommandRequest, lineCount: Int) returns Bool
+    effects [alloc, ffi, hw, io]
+  do
+    let trialCount = match parseInteger(readEnvironment("SAL_BENCH_TRIALS"))
+      case Some(count)
+        if count > 0
+          count
+        else
+          3
+        end
+      case None
+        3
+    end
+    match measureCommandTrials(request, trialCount)
+      case Err(problem)
+        let _ = printText("error (" + label + "): " + problem)
+        return false
+      case Ok(summary)
+        printWorkloadRow(WorkloadReport(label, request.workerJobs, lineCount, summary))
+        return true
+    end
+  end
+
+  function runThroughputSuite(options: ThroughputOptions, rootFolder: String) returns Int effects [alloc, ffi, hw, io]
+  do
+    let temporaryFolder = if options.corpusFolder == ""
+      makeScratchFolder("sal_corpus_")
+    else
+      ""
+    end
+    let activeCorpus = if options.corpusFolder == ""
+      temporaryFolder
+    else
+      options.corpusFolder
+    end
+    if options.corpusFolder == ""
+      match writeCanonicalCorpus(activeCorpus)
+        case Err(problem)
+          removeFolderTree(temporaryFolder)
+          let _ = printText("error: " + problem)
+          return 1
+        case Ok(_)
+      end
+    end
+    let corpus = describeCorpus(activeCorpus)
+    if not isCanonicalCorpus(corpus)
+      removeFolderTree(temporaryFolder)
+      let _ = printText("error: corpus is not canonical; regenerate with benchmarks/corpus_generator.sal")
+      return 1
+    end
+    let allCores = usableProcessorCount()
+    printSuiteHeader(options, corpus)
+    let corpusCommand = shellQuote(options.compilerPath) + " check f*.sal"
+    if not runCheckWorkload("1M-line check, 1 core", TimedCommandRequest(corpusCommand, activeCorpus, 1), corpus.nonblankLines)
+      removeFolderTree(temporaryFolder)
+      return 1
+    end
+    if not runCheckWorkload("1M-line check, all cores", TimedCommandRequest(corpusCommand, activeCorpus, allCores), corpus.nonblankLines)
+      removeFolderTree(temporaryFolder)
+      return 1
+    end
+    let sources = collectCompilerSources(rootFolder)
+    let sourceLines = countTotalSourceLines(rootFolder, sources)
+    let selfCommand = shellQuote(options.compilerPath) + " check " + quotedPathArguments(sources)
+    let selfLabel = "Compiler self-check, 1 core (" + intToString(listLength(sources)) + " files, " + formatThousands(sourceLines) + " lines)"
+    if not runCheckWorkload(selfLabel, TimedCommandRequest(selfCommand, rootFolder, 1), sourceLines)
+      removeFolderTree(temporaryFolder)
+      return 1
+    end
+    if not runCheckWorkload("Compiler self-check, all cores", TimedCommandRequest(selfCommand, rootFolder, allCores), sourceLines)
+      removeFolderTree(temporaryFolder)
+      return 1
+    end
+    match measureEmitTrials(options, activeCorpus, allCores)
+      case Err(problem)
+        removeFolderTree(temporaryFolder)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(emitSummary)
+        let emitLabel = "1M-line emit llvm, " + intToString(shardTargetCount()) + " shards, all cores"
+        printWorkloadRow(WorkloadReport(emitLabel, allCores, corpus.nonblankLines, emitSummary))
+    end
+    if options.includeStdlib
+      let modules = collectStdlibSources(rootFolder)
+      let moduleLines = countTotalSourceLines(rootFolder, modules)
+      let stdlibCommand = shellQuote(options.compilerPath) + " check " + quotedPathArguments(modules)
+      let stdlibLabel = "Stdlib check, all cores (" + intToString(listLength(modules)) + " modules)"
+      if not runCheckWorkload(stdlibLabel, TimedCommandRequest(stdlibCommand, rootFolder, allCores), moduleLines)
+        removeFolderTree(temporaryFolder)
+        return 1
+      end
+    end
+    removeFolderTree(temporaryFolder)
+    return 0
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    let helpFlag = readEnvironment("SAL_BENCH_HELP")
+    let compilerPath = readEnvironment("SAL_BENCH_COMPILER")
+    if helpFlag == "1" or compilerPath == ""
+      let _ = printText("Usage: SAL_BENCH_COMPILER=<path> [SAL_BENCH_CORPUS=<folder>] [SAL_BENCH_TRIALS=3] [SAL_BENCH_STDLIB=1] throughput_benchmark")
+      let _ = printText("Reproduces the SAL compiler 1M-line throughput and peak RSS benchmarks.")
+      if helpFlag == "1"
+        return 0
+      end
+      return 1
+    end
+    let trialCount = match parseInteger(readEnvironment("SAL_BENCH_TRIALS"))
+      case Some(count)
+        if count > 0
+          count
+        else
+          3
+        end
+      case None
+        3
+    end
+    let resolvedCompiler = resolveAbsolutePath(compilerPath)
+    let corpusValue = readEnvironment("SAL_BENCH_CORPUS")
+    let resolvedCorpus = if corpusValue == ""
+      ""
+    else
+      resolveAbsolutePath(corpusValue)
+    end
+    let rootFolder = readEnvironment("SAL_BENCH_ROOT")
+    let activeRoot = resolveAbsolutePath(if rootFolder == ""
+      "."
+    else
+      rootFolder
+    end)
+    let options = ThroughputOptions(resolvedCompiler, resolvedCorpus, trialCount, readEnvironment("SAL_BENCH_STDLIB") == "1")
+    return runThroughputSuite(options, activeRoot)
+  end
+end

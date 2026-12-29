@@ -1,0 +1,310 @@
+namespace tests.oracle.harness
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function getenv(nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fputc(character: Int32, stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function system(commandAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function write(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
+
+  record CommandRequest
+    command: List<String>
+    timeoutSeconds: Int
+    environmentLines: List<String>
+  end
+
+  record CommandOutput
+    exitCode: Int
+    standardOutput: String
+    standardError: String
+  end
+
+  private function allocateCString(text: String) returns UInt64 effects [ffi, hw]
+  do
+    let length = stringLength(text)
+    let address = malloc((length + 1) as UInt64)
+    assert(address != 0 as UInt64)
+    for index in 0..length
+      -- Safety: `index < length < length + 1`, within `malloc` allocation.
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(address, index as UInt64), stringByteAt(text, index) as UInt8, Relaxed)
+      end
+    end
+    -- Safety: NUL terminator at offset `length`.
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(address, length as UInt64), 0 as UInt8, Relaxed)
+    end
+    return address
+  end
+
+  private function readCString(address: UInt64) returns String effects [alloc, hw]
+  do
+    if address == 0 as UInt64
+      return ""
+    end
+    var buffer = bytesNew()
+    var offset: UInt64 = 0
+    while true
+      var byteValue: UInt8 = 0
+      -- Safety: `address` is a NUL-terminated C string returned by `getenv`.
+      unsafe do
+        byteValue = atomicLoad<UInt8>(wrappingAdd(address, offset), Relaxed)
+      end
+      if byteValue == 0 as UInt8
+        break
+      end
+      bytesPush(edit buffer, byteValue)
+      offset = wrappingAdd(offset, 1 as UInt64)
+    end
+    return bytesToString(buffer)
+  end
+
+  private function readStreamBytes(stream: UInt64) returns String effects [alloc, ffi]
+  do
+    var buffer = bytesNew()
+    while true
+      let nextByte = fgetc(stream)
+      if nextByte < 0 as Int32
+        break
+      end
+      bytesPush(edit buffer, nextByte as UInt8)
+    end
+    return bytesToString(buffer)
+  end
+
+  function hostReadEnvironment(name: String) returns String effects [alloc, ffi, hw]
+  do
+    let nameAddress = allocateCString(name)
+    let valueAddress = getenv(nameAddress)
+    free(nameAddress)
+    return readCString(valueAddress)
+  end
+
+  function hostWriteStderr(message: String) effects [alloc, ffi, hw]
+  do
+    let line = message + "\n"
+    let length = stringLength(line)
+    let address = allocateCString(line)
+    let _ = write(2 as Int32, address, length as UInt64)
+    free(address)
+  end
+
+  function hostReadFile(path: String) returns Option<String> effects [alloc, ffi, hw]
+  do
+    let pathAddress = allocateCString(path)
+    let modeAddress = allocateCString("rb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return None
+    end
+    let content = readStreamBytes(stream)
+    let _ = fclose(stream)
+    return Some(content)
+  end
+
+  function hostWriteFile(path: String, content: String) returns Bool effects [alloc, ffi, hw]
+  do
+    let pathAddress = allocateCString(path)
+    let modeAddress = allocateCString("wb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return false
+    end
+    var succeeded = true
+    for index in 0..stringLength(content)
+      if fputc(stringByteAt(content, index) as Int32, stream) < 0 as Int32
+        succeeded = false
+        break
+      end
+    end
+    let closed = fclose(stream)
+    return succeeded and closed == 0 as Int32
+  end
+
+  function hostFileExists(path: String) returns Bool effects [ffi, hw]
+  do
+    let pathAddress = allocateCString(path)
+    let modeAddress = allocateCString("rb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return false
+    end
+    let _ = fclose(stream)
+    return true
+  end
+
+  function hostCopyFile(sourcePath: String, targetPath: String) returns Bool effects [alloc, ffi, hw]
+  do
+    return match hostReadFile(sourcePath)
+      case Some(content)
+        hostWriteFile(targetPath, content)
+      case None
+        false
+    end
+  end
+
+  private function decodeWaitStatus(rawStatus: Int32) returns Int
+  do
+    let status = rawStatus as Int
+    if status < 0
+      return -1
+    end
+    let signal = status & 127
+    if signal == 0
+      return status >> 8 & 255
+    end
+    return 128 + signal
+  end
+
+  private function runShellStatus(script: String) returns Int effects [ffi, hw]
+  do
+    let commandAddress = allocateCString(script)
+    let rawStatus = system(commandAddress)
+    free(commandAddress)
+    return decodeWaitStatus(rawStatus)
+  end
+
+  function hostMakeScratchFolder(prefix: String) returns Result<String, String> effects [alloc, ffi, hw]
+  do
+    let template = "/tmp/" + prefix + "XXXXXX"
+    let script = "mktemp -d " + shellQuote(template) + " 2>/dev/null"
+    let commandAddress = allocateCString(script)
+    let modeAddress = allocateCString("r")
+    let stream = popen(commandAddress, modeAddress)
+    free(commandAddress)
+    free(modeAddress)
+    if stream == 0 as UInt64
+      return Err("failed to start mktemp for prefix " + prefix)
+    end
+    let folder = trimSpaces(readStreamBytes(stream))
+    let exitCode = decodeWaitStatus(pclose(stream))
+    if exitCode != 0 or folder == "" or not startsWithPrefix(folder, "/tmp/")
+      return Err("mktemp -d failed for prefix " + prefix + " (rc=" + intToString(exitCode) + ")")
+    end
+    return Ok(folder)
+  end
+
+  function hostRemoveFolder(folder: String) effects [alloc, ffi, hw]
+  do
+    if folder != "" and startsWithPrefix(folder, "/tmp/")
+      let _ = runShellStatus("rm -rf " + shellQuote(folder))
+    end
+  end
+
+  private function buildTimedShellCommand(environmentPrefix: String, invocation: String, timeoutSeconds: Int) returns String
+    effects [alloc]
+  do
+    if timeoutSeconds <= 0
+      return environmentPrefix + invocation
+    end
+    let secondsText = intToString(timeoutSeconds)
+    let gnuBranch = "if command -v timeout >/dev/null 2>&1; then " + environmentPrefix + "timeout -k 5 " + secondsText + " " + invocation + "; "
+    let bsdBranch = "elif command -v gtimeout >/dev/null 2>&1; then " + environmentPrefix + "gtimeout -k 5 " + secondsText + " " + invocation + "; "
+    let fallbackStart = "else " + environmentPrefix + invocation + " & sal_child=$!; "
+    let watcher = "(trap 'exit 0' TERM INT; sal_tick=0; while [ \"$sal_tick\" -lt " + secondsText + " ]; do kill -0 \"$sal_child\" 2>/dev/null || exit 0; sleep 1; sal_tick=$((sal_tick + 1)); done; kill -TERM \"$sal_child\" 2>/dev/null || true; sal_grace=0; while [ \"$sal_grace\" -lt 5 ]; do kill -0 \"$sal_child\" 2>/dev/null || exit 0; sleep 1; sal_grace=$((sal_grace + 1)); done; kill -KILL \"$sal_child\" 2>/dev/null || true) >/dev/null 2>&1 </dev/null & sal_watcher=$!; "
+    let fallbackFinish = "wait \"$sal_child\"; sal_rc=$?; kill -TERM \"$sal_watcher\" 2>/dev/null || true; wait \"$sal_watcher\" 2>/dev/null || true; exit \"$sal_rc\"; fi"
+    return gnuBranch + bsdBranch + fallbackStart + watcher + fallbackFinish
+  end
+
+  function hostRunCommand(request: CommandRequest) returns CommandOutput effects [alloc, ffi, hw]
+  do
+    let scratch = match hostMakeScratchFolder("sal_oracle_cmd_")
+      case Ok(folder)
+        folder
+      case Err(reason)
+        return CommandOutput(-1, "", reason)
+    end
+    let stdoutPath = scratch + "/stdout.txt"
+    let stderrPath = scratch + "/stderr.txt"
+    var quotedParts: List<String> = listNew()
+    for index in 0..listLength(request.command)
+      listPush(edit quotedParts, shellQuote(listGet(request.command, index)))
+    end
+    let invocation = joinLines(quotedParts, " ")
+    var environmentPrefix = ""
+    for index in 0..listLength(request.environmentLines)
+      let assignment = listGet(request.environmentLines, index)
+      let equalsIndex = findSliceFrom(assignment, "=", 0)
+      if equalsIndex > 0
+        let key = stringSlice(assignment, 0, equalsIndex)
+        let value = stringSlice(assignment, equalsIndex + 1, stringLength(assignment))
+        environmentPrefix = environmentPrefix + key + "=" + shellQuote(value) + " "
+      end
+    end
+    let coreCommand = buildTimedShellCommand(environmentPrefix, invocation, request.timeoutSeconds)
+    let fullScript = "( " + coreCommand + " ) >" + shellQuote(stdoutPath) + " 2>" + shellQuote(stderrPath)
+    let exitCode = runShellStatus(fullScript)
+    let standardOutput = unwrapOr(hostReadFile(stdoutPath), "")
+    let standardError = unwrapOr(hostReadFile(stderrPath), "")
+    hostRemoveFolder(scratch)
+    return CommandOutput(exitCode, standardOutput, standardError)
+  end
+
+  function hostRunShellLines(script: String) returns List<String> effects [alloc, ffi, hw]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, "sh")
+    listPush(edit command, "-c")
+    listPush(edit command, script)
+    let outcome = hostRunCommand(CommandRequest(command, 0, listNew()))
+    let lines = splitLines(outcome.standardOutput)
+    var results: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = trimSpaces(listGet(lines, index))
+      if line != ""
+        listPush(edit results, line)
+      end
+    end
+    return results
+  end
+
+  function hostResolveProgram(name: String) returns Option<String> effects [alloc, ffi, hw]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, "sh")
+    listPush(edit command, "-c")
+    listPush(edit command, "command -v " + shellQuote(name))
+    let outcome = hostRunCommand(CommandRequest(command, 0, listNew()))
+    let found = trimSpaces(outcome.standardOutput)
+    if outcome.exitCode == 0 and found != ""
+      return Some(found)
+    end
+    return None
+  end
+
+  function hostRealPath(path: String) returns String effects [alloc, ffi, hw]
+  do
+    let script = "target=" + shellQuote(path) + "; folder=$(dirname \"$target\"); base=$(basename \"$target\"); printf '%s/%s\\n' \"$(cd \"$folder\" 2>/dev/null && pwd -P)\" \"$base\""
+    let lines = hostRunShellLines(script)
+    if listLength(lines) > 0
+      return listGet(lines, 0)
+    end
+    return path
+  end
+
+  function hostListOracleFixtures() returns List<String> effects [alloc, ffi, hw]
+  do
+    let script = "for item in tests/oracle/[0-9][0-9]_*.sal tests/oracle/neg_*.sal tests/oracle/neg_*.sal.fixture; do [ -f \"$item\" ] && printf '%s\\n' \"$item\"; done | LC_ALL=C sort"
+    return hostRunShellLines(script)
+  end
+end

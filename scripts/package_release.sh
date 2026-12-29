@@ -26,7 +26,7 @@ usage: bash scripts/package_release.sh --version VERSION [options]
   --hosted PATH   libsal_stdlib_ffi.a to pack (default: the one that
                   runtime/stdlib_ffi/build_archive.sh makes, built if missing).
                   Its notices come from Cargo.lock, so it must be made of
-                  this checkout. That needs Cargo and Python 3.
+                  this checkout. That needs Cargo.
   --out DIR       where the tarball goes (default: build/release)
   --bundle-llvm   Linux only: add llc and ld.lld with the libraries they need.
                   LLVM and those libraries have licenses of their own, so add
@@ -181,7 +181,12 @@ if [[ -z $hosted ]]; then
 fi
 cp "$hosted" "$stage/lib/libsal_stdlib_ffi.a"
 strip -S "$stage/lib/libsal_stdlib_ffi.a"
-python3 scripts/library_notices.py "$stage/licenses"
+"$bin" build --stdlib=stdlib --entry scripts::library_notices::main \
+    kernels/utf8.sal util/text.sal util/text_helpers.sal util/intern.sal util/text_index.sal util/sha256.sal \
+    tests/bootstrap/host_support.sal tests/bootstrap/host_process.sal \
+    scripts/accepted_licenses.sal scripts/notice_collector.sal scripts/library_notices.sal \
+    -o "$work/library_notices" >/dev/null
+"$work/library_notices" "$stage/licenses"
 
 for abi in "${abi_modules[@]}"; do
     cp "runtime/sal/${abi}_abi.sal" "$stage/share/sal/runtime/sal/"

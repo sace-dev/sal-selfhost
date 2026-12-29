@@ -27,5 +27,5 @@ Contributions are also released to the public under the repository's [MIT Licens
 Read [`AGENTS.md`](./AGENTS.md) for the project rules, and [Running the Tests](./README.md#running-the-tests) for the full list of checks. Start with the style gates:
 
 ```bash
-python3 tests/oracle/check_style.py && python3 tests/oracle/check_naming.py
+bash tests/ci/run_style_check.sh ./build/sal3
 ```

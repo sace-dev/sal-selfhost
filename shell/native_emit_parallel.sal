@@ -145,7 +145,7 @@ namespace shell.native_entry
   -- Reads an isolated per-call anonymous stream handle back into a SAL String.
   function readParallelShardPayload(payloadHandle: UInt64) returns String effects [alloc, ffi]
   do
-    if payloadHandle == 0 as UInt64 as UInt64
+    if payloadHandle == 0 as UInt64
       return ""
     end
     var buffer = bytesNew()
@@ -194,7 +194,7 @@ namespace shell.native_entry
     let verifyLabel = readCacheFrame(text, edit cursor)
     let inputPaths = decodeTextList(text, edit cursor)
     let logicalPaths = decodeTextList(text, edit cursor)
-    if cursor != stringLength(text) or shardCount <= 1 or stringLength(flags) != 4
+    if cursor != stringLength(text) or shardCount < 0 or stringLength(flags) != 4
       return None
     end
     if listLength(inputPaths) == 0 or listLength(inputPaths) != listLength(logicalPaths)
@@ -204,16 +204,74 @@ namespace shell.native_entry
     return Some(ParallelShardEmitPayload(entryName, targetTriple, outputPath, shardCount, stringByteAt(flags, 0) == 49, stringByteAt(flags, 1) == 49, stringByteAt(flags, 2) == 49, stringByteAt(flags, 3) == 49, verifyMode, inputPaths, logicalPaths))
   end
 
-  private function parallelShardWorkerTarget(shardCount: Int) returns Int effects [ffi]
+  private function parallelEmitWorkerTarget(fileCount: Int, shardCount: Int) returns Int effects [ffi]
   do
     let requested = nativeJobs()
     if requested > 0
-      return requested
+      return clampWorkerCount(requested, 32)
     end
-    if shardCount > 8
-      return 8
+    let taskCount = if fileCount > shardCount
+      fileCount
+    else
+      shardCount
     end
-    return shardCount
+    return clampWorkerCount(16, if taskCount > 0
+      taskCount
+    else
+      1
+    end)
+  end
+
+  private function hasDuplicateEmitPaths(paths: List<String>) returns Bool effects [alloc]
+  do
+    var seen = newTextIndex()
+    for index in 0..listLength(paths)
+      if indexFirstText(edit seen, listGet(paths, index), index) >= 0
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Single-pass parallel read, parse, signature resolution, and body checking preserving logical paths.
+  private function checkEmitSourcesSinglePass(payload: ParallelShardEmitPayload, workers: Int) returns Option<CheckedFlatProgram>
+    effects [alloc, concurrent, ffi]
+  do
+    if hasDuplicateEmitPaths(payload.inputPaths)
+      return None
+    end
+    let fileCount = listLength(payload.inputPaths)
+    if fileCount >= 16 and workers > 1
+      let parseWorkers = clampWorkerCount(workers, fileCount)
+      let scannedRuns = parallelParseDiskChunks(payload.inputPaths, listNew(), parseWorkers)
+      match finishScannedChunks(scannedRuns, payload.strictImports)
+        case None
+          return None
+        case Some(found)
+          var index = found
+          index.filePaths = listClone(payload.logicalPaths)
+          match parallelCheckBodiesActive(edit index, parseWorkers)
+            case None
+              return None
+            case Some(bodies)
+              return Some(CheckedFlatProgram(index, bodies, listNew()))
+          end
+      end
+    end
+    var files: List<SourceFile> = listNew()
+    for index in 0..fileCount
+      let path = listGet(payload.inputPaths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        return None
+      end
+      listPush(edit files, SourceFile(listGet(payload.logicalPaths, index), nativeText(handle)))
+    end
+    let program = checkFlatSources(files, payload.strictImports)
+    if listLength(program.diagnostics) > 0 or not hasCleanGraph(program.index)
+      return None
+    end
+    return Some(program)
   end
 
   export "nativeParallelShardEmit" function parallelShardEmitBridge(payloadHandle: UInt64) returns Int effects [alloc, concurrent, ffi]
@@ -224,18 +282,14 @@ namespace shell.native_entry
       case Some(decoded)
         decoded
     end
-    var files: List<SourceFile> = listNew()
-    for index in 0..listLength(payload.inputPaths)
-      let path = listGet(payload.inputPaths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
+    let workerTarget = parallelEmitWorkerTarget(listLength(payload.inputPaths), payload.shardCount)
+    let ownsScheduler = acquireParallelScheduler(workerTarget)
+    var program = match checkEmitSourcesSinglePass(payload, workerTarget)
+      case None
+        releaseParallelScheduler(ownsScheduler)
         return -1
-      end
-      listPush(edit files, SourceFile(listGet(payload.logicalPaths, index), nativeText(handle)))
-    end
-    var program = checkFlatSources(files, payload.strictImports)
-    if listLength(program.diagnostics) > 0 or not hasCleanGraph(program.index)
-      return -1
+      case Some(checked)
+        checked
     end
     var entries: List<String> = listNew()
     if payload.entryName != ""
@@ -245,18 +299,19 @@ namespace shell.native_entry
     let request = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
     let lowered = lowerFlatCheckedProgram(edit program, take request)
     if listLength(lowered.errors) > 0
+      releaseParallelScheduler(ownsScheduler)
       return -1
     end
     let elided = if payload.elideProved
       let elideRequest = ReleaseElisionRequest(listClone(entries), targetCapabilities, lowered.module)
-      elideReleaseModuleCertified(edit program, take elideRequest)
+      elideReleaseModuleParallel(edit program, take elideRequest, workerTarget)
     else
       ElidedReleaseResult(lowered.module, emptyCertifiedRawTable())
     end
     let options = LlvmOutput(payload.targetTriple, payload.shardCount, payload.callsRuntime, payload.emitNoalias)
-    let workerTarget = parallelShardWorkerTarget(payload.shardCount)
     let emitRequest = ParallelCertifiedEmitRequest(options, elided.certificates, payload.verifyMode, workerTarget)
     let report = emitCertifiedShardsParallel(elided.module, payload.entryName, emitRequest)
+    releaseParallelScheduler(ownsScheduler)
     if report.failure != ""
       return -1
     end

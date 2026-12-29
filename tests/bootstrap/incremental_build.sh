@@ -3,304 +3,294 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export LC_ALL=C
 
-build_inputs() {
-cat <<'PYTHON'
-import argparse, concurrent.futures, fcntl, json, os, shutil, subprocess, sys, tempfile, time
-from pathlib import Path
-
-started = time.monotonic()
-sys.path.insert(0, "tests/bootstrap")
-from incremental_units import digest, host_triple, runtime_units, source_paths
-
-parser = argparse.ArgumentParser(prog="incremental_build.sh")
-mode = parser.add_mutually_exclusive_group()
-mode.add_argument("--dev", action="store_true", help="use native -O0 shards and a non-LTO link")
-mode.add_argument("--release", action="store_true", help="use -O2 ThinLTO (default)")
-for argument in ("compiler", "cache", "output"):
-    parser.add_argument(argument, type=Path)
-options = parser.parse_args()
-compiler = options.compiler.resolve()
-cache = options.cache / ("dev" if options.dev else "release")
-output = options.output.absolute()
-# Guard against overwriting the seed compiler (keep legacy `sal2-seed` path for cache compatibility).
-if output.resolve() in (
-    compiler,
-    Path.home() / ".cache/sal-selfhost/sal3-seed",
-    Path.home() / ".cache/sal-selfhost/sal2-seed",
-):
-    sys.exit("choose a distinct output, never the bootstrap compiler")
-shards = cache / "shards"
-shards.mkdir(parents=True, exist_ok=True)
-output.parent.mkdir(parents=True, exist_ok=True)
-lock = (cache / "build.lock").open("a")
-fcntl.flock(lock, fcntl.LOCK_EX)
-manifest = cache / "emission.sha256"
-release = ["-O2", "-flto=thin"]
-llvm_flags = ["-O0"] if options.dev else release
-runtime_flags = ["-O2"] if options.dev else release
-darwin = sys.platform == "darwin"
-lto_cache = "-Wl,-cache_path_lto," if darwin else "-Wl,--thinlto-cache-dir="
-link_flags = [] if options.dev else [*release, lto_cache + str(cache / "thinlto")]
-if not darwin:
-    link_flags.append("-fuse-ld=lld")
-names = [f"shard_{index:04d}" for index in range(64)]
-
-
-def read_manifest():
-    try:
-        checksum, body = manifest.read_bytes().split(b"\n", 1)
-        if checksum == digest(body).encode():
-            return json.loads(body)
-    except (OSError, ValueError):
-        pass
-    return {}
-
-
-previous = read_manifest()
-records = {}
-# Save whether the *original observation* was outside the racy window.
-# Waiting before the next run cannot by itself make a racy record safe.
-cutoff = time.time_ns() - 2_000_000_000
-
-
-def stamp(path):
-    info = os.stat(path)
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns]
-
-
-def fingerprint(path):
-    name = str(path)
-    current = stamp(path)
-    prior = previous.get("files", {}).get(name)
-    if prior and prior[0] == current and prior[1]:
-        records[name] = prior
-        return prior[2]
-    checksum = digest(Path(path).read_bytes())
-    if stamp(path) != current:
-        sys.exit(f"{name} changed during read")
-    records[name] = [current, max(current[-2:]) < cutoff, checksum]
-    return checksum
-
-
-def inputs():
-    paths = source_paths()
-    tools = [shutil.which(name) for name in ("clang", "ld" if darwin else "ld.lld")]
-    if darwin:
-        # /usr/bin holds fixed stubs. Track the selected Xcode tools as well.
-        tools.extend(subprocess.check_output(["xcrun", "--find", name], text=True).strip()
-                     for name in ("clang", "ld"))
-    tools.extend(("tests/bootstrap/incremental_build.sh", "tests/bootstrap/incremental_units.py"))
-    identity = [(name, fingerprint(name)) for name in tools]
-    settings = [identity, llvm_flags, runtime_flags, link_flags]
-    sources = [(path, fingerprint(path)) for path in [str(compiler), *paths]]
-    runtime = [(name, digest(content + dependencies), arguments)
-               for name, content, arguments, dependencies in runtime_units(compiler, shards)]
-    sal_rt = Path("runtime/sal")
-    dependencies = [*sal_rt.glob("*.sal"), *(args[-1] for _, _, args in runtime)]
-    # Detect an edit and revert during compilation even if the final bytes agree.
-    stamps = {name: records[name][0] for name, _ in identity + sources}
-    stamps.update({str(path): stamp(path) for path in dependencies})
-    return paths, digest(repr(settings).encode()), digest(repr(sources).encode()), runtime, stamps
-PYTHON
+acquire_cache_lock() {
+  local lockdir="$cache/build.lock.d" reclaim="$cache/build.lock.reclaim" owner empty_ticks=0
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$cache/build.lock"
+    flock 9
+    return 0
+  fi
+  while true; do
+    if mkdir "$reclaim" 2>/dev/null; then
+      if mkdir "$lockdir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lockdir/pid.tmp" && mv -f "$lockdir/pid.tmp" "$lockdir/pid"
+        rmdir "$reclaim" 2>/dev/null || true
+        return 0
+      fi
+      owner=$(cat "$lockdir/pid" 2>/dev/null || true)
+      if { [[ -n $owner ]] && ! kill -0 "$owner" 2>/dev/null; } || { [[ -z $owner ]] && ((empty_ticks >= 30)); }; then
+        rm -rf "$lockdir" && mkdir "$lockdir" && printf '%s\n' "$$" > "$lockdir/pid.tmp" && mv -f "$lockdir/pid.tmp" "$lockdir/pid"
+        rmdir "$reclaim" 2>/dev/null || true
+        return 0
+      fi
+      [[ -n $owner ]] && empty_ticks=0 || empty_ticks=$((empty_ticks + 1))
+      rmdir "$reclaim" 2>/dev/null || true
+    elif [[ -d $reclaim ]] && find "$reclaim" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .; then
+      rmdir "$reclaim" 2>/dev/null || true
+    fi
+    sleep 0.1
+  done
 }
 
-build_delta() {
-cat <<'PYTHON'
-
-copies = cache / "sources"
-copies.mkdir(exist_ok=True)
-
-
-def save_sources():
-    for index, path in enumerate(sources):
-        target = copies / str(index)
-        if target.is_file() and digest(target.read_bytes()) == records[path][2]:
-            continue
-        temporary = work / "source"
-        shutil.copyfile(path, temporary)
-        temporary.replace(target)
-
-
-def fragment(command, index, symbol, source, label):
-    folder = work / label
-    folder.mkdir()
-    path = folder / "return.sal"
-    path.write_bytes(source)
-    # Probe the actual directory interface. Older compilers may not list
-    # bridge flags in --help, or may not support single-shard emission.
-    subprocess.run([*command, "--out-dir", folder, "--only-shard", str(index), path],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    data = (folder / (names[index] + ".ll")).read_bytes()
-    start = data.index(b"define i64 @sal_fn_" + symbol + b"() ")  # attributes such as #0 may follow
-    end = data.index(b"\n}\n", start) + 3
-    return data[:start], data[start:end], data[end:]
-
-
-def dirty_shard(command):
-    if not options.dev or not objects or previous.get("paths") != sources:
-        return None
-    old = previous["files"]
-    if previous.get("compiler") != records[str(compiler)][2]:
-        return None
-    changes = [index for index, path in enumerate(sources) if records[path][2] != old[path][2]]
-    if len(changes) != 1:
-        return None
-    position, = changes
-    path = sources[position]
-    original = copies / str(position)
-    try:
-        if digest(original.read_bytes()) != old[path][2]:
-            return None
-        plan = subprocess.check_output([compiler, "emit", "shard-delta", original, path],
-                                       stderr=subprocess.DEVNULL)
-        if not plan:
-            return None
-        header, body = plan.split(b"\n", 1)
-        number, symbol = header.split()
-        index = int(number)
-        before, after = body.split(b"---\n")
-        first = fragment(command, index, symbol, before, "before")
-        second = fragment(command, index, symbol, after, "after")
-        name = names[index]
-        target = shards / (name + ".ll")
-        saved = target.read_bytes()
-        if (digest(saved) != objects[name][0] or first[::2] != second[::2]
-                or saved.count(first[1]) != 1):
-            return None
-        (work / target.name).write_bytes(saved.replace(first[1], second[1]))
-        return name
-    except (OSError, ValueError, IndexError, subprocess.CalledProcessError):
-        return None
-PYTHON
+release_cache_lock() {
+  if command -v flock >/dev/null 2>&1; then return 0; fi
+  local lockdir="$cache/build.lock.d" reclaim="$cache/build.lock.reclaim" attempt=0
+  while ! mkdir "$reclaim" 2>/dev/null; do
+    attempt=$((attempt + 1)); ((attempt >= 50)) && return 0
+    sleep 0.05
+  done
+  if [[ $(cat "$lockdir/pid" 2>/dev/null || true) == "$$" ]]; then
+    rm -rf "$lockdir"
+  fi
+  rmdir "$reclaim" 2>/dev/null || true
 }
 
-build_objects() {
-cat <<'PYTHON'
-
-def artifact(path):
-    try:
-        return fingerprint(path)
-    except FileNotFoundError:
-        return None
-
-
-def validate(name):
-    return artifact(shards / (name + ".ll")), artifact(shards / (name + ".o"))
-
-
-def read_switches():
-    # ThinLTO inlines the runtime, so list reads stay calls into it. An older compiler lacks the switch.
-    if options.dev:
-        return []
-    probe = work / "probe.sal"
-    probe.write_text("function probe() returns Int\ndo\n  return 0\nend\n")
-    known = subprocess.run([compiler, "emit", "llvm", "--runtime-calls", probe],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return [] if known.returncode else ["--runtime-calls"]
-
-
-def emit(allow_delta=False):
-    command = [compiler, "emit", "llvm", *read_switches(), "--triple", host_triple(), "--shards", "64"]
-    if allow_delta:
-        selected = dirty_shard(command)
-        if selected:
-            return selected
-    subprocess.run([*command, "--out-dir", work, *sources], check=True)
-
-
-def compile_unit(unit):
-    name, checksum, arguments = unit
-    target = shards / (name + ".o")
-    prior = objects.get(name)
-    if prior and prior[0] == checksum and prior[1] == validated[name][1]:
-        return name, prior, False
-    temporary = work / target.name
-    flags = llvm_flags if name in names else runtime_flags
-    subprocess.run(["clang", *flags, "-c", *arguments, "-o", temporary], check=True)
-    temporary.replace(target)
-    return name, [checksum, fingerprint(target)], True
-
-
-def prepare_units(pool):
-    # Start the compiler before validating objects. Only a complete, verified
-    # set of cached IR files can avoid emission. No compiler stdout buffering.
-    pending = pool.submit(emit, True) if previous.get("source") != source_key or not objects else None
-    all_names = names + [unit[0] for unit in runtime]
-    validated.update(zip(all_names, pool.map(validate, all_names)))
-    selected = pending.result() if pending else None
-    if not pending or selected:
-        if all(name in objects and validated[name][0] == objects[name][0] for name in names):
-            return [save_shard(name) if name == selected else
-                    (name, validated[name][0], [shards / (name + ".ll")]) for name in names]
-        emit()
-    return list(pool.map(save_shard, names))
-
-
-def save_shard(name):
-    path = work / (name + ".ll")
-    if not path.is_file() or not path.stat().st_size:
-        sys.exit(f"missing or empty LLVM shard {name}")
-    checksum = digest(path.read_bytes())
-    saved = shards / path.name
-    if checksum != validated[name][0]:
-        path.replace(saved)
-        records[str(saved)] = [stamp(saved), False, checksum]
-    return name, checksum, [saved]
-
-
-def publish(built):
-    products = {name: pair for name, pair, changed in built}
-    linked = previous.get("binary")
-    reuse = (not any(changed for name, pair, changed in built) and linked
-             and linked[0] == str(output) and os.access(output, os.X_OK)
-             and artifact(output) == linked[1])
-    with tempfile.TemporaryDirectory(dir=output.parent) as staging:
-        binary = Path(staging) / "compiler"
-        if not reuse:
-            paths = [shards / (name + ".o") for name in products]
-            subprocess.run(["clang", *link_flags, "-pthread",
-                            *paths, "-lm", "-o", binary], check=True)
-        if options.dev and previous.get("source") != source_key:
-            save_sources()
-        if inputs() != initial:
-            sys.exit("inputs changed during build")
-        if not reuse:
-            binary.replace(output)
-            linked = [str(output), fingerprint(output)]
-    state = dict(files=records, identity=identity, source=source_key, objects=products, binary=linked,
-                 paths=sources, compiler=records[str(compiler)][2])
-    body = json.dumps(state, separators=(",", ":")).encode()
-    staged = work / manifest.name
-    staged.write_bytes(digest(body).encode() + b"\n" + body)
-    staged.replace(manifest)
-PYTHON
+save_source_snapshots() {
+  local copies="$cache/sources" idx=0 path h
+  mkdir -p "$copies"
+  : > "$work/sources.sha256"
+  for path in "${sources[@]}"; do
+    h=$($hash_tool < "$path" | awk '{print $1}')
+    printf '%s\t%s\t%s\n' "$idx" "$path" "$h" >> "$work/sources.sha256"
+    if [[ ! -f "$copies/$idx" ]] || ! cmp -s "$path" "$copies/$idx"; then
+      cp "$path" "$work/src.tmp" && mv -f "$work/src.tmp" "$copies/$idx"
+    fi
+    idx=$((idx + 1))
+  done
+  mv -f "$work/sources.sha256" "$cache/sources.sha256"
 }
 
-run_build() {
-cat <<'PYTHON'
-
-initial = inputs()
-sources, identity, source_key, runtime, _ = initial
-objects = previous.get("objects", {}) if previous.get("identity") == identity else {}
-validated = {}
-checked = time.monotonic()
-with tempfile.TemporaryDirectory(dir=cache) as scratch:
-    work = Path(scratch)
-    # Hashing recent artifacts takes little CPU. Avoid waking a full set
-    # of compiler workers for a warm build on a busy machine.
-    workers = 6 if objects and previous.get("source") == source_key else 32
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, workers)) as pool:
-        units = prepare_units(pool)
-        emitted = time.monotonic()
-        built = list(pool.map(compile_unit, units + runtime))
-    compiled = time.monotonic()
-    publish(built)
-    finished = time.monotonic()
-    count = sum(changed for name, pair, changed in built[:64])
-    print(f"compiled {count}/64 shards | check {checked-started:.3f}s | "
-          f"emit {emitted-checked:.3f}s | objects {compiled-emitted:.3f}s | "
-          f"link {finished-compiled:.3f}s | total {finished-started:.3f}s")
-PYTHON
+extract_ir_slice() {
+  local ll=$1 symbol=$2 out_prefix=$3 out_body=$4 out_suffix=$5
+  awk -v marker="define i64 @sal_fn_${symbol}() " -v p="$out_prefix" -v b="$out_body" -v s="$out_suffix" '
+    BEGIN { state = 0; found = 0 }
+    state == 0 && index($0, marker) == 1 { state = 1; found = 1; print > b; next }
+    state == 0 { print > p; next }
+    state == 1 { print > b; if ($0 == "}") state = 2; next }
+    { print > s }
+    END { if (!found || state != 2) exit 1 }
+  ' "$ll"
 }
 
-{ build_inputs; build_delta; build_objects; run_build; } | python3 -B - "$@"
+try_dev_shard_delta() {
+  [[ $mode == dev && -f "$cache/sources.sha256" && -f "$cache/emission.sha256" ]] || return 1
+  local prev_emit_key prev_comp cur_path prev_idx prev_hash cur_hash diff_count=0 diff_idx=-1 diff_path=""
+  read -r prev_emit_key < "$cache/emission.sha256" || return 1
+  [[ -n $prev_emit_key ]] && "$units_bin" --validate-stamp "$cache" "$prev_emit_key" || return 1
+  prev_comp=$(cat "$cache/compiler.sha256" 2>/dev/null || true)
+  [[ -n $prev_comp && $prev_comp == "$comp_hash" ]] || return 1
+  local line_idx=0
+  while IFS=$'\t' read -r prev_idx cur_path prev_hash; do
+    if ((line_idx >= ${#sources[@]})) || [[ ${sources[$line_idx]} != "$cur_path" ]]; then return 1; fi
+    cur_hash=$($hash_tool < "$cur_path" | awk '{print $1}')
+    if [[ $cur_hash != "$prev_hash" ]]; then
+      diff_count=$((diff_count + 1)); diff_idx=$prev_idx; diff_path=$cur_path
+    fi
+    line_idx=$((line_idx + 1))
+  done < "$cache/sources.sha256"
+  ((line_idx == ${#sources[@]} && diff_count == 1)) || return 1
+  local orig="$cache/sources/$diff_idx"
+  [[ -f $orig ]] || return 1
+  local plan="$work/delta.plan"
+  "$compiler" emit shard-delta "$orig" "$diff_path" > "$plan" 2>/dev/null || return 1
+  [[ -s $plan ]] || return 1
+  local shard_num symbol
+  read -r shard_num symbol < "$plan"
+  [[ $shard_num =~ ^[0-9]+$ && $shard_num -lt 64 && -n $symbol ]] || return 1
+  local name; name=$(printf 'shard_%04d' "$shard_num")
+  local saved="$shards/$name.ll"
+  [[ -f $saved ]] || return 1
+  mkdir -p "$work/before" "$work/after"
+  awk 'NR > 1 { if ($0 == "---") { after = 1; next } if (!after) print > b; else print > a }' \
+    b="$work/before/return.sal" a="$work/after/return.sal" "$plan"
+  [[ -s "$work/before/return.sal" && -s "$work/after/return.sal" ]] || return 1
+  "$compiler" emit llvm --triple "$triple" --shards 64 --out-dir "$work/before" --only-shard "$shard_num" "$work/before/return.sal" >/dev/null 2>&1 || return 1
+  "$compiler" emit llvm --triple "$triple" --shards 64 --out-dir "$work/after" --only-shard "$shard_num" "$work/after/return.sal" >/dev/null 2>&1 || return 1
+  extract_ir_slice "$work/before/$name.ll" "$symbol" "$work/b.pre" "$work/b.body" "$work/b.suf" || return 1
+  extract_ir_slice "$work/after/$name.ll" "$symbol" "$work/a.pre" "$work/a.body" "$work/a.suf" || return 1
+  cmp -s "$work/b.pre" "$work/a.pre" && cmp -s "$work/b.suf" "$work/a.suf" || return 1
+  awk -v bfile="$work/b.body" -v afile="$work/a.body" -v out="$work/$name.ll" '
+    BEGIN {
+      RS = "\0"; getline before < bfile; close(bfile); getline after < afile; close(afile)
+      getline content < ARGV[1]; close(ARGV[1])
+      pos = index(content, before)
+      if (pos == 0) exit 1
+      rest = substr(content, pos + length(before))
+      if (index(rest, before) != 0) exit 1
+      printf "%s%s%s", substr(content, 1, pos - 1), after, rest > out
+      exit 0
+    }' "$saved" || return 1
+  mv -f "$work/$name.ll" "$saved"
+  return 0
+}
+
+write_emission_manifest() {
+  local emit_key=$1 idx name src h
+  {
+    printf '%s\n' "$emit_key"
+    for idx in $(seq -w 0 63); do
+      name="shard_00$idx"; src="$shards/$name.ll"
+      [[ -s $src ]] || { echo "incremental_build: missing $src" >&2; exit 1; }
+      $hash_tool < "$src" | awk '{print $1}'
+    done
+  } > "$work/emission.sha256"
+  mv -f "$work/emission.sha256" "$cache/emission.sha256"
+}
+
+emit_shards_if_stale() {
+  local emit_key=$1 idx name src
+  if "$units_bin" --validate-stamp "$cache" "$emit_key"; then return 0; fi
+  if try_dev_shard_delta; then
+    write_emission_manifest "$emit_key"
+    return 0
+  fi
+  "$compiler" emit llvm "${switches[@]+"${switches[@]}"}" --triple "$triple" --shards 64 \
+    --out-dir "$work/emit" "${sources[@]}"
+  for idx in $(seq -w 0 63); do
+    name="shard_00$idx"; src="$work/emit/$name.ll"
+    [[ -s $src ]] || { echo "incremental_build: missing $src" >&2; exit 1; }
+    if [[ ! -f "$shards/$name.ll" ]] || ! cmp -s "$src" "$shards/$name.ll"; then
+      mv -f "$src" "$shards/$name.ll"
+    fi
+  done
+  write_emission_manifest "$emit_key"
+}
+
+compile_ir() {
+  local flags_str=$1 marker_dir=$2
+  shift 2
+  printf '%s\n' "$@" | xargs -P "$jobs" -n 1 bash -c '
+    set -euo pipefail
+    flags_str=$1 meta=$2 hash_cmd=$3 marker_dir=$4 ll=$5
+    obj="${ll%.ll}.o"; keyfile="${ll%.ll}.okey"
+    in_hash=$($hash_cmd < "$ll" | awk "{print \$1}")
+    key=$(printf "%s\n%s\n" "$meta" "$in_hash" | $hash_cmd | awk "{print \$1}")
+    if [[ -f $obj && -f $keyfile ]]; then
+      read -r saved_key saved_obj < "$keyfile" || true
+      if [[ $saved_key == "$key" && -n ${saved_obj:-} ]]; then
+        actual_obj=$($hash_cmd < "$obj" | awk "{print \$1}")
+        if [[ $actual_obj == "$saved_obj" ]]; then exit 0; fi
+      fi
+    fi
+    # shellcheck disable=SC2086
+    clang $flags_str -x ir -c "$ll" -o "$obj.tmp.$$"
+    mv -f "$obj.tmp.$$" "$obj"
+    obj_hash=$($hash_cmd < "$obj" | awk "{print \$1}")
+    printf "%s %s\n" "$key" "$obj_hash" > "$keyfile.tmp.$$"
+    mv -f "$keyfile.tmp.$$" "$keyfile"
+    : > "$marker_dir/${ll##*/}"
+  ' _ "$flags_str" "${clang_ver}|${triple}|${flags_str}" "$hash_tool" "$marker_dir"
+}
+
+run_incremental_build() {
+  mode=release
+  while (($#)); do
+    case $1 in
+      --dev) mode=dev; shift ;;
+      --release) mode=release; shift ;;
+      -h|--help) echo "usage: bash tests/bootstrap/incremental_build.sh [--dev|--release] <compiler> <cache> <output>"; exit 0 ;;
+      --*) echo "incremental_build: unknown option $1" >&2; exit 2 ;;
+      *) break ;;
+    esac
+  done
+  (($# == 3)) || { echo "usage: bash tests/bootstrap/incremental_build.sh [--dev|--release] <compiler> <cache> <output>" >&2; exit 2; }
+
+  compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  cache=$2/$mode
+  local output_dir output
+  output_dir=$(mkdir -p "$(dirname "$3")" && cd "$(dirname "$3")" && pwd)
+  output="$output_dir/$(basename "$3")"
+  if [[ $output -ef $compiler || $output == "$HOME/.cache/sal-selfhost/sal3-seed" || $output == "$HOME/.cache/sal-selfhost/sal2-seed" ]]; then
+    echo "incremental_build: choose a distinct output, never the bootstrap compiler" >&2; exit 1
+  fi
+
+  shards="$cache/shards"; mkdir -p "$shards"
+  acquire_cache_lock
+  work=$(mktemp -d "$cache/work.XXXXXX")
+  trap 'rm -rf "$work"; release_cache_lock' EXIT
+
+  units_bin="$cache/incremental_units"
+  "$compiler" build --entry tests::bootstrap::incremental_units::main \
+    kernels/utf8.sal util/text.sal util/text_helpers.sal util/intern.sal util/text_index.sal util/sha256.sal \
+    tests/bootstrap/host_support.sal tests/bootstrap/host_process.sal \
+    tests/bootstrap/incremental_cache.sal tests/bootstrap/incremental_units.sal \
+    -o "$work/incremental_units" >/dev/null
+  mv -f "$work/incremental_units" "$units_bin"
+
+  triple=$("$units_bin" --triple)
+  sources=(); while IFS= read -r line; do [[ -n $line ]] && sources+=("$line"); done < <("$units_bin" --sources)
+  ((${#sources[@]} > 0)) || { echo "incremental_build: no sources found" >&2; exit 1; }
+
+  jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 1)
+  hash_tool="shasum -a 256"; command -v sha256sum >/dev/null 2>&1 && hash_tool=sha256sum
+  clang_ver=$(clang --version | head -n 1)
+  comp_hash=$($hash_tool < "$compiler" | awk '{print $1}')
+  local darwin=0; [[ $triple == *apple* || $triple == *darwin* ]] && darwin=1
+
+  local llvm_flags=(-O2 -flto=thin) rt_flags=(-O2 -flto=thin) link_flags=(-O2 -flto=thin)
+  if [[ $mode == dev ]]; then llvm_flags=(-O0); rt_flags=(-O2); link_flags=()
+  elif ((darwin == 1)); then link_flags+=("-Wl,-cache_path_lto,$cache/thinlto")
+  else link_flags+=("-fuse-ld=lld" "-Wl,--thinlto-cache-dir=$cache/thinlto"); fi
+
+  switches=()
+  if [[ $mode == release ]]; then
+    printf 'function probe() returns Int\ndo\n  return 0\nend\n' > "$work/probe.sal"
+    if "$compiler" emit llvm --runtime-calls --triple "$triple" "$work/probe.sal" >/dev/null 2>&1; then switches=(--runtime-calls); fi
+  fi
+
+  local identity="${clang_ver}|${triple}|${mode}|${switches[*]:-}|$(cat tests/bootstrap/sal1_main.c | $hash_tool | awk '{print $1}')"
+  local initial_key; initial_key=$("$units_bin" --emission-key "$compiler" "$identity")
+  emit_shards_if_stale "$initial_key"
+
+  local rt_rows rt_lls=() shard_lls=() objs=() idx ll
+  rt_rows=$("$units_bin" --refresh-runtime "$compiler" "$shards" --triple "$triple")
+  while IFS=$'\t' read -r _ ll _; do [[ -n $ll ]] && rt_lls+=("$ll"); done <<< "$rt_rows"
+  for idx in $(seq -w 0 63); do shard_lls+=("$shards/shard_00$idx.ll"); done
+  mkdir -p "$work/recompiled_shards" "$work/recompiled_rt"
+  compile_ir "${llvm_flags[*]}" "$work/recompiled_shards" "${shard_lls[@]}"
+  compile_ir "${rt_flags[*]}" "$work/recompiled_rt" "${rt_lls[@]}"
+  local main_obj="$shards/sal1_main.o" main_keyfile="$shards/sal1_main.okey" changed_main=0
+  local main_in_hash main_key saved_main_key saved_main_obj actual_main_obj
+  main_in_hash=$($hash_tool < tests/bootstrap/sal1_main.c | awk '{print $1}')
+  main_key=$(printf '%s\n%s\n' "${clang_ver}|${triple}|${rt_flags[*]}" "$main_in_hash" | $hash_tool | awk '{print $1}')
+  actual_main_obj=""
+  if [[ -f $main_obj && -f $main_keyfile ]]; then
+    read -r saved_main_key saved_main_obj < "$main_keyfile" || true
+    actual_main_obj=$($hash_tool < "$main_obj" | awk '{print $1}')
+  fi
+  if [[ ${saved_main_key:-} != "$main_key" || -z ${saved_main_obj:-} || $actual_main_obj != "${saved_main_obj:-}" ]]; then
+    clang "${rt_flags[@]}" -std=c11 -pthread -DSAL_SELFHOST -c tests/bootstrap/sal1_main.c -o "$main_obj.tmp.$$"
+    mv -f "$main_obj.tmp.$$" "$main_obj"
+    actual_main_obj=$($hash_tool < "$main_obj" | awk '{print $1}')
+    printf '%s %s\n' "$main_key" "$actual_main_obj" > "$main_keyfile.tmp.$$"
+    mv -f "$main_keyfile.tmp.$$" "$main_keyfile"
+    changed_main=1
+  fi
+
+  local changed_shards changed_rt
+  changed_shards=$(find "$work/recompiled_shards" -type f | wc -l | tr -d ' ')
+  changed_rt=$(find "$work/recompiled_rt" -type f | wc -l | tr -d ' ')
+  local reuse=0
+  if ((changed_shards == 0 && changed_rt == 0 && changed_main == 0)) && [[ -x $output && -f "$cache/binary.sha256" ]]; then
+    local saved_out saved_bin_hash saved_link_main actual_bin_hash
+    read -r saved_bin_hash saved_link_main saved_out < "$cache/binary.sha256" || true
+    actual_bin_hash=$($hash_tool < "$output" | awk '{print $1}')
+    if [[ $saved_out == "$output" && $actual_bin_hash == "$saved_bin_hash" && $saved_link_main == "$actual_main_obj" ]]; then reuse=1; fi
+  fi
+
+  local final_key; final_key=$("$units_bin" --emission-key "$compiler" "$identity")
+  [[ $final_key == "$initial_key" ]] || { echo "incremental_build: inputs changed during build" >&2; exit 1; }
+
+  if ((reuse == 0)); then
+    objs=("$main_obj")
+    for ll in "${shard_lls[@]}" "${rt_lls[@]}"; do objs+=("${ll%.ll}.o"); done
+    clang "${link_flags[@]+"${link_flags[@]}"}" -pthread "${objs[@]}" -lm -o "$work/compiler"
+    mv -f "$work/compiler" "$output"
+    printf '%s %s %s\n' "$($hash_tool < "$output" | awk '{print $1}')" "$actual_main_obj" "$output" > "$cache/binary.sha256"
+  fi
+  printf '%s\n' "$comp_hash" > "$cache/compiler.sha256"
+  if [[ $mode == dev ]]; then save_source_snapshots; fi
+  echo "compiled ${changed_shards}/64 shards"
+}
+
+run_incremental_build "$@"

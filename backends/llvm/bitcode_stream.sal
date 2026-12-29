@@ -1,0 +1,321 @@
+namespace backends.llvm.bitcode_stream
+  -- Pure-SAL LLVM bitstream writer implementing LLVM bitcode stream primitives:
+  -- BC\xC0\xDE magic, Fixed/VBR/Char6 encodings, 32-bit alignment, ENTER_SUBBLOCK/END_BLOCK
+  -- with backpatched 32-bit word lengths, UNABBREV_RECORD, and STRTAB_BLOCK blob output.
+
+  record BitcodeFrame
+    previousAbbrevWidth: Int
+    lengthWordOffset: Int
+  end
+
+  record BitcodeStream
+    output: Bytes
+    bitAccumulator: UInt64
+    bitCount: Int
+    abbrevWidth: Int
+    frames: List<BitcodeFrame>
+  end
+
+  function abbrevEndBlock() returns UInt64
+  do
+    return 0 as UInt64
+  end
+
+  function abbrevEnterBlock() returns UInt64
+  do
+    return 1 as UInt64
+  end
+
+  function abbrevDefine() returns UInt64
+  do
+    return 2 as UInt64
+  end
+
+  function abbrevUnabbreviated() returns UInt64
+  do
+    return 3 as UInt64
+  end
+
+  function blockIdModule() returns UInt64
+  do
+    return 8 as UInt64
+  end
+
+  function blockIdConstants() returns UInt64
+  do
+    return 11 as UInt64
+  end
+
+  function blockIdFunction() returns UInt64
+  do
+    return 12 as UInt64
+  end
+
+  function blockIdIdentification() returns UInt64
+  do
+    return 13 as UInt64
+  end
+
+  function blockIdTypeNew() returns UInt64
+  do
+    return 17 as UInt64
+  end
+
+  function blockIdStringTable() returns UInt64
+  do
+    return 23 as UInt64
+  end
+
+  function newBitcodeStream() returns BitcodeStream effects [alloc]
+  do
+    var output = bytesNew()
+    bytesPush(edit output, 66 as UInt8)
+    bytesPush(edit output, 67 as UInt8)
+    bytesPush(edit output, 192 as UInt8)
+    bytesPush(edit output, 222 as UInt8)
+    return BitcodeStream(output, 0 as UInt64, 0, 2, listNew())
+  end
+
+  private function flushFullBytes(edit stream: BitcodeStream) effects [alloc]
+  do
+    while stream.bitCount >= 8
+      let lowByte = (stream.bitAccumulator & 255 as UInt64) as UInt8
+      bytesPush(edit stream.output, lowByte)
+      stream.bitAccumulator = stream.bitAccumulator >> 8 as UInt64
+      stream.bitCount = stream.bitCount - 8
+    end
+  end
+
+  function emitFixedBits(edit stream: BitcodeStream, value: UInt64, bitWidth: Int) effects [alloc]
+  do
+    var remainingValue = value
+    var remainingWidth = bitWidth
+    while remainingWidth > 0
+      let chunkWidth = if remainingWidth > 32
+        32
+      else
+        remainingWidth
+      end
+      let mask = (1 as UInt64 << chunkWidth as UInt64) - 1 as UInt64
+      let masked = remainingValue & mask
+      stream.bitAccumulator = stream.bitAccumulator | masked << stream.bitCount as UInt64
+      stream.bitCount = stream.bitCount + chunkWidth
+      flushFullBytes(edit stream)
+      remainingValue = remainingValue >> chunkWidth as UInt64
+      remainingWidth = remainingWidth - chunkWidth
+    end
+  end
+
+  function emitVbr(edit stream: BitcodeStream, value: UInt64, bitWidth: Int) effects [alloc]
+  do
+    let stepBits = bitWidth - 1
+    let threshold = 1 as UInt64 << stepBits as UInt64
+    let mask = threshold - 1 as UInt64
+    var remaining = value
+    while remaining >= threshold
+      emitFixedBits(edit stream, remaining & mask | threshold, bitWidth)
+      remaining = remaining >> stepBits as UInt64
+    end
+    emitFixedBits(edit stream, remaining, bitWidth)
+  end
+
+  -- LLVM sign-magnitude VBR encoding for 64-bit signed integers (non-negative: v << 1, negative: (-v << 1) | 1).
+  -- Safe for INT64_MIN via unsigned magnitude arithmetic without signed negation overflow.
+  function encodeSignedVbr(value: Int64) returns UInt64
+  do
+    if value >= 0 as Int64
+      return value as UInt64 << 1 as UInt64
+    end
+    let magnitude = (0 as Int64 - (value + 1 as Int64)) as UInt64 + 1 as UInt64
+    return magnitude << 1 as UInt64 | 1 as UInt64
+  end
+
+  -- Emit a 65-bit sign-magnitude VBR6 integer directly so even INT64_MIN never overflows UInt64.
+  function emitSignedIntegerRecord(edit stream: BitcodeStream, recordCode: UInt64, value: Int64) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevUnabbreviated(), width)
+    emitVbr(edit stream, recordCode, 6)
+    emitVbr(edit stream, 1 as UInt64, 6)
+    let isNegative = value < 0 as Int64
+    let magnitude = if isNegative
+      (0 as Int64 - (value + 1 as Int64)) as UInt64 + 1 as UInt64
+    else
+      value as UInt64
+    end
+    let signBit = if isNegative
+      1 as UInt64
+    else
+      0 as UInt64
+    end
+    let firstLow = (magnitude & 15 as UInt64) << 1 as UInt64 | signBit
+    let shifted = magnitude >> 4 as UInt64
+    if shifted == 0 as UInt64
+      emitFixedBits(edit stream, firstLow, 6)
+    else
+      emitFixedBits(edit stream, firstLow | 32 as UInt64, 6)
+      emitVbr(edit stream, shifted, 6)
+    end
+  end
+
+  -- Emit an unsigned 64-bit constant as a 65-bit non-negative sign-magnitude VBR6 integer.
+  function emitUnsignedIntegerRecord(edit stream: BitcodeStream, recordCode: UInt64, value: UInt64) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevUnabbreviated(), width)
+    emitVbr(edit stream, recordCode, 6)
+    emitVbr(edit stream, 1 as UInt64, 6)
+    let firstLow = (value & 15 as UInt64) << 1 as UInt64
+    let shifted = value >> 4 as UInt64
+    if shifted == 0 as UInt64
+      emitFixedBits(edit stream, firstLow, 6)
+    else
+      emitFixedBits(edit stream, firstLow | 32 as UInt64, 6)
+      emitVbr(edit stream, shifted, 6)
+    end
+  end
+
+  function encodeChar6(byteValue: Int) returns Int
+  do
+    if byteValue >= 97 and byteValue <= 122
+      return byteValue - 97
+    end
+    if byteValue >= 65 and byteValue <= 90
+      return byteValue - 65 + 26
+    end
+    if byteValue >= 48 and byteValue <= 57
+      return byteValue - 48 + 52
+    end
+    if byteValue == 46
+      return 62
+    end
+    if byteValue == 95
+      return 63
+    end
+    return -1
+  end
+
+  function emitChar6(edit stream: BitcodeStream, byteValue: Int) returns Bool effects [alloc]
+  do
+    let code = encodeChar6(byteValue)
+    if code < 0
+      return false
+    end
+    emitFixedBits(edit stream, code as UInt64, 6)
+    return true
+  end
+
+  function alignStream32(edit stream: BitcodeStream) effects [alloc]
+  do
+    if stream.bitCount > 0
+      let partial = (stream.bitAccumulator & 255 as UInt64) as UInt8
+      bytesPush(edit stream.output, partial)
+      stream.bitAccumulator = 0 as UInt64
+      stream.bitCount = 0
+    end
+    while bytesLength(stream.output) % 4 != 0
+      bytesPush(edit stream.output, 0 as UInt8)
+    end
+  end
+
+  function enterBlock(edit stream: BitcodeStream, blockId: UInt64, nextAbbrevWidth: Int) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevEnterBlock(), width)
+    emitVbr(edit stream, blockId, 8)
+    emitVbr(edit stream, nextAbbrevWidth as UInt64, 4)
+    alignStream32(edit stream)
+    let lengthWordOffset = bytesLength(stream.output)
+    bytesPush(edit stream.output, 0 as UInt8)
+    bytesPush(edit stream.output, 0 as UInt8)
+    bytesPush(edit stream.output, 0 as UInt8)
+    bytesPush(edit stream.output, 0 as UInt8)
+    listPush(edit stream.frames, BitcodeFrame(stream.abbrevWidth, lengthWordOffset))
+    stream.abbrevWidth = nextAbbrevWidth
+  end
+
+  function exitBlock(edit stream: BitcodeStream) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevEndBlock(), width)
+    alignStream32(edit stream)
+    let popped = listPop(edit stream.frames)
+    match popped
+      case Some(frame)
+        let bodyBytes = bytesLength(stream.output) - frame.lengthWordOffset - 4
+        let wordCount = (bodyBytes / 4) as UInt64
+        let _ = bytesSet(edit stream.output, frame.lengthWordOffset, (wordCount & 255 as UInt64) as UInt8)
+        let _ = bytesSet(edit stream.output, frame.lengthWordOffset + 1, (wordCount >> 8 as UInt64 & 255 as UInt64) as UInt8)
+        let _ = bytesSet(edit stream.output, frame.lengthWordOffset + 2, (wordCount >> 16 as UInt64 & 255 as UInt64) as UInt8)
+        let _ = bytesSet(edit stream.output, frame.lengthWordOffset + 3, (wordCount >> 24 as UInt64 & 255 as UInt64) as UInt8)
+        stream.abbrevWidth = frame.previousAbbrevWidth
+      case None
+    end
+  end
+
+  function emitRecord(edit stream: BitcodeStream, recordCode: UInt64, operands: List<UInt64>) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevUnabbreviated(), width)
+    emitVbr(edit stream, recordCode, 6)
+    let operandCount = listLength(operands)
+    emitVbr(edit stream, operandCount as UInt64, 6)
+    for index in 0..operandCount
+      emitVbr(edit stream, listGet(operands, index), 6)
+    end
+  end
+
+  function emitEmptyRecord(edit stream: BitcodeStream, recordCode: UInt64) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevUnabbreviated(), width)
+    emitVbr(edit stream, recordCode, 6)
+    emitVbr(edit stream, 0 as UInt64, 6)
+  end
+
+  function emitSingleRecord(edit stream: BitcodeStream, recordCode: UInt64, operand: UInt64) effects [alloc]
+  do
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevUnabbreviated(), width)
+    emitVbr(edit stream, recordCode, 6)
+    emitVbr(edit stream, 1 as UInt64, 6)
+    emitVbr(edit stream, operand, 6)
+  end
+
+  function emitRecordFromText(edit stream: BitcodeStream, recordCode: UInt64, text: String) effects [alloc]
+  do
+    let count = stringLength(text)
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevUnabbreviated(), width)
+    emitVbr(edit stream, recordCode, 6)
+    emitVbr(edit stream, count as UInt64, 6)
+    for index in 0..count
+      emitVbr(edit stream, stringByteAt(text, index) as UInt64, 6)
+    end
+  end
+
+  -- Emit top-level STRTAB_BLOCK (block 23) using DEFINE_ABBREV [Literal(1), Blob(5)] + abbrev ID 4.
+  function emitStringTableBlock(edit stream: BitcodeStream, tableBytes: Bytes) effects [alloc]
+  do
+    enterBlock(edit stream, blockIdStringTable(), 3)
+    let width = stream.abbrevWidth
+    emitFixedBits(edit stream, abbrevDefine(), width)
+    emitVbr(edit stream, 2 as UInt64, 5)
+    emitFixedBits(edit stream, 1 as UInt64, 1)
+    emitVbr(edit stream, 1 as UInt64, 8)
+    emitFixedBits(edit stream, 0 as UInt64, 1)
+    emitFixedBits(edit stream, 5 as UInt64, 3)
+    emitFixedBits(edit stream, 4 as UInt64, width)
+    emitVbr(edit stream, bytesLength(tableBytes) as UInt64, 6)
+    alignStream32(edit stream)
+    bytesAppend(edit stream.output, tableBytes)
+    alignStream32(edit stream)
+    exitBlock(edit stream)
+  end
+
+  function finishBitcodeStream(edit stream: BitcodeStream) returns Bytes effects [alloc]
+  do
+    alignStream32(edit stream)
+    return stream.output
+  end
+end

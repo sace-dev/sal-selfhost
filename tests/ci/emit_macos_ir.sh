@@ -4,7 +4,12 @@ set -euo pipefail
 
 out="$RUNNER_TEMP/macos-sal-ir"
 mkdir -p "$out"
-mapfile -t sources < <(bash tests/bootstrap/bootstrap.sh --dry-run)
+sources_list=$(bash tests/bootstrap/bootstrap.sh --dry-run)
+sources=()
+while IFS= read -r path; do
+  [[ -n $path ]] && sources+=("$path")
+done <<< "$sources_list"
+((${#sources[@]} > 0)) || { echo "FAIL: bootstrap.sh --dry-run returned no sources" >&2; exit 1; }
 triple="arm64-apple-macosx${MACOSX_DEPLOYMENT_TARGET}.0"
 shards="${SAL_MACOS_SHARDS:-16}"
 

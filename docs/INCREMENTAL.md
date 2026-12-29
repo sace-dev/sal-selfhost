@@ -145,7 +145,7 @@ The time is wall time on a monotonic clock, from the start of the command.
 functions that went through LLVM. Tools that read `--json` diagnostics from
 stderr should leave the option out.
 
-`tests/oracle/check_perf_budget.py` fails when the installed compiler takes too
+`tests/oracle/check_perf_budget.sal` fails when the installed compiler takes too
 long to check or format this repository. Set `SAL3_BIN` to time another one.
 
 | Command | Budget |
@@ -176,7 +176,7 @@ selects all suites. A failed test runs again until fixed.
 
 With no files, run from the repository root to select all compiler sources.
 The supplied compiler checks the inputs and runs the tests. Set `SAL_TEST_BIN`
-to select another test executable. The runner requires Python 3 and POSIX
+to select another test executable. The runner uses pure SAL and POSIX
 file locking.
 
 ## Native objects

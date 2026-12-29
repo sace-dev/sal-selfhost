@@ -3,6 +3,16 @@
 > **Mandatory first read for auditing, QA, and architecture-review agents.**
 > Read this alongside [`docs/TENETS.md`](TENETS.md), [`docs/RUST_BRAIN.md`](RUST_BRAIN.md), and [`docs/spec/SEMANTICS.md`](spec/SEMANTICS.md) before filing any issue or proposing design changes.
 
+**Subsystem Architecture Models (1-Page Ground Truth):**
+
+| Subsystem | Model Doc | Core Invariants |
+| --- | --- | --- |
+| **Frontend** | [`frontend/CHECKING_MODEL.md`](../frontend/CHECKING_MODEL.md) | Namespace-graph resolution, flat parser, MVS/linearity, 7 effects, `Secret<T>` flow, GPU uniformity, `sal_rt_*` provenance. |
+| **IR & Ownership** | [`ir/OWNERSHIP_MODEL.md`](../ir/OWNERSHIP_MODEL.md) | One shared IR semantic truth vs. per-backend idiomatic lowering; optional uniqueness facts (no forced LLVM hooks). |
+| **Prover** | [`prove/VERIFICATION_MODEL.md`](../prove/VERIFICATION_MODEL.md) | Fail-closed FIR prep, typed refinement keys, `--solver auto\|tier0\|z3\|lean`, single-pass elision, `CertifiedRawTable`. |
+| **Backends** | [`backends/BACKENDS_MODEL.md`](../backends/BACKENDS_MODEL.md) | 6 backend families, `compileDeviceModule` + barrier-safe GPU traps, tiered `SecretScrub`, C11 `--fault=flag` (8 KiB), WASM JSPI. |
+| **Pure-SAL Runtime** | [`runtime/sal/RUNTIME_MODEL.md`](../runtime/sal/RUNTIME_MODEL.md) | Zero-C pure-SAL runtime layout, split secret/non-secret fast paths, hybrid `Pool` CoW (`flags & 4`), zero-trap ABI ratchets. |
+
 ---
 
 ## 1. SAL Is Not Rust (Read Before Flagging Design Issues)
@@ -90,7 +100,7 @@ Complete every check before filing a finding:
 
 1. **Prove dead or unused code repo-wide:** Run `sgp search <symbol>` and `sgp grep <name>` across the entire repo (checking both module imports and qualified callers) before claiming a symbol or module is unused.
 2. **Read the full calling function, guards, and comments before filing a bypass:** Read the entire enclosing function with `sgp read --no-tx <path> --scope file` before claiming a guard is skipped (e.g., `nativeEnforceSalTomlPolicy` running after cache hits in `shell/native_coverage.sal`; 3-stage promotion comments in `tests/bootstrap/bootstrap.sh`).
-3. **Check crate and file lints before prescribing fixes:** Inspect `#![forbid(unsafe_code)]`, `Cargo.toml`, and `tests/oracle/check_style.py` / `check_naming.py` before proposing Rust `unsafe` edits or SAL identifier changes.
+3. **Check crate and file lints before prescribing fixes:** Inspect `#![forbid(unsafe_code)]`, `Cargo.toml`, and `shell/native_style_tests.sal` before proposing Rust `unsafe` edits or SAL identifier changes.
 4. **Verify local optimizations against `kernels/`:** Before flagging an IR pass as ad-hoc or unsound, check whether it delegates to a Lean-proved kernel (e.g., `ir/opt_ranges.sal` uses `kernels::arith`).
 5. **Tag every finding explicitly:**
    - `[BUG: provable miscompile/unsoundness/UB]` — concrete reproducer, wrong IR/output, memory safety violation, or spec breach.

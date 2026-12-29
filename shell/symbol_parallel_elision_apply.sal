@@ -1,0 +1,394 @@
+namespace shell.symbol_parallel
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use ir::elide_apply
+
+  use ir::mir_util
+
+  use ir::verify
+
+  use ir::verify_calls
+
+  use ir::verify_raw
+
+  use ir::verify_state
+
+  use kernels::elide
+
+  use prove::elision
+
+  use prove::release_elision
+
+  use types::mir
+
+  use util::text
+
+  private record PartitionedSites
+    byFunction: MirNameIndex<MirSeq<ProvedSite>>
+    hasRequiresClause: Bool
+  end
+
+  private record RoutineVerifyInput
+    target: TargetCapabilities
+    baseChecks: Verification
+    certificates: CertifiedRawTable
+  end
+
+  private record VerifiedRoutineSelection
+    routine: MirFunction
+    certificateKeys: List<String>
+    rewritten: Bool
+  end
+
+  private record IndexedElidedRoutine
+    routineIndex: Int
+    routine: MirFunction
+    certificateKeys: List<String>
+    rewritten: Bool
+  end
+
+  private record WorkerElisionBatch
+    workerSlot: Int
+    items: List<IndexedElidedRoutine>
+  end
+
+  private record ElisionWorkerContext
+    originalFunctions: List<Own<MirFunction>>
+    loweredFunctions: List<Own<MirFunction>>
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<MirChoiceDeclaration>
+    externs: MirSeq<MirExtern>
+    trapSites: List<types::span::TrapSite>
+    facts: ProvedFactSet
+    sitesByFunction: MirNameIndex<MirSeq<ProvedSite>>
+    target: TargetCapabilities
+    baseChecks: Verification
+    workerCount: Int
+  end
+
+  -- Shared input for per-function elision and QA-04 fail-closed verification.
+  record CertifiedElisionInput
+    originalModule: MirModule
+    loweredModule: MirModule
+    facts: ProvedFactSet
+    target: TargetCapabilities
+  end
+
+  private function partitionSitesByFunction(sites: MirSeq<ProvedSite>) returns PartitionedSites effects [alloc]
+  do
+    var grouped: MirNameIndex<MirSeq<ProvedSite>> = MirNameEmpty
+    var hasRequires = false
+    var cursor = sites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if site.query.target == ElideRequiresClause
+            hasRequires = true
+          end
+          let existing = unwrapOr(indexedName(grouped, site.functionName), MirNil)
+          indexName(edit grouped, site.functionName, own(MirCons(head, own(existing))))
+          cursor = unbox(tail)
+      end
+    end
+    return PartitionedSites(grouped, hasRequires)
+  end
+
+  private function verifyAndSelectRoutine(
+    original: MirFunction,
+    candidate: MirFunction,
+    request: RoutineVerifyInput
+  ) returns VerifiedRoutineSelection
+    effects [alloc]
+  do
+    if candidate.name != original.name or listLength(request.baseChecks.report.errors) > 0
+      return VerifiedRoutineSelection(original, listNew(), false)
+    end
+    if candidate == original
+      return VerifiedRoutineSelection(original, listNew(), false)
+    end
+    let prunedCertificates = retainUsedRoutineCertificates(candidate, request.target, request.certificates)
+    let rawErrors = verifyRoutineRawCertificates(candidate, request.target, prunedCertificates)
+    if listLength(rawErrors) > 0
+      return VerifiedRoutineSelection(original, listNew(), false)
+    end
+    var localChecks = request.baseChecks
+    localChecks.acceptsElidedRaw = true
+    verifyRoutine(edit localChecks, candidate)
+    if listLength(localChecks.report.errors) > 0
+      return VerifiedRoutineSelection(original, listNew(), false)
+    end
+    return VerifiedRoutineSelection(candidate, prunedCertificates.keys, true)
+  end
+
+  private function elideAndVerifySingleRoutine(context: ElisionWorkerContext, routineIndex: Int) returns IndexedElidedRoutine
+    effects [alloc]
+  do
+    let original = unbox(listGet(context.originalFunctions, routineIndex))
+    let before = unbox(listGet(context.loweredFunctions, routineIndex))
+    if before.name != original.name
+      return IndexedElidedRoutine(routineIndex, original, listNew(), false)
+    end
+    let maybeSites = indexedName(context.sitesByFunction, before.name)
+    if isNone(maybeSites) and before == original
+      return IndexedElidedRoutine(routineIndex, original, listNew(), false)
+    end
+    let orderedSites: MirSeq<ProvedSite> = match maybeSites
+      case None
+        MirNil
+      case Some(reversedSites)
+        orderedMir(reversedSites)
+    end
+    let singleFacts = ProvedFactSet(context.facts.recordedHash, context.facts.currentHash, context.facts.signature, context.facts.verifiedSignature, orderedSites)
+    let singleBefore = MirModule(context.records, context.choices, context.externs, MirCons(own(before), own(MirNil)), context.trapSites)
+    let routineCertificates = collectProvedRawCertificates(singleBefore, singleFacts, context.target)
+    let singleElided = applyElision(singleBefore, singleFacts)
+    let candidate = match singleElided.functions
+      case MirCons(head, _)
+        unbox(head)
+      case MirNil
+        before
+    end
+    let verifyInput = RoutineVerifyInput(context.target, context.baseChecks, routineCertificates)
+    let selected = verifyAndSelectRoutine(original, candidate, verifyInput)
+    return IndexedElidedRoutine(routineIndex, selected.routine, selected.certificateKeys, selected.rewritten)
+  end
+
+  private function runElisionWorker(context: ElisionWorkerContext, workerSlot: Int) returns WorkerElisionBatch effects [alloc]
+  do
+    let count = listLength(context.loweredFunctions)
+    var items: List<IndexedElidedRoutine> = listNew()
+    var index = workerSlot
+    while index < count
+      listPush(edit items, elideAndVerifySingleRoutine(context, index))
+      index = index + context.workerCount
+    end
+    return WorkerElisionBatch(workerSlot, items)
+  end
+
+  private function assembleElidedResult(
+    originalModule: MirModule,
+    ordered: List<Option<IndexedElidedRoutine>>
+  ) returns ElidedReleaseResult
+    effects [alloc]
+  do
+    let count = listLength(ordered)
+    var certificates = emptyCertifiedRawTable()
+    var anyRewritten = false
+    var reversedFunctions: MirSeq<MirFunction> = MirNil
+    for index in 0..count
+      match listGet(ordered, index)
+        case None
+          return ElidedReleaseResult(originalModule, emptyCertifiedRawTable())
+        case Some(item)
+          reversedFunctions = MirCons(own(item.routine), own(reversedFunctions))
+          if item.rewritten
+            anyRewritten = true
+            mergeCertificateKeys(edit certificates, item.certificateKeys)
+          end
+      end
+    end
+    certificates.allowGuardedRaw = anyRewritten
+    let finalModule = MirModule(originalModule.records, originalModule.choices, originalModule.externs, orderedMir(reversedFunctions), originalModule.trapSites)
+    return ElidedReleaseResult(finalModule, certificates)
+  end
+
+  private function buildElisionWorkerContext(
+    input: CertifiedElisionInput,
+    partitioned: PartitionedSites,
+    workers: Int
+  ) returns Option<ElisionWorkerContext>
+    effects [alloc]
+  do
+    let originalFunctions = flattenMirFunctions(input.originalModule.functions)
+    let loweredFunctions = flattenMirFunctions(input.loweredModule.functions)
+    if not hasUniqueMatchingRoutines(originalFunctions, loweredFunctions)
+      return None
+    end
+    let routines = RoutineSet(input.loweredModule.functions, input.loweredModule.externs, input.loweredModule.choices, input.loweredModule.records)
+    let baseChecks = prepareVerification(routines, StageLowered, input.target)
+    if listLength(baseChecks.report.errors) > 0
+      return None
+    end
+    return Some(ElisionWorkerContext(originalFunctions, loweredFunctions, input.loweredModule.records, input.loweredModule.choices, input.loweredModule.externs, input.loweredModule.trapSites, input.facts, partitioned.byFunction, input.target, baseChecks, workers))
+  end
+
+  private function fallbackWholeModuleApply(input: CertifiedElisionInput) returns ElidedReleaseResult effects [alloc]
+  do
+    let originalFunctions = flattenMirFunctions(input.originalModule.functions)
+    let loweredFunctions = flattenMirFunctions(input.loweredModule.functions)
+    if not hasUniqueMatchingRoutines(originalFunctions, loweredFunctions)
+      return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+    end
+    let certificates = collectProvedRawCertificates(input.loweredModule, input.facts, input.target)
+    let elided = applyElision(input.loweredModule, input.facts)
+    return verifyAndFallbackElidedModule(input.originalModule, ElidedReleaseResult(elided, certificates), input.target)
+  end
+
+  -- Runs per-function elision and QA-04 fail-closed verification serially.
+  function applyAndVerifyElisionSerial(input: CertifiedElisionInput) returns ElidedReleaseResult effects [alloc]
+  do
+    let originalFunctions = flattenMirFunctions(input.originalModule.functions)
+    let loweredFunctions = flattenMirFunctions(input.loweredModule.functions)
+    if not hasUniqueMatchingRoutines(originalFunctions, loweredFunctions)
+      return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+    end
+    let partitioned = partitionSitesByFunction(input.facts.sites)
+    if partitioned.hasRequiresClause
+      return fallbackWholeModuleApply(input)
+    end
+    let context = match buildElisionWorkerContext(input, partitioned, 1)
+      case None
+        return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+      case Some(ready)
+        ready
+    end
+    let count = listLength(context.loweredFunctions)
+    var ordered: List<Option<IndexedElidedRoutine>> = listNew()
+    for index in 0..count
+      listPush(edit ordered, Some(elideAndVerifySingleRoutine(context, index)))
+    end
+    return assembleElidedResult(input.originalModule, ordered)
+  end
+
+  -- Runs per-function elision and QA-04 fail-closed verification across worker fibers in deterministic order.
+  function applyAndVerifyElisionParallel(input: CertifiedElisionInput, workerCount: Int) returns ElidedReleaseResult
+    effects [alloc, concurrent, ffi]
+  do
+    let originalFunctions = flattenMirFunctions(input.originalModule.functions)
+    let loweredFunctions = flattenMirFunctions(input.loweredModule.functions)
+    if not hasUniqueMatchingRoutines(originalFunctions, loweredFunctions)
+      return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+    end
+    let partitioned = partitionSitesByFunction(input.facts.sites)
+    if partitioned.hasRequiresClause
+      return fallbackWholeModuleApply(input)
+    end
+    let count = listLength(loweredFunctions)
+    if count == 0
+      return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+    end
+    let workers = clampWorkerCount(workerCount, count)
+    if workers <= 1
+      return applyAndVerifyElisionSerial(input)
+    end
+    let context = match buildElisionWorkerContext(input, partitioned, workers)
+      case None
+        return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+      case Some(ready)
+        ready
+    end
+    let ownsScheduler = acquireParallelScheduler(workers)
+    var batches: List<Option<WorkerElisionBatch>> = listNew()
+    for _ in 0..workers
+      listPush(edit batches, None)
+    end
+    let channel = sal_rt_chan_new(workers)
+    var sender: ChannelSender<Own<WorkerElisionBatch>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<WorkerElisionBatch>> = ChannelReceiver(handle: channel)
+    var collected = 0
+    scope elideGroup do
+      for workerSlot in 0..workers
+        var workerSender = cloneParallelSender(edit sender)
+        spawn(edit elideGroup, take workerSender) do
+          let produced = own(runElisionWorker(context, workerSlot))
+          select
+            case send(edit workerSender, take produced)
+            case closed
+            case cancelled
+          end
+          closeParallelSender(take workerSender)
+        end
+      end
+      closeParallelSender(take sender)
+      while collected < workers
+        select
+          case recv(edit receiver) => boxed
+            let batch = unbox(boxed)
+            listSet(edit batches, batch.workerSlot, Some(batch))
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeParallelReceiver(take receiver)
+    releaseParallelScheduler(ownsScheduler)
+    if collected != workers
+      return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+    end
+    var ordered: List<Option<IndexedElidedRoutine>> = listNew()
+    for _ in 0..count
+      listPush(edit ordered, None)
+    end
+    for slot in 0..workers
+      match listGet(batches, slot)
+        case None
+          return ElidedReleaseResult(input.originalModule, emptyCertifiedRawTable())
+        case Some(batch)
+          for itemIndex in 0..listLength(batch.items)
+            let item = listGet(batch.items, itemIndex)
+            listSet(edit ordered, item.routineIndex, Some(item))
+          end
+      end
+    end
+    return assembleElidedResult(input.originalModule, ordered)
+  end
+
+  -- Verifies every rewritten function against its own isolated `(function, site)` certificates,
+  -- restoring the original function with empty certificates on any verification failure.
+  function verifyAndFallbackElidedModule(
+    originalModule: MirModule,
+    elided: ElidedReleaseResult,
+    target: TargetCapabilities
+  ) returns ElidedReleaseResult
+    effects [alloc]
+  do
+    let originalFunctions = flattenMirFunctions(originalModule.functions)
+    let candidateFunctions = flattenMirFunctions(elided.module.functions)
+    if not hasUniqueMatchingRoutines(originalFunctions, candidateFunctions)
+      return ElidedReleaseResult(originalModule, emptyCertifiedRawTable())
+    end
+    let originalIndex = indexFunctions(originalModule.functions)
+    let routines = RoutineSet(elided.module.functions, elided.module.externs, elided.module.choices, elided.module.records)
+    let baseChecks = prepareVerification(routines, StageLowered, target)
+    if listLength(baseChecks.report.errors) > 0
+      return ElidedReleaseResult(originalModule, emptyCertifiedRawTable())
+    end
+    var survivingCertificates = emptyCertifiedRawTable()
+    var anyRewritten = false
+    var reversedFunctions: MirSeq<MirFunction> = MirNil
+    var cursor = elided.module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let candidate = unbox(head)
+          let original = match indexedName(originalIndex, candidate.name)
+            case None
+              return ElidedReleaseResult(originalModule, emptyCertifiedRawTable())
+            case Some(found)
+              found
+          end
+          let isolated = certificatesForSingleFunction(elided.certificates, candidate.name)
+          let selected = verifyAndSelectRoutine(original, candidate, RoutineVerifyInput(target, baseChecks, isolated))
+          reversedFunctions = MirCons(own(selected.routine), own(reversedFunctions))
+          if selected.rewritten
+            anyRewritten = true
+            mergeCertificateKeys(edit survivingCertificates, selected.certificateKeys)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    survivingCertificates.allowGuardedRaw = anyRewritten
+    let finalModule = MirModule(elided.module.records, elided.module.choices, elided.module.externs, orderedMir(reversedFunctions), elided.module.trapSites)
+    return ElidedReleaseResult(finalModule, survivingCertificates)
+  end
+end

@@ -1,0 +1,215 @@
+namespace backends.llvm.bitcode_tests
+  use types::mir
+
+  use types::span
+
+  use kernels::effect
+
+  use util::text
+
+  use backends::llvm::bitcode_stream
+
+  use backends::llvm::bitcode_module
+
+  -- Fail-closed soundness, boundary, trap, and native execution tests for the binary LLVM bitcode writer.
+
+  private function expectBitcodeError(module: MirModule, expectedFragment: String) effects [alloc]
+  do
+    match emitMirBitcode(module, "", "")
+      case Err(reason)
+        assert(containsText(reason, expectedFragment))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  private function singleFunctionModule(routine: MirFunction) returns MirModule effects [alloc]
+  do
+    return MirModule(MirNil, MirNil, MirNil, bitcodeOne(routine), listNew())
+  end
+
+  private function trapStubSource() returns String
+  do
+    return "#include <stdint.h>\n#include <stdlib.h>\nstatic int64_t code = 0;\nint64_t sal_rt_set_trap(int64_t value) { code = value; return value; }\nvoid sal_rt_abort_on_trap(void) { exit((int)(100 + code)); }\n"
+  end
+
+  test "encodeSignedVbr handles INT64_MIN without signed negation overflow" effects none
+  do
+    let minimumSigned = -9223372036854775807 as Int64 - 1 as Int64
+    let encoded = encodeSignedVbr(minimumSigned)
+    assertEq(encoded, 1 as UInt64)
+    let nearMinimum = -9223372036854775807 as Int64
+    let encodedNear = encodeSignedVbr(nearMinimum)
+    assertEq(encodedNear, 18446744073709551615 as UInt64)
+  end
+
+  test "bitcode rejects Secret<T>, MirDrop, checked integer ops, and non-scalar comparisons" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let secretWord = MirTypeSecret(own(word))
+    let secretRoutine = MirFunction("secretParameter", bitcodeOne(MirParameter("token", secretWord, MirModeRead)), word, effectNone(), bitcodeOne(MirReturn(Some(word64Literal(0)))), None)
+    expectBitcodeError(singleFunctionModule(secretRoutine), "Secret<T>")
+
+    let dropBody = bitcodePrepend(MirLet("item", word, word64Literal(1)), bitcodePrepend(MirDrop(PlaceLocal("item", word)), bitcodeOne(MirReturn(Some(word64Literal(0))))))
+    expectBitcodeError(singleFunctionModule(MirFunction("dropValue", MirNil, word, effectNone(), dropBody, None)), "MirDrop")
+
+    let checkedOperators: List<MirBinaryOperator> = listNew()
+    var operators = checkedOperators
+    listPush(edit operators, MirOperatorAdd)
+    listPush(edit operators, MirOperatorSubtract)
+    listPush(edit operators, MirOperatorMultiply)
+    listPush(edit operators, MirOperatorDivide)
+    listPush(edit operators, MirOperatorRemainder)
+    listPush(edit operators, MirOperatorShiftLeft)
+    listPush(edit operators, MirOperatorShiftRight)
+    for index in 0..listLength(operators)
+      let operator = listGet(operators, index)
+      let binaryExpression = MirExpression(MirExpressionBinary(operator, own(word64Literal(9)), own(word64Literal(3))), word)
+      let routine = MirFunction("checkedBinary", MirNil, word, effectNone(), bitcodeOne(MirReturn(Some(binaryExpression))), None)
+      expectBitcodeError(singleFunctionModule(routine), "rejects checked integer")
+    end
+
+    let negateExpression = MirExpression(MirExpressionUnary(MirOperatorNegate, own(word64Literal(5))), word)
+    expectBitcodeError(singleFunctionModule(MirFunction("checkedNegate", MirNil, word, effectNone(), bitcodeOne(MirReturn(Some(negateExpression))), None)), "rejects checked integer negation")
+
+    let stringEqual = MirExpression(MirExpressionBinary(MirOperatorEqual, own(MirExpression(MirExpressionString("a"), MirTypeString)), own(MirExpression(MirExpressionString("b"), MirTypeString))), MirTypeBool)
+    expectBitcodeError(singleFunctionModule(MirFunction("compareString", MirNil, MirTypeBool, effectNone(), bitcodeOne(MirReturn(Some(stringEqual))), None)), "non-scalar")
+
+    let pairType = MirTypeRecord("PairBox")
+    let pairFields = bitcodeOne(MirField("value", word, 0))
+    let pairDeclaration = MirRecordDeclaration("PairBox", pairFields, 8, 8, false, false, 0)
+    let pairEqual = MirExpression(MirExpressionBinary(MirOperatorEqual, own(MirExpression(MirExpressionLocal("left"), pairType)), own(MirExpression(MirExpressionLocal("right"), pairType))), MirTypeBool)
+    let pairParameters = bitcodePrepend(MirParameter("left", pairType, MirModeRead), bitcodeOne(MirParameter("right", pairType, MirModeRead)))
+    let pairModule = MirModule(bitcodeOne(pairDeclaration), MirNil, MirNil, bitcodeOne(MirFunction("compareRecord", pairParameters, MirTypeBool, effectNone(), bitcodeOne(MirReturn(Some(pairEqual))), None)), listNew())
+    expectBitcodeError(pairModule, "non-scalar")
+
+    let arrayType = MirTypeArray(own(word), 2)
+    let arrayEqual = MirExpression(MirExpressionBinary(MirOperatorEqual, own(MirExpression(MirExpressionLocal("left"), arrayType)), own(MirExpression(MirExpressionLocal("right"), arrayType))), MirTypeBool)
+    let arrayParameters = bitcodePrepend(MirParameter("left", arrayType, MirModeRead), bitcodeOne(MirParameter("right", arrayType, MirModeRead)))
+    expectBitcodeError(singleFunctionModule(MirFunction("compareArray", arrayParameters, MirTypeBool, effectNone(), bitcodeOne(MirReturn(Some(arrayEqual))), None)), "non-scalar")
+  end
+
+  test "bitcode rejects call arity, mode, argument type, and return contract mismatches" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let word32 = MirTypeInteger(MirInt32)
+    let targetParameters = bitcodePrepend(MirParameter("slot", word, MirModeEdit), bitcodeOne(MirParameter("amount", word, MirModeRead)))
+    let target = MirFunction("bump", targetParameters, MirTypeUnit, effectNone(), bitcodeOne(MirReturn(None)), None)
+
+    let tooFewCall = MirExpression(MirExpressionCall("bump", bitcodeOne(MirArgumentPlace(PlaceLocal("value", word)))), MirTypeUnit)
+    let tooFewCaller = MirFunction("callerFew", MirNil, MirTypeUnit, effectNone(), bitcodePrepend(MirLet("value", word, word64Literal(1)), bitcodePrepend(MirExpressionStatement(tooFewCall), bitcodeOne(MirReturn(None)))), None)
+    expectBitcodeError(MirModule(MirNil, MirNil, MirNil, bitcodePrepend(target, bitcodeOne(tooFewCaller)), listNew()), "too few arguments")
+
+    let wrongModeCall = MirExpression(MirExpressionCall("bump", bitcodePrepend(MirArgumentValue(word64Literal(1)), bitcodeOne(MirArgumentValue(word64Literal(2))))), MirTypeUnit)
+    let wrongModeCaller = MirFunction("callerMode", MirNil, MirTypeUnit, effectNone(), bitcodePrepend(MirExpressionStatement(wrongModeCall), bitcodeOne(MirReturn(None))), None)
+    expectBitcodeError(MirModule(MirNil, MirNil, MirNil, bitcodePrepend(target, bitcodeOne(wrongModeCaller)), listNew()), "passes value for edit parameter")
+
+    let wrongTypeCall = MirExpression(MirExpressionCall("bump", bitcodePrepend(MirArgumentPlace(PlaceLocal("value", word)), bitcodeOne(MirArgumentValue(MirExpression(MirExpressionInteger(2), word32))))), MirTypeUnit)
+    let wrongTypeCaller = MirFunction("callerType", MirNil, MirTypeUnit, effectNone(), bitcodePrepend(MirLet("value", word, word64Literal(1)), bitcodePrepend(MirExpressionStatement(wrongTypeCall), bitcodeOne(MirReturn(None)))), None)
+    expectBitcodeError(MirModule(MirNil, MirNil, MirNil, bitcodePrepend(target, bitcodeOne(wrongTypeCaller)), listNew()), "argument type mismatch")
+
+    expectBitcodeError(singleFunctionModule(MirFunction("missingReturn", MirNil, word, effectNone(), bitcodeOne(MirReturn(None)), None)), "missing return value")
+    expectBitcodeError(singleFunctionModule(MirFunction("extraReturn", MirNil, MirTypeUnit, effectNone(), bitcodeOne(MirReturn(Some(word64Literal(1)))), None)), "non-empty return in void function")
+  end
+
+  test "bitcode emits fcmp une for float !=, @sal_rt_set_trap for MirTrapIf and bounds, and restores MirForRange shadows" effects [alloc, ffi, hw]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let word32 = MirTypeInteger(MirInt32)
+    let notEqual = MirExpression(MirExpressionBinary(MirOperatorNotEqual, own(MirExpression(MirExpressionLocal("left"), MirTypeFloat64)), own(MirExpression(MirExpressionLocal("right"), MirTypeFloat64))), MirTypeBool)
+    let floatRoutine = MirFunction("floatNotEqual", bitcodePrepend(MirParameter("left", MirTypeFloat64, MirModeRead), bitcodeOne(MirParameter("right", MirTypeFloat64, MirModeRead))), MirTypeBool, effectNone(), bitcodeOne(MirReturn(Some(notEqual))), None)
+
+    let trapCondition = MirExpression(MirExpressionBinary(MirOperatorGreater, own(MirExpression(MirExpressionLocal("input"), word)), own(word64Literal(10))), MirTypeBool)
+    let trapBody = bitcodePrepend(MirTrapIf(trapCondition, Overflow, "test:overflow"), bitcodeOne(MirReturn(Some(MirExpression(MirExpressionLocal("input"), word)))))
+    let trapRoutine = MirFunction("guardOverflow", bitcodeOne(MirParameter("input", word, MirModeRead)), word, effectNone(), trapBody, None)
+
+    let outerStep = MirExpression(MirExpressionLocal("step"), word)
+    let shadowBody = bitcodePrepend(MirLet("step", word, word64Literal(40)), bitcodePrepend(MirForRange("step", word, word64Literal(0), word64Literal(3), MirNil), bitcodeOne(MirReturn(Some(MirExpression(MirExpressionCast(own(outerStep)), word32))))))
+    let mainExport = MirExtern("__sal_export$main$main", MirNil, MirTypeUnit)
+    let shadowMain = MirFunction("main", MirNil, word32, effectNone(), shadowBody, None)
+    let checkModule = MirModule(MirNil, MirNil, bitcodeOne(mainExport), bitcodePrepend(floatRoutine, bitcodePrepend(trapRoutine, bitcodeOne(shadowMain))), listNew())
+    let encoded = match emitMirBitcode(checkModule, "", "")
+      case Ok(bytes)
+        bytes
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    let bitcodePath = "/tmp/sal_bitcode_soundness_check.bc"
+    let stubPath = "/tmp/sal_bitcode_soundness_stub.c"
+    let binaryPath = "/tmp/sal_bitcode_soundness_bin"
+    bitcodeWriteBytes(bitcodePath, encoded)
+    bitcodeWriteText(stubPath, trapStubSource())
+    let disassembled = bitcodeRunCommand("if command -v llvm-dis >/dev/null 2>&1; then llvm-dis " + bitcodePath + " -o -; else clang -x ir -S -emit-llvm " + bitcodePath + " -o -; fi")
+    assertEq(disassembled.exitCode, 0)
+    assert(containsText(disassembled.outputText, "fcmp une double"))
+    assert(containsText(disassembled.outputText, "call i64 @sal_rt_set_trap(i64 1)"))
+    assert(containsText(disassembled.outputText, "call void @sal_rt_abort_on_trap()"))
+    let compiled = bitcodeRunCommand("clang -O2 -x ir " + bitcodePath + " -x c " + stubPath + " -o " + binaryPath + " 2>&1")
+    assertEq(compiled.exitCode, 0)
+    let executed = bitcodeRunCommand(binaryPath)
+    assertEq(executed.exitCode, 40)
+
+    let arrayType = MirTypeArray(own(word), 2)
+    let arrayLiteral = MirExpression(MirExpressionArrayLiteral(bitcodePrepend(word64Literal(7), bitcodeOne(word64Literal(9)))), arrayType)
+    let badIndex = MirExpression(MirExpressionArrayGet(own(MirExpression(MirExpressionLocal("items"), arrayType)), own(word64Literal(5))), word)
+    let boundsMain = MirFunction("main", MirNil, word32, effectNone(), bitcodePrepend(MirLet("items", arrayType, arrayLiteral), bitcodeOne(MirReturn(Some(MirExpression(MirExpressionCast(own(badIndex)), word32))))), None)
+    let boundsModule = MirModule(MirNil, MirNil, bitcodeOne(mainExport), bitcodeOne(boundsMain), listNew())
+    let boundsBytes = match emitMirBitcode(boundsModule, "", "")
+      case Ok(bytes)
+        bytes
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    let boundsBitcodePath = "/tmp/sal_bitcode_bounds_trap.bc"
+    let boundsBinaryPath = "/tmp/sal_bitcode_bounds_trap_bin"
+    bitcodeWriteBytes(boundsBitcodePath, boundsBytes)
+    let boundsCompiled = bitcodeRunCommand("clang -O2 -x ir " + boundsBitcodePath + " -x c " + stubPath + " -o " + boundsBinaryPath + " 2>&1")
+    assertEq(boundsCompiled.exitCode, 0)
+    let boundsExecuted = bitcodeRunCommand(boundsBinaryPath)
+    assertEq(boundsExecuted.exitCode, 105)
+  end
+
+  test "bitcode rejects conflicting trap declarations, non-void fallthrough, and isolates MirForRange hidden counter" effects [alloc, ffi, hw]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let word32 = MirTypeInteger(MirInt32)
+    let badTrapExtern = MirExtern("sal_rt_set_trap", bitcodeOne(MirParameter("code", word32, MirModeRead)), word32)
+    let trapRoutine = MirFunction("triggerTrap", MirNil, MirTypeUnit, effectNone(), bitcodeOne(MirTrapIf(MirExpression(MirExpressionBool(true), MirTypeBool), Bounds, "test:trap")), None)
+    expectBitcodeError(MirModule(MirNil, MirNil, bitcodeOne(badTrapExtern), bitcodeOne(trapRoutine), listNew()), "conflicting sal_rt_set_trap")
+
+    let validTrapExtern = MirExtern("sal_rt_set_trap", bitcodeOne(MirParameter("code", word, MirModeRead)), word)
+    let duplicateTrapExterns = bitcodePrepend(validTrapExtern, bitcodeOne(badTrapExtern))
+    expectBitcodeError(MirModule(MirNil, MirNil, duplicateTrapExterns, bitcodeOne(trapRoutine), listNew()), "duplicate declaration: sal_rt_set_trap")
+
+    let badAbortExtern = MirExtern("sal_rt_abort_on_trap", bitcodeOne(MirParameter("code", word, MirModeRead)), MirTypeUnit)
+    expectBitcodeError(MirModule(MirNil, MirNil, bitcodeOne(badAbortExtern), bitcodeOne(trapRoutine), listNew()), "conflicting sal_rt_abort_on_trap")
+
+    expectBitcodeError(singleFunctionModule(MirFunction("emptyNonVoid", MirNil, word, effectNone(), MirNil, None)), "falls through without return")
+
+    let oneArmBody = bitcodeOne(MirIf(MirExpression(MirExpressionBool(true), MirTypeBool), bitcodeOne(MirReturn(Some(word64Literal(1)))), MirNil))
+    expectBitcodeError(singleFunctionModule(MirFunction("partialNonVoid", MirNil, word, effectNone(), oneArmBody, None)), "falls through without return")
+
+    let countRead = MirExpression(MirExpressionLocal("count"), word)
+    let nextCount = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(countRead), own(word64Literal(1))), word)
+    let maximumWord64 = word64Literal(9223372036854775807)
+    let mutateBody = bitcodePrepend(MirAssign(PlaceLocal("step", word), maximumWord64), bitcodeOne(MirAssign(PlaceLocal("count", word), nextCount)))
+    let mainExport = MirExtern("__sal_export$main$main", MirNil, MirTypeUnit)
+    let hiddenMain = MirFunction("main", MirNil, word32, effectNone(), bitcodePrepend(MirLet("count", word, word64Literal(0)), bitcodePrepend(MirForRange("step", word, word64Literal(0), word64Literal(4), mutateBody), bitcodeOne(MirReturn(Some(MirExpression(MirExpressionCast(own(countRead)), word32)))))), None)
+    let encoded = match emitMirBitcode(MirModule(MirNil, MirNil, bitcodeOne(mainExport), bitcodeOne(hiddenMain), listNew()), "", "")
+      case Ok(bytes)
+        bytes
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    let counterBitcodePath = "/tmp/sal_bitcode_hidden_counter.bc"
+    let counterBinaryPath = "/tmp/sal_bitcode_hidden_counter_bin"
+    bitcodeWriteBytes(counterBitcodePath, encoded)
+    let compiled = bitcodeRunCommand("clang -O2 -x ir " + counterBitcodePath + " -o " + counterBinaryPath + " 2>&1")
+    assertEq(compiled.exitCode, 0)
+    let executed = bitcodeRunCommand(counterBinaryPath)
+    assertEq(executed.exitCode, 4)
+  end
+end

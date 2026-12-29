@@ -1,0 +1,359 @@
+namespace tests.parity.conformance_process
+  use tests::parity::conformance_text
+
+  use tests::parity::conformance_system
+
+  -- POSIX subprocess execution with captured stdout/stderr and timeout supervision.
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fileno(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function dup2(sourceDescriptor: Int32, targetDescriptor: Int32) returns Int32 effects [ffi]
+
+  private extern function chdir(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function setpgid(processId: Int32, groupId: Int32) returns Int32 effects [ffi]
+
+  private extern function clock_gettime(clockId: Int32, timespecAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function fork() returns Int32 effects [ffi]
+
+  private extern function execvp(fileAddress: UInt64, vectorAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function _exit(statusCode: Int32) effects [ffi]
+
+  private extern function waitpid(processId: Int32, statusAddress: UInt64, options: Int32) returns Int32 effects [ffi]
+
+  private extern function kill(processId: Int32, signalNumber: Int32) returns Int32 effects [ffi]
+
+  private extern function usleep(microseconds: UInt32) returns Int32 effects [ffi]
+
+  private extern function rmdir(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  private extern function unlink(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  record CommandRequest
+    arguments: List<String>
+    timeoutSeconds: Int
+    workingDirectory: String
+  end
+
+  record CommandResult
+    exitCode: Int
+    standardOutput: String
+    standardError: String
+  end
+
+  private record PreparedChild
+    isValid: Bool
+    commandAddress: UInt64
+    vectorAddress: UInt64
+    workingAddress: UInt64
+    stdoutAddress: UInt64
+    stderrAddress: UInt64
+    writeModeAddress: UInt64
+    argumentAddresses: List<UInt64>
+  end
+
+  private function monotonicMillis() returns Int effects [ffi, hw]
+  do
+    let buffer = malloc(16 as UInt64)
+    if buffer == 0 as UInt64
+      return -1
+    end
+    let clockId = if targetOs() == "darwin"
+      6 as Int32
+    else
+      1 as Int32
+    end
+    let status = clock_gettime(clockId, buffer) as Int
+    if status != 0
+      free(buffer)
+      return -1
+    end
+    let seconds = (unsafe do
+      atomicLoad<Int64>(buffer, Relaxed)
+    end) as Int
+    let nanoseconds = (unsafe do
+      atomicLoad<Int64>(wrappingAdd(buffer, 8 as UInt64), Relaxed)
+    end) as Int
+    free(buffer)
+    if seconds < 0 or nanoseconds < 0
+      return -1
+    end
+    return seconds * 1000 + nanoseconds / 1000000
+  end
+
+  private function prepareChild(request: CommandRequest, stdoutPath: String, stderrPath: String) returns PreparedChild
+    effects [alloc, ffi, hw]
+  do
+    let count = listLength(request.arguments)
+    let vectorAddress = malloc(((count + 1) * 8) as UInt64)
+    var addresses: List<UInt64> = listNew()
+    var allocationValid = vectorAddress != 0 as UInt64
+    if allocationValid
+      for index in 0..count
+        let itemAddress = toCString(listGet(request.arguments, index))
+        if itemAddress == 0 as UInt64
+          allocationValid = false
+          break
+        end
+        listPush(edit addresses, itemAddress)
+        unsafe do
+          atomicStore<UInt64>(wrappingAdd(vectorAddress, (index * 8) as UInt64), itemAddress, Relaxed)
+        end
+      end
+      if allocationValid
+        unsafe do
+          atomicStore<UInt64>(wrappingAdd(vectorAddress, (count * 8) as UInt64), 0 as UInt64, Relaxed)
+        end
+      end
+    end
+    let workingAddress = if request.workingDirectory == ""
+      0 as UInt64
+    else
+      toCString(request.workingDirectory)
+    end
+    if request.workingDirectory != "" and workingAddress == 0 as UInt64
+      allocationValid = false
+    end
+    let stdoutAddress = toCString(stdoutPath)
+    let stderrAddress = toCString(stderrPath)
+    let writeModeAddress = toCString("wb")
+    if stdoutAddress == 0 as UInt64 or stderrAddress == 0 as UInt64 or writeModeAddress == 0 as UInt64
+      allocationValid = false
+    end
+    let commandAddress = if listLength(addresses) > 0
+      listGet(addresses, 0)
+    else
+      0 as UInt64
+    end
+    return PreparedChild(allocationValid, commandAddress, vectorAddress, workingAddress, stdoutAddress, stderrAddress, writeModeAddress, addresses)
+  end
+
+  private function releasePreparedChild(prepared: PreparedChild) effects [ffi]
+  do
+    for index in 0..listLength(prepared.argumentAddresses)
+      let itemAddress = listGet(prepared.argumentAddresses, index)
+      if itemAddress != 0 as UInt64
+        free(itemAddress)
+      end
+    end
+    if prepared.vectorAddress != 0 as UInt64
+      free(prepared.vectorAddress)
+    end
+    if prepared.workingAddress != 0 as UInt64
+      free(prepared.workingAddress)
+    end
+    if prepared.stdoutAddress != 0 as UInt64
+      free(prepared.stdoutAddress)
+    end
+    if prepared.stderrAddress != 0 as UInt64
+      free(prepared.stderrAddress)
+    end
+    if prepared.writeModeAddress != 0 as UInt64
+      free(prepared.writeModeAddress)
+    end
+  end
+
+  private function killProcessGroup(childPid: Int32, allowGracePeriod: Bool) effects [ffi]
+  do
+    let groupTarget = (0 - childPid as Int) as Int32
+    let _ = kill(groupTarget, 15 as Int32)
+    if allowGracePeriod
+      let _ = usleep(20000 as UInt32)
+    end
+    let _ = kill(groupTarget, 9 as Int32)
+  end
+
+  private function waitChildWithTimeout(childPid: Int32, timeoutSeconds: Int) returns Int effects [ffi, hw]
+  do
+    let statusAddress = malloc(8 as UInt64)
+    if statusAddress == 0 as UInt64
+      killProcessGroup(childPid, false)
+      let _ = waitpid(childPid, 0 as UInt64, 0 as Int32)
+      return -998
+    end
+    unsafe do
+      atomicStore<Int32>(statusAddress, 0 as Int32, Relaxed)
+    end
+    let clampedSeconds = if timeoutSeconds <= 0
+      10
+    else if timeoutSeconds > 86400
+      86400
+    else
+      timeoutSeconds
+    end
+    let maximumMillis = clampedSeconds * 1000
+    let startMillis = monotonicMillis()
+    var fallbackElapsedMillis = 0
+    var finished = false
+    var waitError = false
+    while true
+      let waited = waitpid(childPid, statusAddress, 1 as Int32) as Int
+      if waited == childPid as Int
+        finished = true
+        break
+      end
+      if waited < 0
+        waitError = true
+        break
+      end
+      let currentMillis = monotonicMillis()
+      let elapsedMillis = if startMillis >= 0 and currentMillis >= startMillis
+        currentMillis - startMillis
+      else
+        fallbackElapsedMillis
+      end
+      if elapsedMillis >= maximumMillis
+        break
+      end
+      let sleepMillis = if elapsedMillis < 40
+        1
+      else
+        5
+      end
+      let _ = usleep((sleepMillis * 1000) as UInt32)
+      fallbackElapsedMillis = fallbackElapsedMillis + sleepMillis
+    end
+    if waitError
+      killProcessGroup(childPid, false)
+      free(statusAddress)
+      return -998
+    end
+    if not finished
+      killProcessGroup(childPid, true)
+      let _ = waitpid(childPid, statusAddress, 0 as Int32)
+      free(statusAddress)
+      return -999
+    end
+    killProcessGroup(childPid, false)
+    let statusWord = (unsafe do
+      atomicLoad<Int32>(statusAddress, Relaxed)
+    end) as Int
+    free(statusAddress)
+    let signalNumber = statusWord & 127
+    if signalNumber == 0
+      return statusWord >> 8 & 255
+    end
+    return 0 - signalNumber
+  end
+
+  private function executePreparedChild(prepared: PreparedChild) effects [ffi]
+  do
+    if setpgid(0 as Int32, 0 as Int32) != 0 as Int32
+      _exit(126 as Int32)
+    end
+    if prepared.workingAddress != 0 as UInt64
+      if chdir(prepared.workingAddress) != 0 as Int32
+        _exit(126 as Int32)
+      end
+    end
+    let stdoutStream = fopen(prepared.stdoutAddress, prepared.writeModeAddress)
+    if stdoutStream == 0 as UInt64
+      _exit(126 as Int32)
+    end
+    if dup2(fileno(stdoutStream), 1 as Int32) < 0 as Int32
+      _exit(126 as Int32)
+    end
+    let _ = fclose(stdoutStream)
+    let stderrStream = fopen(prepared.stderrAddress, prepared.writeModeAddress)
+    if stderrStream == 0 as UInt64
+      _exit(126 as Int32)
+    end
+    if dup2(fileno(stderrStream), 2 as Int32) < 0 as Int32
+      _exit(126 as Int32)
+    end
+    let _ = fclose(stderrStream)
+    let _ = execvp(prepared.commandAddress, prepared.vectorAddress)
+    _exit(127 as Int32)
+  end
+
+  function runCapturedCommand(request: CommandRequest) returns CommandResult effects [alloc, ffi, hw]
+  do
+    if listLength(request.arguments) == 0
+      return CommandResult(-998, "", "empty command")
+    end
+    let captureDirectory = createTemporaryDirectory("/tmp", "sal_cmd_")
+    if captureDirectory == ""
+      return CommandResult(-998, "", "failed to create capture directory")
+    end
+    let stdoutPath = captureDirectory + "/stdout.txt"
+    let stderrPath = captureDirectory + "/stderr.txt"
+    let prepared = prepareChild(request, stdoutPath, stderrPath)
+    var exitCode = -998
+    if prepared.isValid
+      let childPid = fork()
+      if childPid == 0 as Int32
+        executePreparedChild(prepared)
+      end
+      if childPid > 0 as Int32
+        let _ = setpgid(childPid, childPid)
+        exitCode = waitChildWithTimeout(childPid, request.timeoutSeconds)
+      end
+    end
+    releasePreparedChild(prepared)
+    let standardOutput = unwrapOr(readTextFile(stdoutPath), "")
+    var standardError = unwrapOr(readTextFile(stderrPath), "")
+    if exitCode == -999
+      standardError = "timeout after " + intToString(request.timeoutSeconds) + "s"
+    else if not prepared.isValid
+      standardError = "failed to allocate child command buffers"
+    end
+    let stdoutUnlink = toCString(stdoutPath)
+    let stderrUnlink = toCString(stderrPath)
+    let directoryUnlink = toCString(captureDirectory)
+    if stdoutUnlink != 0 as UInt64
+      let _ = unlink(stdoutUnlink)
+      free(stdoutUnlink)
+    end
+    if stderrUnlink != 0 as UInt64
+      let _ = unlink(stderrUnlink)
+      free(stderrUnlink)
+    end
+    if directoryUnlink != 0 as UInt64
+      let _ = rmdir(directoryUnlink)
+      free(directoryUnlink)
+    end
+    return CommandResult(exitCode, standardOutput, standardError)
+  end
+
+  function removeDirectoryTree(path: String) effects [alloc, ffi, hw]
+  do
+    if stringLength(path) < 6 or path == "/" or path == "/tmp"
+      return
+    end
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "rm")
+    listPush(edit arguments, "-rf")
+    listPush(edit arguments, path)
+    let _ = runCapturedCommand(CommandRequest(arguments, 15, ""))
+  end
+
+  function listDirectoryEntries(directoryPath: String) returns List<String> effects [alloc, ffi, hw]
+  do
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "ls")
+    listPush(edit arguments, "-1")
+    listPush(edit arguments, directoryPath)
+    let outcome = runCapturedCommand(CommandRequest(arguments, 10, ""))
+    if outcome.exitCode != 0
+      return listNew()
+    end
+    let lines = splitLines(outcome.standardOutput)
+    var entries: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let entry = trimWhitespace(listGet(lines, index))
+      if entry != ""
+        listPush(edit entries, entry)
+      end
+    end
+    return sortStrings(entries)
+  end
+end

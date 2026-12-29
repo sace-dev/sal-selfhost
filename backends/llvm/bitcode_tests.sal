@@ -1,0 +1,341 @@
+namespace backends.llvm.bitcode_tests
+  use types::mir
+
+  use kernels::effect
+
+  use util::text
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::bitcode_stream
+
+  use backends::llvm::bitcode_module
+
+  -- Unit and end-to-end oracle tests (llvm-dis / clang disassembly + native execution)
+  -- for the pure-SAL LLVM binary bitcode (.bc) writer.
+
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fputc(byteValue: Int32, stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  record BitcodeProcessResult
+    exitCode: Int
+    outputText: String
+  end
+
+  private function bitcodeCString(text: String) returns UInt64 effects [ffi, hw]
+  do
+    let count = stringLength(text)
+    let address = malloc((count + 1) as UInt64)
+    assert(address != 0 as UInt64)
+    for index in 0..count
+      let byteValue = stringByteAt(text, index) as UInt8
+      -- Safety: `address` has `count + 1` writable bytes from `malloc`.
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(address, index as UInt64), byteValue, Relaxed)
+      end
+    end
+    -- Safety: NUL-terminate at `address + count`.
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(address, count as UInt64), 0 as UInt8, Relaxed)
+    end
+    return address
+  end
+
+  function bitcodeWriteBytes(path: String, payload: Bytes) effects [ffi, hw]
+  do
+    let pathAddress = bitcodeCString(path)
+    let modeAddress = bitcodeCString("wb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    assert(stream != 0 as UInt64)
+    let count = bytesLength(payload)
+    for index in 0..count
+      let byteValue = bytesGet(payload, index) as Int32
+      assertEq(fputc(byteValue, stream), byteValue)
+    end
+    assertEq(fclose(stream), 0 as Int32)
+  end
+
+  function bitcodeWriteText(path: String, content: String) effects [alloc, ffi, hw]
+  do
+    var payload = bytesNew()
+    let count = stringLength(content)
+    for index in 0..count
+      bytesPush(edit payload, stringByteAt(content, index) as UInt8)
+    end
+    bitcodeWriteBytes(path, payload)
+  end
+
+  function bitcodeRunCommand(command: String) returns BitcodeProcessResult effects [alloc, ffi, hw]
+  do
+    let commandAddress = bitcodeCString(command)
+    let modeAddress = bitcodeCString("r")
+    let stream = popen(commandAddress, modeAddress)
+    free(commandAddress)
+    free(modeAddress)
+    assert(stream != 0 as UInt64)
+    var output = bytesNew()
+    while true
+      let nextByte = fgetc(stream)
+      if nextByte < 0 as Int32
+        break
+      end
+      bytesPush(edit output, nextByte as UInt8)
+    end
+    let rawStatus = pclose(stream) as Int
+    let exitCode = rawStatus >> 8 & 255
+    return BitcodeProcessResult(exitCode, bytesToString(output))
+  end
+
+  function bitcodeOne<item>(value: item) returns MirSeq<item> effects [alloc]
+  do
+    return MirCons(own(value), own(MirNil))
+  end
+
+  function bitcodePrepend<item>(value: item, rest: MirSeq<item>) returns MirSeq<item> effects [alloc]
+  do
+    return MirCons(own(value), own(rest))
+  end
+
+  function word64Literal(number: Int128) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionInteger(number), MirTypeInteger(MirInt64))
+  end
+
+  function float64Literal(number: Float64) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionFloat(number), MirTypeFloat64)
+  end
+
+  private function buildAccumulateEditFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let pairType = MirTypeRecord("CounterPair")
+    let pairLocal = PlaceLocal("pair", pairType)
+    let firstPlace = PlaceField(own(pairLocal), "first", word)
+    let secondPlace = PlaceField(own(pairLocal), "second", word)
+    let pairValue = MirExpression(MirExpressionLocal("pair"), pairType)
+    let firstRead = MirExpression(MirExpressionField(own(pairValue), "first"), word)
+    let secondRead = MirExpression(MirExpressionField(own(pairValue), "second"), word)
+    let stepRead = MirExpression(MirExpressionLocal("step"), word)
+    let isTwo = MirExpression(MirExpressionBinary(MirOperatorEqual, own(stepRead), own(word64Literal(2))), MirTypeBool)
+    let isSix = MirExpression(MirExpressionBinary(MirOperatorEqual, own(stepRead), own(word64Literal(6))), MirTypeBool)
+    let nextFirst = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(firstRead), own(stepRead)), word)
+    let nextSecond = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(secondRead), own(word64Literal(1))), word)
+    let loopBody = bitcodePrepend(MirIf(isTwo, bitcodeOne(MirContinue), MirNil), bitcodePrepend(MirIf(isSix, bitcodeOne(MirBreak), MirNil), bitcodePrepend(MirAssign(firstPlace, nextFirst), bitcodeOne(MirAssign(secondPlace, nextSecond)))))
+    let limitRead = MirExpression(MirExpressionLocal("limit"), word)
+    let loopStatement = MirForRange("step", word, word64Literal(0), limitRead, loopBody)
+    let parameters = bitcodePrepend(MirParameter("pair", pairType, MirModeEdit), bitcodeOne(MirParameter("limit", word, MirModeRead)))
+    return MirFunction("accumulateEdit", parameters, MirTypeUnit, effectNone(), bitcodeOne(loopStatement), None)
+  end
+
+  private function buildFloatScoreFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let leftRead = MirExpression(MirExpressionLocal("left"), MirTypeFloat64)
+    let rightRead = MirExpression(MirExpressionLocal("right"), MirTypeFloat64)
+    let summed = MirExpression(MirExpressionBinary(MirOperatorAdd, own(leftRead), own(rightRead)), MirTypeFloat64)
+    let scaled = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(summed), own(float64Literal(3.0))), MirTypeFloat64)
+    let aboveTen = MirExpression(MirExpressionBinary(MirOperatorGreater, own(scaled), own(float64Literal(10.0))), MirTypeBool)
+    let casted = MirExpression(MirExpressionCast(own(scaled)), word)
+    let branch = MirIf(aboveTen, bitcodeOne(MirReturn(Some(casted))), bitcodeOne(MirReturn(Some(word64Literal(0)))))
+    let parameters = bitcodePrepend(MirParameter("left", MirTypeFloat64, MirModeRead), bitcodeOne(MirParameter("right", MirTypeFloat64, MirModeRead)))
+    return MirFunction("computeFloatScore", parameters, word, effectNone(), bitcodeOne(branch), None)
+  end
+
+  private function buildWhileCountdownFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let counterRead = MirExpression(MirExpressionLocal("counter"), word)
+    let totalRead = MirExpression(MirExpressionLocal("total"), word)
+    let positive = MirExpression(MirExpressionBinary(MirOperatorGreater, own(counterRead), own(word64Literal(0))), MirTypeBool)
+    let nextTotal = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(totalRead), own(counterRead)), word)
+    let nextCounter = MirExpression(MirExpressionWrapping(MirWrappingSubtract, own(counterRead), own(word64Literal(1))), word)
+    let whileBody = bitcodePrepend(MirAssign(PlaceLocal("total", word), nextTotal), bitcodeOne(MirAssign(PlaceLocal("counter", word), nextCounter)))
+    let statements = bitcodePrepend(MirLet("counter", word, MirExpression(MirExpressionLocal("start"), word)), bitcodePrepend(MirLet("total", word, word64Literal(0)), bitcodePrepend(MirWhile(positive, whileBody), bitcodeOne(MirReturn(Some(totalRead))))))
+    return MirFunction("whileCountdown", bitcodeOne(MirParameter("start", word, MirModeRead)), word, effectNone(), statements, None)
+  end
+
+  private function buildMainFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let word32 = MirTypeInteger(MirInt32)
+    let pairType = MirTypeRecord("CounterPair")
+    let arrayType = MirTypeArray(own(word), 2)
+    let pairInitial = MirExpression(MirExpressionRecord("CounterPair", bitcodePrepend(MirFieldInitializer("first", word64Literal(3)), bitcodeOne(MirFieldInitializer("second", word64Literal(4))))), pairType)
+    let callAccumulate = MirExpression(MirExpressionCall("accumulateEdit", bitcodePrepend(MirArgumentPlace(PlaceLocal("pair", pairType)), bitcodeOne(MirArgumentValue(word64Literal(8))))), MirTypeUnit)
+    let callFloat = MirExpression(MirExpressionCall("computeFloatScore", bitcodePrepend(MirArgumentValue(float64Literal(1.5)), bitcodeOne(MirArgumentValue(float64Literal(2.5))))), word)
+    let callLoop = MirExpression(MirExpressionCall("whileCountdown", bitcodeOne(MirArgumentValue(word64Literal(5)))), word)
+    let arrayLiteral = MirExpression(MirExpressionArrayLiteral(bitcodePrepend(word64Literal(10), bitcodeOne(word64Literal(20)))), arrayType)
+    let numbersRead = MirExpression(MirExpressionLocal("numbers"), arrayType)
+    let firstElement = MirExpression(MirExpressionArrayGet(own(numbersRead), own(word64Literal(0))), word)
+    let secondElement = MirExpression(MirExpressionArrayGet(own(numbersRead), own(word64Literal(1))), word)
+    let pairRead = MirExpression(MirExpressionLocal("pair"), pairType)
+    let sumOne = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(MirExpression(MirExpressionField(own(pairRead), "first"), word)), own(MirExpression(MirExpressionField(own(pairRead), "second"), word))), word)
+    let sumTwo = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(sumOne), own(MirExpression(MirExpressionLocal("score"), word))), word)
+    let sumThree = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(sumTwo), own(MirExpression(MirExpressionLocal("looped"), word))), word)
+    let sumFour = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(sumThree), own(MirExpression(MirExpressionWrapping(MirWrappingAdd, own(firstElement), own(secondElement)), word))), word)
+    let callPuts = MirExpression(MirExpressionCall("puts", bitcodeOne(MirArgumentValue(MirExpression(MirExpressionString("SAL_BITCODE_ORACLE_OK"), MirTypeString)))), word32)
+    let finalCode = MirExpression(MirExpressionCast(own(sumFour)), word32)
+    let body = bitcodePrepend(MirLet("pair", pairType, pairInitial), bitcodePrepend(MirExpressionStatement(callAccumulate), bitcodePrepend(MirLet("score", word, callFloat), bitcodePrepend(MirLet("looped", word, callLoop), bitcodePrepend(MirLet("numbers", arrayType, arrayLiteral), bitcodePrepend(MirArraySet(PlaceLocal("numbers", arrayType), word64Literal(1), word64Literal(5)), bitcodePrepend(MirExpressionStatement(callPuts), bitcodeOne(MirReturn(Some(finalCode))))))))))
+    return MirFunction("main", MirNil, word32, effectNone(), body, None)
+  end
+
+  private function buildEndToEndModule() returns MirModule effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let word32 = MirTypeInteger(MirInt32)
+    let fields = bitcodePrepend(MirField("first", word, 0), bitcodeOne(MirField("second", word, 8)))
+    let records = bitcodeOne(MirRecordDeclaration("CounterPair", fields, 16, 8, false, false, 0))
+    let putsExtern = MirExtern("puts", bitcodeOne(MirParameter("message", MirTypeString, MirModeRead)), word32)
+    let mainExport = MirExtern("__sal_export$main$main", MirNil, MirTypeUnit)
+    let externs = bitcodePrepend(putsExtern, bitcodeOne(mainExport))
+    let functions = bitcodePrepend(buildAccumulateEditFunction(), bitcodePrepend(buildFloatScoreFunction(), bitcodePrepend(buildWhileCountdownFunction(), bitcodeOne(buildMainFunction()))))
+    return MirModule(records, MirNil, externs, functions, listNew())
+  end
+
+  private function buildBenchmarkModule(functionCount: Int) returns MirModule effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    var functions: MirSeq<MirFunction> = MirNil
+    var index = functionCount
+    while index > 0
+      index = index - 1
+      let leftRead = MirExpression(MirExpressionLocal("left"), word)
+      let rightRead = MirExpression(MirExpressionLocal("right"), word)
+      let multiplied = MirExpression(MirExpressionWrapping(MirWrappingMultiply, own(leftRead), own(rightRead)), word)
+      let shifted = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(multiplied), own(word64Literal(index as Int128))), word)
+      let condition = MirExpression(MirExpressionBinary(MirOperatorGreater, own(shifted), own(word64Literal(100))), MirTypeBool)
+      let branch = MirIf(condition, bitcodeOne(MirReturn(Some(shifted))), bitcodeOne(MirReturn(Some(word64Literal(index as Int128)))))
+      let parameters = bitcodePrepend(MirParameter("left", word, MirModeRead), bitcodeOne(MirParameter("right", word, MirModeRead)))
+      let routine = MirFunction("benchKernel" + integerText(index), parameters, word, effectNone(), bitcodeOne(branch), None)
+      functions = bitcodePrepend(routine, functions)
+    end
+    return MirModule(MirNil, MirNil, MirNil, functions, listNew())
+  end
+
+  test "bitcode stream encodes magic, VBR, Char6, alignment, and backpatched subblocks" effects [alloc]
+  do
+    var stream = newBitcodeStream()
+    assertEq(encodeSignedVbr(0 as Int64), 0 as UInt64)
+    assertEq(encodeSignedVbr(1 as Int64), 2 as UInt64)
+    assertEq(encodeSignedVbr(-1 as Int64), 3 as UInt64)
+    assertEq(encodeSignedVbr(42 as Int64), 84 as UInt64)
+    assertEq(encodeSignedVbr(-42 as Int64), 85 as UInt64)
+    assertEq(encodeChar6(97), 0)
+    assertEq(encodeChar6(122), 25)
+    assertEq(encodeChar6(65), 26)
+    assertEq(encodeChar6(48), 52)
+    assertEq(encodeChar6(46), 62)
+    assertEq(encodeChar6(95), 63)
+    assertEq(encodeChar6(33), -1)
+    enterBlock(edit stream, blockIdIdentification(), 3)
+    emitRecordFromText(edit stream, 1 as UInt64, "SAL")
+    emitSingleRecord(edit stream, 2 as UInt64, 0 as UInt64)
+    exitBlock(edit stream)
+    let encoded = finishBitcodeStream(edit stream)
+    assertEq(bytesGet(encoded, 0), 66 as UInt8)
+    assertEq(bytesGet(encoded, 1), 67 as UInt8)
+    assertEq(bytesGet(encoded, 2), 192 as UInt8)
+    assertEq(bytesGet(encoded, 3), 222 as UInt8)
+    assertEq(bytesLength(encoded) % 4, 0)
+    assert(bytesLength(encoded) >= 16)
+    let backpatchedWords = bytesGet(encoded, 8) as Int + (bytesGet(encoded, 9) as Int << 8)
+    assert(backpatchedWords > 0)
+  end
+
+  test "bitcode module rejects unsupported MIR constructs with explicit Err" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let matchFunction = MirFunction("badMatch", MirNil, word, effectNone(), bitcodeOne(MirMatch(word64Literal(1), MirNil)), None)
+    match emitMirBitcode(MirModule(MirNil, MirNil, MirNil, bitcodeOne(matchFunction), listNew()), "", "")
+      case Err(reason)
+        assert(containsText(reason, "MirMatch"))
+      case Ok(_)
+        assert(false)
+    end
+    let ownFunction = MirFunction("badOwn", bitcodeOne(MirParameter("box", MirTypeOwn(own(word)), MirModeRead)), word, effectNone(), bitcodeOne(MirReturn(Some(word64Literal(0)))), None)
+    match emitMirBitcode(MirModule(MirNil, MirNil, MirNil, bitcodeOne(ownFunction), listNew()), "", "")
+      case Err(reason)
+        assert(containsText(reason, "Own"))
+      case Ok(_)
+        assert(false)
+    end
+    let runtimeCall = MirExpression(MirExpressionRuntime("sal_rt_list_new", MirNil, false), word)
+    let runtimeFunction = MirFunction("badRuntime", MirNil, word, effectNone(), bitcodeOne(MirReturn(Some(runtimeCall))), None)
+    match emitMirBitcode(MirModule(MirNil, MirNil, MirNil, bitcodeOne(runtimeFunction), listNew()), "", "")
+      case Err(reason)
+        assert(containsText(reason, "does not yet support"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "bitcode lowers arithmetic, loops, edit pointers, structs, arrays, calls, and globals through llvm-dis and clang" effects [alloc, ffi, hw]
+  do
+    let module = buildEndToEndModule()
+    let encoded = match emitMirBitcode(module, "", "")
+      case Ok(bytes)
+        bytes
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    assert(bytesLength(encoded) > 64)
+    let bitcodePath = "/tmp/sal_bitcode_oracle_e2e.bc"
+    let stubPath = "/tmp/sal_bitcode_oracle_stub.c"
+    let binaryPath = "/tmp/sal_bitcode_oracle_e2e_bin"
+    bitcodeWriteBytes(bitcodePath, encoded)
+    bitcodeWriteText(stubPath, "#include <stdint.h>\n#include <stdlib.h>\nstatic int64_t code = 0;\nint64_t sal_rt_set_trap(int64_t value) { code = value; return value; }\nvoid sal_rt_abort_on_trap(void) { exit((int)(100 + code)); }\n")
+    let disassembleCommand = "if command -v llvm-dis >/dev/null 2>&1; then llvm-dis " + bitcodePath + " -o -; else clang -x ir -S -emit-llvm " + bitcodePath + " -o -; fi"
+    let disassembled = bitcodeRunCommand(disassembleCommand)
+    assertEq(disassembled.exitCode, 0)
+    assert(containsText(disassembled.outputText, "define i32 @main()"))
+    assert(containsText(disassembled.outputText, "%sal_rec_CounterPair"))
+    assert(containsText(disassembled.outputText, "getelementptr inbounds"))
+    assert(containsText(disassembled.outputText, "@sal_rt_set_trap"))
+    assert(containsText(disassembled.outputText, "@sal_rt_abort_on_trap"))
+    assert(containsText(disassembled.outputText, "SAL_BITCODE_ORACLE_OK"))
+    let compiled = bitcodeRunCommand("clang -O2 -x ir " + bitcodePath + " -x c " + stubPath + " -o " + binaryPath + " 2>&1")
+    assertEq(compiled.exitCode, 0)
+    let executed = bitcodeRunCommand(binaryPath)
+    assertEq(executed.outputText, "SAL_BITCODE_ORACLE_OK\n")
+    assertEq(executed.exitCode, 67)
+  end
+
+  test "bitcode emission benchmark compares binary .bc vs text .ll output and validates 64-function module" effects [alloc, ffi, hw]
+  do
+    let module = buildBenchmarkModule(64)
+    let bitcodeBytes = match emitMirBitcode(module, "", "")
+      case Ok(bytes)
+        bytes
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    let textResult = emitMirModuleToLlvm(module)
+    assertEq(listLength(textResult.errors), 0)
+    let textByteCount = stringLength(textResult.llvmText)
+    let bitcodeByteCount = bytesLength(bitcodeBytes)
+    assert(bitcodeByteCount > 0)
+    assert(textByteCount > 0)
+    let benchPath = "/tmp/sal_bitcode_bench64.bc"
+    bitcodeWriteBytes(benchPath, bitcodeBytes)
+    let verified = bitcodeRunCommand("clang -x ir -S -emit-llvm " + benchPath + " -o - >/dev/null 2>&1")
+    assertEq(verified.exitCode, 0)
+  end
+end

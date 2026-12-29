@@ -1,0 +1,306 @@
+namespace benchmarks.kernel_benchmark
+  use benchmarks::host
+
+  use benchmarks::results_renderer
+
+  record KernelBenchmarkOptions
+    rootFolder: String
+    compilerPath: String
+    commitHash: String
+    iterationCount: Int
+    roundCount: Int
+    cacheFolder: String
+    skipProve: Bool
+    appendResults: Bool
+    jsonOutputPath: String
+  end
+
+  private function kernelEntryNames() returns List<String> effects [alloc]
+  do
+    return splitWhitespace("benchArith benchCow benchDecimal benchEffects benchElide benchIntern benchLayout benchMirVerify benchMvs benchPool benchScan benchSeq benchTypes benchUtf8")
+  end
+
+  private function abiModuleNames() returns List<String> effects [alloc]
+  do
+    return splitWhitespace("slab glue fiber containers fiber_ctx channel scope reactor values slots")
+  end
+
+  private function medianCommandMilliseconds(
+    command: String,
+    workingFolder: String,
+    roundCount: Int
+  ) returns Result<Float64, String>
+    effects [alloc, ffi, hw]
+  do
+    var samples: List<Float64> = listNew()
+    for _ in 0..roundCount
+      let started = monotonicNanoseconds()
+      let exitCode = runShellStatus("cd " + shellQuote(workingFolder) + " && " + command + " >/dev/null 2>&1")
+      let elapsedMilliseconds = (monotonicNanoseconds() - started) as Float64 / 1000000.0
+      if exitCode != 0
+        return Err("command exited " + intToString(exitCode) + ": " + command)
+      end
+      listPush(edit samples, elapsedMilliseconds)
+    end
+    return Ok(medianFloat(samples))
+  end
+
+  private function detectHostTriple() returns String effects [alloc, ffi, hw]
+  do
+    let probed = runShellCommand("clang -x c -S -emit-llvm -o - - </dev/null 2>/dev/null | awk -F'\"' '/^target triple =/ { print $2 }'")
+    let triple = trimText(probed.outputText)
+    if triple != ""
+      return triple
+    end
+    return trimText(runShellCommand("clang -dumpmachine").outputText)
+  end
+
+  private function listRuntimeOsCommand(triple: String) returns String
+  do
+    if containsText(triple, "apple") or containsText(triple, "darwin")
+      return "ls runtime/sal/rt_os_*.sal | grep -v '_tests.sal' | grep -v 'poller_epoll.sal' | grep -v 'rt_os_windows'"
+    end
+    return "ls runtime/sal/rt_os_*.sal | grep -v '_tests.sal' | grep -v 'poller_kqueue.sal' | grep -v 'rt_os_windows'"
+  end
+
+  private function buildKernelHarness(options: KernelBenchmarkOptions, scratchFolder: String) returns Result<String, String>
+    effects [alloc, ffi, hw]
+  do
+    let triple = detectHostTriple()
+    let hasLld = runShellStatus("command -v ld.lld >/dev/null 2>&1") == 0
+    let ltoFlags = if hasLld
+      "-flto -fuse-ld=lld"
+    else
+      "-flto"
+    end
+    let entryList = kernelEntryNames()
+    var defineParts: List<String> = listNew()
+    for index in 0..listLength(entryList)
+      let name = listGet(entryList, index)
+      listPush(edit defineParts, "-D" + name + "=sal_fn_" + name)
+    end
+    let definesText = joinList(defineParts, " ")
+    let moduleLl = scratchFolder + "/bench.ll"
+    let executable = scratchFolder + "/bench"
+    let salQuoted = shellQuote(options.compilerPath)
+    let emitKernelCmd = "cd " + shellQuote(options.rootFolder) + " && " + salQuoted + " emit llvm -o " + shellQuote(moduleLl) + " kernels/*.sal benchmarks/bench_kernels.sal"
+    if runShellStatus(emitKernelCmd) != 0
+      return Err("failed emitting bench_kernels.sal LLVM IR")
+    end
+    var objectParts: List<String> = listNew()
+    let abis = abiModuleNames()
+    for index in 0..listLength(abis)
+      let abiName = listGet(abis, index)
+      let unitLl = scratchFolder + "/abi_" + abiName + ".ll"
+      let unitObject = scratchFolder + "/abi_" + abiName + ".o"
+      let emitAbi = "cd " + shellQuote(options.rootFolder) + " && " + salQuoted + " emit llvm --elide-proved --triple " + shellQuote(triple) + " runtime/sal/" + abiName + "_abi.sal -o " + shellQuote(unitLl)
+      let compileAbi = "clang -O3 " + ltoFlags + " -Wno-override-module -x ir -c " + shellQuote(unitLl) + " -o " + shellQuote(unitObject)
+      if runShellStatus(emitAbi) != 0 or runShellStatus(compileAbi) != 0
+        return Err("failed building runtime ABI unit: " + abiName)
+      end
+      listPush(edit objectParts, shellQuote(unitObject))
+    end
+    var groupNames: List<String> = listNew()
+    var groupSources: List<String> = listNew()
+    listPush(edit groupNames, "core")
+    listPush(edit groupSources, "runtime/sal/rt_core_*.sal")
+    listPush(edit groupNames, "collections")
+    listPush(edit groupSources, "runtime/sal/rt_collections_*.sal")
+    listPush(edit groupNames, "values")
+    listPush(edit groupSources, "runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal")
+    listPush(edit groupNames, "os")
+    listPush(edit groupSources, "$(" + listRuntimeOsCommand(triple) + ")")
+    for index in 0..listLength(groupNames)
+      let groupName = listGet(groupNames, index)
+      let unitLl = scratchFolder + "/group_" + groupName + ".ll"
+      let unitObject = scratchFolder + "/group_" + groupName + ".o"
+      let emitGroup = "cd " + shellQuote(options.rootFolder) + " && " + salQuoted + " emit llvm --elide-proved --triple " + shellQuote(triple) + " " + listGet(groupSources, index) + " -o " + shellQuote(unitLl)
+      let compileGroup = "clang -O3 " + ltoFlags + " -Wno-override-module -x ir -c " + shellQuote(unitLl) + " -o " + shellQuote(unitObject)
+      if runShellStatus(emitGroup) != 0 or runShellStatus(compileGroup) != 0
+        return Err("failed building runtime group: " + groupName)
+      end
+      listPush(edit objectParts, shellQuote(unitObject))
+    end
+    let linkCmd = "cd " + shellQuote(options.rootFolder) + " && clang -O3 " + ltoFlags + " -Wno-override-module " + definesText + " " + shellQuote(moduleLl) + " benchmarks/harness.c " + joinList(objectParts, " ") + " -pthread -lm -o " + shellQuote(executable)
+    if runShellStatus(linkCmd) != 0
+      return Err("failed linking benchmark harness")
+    end
+    return Ok(executable)
+  end
+
+  private function formatEnvironmentJson(host: HostEnvironment) returns String effects [alloc]
+  do
+    return "{\"os\": " + jsonEscapeText(host.operatingSystem) + ", \"arch\": " + jsonEscapeText(host.architecture) + ", \"cpu\": " + jsonEscapeText(host.processor) + ", \"cores\": " + intToString(host.logicalCores) + ", \"ram_gb\": " + intToString(host.memoryGigabytes) + ", \"cc\": " + jsonEscapeText(host.compilerVersion) + ", \"lean\": " + jsonEscapeText(host.leanVersion) + "}"
+  end
+
+  private function formatRunJson(
+    options: KernelBenchmarkOptions,
+    turnaround: TurnaroundMetrics,
+    kernelLines: List<String>
+  ) returns String
+    effects [alloc, ffi, hw]
+  do
+    var logSum = 0.0
+    let count = listLength(kernelLines)
+    for index in 0..count
+      let metric = parseKernelMetricJson(listGet(kernelLines, index))
+      let clamped = if metric.nanosecondsPerOperation < 0.000001
+        0.000001
+      else
+        metric.nanosecondsPerOperation
+      end
+      logSum = logSum + f64Ln(clamped)
+    end
+    let geomean = if count > 0
+      f64Exp(logSum / count as Float64)
+    else
+      0.0
+    end
+    let timestampUtc = trimText(runShellCommand("date -u '+%Y-%m-%d %H:%M UTC'").outputText)
+    let warmJson = if turnaround.hasProveWarm
+      formatFixed(turnaround.proveWarmMilliseconds, 2)
+    else
+      "null"
+    end
+    let turnaroundJson = "{\"sal_check\": " + formatFixed(turnaround.checkMilliseconds, 2) + ", \"sal_test_kernels\": " + formatFixed(turnaround.testMilliseconds, 2) + ", \"sal_build_release\": " + formatFixed(turnaround.buildMilliseconds, 2) + ", \"prove_warm\": " + warmJson + "}"
+    let summaryJson = "{\"kernel_count\": " + intToString(count) + ", \"geomean_ns_per_op\": " + formatFixed(geomean, 3) + "}"
+    let hostJson = formatEnvironmentJson(detectHostEnvironment())
+    return "{\"timestamp_utc\": " + jsonEscapeText(timestampUtc) + ", \"commit\": " + jsonEscapeText(options.commitHash) + ", \"mode\": \"sal3-llvm-o3-lto\", \"iters\": " + intToString(options.iterationCount) + ", \"rounds\": " + intToString(options.roundCount) + ", \"env\": " + hostJson + ", \"turnaround_ms\": " + turnaroundJson + ", \"summary\": " + summaryJson + ", \"kernels\": [" + joinList(kernelLines, ", ") + "]}"
+  end
+
+  function runKernelBenchmark(options: KernelBenchmarkOptions) returns Int effects [alloc, ffi, hw, io]
+  do
+    let cachePrefix = if options.cacheFolder != ""
+      "SAL_CACHE_DIR=" + shellQuote(options.cacheFolder) + " "
+    else
+      ""
+    end
+    let salQuoted = shellQuote(options.compilerPath)
+    let checkMilliseconds = match medianCommandMilliseconds(cachePrefix + salQuoted + " check types/*.sal kernels/*.sal backends/*.sal runtime/*.sal", options.rootFolder, 5)
+      case Err(problem)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(measured)
+        measured
+    end
+    let testMilliseconds = match medianCommandMilliseconds(cachePrefix + salQuoted + " test kernels/*.sal", options.rootFolder, 3)
+      case Err(problem)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(measured)
+        measured
+    end
+    var hasProveWarm = false
+    var proveWarmMilliseconds = 0.0
+    if not options.skipProve
+      let proveCommand = cachePrefix + salQuoted + " prove --lean kernels/*.sal"
+      let _ = runShellStatus("cd " + shellQuote(options.rootFolder) + " && " + proveCommand + " >/dev/null 2>&1")
+      match medianCommandMilliseconds(proveCommand, options.rootFolder, 1)
+        case Err(problem)
+          let _ = printText("error: " + problem)
+          return 1
+        case Ok(measured)
+          hasProveWarm = true
+          proveWarmMilliseconds = measured
+      end
+    end
+    let scratchFolder = makeScratchFolder("sal_bench_")
+    if scratchFolder == ""
+      let _ = printText("error: failed to create scratch folder")
+      return 1
+    end
+    let startedBuild = monotonicNanoseconds()
+    let builtBinary = buildKernelHarness(options, scratchFolder)
+    let buildMilliseconds = (monotonicNanoseconds() - startedBuild) as Float64 / 1000000.0
+    let executablePath = match builtBinary
+      case Err(problem)
+        removeFolderTree(scratchFolder)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(path)
+        path
+    end
+    let harnessOutcome = runShellCommand(shellQuote(executablePath) + " " + intToString(options.iterationCount) + " " + intToString(options.roundCount))
+    removeFolderTree(scratchFolder)
+    if harnessOutcome.exitCode != 0
+      let _ = printText("error: benchmark harness exited " + intToString(harnessOutcome.exitCode))
+      return 1
+    end
+    let rawLines = splitLines(harnessOutcome.outputText)
+    var kernelLines: List<String> = listNew()
+    for index in 0..listLength(rawLines)
+      let cleaned = trimText(listGet(rawLines, index))
+      if cleaned != ""
+        listPush(edit kernelLines, cleaned)
+      end
+    end
+    let turnaround = TurnaroundMetrics(checkMilliseconds, testMilliseconds, buildMilliseconds, hasProveWarm, proveWarmMilliseconds)
+    let recordJson = formatRunJson(options, turnaround, kernelLines)
+    if options.jsonOutputPath != "" and not writeTextFile(options.jsonOutputPath, recordJson + "\n")
+      let _ = printText("error: failed writing JSON output to " + options.jsonOutputPath)
+      return 1
+    end
+    if options.appendResults
+      let ledgerPath = options.rootFolder + "/benchmarks/results.jsonl"
+      let markdownPath = options.rootFolder + "/benchmarks/RESULTS.md"
+      if not appendTextFile(ledgerPath, recordJson + "\n")
+        let _ = printText("error: failed appending benchmark record to " + ledgerPath)
+        return 1
+      end
+      if not renderResultsFile(ledgerPath, markdownPath)
+        let _ = printText("error: failed rendering " + markdownPath + " from " + ledgerPath)
+        return 1
+      end
+    end
+    let _ = printText(recordJson)
+    return 0
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    if readEnvironment("SAL_BENCH_HELP") == "1"
+      let _ = printText("Usage: [SAL_BENCH_COMPILER=sal3] [SAL_BENCH_ROOT=.] [SAL_BENCH_COMMIT=local] [SAL_BENCH_ITERS=20000000] [SAL_BENCH_ROUNDS=7] [SAL_BENCH_NO_PROVE=1] [SAL_BENCH_APPEND=1] [SAL_BENCH_JSON_OUT=path] kernel_benchmark")
+      return 0
+    end
+    let rootValue = readEnvironment("SAL_BENCH_ROOT")
+    let compilerValue = readEnvironment("SAL_BENCH_COMPILER")
+    let commitValue = readEnvironment("SAL_BENCH_COMMIT")
+    let iterations = match parseInteger(readEnvironment("SAL_BENCH_ITERS"))
+      case Some(count)
+        if count > 0
+          count
+        else
+          20000000
+        end
+      case None
+        20000000
+    end
+    let rounds = match parseInteger(readEnvironment("SAL_BENCH_ROUNDS"))
+      case Some(count)
+        if count > 0
+          count
+        else
+          7
+        end
+      case None
+        7
+    end
+    let resolvedRoot = resolveAbsolutePath(if rootValue == ""
+      "."
+    else
+      rootValue
+    end)
+    let resolvedCompiler = resolveAbsolutePath(if compilerValue == ""
+      "sal3"
+    else
+      compilerValue
+    end)
+    let resolvedCommit = if commitValue == ""
+      "local"
+    else
+      commitValue
+    end
+    let options = KernelBenchmarkOptions(resolvedRoot, resolvedCompiler, resolvedCommit, iterations, rounds, readEnvironment("SAL_BENCH_CACHE"), readEnvironment("SAL_BENCH_NO_PROVE") == "1", readEnvironment("SAL_BENCH_APPEND") == "1", readEnvironment("SAL_BENCH_JSON_OUT"))
+    return runKernelBenchmark(options)
+  end
+end

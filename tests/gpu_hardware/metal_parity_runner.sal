@@ -1,0 +1,301 @@
+namespace tests.gpu_hardware.metal_parity_runner
+  use tests::gpu_hardware::support
+
+  record BlockMarkerPair
+    beginMarker: String
+    endMarker: String
+  end
+
+  function extractMarkedBlock(sourceText: String, markers: BlockMarkerPair) returns Option<String> effects [alloc]
+  do
+    let beginIndex = hardwareFindFrom(sourceText, markers.beginMarker, 0)
+    if beginIndex < 0
+      return None
+    end
+    let payloadStart = beginIndex + stringLength(markers.beginMarker)
+    let endIndex = hardwareFindFrom(sourceText, markers.endMarker, payloadStart)
+    if endIndex < 0
+      return None
+    end
+    return Some(hardwareTrim(stringSlice(sourceText, payloadStart, endIndex)))
+  end
+
+  private function resolveClangBinary() returns String effects [alloc, ffi, hw]
+  do
+    if hardwareFileExists("/usr/bin/clang")
+      return "/usr/bin/clang"
+    end
+    let located = hardwareRunShell("command -v clang 2>/dev/null")
+    if located.exitCode == 0 and hardwareTrim(located.stdoutText) != ""
+      return hardwareTrim(located.stdoutText)
+    end
+    return "clang"
+  end
+
+  private function collectOracleSourceArguments(rootFolder: String) returns String effects [alloc, ffi, hw]
+  do
+    let script = "cd " + hardwareShellQuote(rootFolder) + " && { for folder in types kernels util diag frontend ir backends/devices backends/vm; do find \"$folder\" -name '*.sal' ! -name '*_tests.sal' ! -name '*_test.sal' -type f; done; find pkg -maxdepth 1 -name '*.sal' ! -name '*_tests.sal' \\( -name 'resolve*' -o -name 'manifest*' -o -name 'json_*' -o -name 'semver.sal' -o -name 'unicode_print.sal' \\); } | LC_ALL=C sort"
+    let outcome = hardwareRunShell(script)
+    let lines = hardwareSplitLines(outcome.stdoutText)
+    var buffer = bytesNew()
+    for index in 0..listLength(lines)
+      let relativePath = hardwareTrim(listGet(lines, index))
+      if relativePath != ""
+        let _ = bytesAppend(edit buffer, bytesFromString(hardwareShellQuote(rootFolder + "/" + relativePath) + " "))
+      end
+    end
+    var fixedExtras: List<String> = listNew()
+    listPush(edit fixedExtras, "runtime/abi.sal")
+    listPush(edit fixedExtras, "backends/caps.sal")
+    listPush(edit fixedExtras, "stdlib/gpu/types.sal")
+    listPush(edit fixedExtras, "stdlib/gpu/layout.sal")
+    listPush(edit fixedExtras, "tests/gpu_hardware/emit_and_vm_oracle.sal")
+    for index in 0..listLength(fixedExtras)
+      let _ = bytesAppend(edit buffer, bytesFromString(hardwareShellQuote(rootFolder + "/" + listGet(fixedExtras, index)) + " "))
+    end
+    return bytesToString(buffer)
+  end
+
+  private function buildRuntimeArchiveObject(compilerPath: String, workFolder: String) returns Result<String, String>
+    effects [alloc, ffi, hw]
+  do
+    let stubPath = workFolder + "/runtime_stub.sal"
+    if not hardwareWriteText(stubPath, "function main() returns Int\ndo\n  return 0\nend\n")
+      return Err("failed writing runtime stub")
+    end
+    let cacheFolder = workFolder + "/runtime_cache"
+    let binaryPath = workFolder + "/runtime_stub_bin"
+    let buildCmd = hardwareShellQuote(compilerPath) + " build --cache-dir " + hardwareShellQuote(cacheFolder) + " " + hardwareShellQuote(stubPath) + " -o " + hardwareShellQuote(binaryPath)
+    if hardwareRunStatus(buildCmd) != 0
+      return Err("failed building runtime stub object")
+    end
+    let located = hardwareRunShell("ls -1 " + hardwareShellQuote(cacheFolder + "/obj") + "/runtime-*-sal.o 2>/dev/null | LC_ALL=C sort | head -n 1")
+    let objectPath = hardwareTrim(located.stdoutText)
+    if objectPath == ""
+      return Err("could not locate SAL runtime object in build cache")
+    end
+    return Ok(objectPath)
+  end
+
+  private function compileShadersObject(
+    clangPath: String,
+    workFolder: String,
+    shaders: List<String>
+  ) returns Result<String, String>
+    effects [alloc, ffi, hw]
+  do
+    var entriesBuffer = bytesNew()
+    let count = listLength(shaders)
+    for index in 0..count
+      if index > 0
+        let _ = bytesAppend(edit entriesBuffer, bytesFromString(", "))
+      end
+      let _ = bytesAppend(edit entriesBuffer, bytesFromString(hardwareEscapeQuoted(listGet(shaders, index))))
+    end
+    let countText = intToString(count)
+    let cSource = "#include <stdint.h>\n#include <string.h>\nstatic const char *const kShaders[" + countText + "] = {" + bytesToString(entriesBuffer) + "};\nint64_t sal_parity_shader_length(int64_t slot) { return (slot >= 0 && slot < " + countText + ") ? (int64_t)strlen(kShaders[slot]) : 0; }\nint64_t sal_parity_shader_byte(int64_t slot, int64_t idx) { if (slot < 0 || slot >= " + countText + ") return 0; size_t n = strlen(kShaders[slot]); return (idx >= 0 && (size_t)idx < n) ? (int64_t)(uint8_t)kShaders[slot][idx] : 0; }\n"
+    let sourcePath = workFolder + "/emitted_shaders.c"
+    let objectPath = workFolder + "/emitted_shaders.o"
+    if not hardwareWriteText(sourcePath, cSource)
+      return Err("failed writing emitted_shaders.c")
+    end
+    let compileCmd = hardwareShellQuote(clangPath) + " -O2 -Wall -Wextra -Werror -c " + hardwareShellQuote(sourcePath) + " -o " + hardwareShellQuote(objectPath)
+    if hardwareRunStatus(compileCmd) != 0
+      return Err("failed compiling emitted_shaders.c")
+    end
+    return Ok(objectPath)
+  end
+
+  private function buildLiveSourceArguments(rootFolder: String) returns String effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    listPush(edit paths, "kernels/utf8.sal")
+    listPush(edit paths, "util/text.sal")
+    listPush(edit paths, "backends/devices/msl_mesh_coopmat.sal")
+    listPush(edit paths, "stdlib/gpu/types.sal")
+    listPush(edit paths, "stdlib/gpu/layout.sal")
+    listPush(edit paths, "stdlib/gpu/metal/types.sal")
+    listPush(edit paths, "stdlib/gpu/metal/ffi.sal")
+    listPush(edit paths, "stdlib/gpu/metal/driver.sal")
+    listPush(edit paths, "stdlib/gpu/metal/live.sal")
+    listPush(edit paths, "stdlib/tensor/tensor.sal")
+    listPush(edit paths, "stdlib/tensor/ops.sal")
+    listPush(edit paths, "tests/gpu_hardware/metal_live_parity.sal")
+    var buffer = bytesNew()
+    for index in 0..listLength(paths)
+      let _ = bytesAppend(edit buffer, bytesFromString(hardwareShellQuote(rootFolder + "/" + listGet(paths, index)) + " "))
+    end
+    return bytesToString(buffer)
+  end
+
+  private function verifyLiveHardwareOutput(liveOutput: String, expectedVmBits: String) returns Result<Unit, String>
+    effects [alloc]
+  do
+    let lines = hardwareSplitLines(liveOutput)
+    var metalBits = ""
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if hardwareStartsWith(line, "METAL_VECTOR_ADD_BITS=")
+        metalBits = hardwareTrim(stringSlice(line, 22, stringLength(line)))
+      end
+    end
+    if metalBits != expectedVmBits
+      return Err("GPU vs CPU GPU-VM bit mismatch! GPU=" + metalBits + " VM=" + expectedVmBits)
+    end
+    var required: List<String> = listNew()
+    listPush(edit required, "METAL_COPY_SECOND=PASS")
+    listPush(edit required, "METAL_GRID_2D_MATCHED=16/16")
+    listPush(edit required, "METAL_sal_simdgroup_gemm_f32_MATCHED=256/256")
+    listPush(edit required, "METAL_sal_simdgroup_gemm_f16_MATCHED=256/256")
+    listPush(edit required, "METAL_LIVE_PARITY=PASS")
+    for index in 0..listLength(required)
+      let marker = listGet(required, index)
+      if not hardwareContains(liveOutput, marker)
+        return Err("missing expected live hardware check: " + marker)
+      end
+    end
+    return Ok()
+  end
+
+  function runMetalParity(rootFolder: String) returns Int effects [alloc, ffi, hw, io]
+  do
+    if targetOs() != "darwin"
+      let _ = printText("SKIP metal_parity_runner: requires macOS Apple Silicon Metal 3 hardware")
+      return 0
+    end
+    let compilerPath = resolveCompilerBinary()
+    let clangPath = resolveClangBinary()
+    let workFolder = hardwareMakeScratch("sal_metal_parity_")
+    if workFolder == ""
+      let _ = printText("error: failed creating temporary work folder")
+      return 1
+    end
+    let oracleBinary = workFolder + "/emit_and_vm_oracle"
+    let oracleBuildCmd = hardwareShellQuote(compilerPath) + " build --cache-dir " + hardwareShellQuote(workFolder + "/oracle_cache") + " " + collectOracleSourceArguments(rootFolder) + " --entry tests::gpu_hardware::emit_and_vm_oracle::main -o " + hardwareShellQuote(oracleBinary)
+    if hardwareRunStatus(oracleBuildCmd) != 0
+      hardwareRemoveFolder(workFolder)
+      let _ = printText("error: failed building emit_and_vm_oracle")
+      return 1
+    end
+    let oracleOutcome = hardwareRunShell(hardwareShellQuote(oracleBinary))
+    if oracleOutcome.exitCode != 0
+      hardwareRemoveFolder(workFolder)
+      let _ = printText("error: emit_and_vm_oracle failed")
+      return 1
+    end
+    let vmBitsRaw = match extractMarkedBlock(oracleOutcome.stdoutText, BlockMarkerPair("===BEGIN_GPU_VM_BITS===", "===END_GPU_VM_BITS==="))
+      case Some(text)
+        hardwareNormalizeSpaces(text)
+      case None
+        ""
+    end
+    let vectorAddMsl = match extractMarkedBlock(oracleOutcome.stdoutText, BlockMarkerPair("===BEGIN_VECTOR_ADD_MSL===", "===END_VECTOR_ADD_MSL==="))
+      case Some(text)
+        text
+      case None
+        ""
+    end
+    let copySecondMsl = match extractMarkedBlock(oracleOutcome.stdoutText, BlockMarkerPair("===BEGIN_COPY_SECOND_MSL===", "===END_COPY_SECOND_MSL==="))
+      case Some(text)
+        text
+      case None
+        ""
+    end
+    let gridTwoMsl = match extractMarkedBlock(oracleOutcome.stdoutText, BlockMarkerPair("===BEGIN_GRID_2D_MSL===", "===END_GRID_2D_MSL==="))
+      case Some(text)
+        text
+      case None
+        ""
+    end
+    if not hardwareContains(vectorAddMsl, "kernel void sal_ns_4demo9vectorAdd") or not hardwareContains(copySecondMsl, "kernel void sal_ns_4demo10copySecond") or not hardwareContains(gridTwoMsl, "kernel void sal_ns_4demo11writeGrid2D")
+      hardwareRemoveFolder(workFolder)
+      let _ = printText("error: unexpected emitted MSL shader signatures")
+      return 1
+    end
+    var shaders: List<String> = listNew()
+    listPush(edit shaders, vectorAddMsl)
+    listPush(edit shaders, copySecondMsl)
+    listPush(edit shaders, gridTwoMsl)
+    let shadersObject = match compileShadersObject(clangPath, workFolder, shaders)
+      case Err(problem)
+        hardwareRemoveFolder(workFolder)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(path)
+        path
+    end
+    let bridgeObject = workFolder + "/metal_bridge.o"
+    let bridgeCmd = hardwareShellQuote(clangPath) + " -fobjc-arc -O2 -Wall -Wextra -Werror -c " + hardwareShellQuote(rootFolder + "/stdlib/gpu/metal/metal_bridge.m") + " -o " + hardwareShellQuote(bridgeObject)
+    if hardwareRunStatus(bridgeCmd) != 0
+      hardwareRemoveFolder(workFolder)
+      let _ = printText("error: failed compiling metal_bridge.m")
+      return 1
+    end
+    let liveLl = workFolder + "/live.ll"
+    let liveObject = workFolder + "/live.o"
+    let liveBinary = workFolder + "/live_bin"
+    let emitLiveCmd = hardwareShellQuote(compilerPath) + " emit llvm --triple arm64-apple-darwin " + buildLiveSourceArguments(rootFolder) + " --entry tests::gpu_hardware::metal_live_parity::main -o " + hardwareShellQuote(liveLl)
+    let compileLiveCmd = hardwareShellQuote(clangPath) + " -O2 -Wno-override-module -c " + hardwareShellQuote(liveLl) + " -o " + hardwareShellQuote(liveObject)
+    if hardwareRunStatus(emitLiveCmd) != 0 or hardwareRunStatus(compileLiveCmd) != 0
+      hardwareRemoveFolder(workFolder)
+      let _ = printText("error: failed emitting or compiling metal_live_parity.sal")
+      return 1
+    end
+    let runtimeObject = match buildRuntimeArchiveObject(compilerPath, workFolder)
+      case Err(problem)
+        hardwareRemoveFolder(workFolder)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(path)
+        path
+    end
+    let linkCmd = hardwareShellQuote(clangPath) + " -O2 " + hardwareShellQuote(liveObject) + " " + hardwareShellQuote(bridgeObject) + " " + hardwareShellQuote(shadersObject) + " " + hardwareShellQuote(runtimeObject) + " -framework Metal -framework Foundation -lm -o " + hardwareShellQuote(liveBinary)
+    if hardwareRunStatus(linkCmd) != 0
+      hardwareRemoveFolder(workFolder)
+      let _ = printText("error: failed linking live Metal parity binary")
+      return 1
+    end
+    let liveOutcome = hardwareRunShell(hardwareShellQuote(liveBinary))
+    hardwareRemoveFolder(workFolder)
+    if liveOutcome.exitCode != 0
+      let _ = printText("error: live Metal parity binary failed")
+      return 1
+    end
+    let _ = printText(hardwareTrim(liveOutcome.stdoutText))
+    match verifyLiveHardwareOutput(liveOutcome.stdoutText, vmBitsRaw)
+      case Err(problem)
+        let _ = printText("error: " + problem)
+        return 1
+      case Ok(_)
+        let _ = printText("PASS Metal 3 live hardware parity: 64/64 vectorAdd + copySecond + 2D bounds + 256/256 FP32/FP16 GEMM")
+        return 0
+    end
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    if hardwareEnvironment("SAL_PARITY_HELP") == "1"
+      let _ = printText("Usage: [SAL_BIN=sal3] [SAL_PARITY_ROOT=.] metal_parity_runner")
+      return 0
+    end
+    let rootValue = hardwareEnvironment("SAL_PARITY_ROOT")
+    let activeRoot = if rootValue == ""
+      "."
+    else
+      rootValue
+    end
+    return runMetalParity(activeRoot)
+  end
+
+  test "metal parity runner extracts marked shader blocks and normalizes bit strings" effects [alloc]
+  do
+    let sample = "prefix\n===BEGIN_GPU_VM_BITS===\n  10  20\n  30 \n===END_GPU_VM_BITS===\ntrailer"
+    let extracted = extractMarkedBlock(sample, BlockMarkerPair("===BEGIN_GPU_VM_BITS===", "===END_GPU_VM_BITS==="))
+    match extracted
+      case None
+        assert(false)
+      case Some(text)
+        assertEq(hardwareNormalizeSpaces(text), "10 20 30")
+    end
+  end
+end

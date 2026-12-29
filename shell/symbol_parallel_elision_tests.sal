@@ -1,0 +1,297 @@
+namespace shell.symbol_parallel_tests
+  use backends::caps
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use ir::verify_raw
+
+  use ir::verify_state
+
+  use prove::elision
+
+  use prove::release_elision
+
+  use shell::symbol_parallel
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  private record ElidedFixturePair
+    originalModule: MirModule
+    elided: ElidedReleaseResult
+    capabilities: TargetCapabilities
+  end
+
+  private function generateElidableSource(routineCount: Int) returns String effects [alloc]
+  do
+    var chunks: List<String> = listNew()
+    for index in 0..routineCount
+      let name = "safeRead" + integerText(index)
+      let shift = integerText(index % 4)
+      let block = "function " + name + "(memory: Memory<Int64>, slot: Int64, amount: Int64) returns Int64\n  requires slot >= 0 and slot < memory.capacity\n  requires amount >= 0 and amount <= 1000\n  ensures result >= -9223372036854775807\ndo\n  let loaded = memoryRead(memory, slot)\n  let bonus = amount + " + shift + "\n  return if loaded > 0\n    bonus\n  else\n    amount\n  end\nend\n"
+      listPush(edit chunks, block)
+    end
+    let unproved = "function unprovedRead(memory: Memory<Int64>, slot: Int64) returns Int64\ndo\n  return memoryRead(memory, slot)\nend\n"
+    listPush(edit chunks, unproved)
+    return joinText(chunks, "\n")
+  end
+
+  private function countBlockTrapsForCode(body: MirSeq<MirStatement>, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, code, _)
+              if code == targetCode
+                total = total + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countBlockTrapsForCode(thenBody, targetCode) + countBlockTrapsForCode(elseBody, targetCode)
+            case MirWhile(_, inner)
+              total = total + countBlockTrapsForCode(inner, targetCode)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countBlockTrapsForCode(inner, targetCode)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countModuleTrapsForCode(moduleValue: MirModule, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + countBlockTrapsForCode(unbox(head).body, targetCode)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function corruptRoutineWithUncertifiedRaw(routine: MirFunction) returns MirFunction effects [alloc]
+  do
+    let left = MirExpression(MirExpressionInteger(10), MirTypeInteger(MirInt64))
+    let right = MirExpression(MirExpressionInteger(2), MirTypeInteger(MirInt64))
+    let arguments: MirSeq<MirExpression> = MirCons(own(left), own(MirCons(own(right), own(MirNil))))
+    let rawCall = MirExpression(MirExpressionRuntime("$raw.div_s", arguments, false), MirTypeInteger(MirInt64))
+    let corruptedBody: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(rawCall))), own(MirNil))
+    return MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, corruptedBody, routine.span)
+  end
+
+  private function lowerAndElideFixture(routineCount: Int, fileName: String) returns ElidedFixturePair effects [alloc]
+  do
+    let source = generateElidableSource(routineCount)
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile(fileName, source))
+    var program = checkFlatSources(files, false)
+    assertEq(listLength(program.diagnostics), 0)
+    let capabilities = capabilitiesForTriple(TargetLlvm, "x86_64-pc-linux-gnu")
+    let entries: List<String> = listNew()
+    let lowerRequest = LowerRequest(listClone(entries), capabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let elideRequest = ReleaseElisionRequest(listClone(entries), capabilities, lowered.module)
+    let elided = elideReleaseModuleCertified(edit program, take elideRequest)
+    return ElidedFixturePair(lowered.module, elided, capabilities)
+  end
+
+  test "Phase 4.1: parallel release elision matches serial elision and LLVM IR byte-for-byte" effects [alloc, concurrent, ffi]
+  do
+    let source = generateElidableSource(16)
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("elision_probe.sal", source))
+    var serialProgram = checkFlatSources(files, false)
+    var parallelProgram = checkFlatSources(files, false)
+    assertEq(listLength(serialProgram.diagnostics), 0)
+    let capabilities = capabilitiesForTriple(TargetLlvm, "x86_64-pc-linux-gnu")
+    let entries: List<String> = listNew()
+    let serialLowerRequest = LowerRequest(listClone(entries), capabilities, ExecutableMir)
+    let parallelLowerRequest = LowerRequest(listClone(entries), capabilities, ExecutableMir)
+    let serialLowered = lowerFlatCheckedProgram(edit serialProgram, take serialLowerRequest)
+    let parallelLowered = lowerFlatCheckedProgram(edit parallelProgram, take parallelLowerRequest)
+    assertEq(listLength(serialLowered.errors), 0)
+    assertEq(listLength(parallelLowered.errors), 0)
+    let beforeBounds = countModuleTrapsForCode(serialLowered.module, Bounds)
+    assert(beforeBounds >= 17)
+
+    let serialRequest = ReleaseElisionRequest(listClone(entries), capabilities, serialLowered.module)
+    let singleRequest = ReleaseElisionRequest(listClone(entries), capabilities, parallelLowered.module)
+    let multiRequest = ReleaseElisionRequest(listClone(entries), capabilities, parallelLowered.module)
+    let serialElided = elideReleaseModuleCertified(edit serialProgram, take serialRequest)
+    let parallelSingle = elideReleaseModuleParallel(edit parallelProgram, take singleRequest, 1)
+    let parallelMulti = elideReleaseModuleParallel(edit parallelProgram, take multiRequest, 4)
+
+    let serialBounds = countModuleTrapsForCode(serialElided.module, Bounds)
+    let parallelBounds = countModuleTrapsForCode(parallelMulti.module, Bounds)
+    assertEq(serialBounds, 1)
+    assertEq(parallelBounds, 1)
+    assertEq(countModuleTrapsForCode(parallelSingle.module, Bounds), 1)
+    assertEq(serializeCertifiedRawTable(parallelMulti.certificates), serializeCertifiedRawTable(serialElided.certificates))
+
+    let options = LlvmOutput("x86_64-pc-linux-gnu", 4, false, false)
+    let debugOptions = LlvmDebugOutput(options.triple, options.shardCount, options.callsRuntime, options.emitNoalias, false, listNew(), "")
+    let serialEmit = emitCertifiedLlvmDebugShards(serialElided.module, "", LlvmCertifiedDebugOutput(debugOptions, serialElided.certificates, VerifyStandard))
+    let parallelEmit = emitCertifiedShardsParallel(parallelMulti.module, "", ParallelCertifiedEmitRequest(options, parallelMulti.certificates, VerifyStandard, 4))
+    assertEq(listLength(serialEmit.errors), 0)
+    assertEq(parallelEmit.failure, "")
+    assertEq(parallelEmit.combinedIr, serialEmit.llvmText)
+  end
+
+  test "Phase 4.1 QA-04: failed verification restores original function and strips stale certificates" effects [alloc]
+  do
+    let fixture = lowerAndElideFixture(2, "fallback_probe.sal")
+    var reversedFunctions: MirSeq<MirFunction> = MirNil
+    var cursor = fixture.elided.module.functions
+    var corruptedName = ""
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == "safeRead0"
+            corruptedName = routine.name
+            reversedFunctions = MirCons(own(corruptRoutineWithUncertifiedRaw(routine)), own(reversedFunctions))
+          else
+            reversedFunctions = MirCons(head, own(reversedFunctions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    assertEq(corruptedName, "safeRead0")
+    let corruptedModule = MirModule(fixture.elided.module.records, fixture.elided.module.choices, fixture.elided.module.externs, orderedMir(reversedFunctions), fixture.elided.module.trapSites)
+    var pollutedCertificates = fixture.elided.certificates
+    certifyRawSite(edit pollutedCertificates, CertifiedRawSite("safeRead0", 99, 1, "$raw.add_i64"))
+
+    let recovered = verifyAndFallbackElidedModule(fixture.originalModule, ElidedReleaseResult(corruptedModule, pollutedCertificates), fixture.capabilities)
+    let originalZero = unwrapOr(indexedName(indexFunctions(fixture.originalModule.functions), "safeRead0"), corruptRoutineWithUncertifiedRaw(unbox(listGet(flattenMirFunctions(fixture.originalModule.functions), 0))))
+    let recoveredZero = unwrapOr(indexedName(indexFunctions(recovered.module.functions), "safeRead0"), corruptRoutineWithUncertifiedRaw(originalZero))
+    assertEq(recoveredZero.body, originalZero.body)
+    for keyIndex in 0..listLength(recovered.certificates.keys)
+      assert(not startsWith(listGet(recovered.certificates.keys, keyIndex), "safeRead0#"))
+    end
+    let recoveredOne = indexedName(indexFunctions(recovered.module.functions), "safeRead1")
+    match recoveredOne
+      case None
+        assert(false)
+      case Some(validRoutine)
+        assertEq(countBlockTrapsForCode(validRoutine.body, Bounds), 0)
+    end
+  end
+
+  test "Phase 4.1 QA-04: unused stale certificate key is stripped even when elided routine passes verification" effects [alloc]
+  do
+    let fixture = lowerAndElideFixture(2, "stale_key_probe.sal")
+    let staleSite = CertifiedRawSite("safeRead1", 99, 1, "$raw.add_i64")
+    let staleKey = certifiedRawKey(staleSite)
+    var pollutedCertificates = fixture.elided.certificates
+    certifyRawSite(edit pollutedCertificates, staleSite)
+    assert(isCertifiedRawSite(pollutedCertificates, staleSite))
+
+    let verified = verifyAndFallbackElidedModule(fixture.originalModule, ElidedReleaseResult(fixture.elided.module, pollutedCertificates), fixture.capabilities)
+    assert(not isCertifiedRawSite(verified.certificates, staleSite))
+    for keyIndex in 0..listLength(verified.certificates.keys)
+      assert(listGet(verified.certificates.keys, keyIndex) != staleKey)
+    end
+    assertEq(serializeCertifiedRawTable(verified.certificates), serializeCertifiedRawTable(fixture.elided.certificates))
+    match indexedName(indexFunctions(verified.module.functions), "safeRead1")
+      case None
+        assert(false)
+      case Some(validRoutine)
+        assertEq(countBlockTrapsForCode(validRoutine.body, Bounds), 0)
+        assertEq(listLength(verifyRoutineRawCertificates(validRoutine, fixture.capabilities, verified.certificates)), 0)
+    end
+  end
+
+  test "Phase 4.1 QA-04: missing original, duplicate routine names, and prepareVerification errors fail closed" effects [alloc]
+  do
+    let fixture = lowerAndElideFixture(2, "defensive_invariants_probe.sal")
+    let elidedList = flattenMirFunctions(fixture.elided.module.functions)
+    let firstRoutine = unbox(listGet(elidedList, 0))
+
+    -- 1. Renamed / unknown candidate routine not present in originalModule must fail closed.
+    let rogueRoutine = MirFunction("injectedRogue", firstRoutine.parameters, firstRoutine.returnType, firstRoutine.effectMask, firstRoutine.body, firstRoutine.span)
+    let mismatchedFunctions: MirSeq<MirFunction> = MirCons(own(rogueRoutine), own(MirNil))
+    let mismatchedModule = MirModule(fixture.elided.module.records, fixture.elided.module.choices, fixture.elided.module.externs, mismatchedFunctions, fixture.elided.module.trapSites)
+    let mismatchedResult = verifyAndFallbackElidedModule(fixture.originalModule, ElidedReleaseResult(mismatchedModule, fixture.elided.certificates), fixture.capabilities)
+    assertEq(mismatchedResult.module.functions, fixture.originalModule.functions)
+    assertEq(listLength(mismatchedResult.certificates.keys), 0)
+    assert(not mismatchedResult.certificates.allowGuardedRaw)
+
+    -- 2. Duplicate function names must fail closed in both applyAndVerifyElisionSerial and verifyAndFallbackElidedModule.
+    let duplicatedFunctions: MirSeq<MirFunction> = MirCons(own(firstRoutine), own(MirCons(own(firstRoutine), own(MirNil))))
+    let duplicatedModule = MirModule(fixture.originalModule.records, fixture.originalModule.choices, fixture.originalModule.externs, duplicatedFunctions, fixture.originalModule.trapSites)
+    let duplicateVerified = verifyAndFallbackElidedModule(duplicatedModule, ElidedReleaseResult(duplicatedModule, fixture.elided.certificates), fixture.capabilities)
+    assertEq(duplicateVerified.module.functions, duplicatedModule.functions)
+    assertEq(listLength(duplicateVerified.certificates.keys), 0)
+    let emptySites: MirSeq<ProvedSite> = MirNil
+    let emptyFacts = ProvedFactSet("h", "h", "s", Some("s"), emptySites)
+    let duplicateSerial = applyAndVerifyElisionSerial(CertifiedElisionInput(duplicatedModule, duplicatedModule, emptyFacts, fixture.capabilities))
+    assertEq(duplicateSerial.module.functions, duplicatedModule.functions)
+    assertEq(listLength(duplicateSerial.certificates.keys), 0)
+
+    -- 3. Module-level prepareVerification error (extern referencing undeclared record) must fail closed.
+    let badExtern = MirExtern("brokenExtern", MirNil, MirTypeRecord("MissingDeclaredRecord"))
+    let badExterns: MirSeq<MirExtern> = MirCons(own(badExtern), own(fixture.elided.module.externs))
+    let badHeaderModule = MirModule(fixture.elided.module.records, fixture.elided.module.choices, badExterns, fixture.elided.module.functions, fixture.elided.module.trapSites)
+    let headerFailed = verifyAndFallbackElidedModule(fixture.originalModule, ElidedReleaseResult(badHeaderModule, fixture.elided.certificates), fixture.capabilities)
+    assertEq(headerFailed.module.functions, fixture.originalModule.functions)
+    assertEq(listLength(headerFailed.certificates.keys), 0)
+    assert(not headerFailed.certificates.allowGuardedRaw)
+  end
+
+  test "Phase 4.1: parallel release elision preserves an already-active scheduler" effects [alloc, concurrent, ffi]
+  do
+    let source = generateElidableSource(4)
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("nested_scheduler_probe.sal", source))
+    var program = checkFlatSources(files, false)
+    assertEq(listLength(program.diagnostics), 0)
+    let capabilities = capabilitiesForTriple(TargetLlvm, "x86_64-pc-linux-gnu")
+    let entries: List<String> = listNew()
+    let lowerRequest = LowerRequest(listClone(entries), capabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let ownsOuter = acquireParallelScheduler(2)
+    let elideRequest = ReleaseElisionRequest(listClone(entries), capabilities, lowered.module)
+    let result = elideReleaseModuleParallel(edit program, take elideRequest, 2)
+    assertEq(countModuleTrapsForCode(result.module, Bounds), 1)
+    var completed = false
+    scope outerGroup do
+      spawn(edit outerGroup) do
+      end
+      completed = true
+    end
+    assert(completed)
+    releaseParallelScheduler(ownsOuter)
+  end
+end

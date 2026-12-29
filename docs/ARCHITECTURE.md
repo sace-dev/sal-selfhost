@@ -1,7 +1,6 @@
 # `sal-selfhost` Architecture: Verified Microkernel & Shared MIR Pipeline
 
-`sal-selfhost` is the self-hosted SAL compiler (`sal3`), bootstrapped from the `seed-v6` CI seed on a 100% pure-SAL, zero-C runtime (Stage 0 is retired). The compiler separates pure, Lean 4–proved decision microkernels (`kernels/`), a flat integer-table frontend (`frontend/`), one shared `SAL-MIR` pipeline (`ir/`), a multi-tier verifier with a 7-rule trusted certificate kernel (`prove/` + `proofs/`), cleanly split target emitters (`backends/`), and a pure-SAL runtime paired with a Rust hosted FFI crate (`runtime/`).
-
+`sal-selfhost` is the self-hosted SAL compiler (`sal3`), bootstrapped from the `seed-v7` CI seed on a 100% pure-SAL, zero-C runtime (Stage 0 is retired). The compiler separates pure, Lean 4–proved decision microkernels (`kernels/`), a flat integer-table frontend (`frontend/`), one shared `SAL-MIR` pipeline (`ir/`), a multi-tier verifier with a 7-rule trusted certificate kernel (`prove/` + `proofs/`), cleanly split target emitters (`backends/`), and a pure-SAL runtime paired with a Rust hosted FFI crate (`runtime/`).
 ## Compilation, Verification & Execution Pipeline
 
 | Layer | Directory | Role |

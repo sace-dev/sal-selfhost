@@ -1,0 +1,316 @@
+namespace tests.parity.runner
+  use tests::parity::program
+
+  use tests::parity::positive
+
+  use tests::parity::negative
+
+  use tests::parity::host
+
+  use tests::parity::sandbox
+
+  -- Seeded differential parity runner: model == VM == native, plus rejected programs.
+
+  record ParityOptions
+    compiler: String
+    count: Int
+    seed: Int
+    nativeCount: Int
+    onlyIndex: Int
+    sanitize: Bool
+  end
+
+  record CaseVerdict
+    caseIndex: Int
+    problem: String
+  end
+
+  record CaseContext
+    options: ParityOptions
+    scratchFolder: String
+    bundle: NativeRuntimeBundle
+  end
+
+  private function parseIntegerSetting(name: String, fallback: Int) returns Int effects [alloc, ffi, hw]
+  do
+    let raw = trimWhitespace(readEnvironmentVariable(name))
+    if raw == ""
+      return fallback
+    end
+    match parseSignedInteger(raw)
+      case Some(value)
+        return value
+      case None
+        return fallback
+    end
+  end
+
+  private function loadOptions() returns ParityOptions effects [alloc, ffi, hw]
+  do
+    var compiler = trimWhitespace(readEnvironmentVariable("PARITY_COMPILER"))
+    if compiler == ""
+      compiler = "build/sal3"
+    end
+    let count = parseIntegerSetting("PARITY_COUNT", 200)
+    let seed = parseIntegerSetting("PARITY_SEED", 42)
+    let nativeCount = parseIntegerSetting("PARITY_NATIVE", 20)
+    let onlyIndex = parseIntegerSetting("PARITY_ONLY", -1)
+    let sanitizeText = trimWhitespace(readEnvironmentVariable("PARITY_SANITIZE"))
+    let sanitize = sanitizeText == "1" or sanitizeText == "true"
+    return ParityOptions(compiler, count, seed, nativeCount, onlyIndex, sanitize)
+  end
+
+  private function generateCase(seed: Int, index: Int) returns ParityCase effects [alloc]
+  do
+    let group = index / 10
+    let slot = index % 10
+    if slot < 7
+      let built = buildPositiveCase(seed, group * 7 + slot)
+      return ParityCase(index, built.families, built.source, built.output, built.trap, "")
+    end
+    let built = buildNegativeCase(seed, group * 3 + slot - 7)
+    return ParityCase(index, built.families, built.source, "", 0, built.diagnostic)
+  end
+
+  private function formatOutcome(output: String, trap: Int) returns String effects [alloc]
+  do
+    return "Outcome(trap=" + intToString(trap) + ", output=" + quoteText(output) + ")"
+  end
+
+  private function checkSingleCase(context: CaseContext, parityCase: ParityCase) returns String effects [alloc, ffi, hw]
+  do
+    let options = context.options
+    let sourcePath = context.scratchFolder + "/case" + intToString(parityCase.index) + ".sal"
+    let paths = SandboxPaths(context.scratchFolder, context.scratchFolder + "/case" + intToString(parityCase.index) + ".out", context.scratchFolder + "/case" + intToString(parityCase.index) + ".err")
+    if not writeTextFile(sourcePath, parityCase.source)
+      return "failed to write " + sourcePath
+    end
+    var checkCommand: List<String> = listNew()
+    listPush(edit checkCommand, options.compiler)
+    listPush(edit checkCommand, "check")
+    listPush(edit checkCommand, sourcePath)
+    let checked = invokeCommand(checkCommand, paths)
+    if checked.timedOut
+      return "timeout (120s) in check: " + sourcePath
+    end
+    if checked.crashed
+      return "crash in check: exit " + intToString(checked.exitCode) + " " + tailText(checked.standardError, 500)
+    end
+    if parityCase.diagnostic != ""
+      let combined = checked.standardOutput + checked.standardError
+      if checked.exitCode != 1 or not containsSubstring(combined, parityCase.diagnostic)
+        return "exit " + intToString(checked.exitCode) + ", wanted diagnostic `" + parityCase.diagnostic + "`: " + tailText(combined, 900)
+      end
+      return ""
+    end
+    if checked.exitCode != 0
+      return "check failed: " + tailText(checked.standardOutput + checked.standardError, 900)
+    end
+    let vmOutcome = runVmCase(options.compiler, sourcePath, paths)
+    if vmOutcome.failure != ""
+      return vmOutcome.failure
+    end
+    if vmOutcome.output != parityCase.output or vmOutcome.trap != parityCase.trap
+      return "VM " + formatOutcome(vmOutcome.output, vmOutcome.trap) + " but model predicts " + formatOutcome(parityCase.output, parityCase.trap)
+    end
+    if listLength(context.bundle.objects) > 0
+      let nativeOutcome = runNativeCase(options.compiler, sourcePath, context.bundle)
+      if nativeOutcome.failure != ""
+        return nativeOutcome.failure
+      end
+      if nativeOutcome.output != parityCase.output or nativeOutcome.trap != parityCase.trap
+        return "native " + formatOutcome(nativeOutcome.output, nativeOutcome.trap) + " but model predicts " + formatOutcome(parityCase.output, parityCase.trap)
+      end
+    end
+    return ""
+  end
+
+  private function padRight(text: String, width: Int) returns String effects [alloc]
+  do
+    var output = text
+    while stringLength(output) < width
+      output = output + " "
+    end
+    return output
+  end
+
+  private function summarizeReport(options: ParityOptions, cases: List<ParityCase>, verdicts: List<CaseVerdict>) returns Int
+    effects [alloc, io]
+  do
+    var failedMap: Map<Int, String> = mapNew()
+    var nativeChosen: Map<Int, Bool> = mapNew()
+    var validIndices: List<Int> = listNew()
+    for index in 0..listLength(cases)
+      let entry = listGet(cases, index)
+      if entry.diagnostic == ""
+        listPush(edit validIndices, entry.index)
+      end
+    end
+    let validCount = listLength(validIndices)
+    let wantedNative = min(options.nativeCount, validCount)
+    if wantedNative > 0
+      for slot in 0..wantedNative
+        let chosenIndex = listGet(validIndices, slot * validCount / wantedNative)
+        mapSet(edit nativeChosen, chosenIndex, true)
+      end
+    end
+    for index in 0..listLength(verdicts)
+      let verdict = listGet(verdicts, index)
+      if verdict.problem != ""
+        mapSet(edit failedMap, verdict.caseIndex, verdict.problem)
+      end
+    end
+    var shown = 0
+    for index in 0..listLength(cases)
+      let entry = listGet(cases, index)
+      if mapHas(failedMap, entry.index)
+        if shown < 10
+          let nativeSetting = if mapHas(nativeChosen, entry.index)
+            "1"
+          else
+            "0"
+          end
+          printText("FAIL case " + intToString(entry.index) + " (" + joinLines(entry.families, ", ") + ")")
+          printText("  " + mapGet(failedMap, entry.index))
+          printText("  replay: PARITY_SEED=" + intToString(options.seed) + " PARITY_ONLY=" + intToString(entry.index) + " PARITY_NATIVE=" + nativeSetting)
+        end
+        shown = shown + 1
+      end
+    end
+    if shown > 10
+      printText("... and " + intToString(shown - 10) + " more failures")
+    end
+    var positivePassed = 0
+    var positiveTotal = 0
+    var nativePassed = 0
+    var nativeTotal = 0
+    var negativePassed = 0
+    var negativeTotal = 0
+    var trapCounts: List<Int> = listNew()
+    for code in 0..7
+      listPush(edit trapCounts, 0)
+    end
+    var familySet: Map<String, Bool> = mapNew()
+    for index in 0..listLength(cases)
+      let entry = listGet(cases, index)
+      let failed = mapHas(failedMap, entry.index)
+      for familySlot in 0..listLength(entry.families)
+        mapSet(edit familySet, listGet(entry.families, familySlot), true)
+      end
+      if entry.diagnostic == ""
+        positiveTotal = positiveTotal + 1
+        if not failed
+          positivePassed = positivePassed + 1
+        end
+        if mapHas(nativeChosen, entry.index)
+          nativeTotal = nativeTotal + 1
+          if not failed
+            nativePassed = nativePassed + 1
+          end
+        end
+        if entry.trap >= 1 and entry.trap <= 6
+          let nextTrapCount = listGet(trapCounts, entry.trap) + 1
+          listSet(edit trapCounts, entry.trap, nextTrapCount)
+        end
+      else
+        negativeTotal = negativeTotal + 1
+        if not failed
+          negativePassed = negativePassed + 1
+        end
+      end
+    end
+    printText(padRight("positive", 10) + intToString(positivePassed) + "/" + intToString(positiveTotal) + "  check accepts; VM output or trap equals the model")
+    printText(padRight("native", 10) + intToString(nativePassed) + "/" + intToString(nativeTotal) + "  native equals VM and model; zero live allocations before reset")
+    printText(padRight("negative", 10) + intToString(negativePassed) + "/" + intToString(negativeTotal) + "  check rejects with the planted diagnostic")
+    var trapParts: List<String> = listNew()
+    for code in 1..7
+      let count = listGet(trapCounts, code)
+      if count > 0
+        listPush(edit trapParts, trapLabel(code) + " " + intToString(count))
+      end
+    end
+    let trapsLine = if listLength(trapParts) == 0
+      "none"
+    else
+      joinLines(trapParts, ", ")
+    end
+    printText("traps     " + trapsLine)
+    let totalCases = listLength(cases)
+    let failedCount = mapLength(failedMap)
+    printText("parity summary: " + intToString(totalCases - failedCount) + " passed, " + intToString(failedCount) + " failed (" + intToString(totalCases) + " total, seed " + intToString(options.seed) + ", " + intToString(mapLength(familySet)) + " families); known gaps: 0 open, 0 closed")
+    if failedCount > 0
+      return 1
+    end
+    return 0
+  end
+
+  function main() returns Int effects [alloc, ffi, hw, io]
+  do
+    let options = loadOptions()
+    if options.count < 1 or options.nativeCount < 0
+      printText("error: PARITY_COUNT must be positive and PARITY_NATIVE must not be negative")
+      return 2
+    end
+    var cases: List<ParityCase> = listNew()
+    if options.onlyIndex >= 0
+      let single = generateCase(options.seed, options.onlyIndex)
+      printText(single.source)
+      listPush(edit cases, single)
+    else
+      for index in 0..options.count
+        listPush(edit cases, generateCase(options.seed, index))
+      end
+    end
+    var validIndices: List<Int> = listNew()
+    for index in 0..listLength(cases)
+      let entry = listGet(cases, index)
+      if entry.diagnostic == ""
+        listPush(edit validIndices, entry.index)
+      end
+    end
+    let validCount = listLength(validIndices)
+    let wantedNative = min(options.nativeCount, validCount)
+    var nativeChosen: Map<Int, Bool> = mapNew()
+    if wantedNative > 0
+      for slot in 0..wantedNative
+        let chosenIndex = listGet(validIndices, slot * validCount / wantedNative)
+        mapSet(edit nativeChosen, chosenIndex, true)
+      end
+    end
+    let scratchFolder = createScratchFolder()
+    if scratchFolder == ""
+      printText("error: failed to create temporary directory")
+      return 1
+    end
+    var runtimeBundle = NativeRuntimeBundle("", listNew(), options.sanitize, "")
+    if wantedNative > 0
+      runtimeBundle = buildPureSalRuntime(options.compiler, scratchFolder, options.sanitize)
+    end
+    if runtimeBundle.failure != ""
+      printText("error: " + runtimeBundle.failure)
+      if not removeScratchFolder(scratchFolder)
+        printText("error: failed to remove temporary folder: " + scratchFolder)
+      end
+      return 1
+    end
+    let emptyBundle = NativeRuntimeBundle(runtimeBundle.triple, listNew(), options.sanitize, "")
+    var verdicts: List<CaseVerdict> = listNew()
+    for index in 0..listLength(cases)
+      let entry = listGet(cases, index)
+      let caseBundle = if mapHas(nativeChosen, entry.index)
+        runtimeBundle
+      else
+        emptyBundle
+      end
+      let problem = checkSingleCase(CaseContext(options, scratchFolder, caseBundle), entry)
+      listPush(edit verdicts, CaseVerdict(entry.index, problem))
+    end
+    let cleaned = removeScratchFolder(scratchFolder)
+    let summaryCode = summarizeReport(options, cases, verdicts)
+    if not cleaned
+      printText("error: failed to remove temporary folder: " + scratchFolder)
+      return 1
+    end
+    return summaryCode
+  end
+end

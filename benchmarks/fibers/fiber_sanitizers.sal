@@ -1,0 +1,242 @@
+namespace benchmarks.fibers.runner
+  use benchmarks::host
+
+  private record SanitizerPassConfiguration
+    sanitizerKind: String
+    attributeName: String
+    environmentPrefix: String
+  end
+
+  private record SanitizerCompileRequest
+    triple: String
+    compilerPath: String
+    rootFolder: String
+  end
+
+  function injectSanitizerAttribute(llvmText: String, attributeName: String) returns String effects [alloc]
+  do
+    let lines = splitLines(llvmText)
+    var updated: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if startsWithText(line, "attributes #")
+        let bracePosition = findSubstringFrom(line, "= {", 0)
+        if bracePosition >= 0
+          let prefix = stringSlice(line, 0, bracePosition + 3)
+          let suffix = stringSlice(line, bracePosition + 3, stringLength(line))
+          listPush(edit updated, prefix + " " + attributeName + suffix)
+        else
+          listPush(edit updated, line)
+        end
+      else
+        listPush(edit updated, line)
+      end
+    end
+    return joinList(updated, "\n") + "\n"
+  end
+
+  private function detectSanitizerTriple() returns String effects [alloc, ffi, hw]
+  do
+    let probed = runShellCommand("clang -x c -S -emit-llvm -o - - </dev/null 2>/dev/null | awk -F'\"' '/^target triple =/ { print $2 }'")
+    let triple = trimText(probed.outputText)
+    if triple != ""
+      return triple
+    end
+    return trimText(runShellCommand("clang -dumpmachine").outputText)
+  end
+
+  private function sanitizerOsSourcesCommand(triple: String) returns String
+  do
+    if containsText(triple, "apple") or containsText(triple, "darwin")
+      return "ls runtime/sal/rt_os_*.sal | grep -v '_tests.sal' | grep -v 'poller_epoll.sal' | grep -v 'rt_os_windows'"
+    end
+    return "ls runtime/sal/rt_os_*.sal | grep -v '_tests.sal' | grep -v 'poller_kqueue.sal' | grep -v 'rt_os_windows'"
+  end
+
+  private function emitRuntimeIrUnits(
+    compile: SanitizerCompileRequest,
+    scratchFolder: String
+  ) returns Result<List<String>, String>
+    effects [alloc, ffi, hw]
+  do
+    var unitPaths: List<String> = listNew()
+    let abis = splitWhitespace("slab glue fiber containers fiber_ctx channel scope reactor values slots")
+    let salQuoted = shellQuote(compile.compilerPath)
+    for index in 0..listLength(abis)
+      let abiName = listGet(abis, index)
+      let unitLl = scratchFolder + "/rt_abi_" + abiName + ".ll"
+      let command = "cd " + shellQuote(compile.rootFolder) + " && " + salQuoted + " emit llvm --elide-proved --triple " + shellQuote(compile.triple) + " runtime/sal/" + abiName + "_abi.sal -o " + shellQuote(unitLl)
+      if runShellStatus(command) != 0
+        return Err("failed emitting sanitizer runtime ABI: " + abiName)
+      end
+      listPush(edit unitPaths, unitLl)
+    end
+    var groupNames: List<String> = listNew()
+    var groupGlobs: List<String> = listNew()
+    listPush(edit groupNames, "core")
+    listPush(edit groupGlobs, "runtime/sal/rt_core_*.sal")
+    listPush(edit groupNames, "collections")
+    listPush(edit groupGlobs, "runtime/sal/rt_collections_*.sal")
+    listPush(edit groupNames, "values")
+    listPush(edit groupGlobs, "runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal")
+    listPush(edit groupNames, "os")
+    listPush(edit groupGlobs, "$(" + sanitizerOsSourcesCommand(compile.triple) + ")")
+    for index in 0..listLength(groupNames)
+      let groupName = listGet(groupNames, index)
+      let unitLl = scratchFolder + "/rt_group_" + groupName + ".ll"
+      let command = "cd " + shellQuote(compile.rootFolder) + " && " + salQuoted + " emit llvm --elide-proved --triple " + shellQuote(compile.triple) + " " + listGet(groupGlobs, index) + " -o " + shellQuote(unitLl)
+      if runShellStatus(command) != 0
+        return Err("failed emitting sanitizer runtime group: " + groupName)
+      end
+      listPush(edit unitPaths, unitLl)
+    end
+    return Ok(unitPaths)
+  end
+
+  private function compileSanitizedUnits(
+    unitLlPaths: List<String>,
+    pass: SanitizerPassConfiguration,
+    scratchFolder: String
+  ) returns Result<List<String>, String>
+    effects [alloc, ffi, hw]
+  do
+    var objectPaths: List<String> = listNew()
+    for index in 0..listLength(unitLlPaths)
+      let sourceLl = listGet(unitLlPaths, index)
+      let markedLl = scratchFolder + "/marked_" + pass.attributeName + "_" + intToString(index) + ".ll"
+      let objectPath = scratchFolder + "/marked_" + pass.attributeName + "_" + intToString(index) + ".o"
+      let irText = match readTextFile(sourceLl)
+        case None
+          return Err("failed reading emitted runtime IR: " + sourceLl)
+        case Some(content)
+          content
+      end
+      if not writeTextFile(markedLl, injectSanitizerAttribute(irText, pass.attributeName))
+        return Err("failed writing marked sanitizer IR: " + markedLl)
+      end
+      -- Runtime is 100% pure SAL (zero C sources in runtime/). Pure-SAL LLVM IR receives
+      -- sanitize_address/sanitize_thread function attributes plus -fsanitize=<kind> at IR
+      -- compile/link time (linking UBSan runtime alongside ASan with -fno-sanitize-recover=all);
+      -- frontend C UBSan instrumentation only applies to C translation units.
+      let compileCmd = "clang -Wno-override-module -O2 -g -fno-omit-frame-pointer -fsanitize=" + pass.sanitizerKind + " -fno-sanitize-recover=all -x ir -c " + shellQuote(markedLl) + " -o " + shellQuote(objectPath)
+      if runShellStatus(compileCmd) != 0
+        return Err("failed compiling sanitized runtime unit: " + markedLl)
+      end
+      listPush(edit objectPaths, shellQuote(objectPath))
+    end
+    return Ok(objectPaths)
+  end
+
+  private function runSanitizedBenchmarkPass(
+    options: FiberBenchmarkOptions,
+    pass: SanitizerPassConfiguration,
+    runtimeObjectsText: String
+  ) returns Result<Unit, String>
+    effects [alloc, ffi, hw, io]
+  do
+    let triple = detectSanitizerTriple()
+    let scratchFolder = makeScratchFolder("sal-fiber-san-")
+    if scratchFolder == ""
+      return Err("failed creating sanitizer scratch folder")
+    end
+    let benchmarkNames = splitWhitespace("worth_snapshot spawn_channel")
+    for benchIndex in 0..listLength(benchmarkNames)
+      let name = listGet(benchmarkNames, benchIndex)
+      let expectedChecksum = listGet(options.expectedChecksums, benchIndex)
+      let moduleLl = scratchFolder + "/" + name + ".ll"
+      let markedLl = scratchFolder + "/" + name + "." + pass.attributeName + ".ll"
+      let programPath = scratchFolder + "/" + name + "." + pass.attributeName
+      let emitCmd = "cd " + shellQuote(options.rootFolder) + " && " + shellQuote(options.compilerPath) + " emit llvm --triple " + shellQuote(triple) + " -o " + shellQuote(moduleLl) + " --entry benchmarks::fibers::" + name + "::main benchmarks/fibers/support.sal benchmarks/fibers/" + name + ".sal"
+      if runShellStatus(emitCmd) != 0
+        removeFolderTree(scratchFolder)
+        return Err("failed emitting sanitizer IR for " + name)
+      end
+      let rawIr = match readTextFile(moduleLl)
+        case None
+          removeFolderTree(scratchFolder)
+          return Err("failed reading emitted IR for " + name)
+        case Some(content)
+          content
+      end
+      if not writeTextFile(markedLl, injectSanitizerAttribute(rawIr, pass.attributeName))
+        removeFolderTree(scratchFolder)
+        return Err("failed writing marked IR for " + name)
+      end
+      let linkCmd = "clang -Wno-override-module -O2 -g -fno-omit-frame-pointer -fsanitize=" + pass.sanitizerKind + " -fno-sanitize-recover=all " + shellQuote(markedLl) + " " + runtimeObjectsText + " -pthread -lm -o " + shellQuote(programPath)
+      if runShellStatus(linkCmd) != 0
+        removeFolderTree(scratchFolder)
+        return Err("failed linking sanitized binary for " + name + " (" + pass.sanitizerKind + ")")
+      end
+      for workerIndex in 0..listLength(options.workerCounts)
+        let workers = listGet(options.workerCounts, workerIndex)
+        let runCmd = pass.environmentPrefix + " SAL_FIBER_WORKERS=" + intToString(workers) + " " + shellQuote(programPath)
+        let outcome = runShellCommand(runCmd)
+        if outcome.exitCode != 0
+          removeFolderTree(scratchFolder)
+          return Err(name + " failed under " + pass.sanitizerKind + " with exit " + intToString(outcome.exitCode))
+        end
+        let parsed = parseNamedReadings(outcome.outputText)
+        let actualChecksum = if mapHas(parsed, "checksum")
+          mapGet(parsed, "checksum")
+        else
+          0
+        end
+        if actualChecksum != expectedChecksum
+          removeFolderTree(scratchFolder)
+          return Err(name + ": checksum mismatch under " + pass.sanitizerKind)
+        end
+        let _ = printText("PASS " + name + " " + pass.sanitizerKind + " workers=" + intToString(workers) + " checksum=" + intToString(actualChecksum))
+      end
+    end
+    removeFolderTree(scratchFolder)
+    return Ok()
+  end
+
+  function runFiberSanitizerSuite(options: FiberBenchmarkOptions, scratchFolder: String) returns Bool
+    effects [alloc, ffi, hw, io]
+  do
+    let triple = detectSanitizerTriple()
+    let compile = SanitizerCompileRequest(triple, options.compilerPath, options.rootFolder)
+    let unitPaths = match emitRuntimeIrUnits(compile, scratchFolder)
+      case Err(problem)
+        let _ = printText("error: " + problem)
+        return false
+      case Ok(paths)
+        paths
+    end
+    var passes: List<SanitizerPassConfiguration> = listNew()
+    -- Matches tests/fibers/sanitizers.py: disable ASan fake stack use-after-return for fiber stack switches.
+    let asanEnvironment = if targetOs() == "darwin"
+      "ASAN_OPTIONS=detect_stack_use_after_return=0:detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+    else
+      "ASAN_OPTIONS=detect_stack_use_after_return=0:detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+    end
+    listPush(edit passes, SanitizerPassConfiguration("address,undefined", "sanitize_address", asanEnvironment))
+    listPush(edit passes, SanitizerPassConfiguration("thread", "sanitize_thread", "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1"))
+    for index in 0..listLength(passes)
+      let pass = listGet(passes, index)
+      let objects = match compileSanitizedUnits(unitPaths, pass, scratchFolder)
+        case Err(problem)
+          let _ = printText("error: " + problem)
+          return false
+        case Ok(compiled)
+          compiled
+      end
+      match runSanitizedBenchmarkPass(options, pass, joinList(objects, " "))
+        case Err(problem)
+          let _ = printText("error: " + problem)
+          return false
+        case Ok(_)
+      end
+    end
+    return true
+  end
+
+  test "fiber sanitizer attribute injector marks every LLVM attribute group" effects [alloc]
+  do
+    let sample = "target triple = \"x86_64-pc-linux-gnu\"\nattributes #0 = { nounwind }\nattributes #1 = { alwaysinline }\n"
+    let marked = injectSanitizerAttribute(sample, "sanitize_address")
+    assert(containsText(marked, "attributes #0 = { sanitize_address nounwind }"))
+    assert(containsText(marked, "attributes #1 = { sanitize_address alwaysinline }"))
+  end
+end
