@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import json, re, subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-
+from conformance_paths import relativize_sal_cmd
 DEFAULT_TIMEOUT = 10
 ALL_BACKENDS = ("vm", "native-dev", "native-release", "wasm", "c11", "rust", "js", "swift", "kotlin")
 TARGET_LABELS = {
@@ -59,14 +59,14 @@ def short_detail(text: str, limit: int = 160) -> str:
 
 
 def run_cmd(cmd: List[str], timeout: int = DEFAULT_TIMEOUT, cwd: Optional[Path] = None) -> Tuple[int, str, str]:
+    argv, run_cwd = relativize_sal_cmd(cmd, cwd)
     try:
-        proc = subprocess.run([str(p) for p in cmd], capture_output=True, text=True, timeout=timeout, cwd=str(cwd) if cwd else None)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=str(run_cwd) if run_cwd else None)
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
         return -999, "", f"timeout after {timeout}s"
     except OSError as exc:
         return -998, "", str(exc)
-
 
 def parse_json_outcomes(rout: str) -> Dict[str, Outcome]:
     data = json.loads(rout.strip().splitlines()[-1])

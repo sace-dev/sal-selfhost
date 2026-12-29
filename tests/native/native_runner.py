@@ -1,5 +1,5 @@
 """Compile LLVM plus a full-width C ABI probe against the pure-SAL runtime."""
-import os, re, sys, tempfile
+import os, re, shutil, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,9 +90,12 @@ def native(options, module, case):
 def build_runtime(options, directory):
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] if options.asan else []
     triple = host_triple()
+    raw_sal = str(options.sal)
+    compiler = (shutil.which(raw_sal) or raw_sal) if ("/" not in raw_sal and "\\" not in raw_sal) else str(Path(raw_sal).resolve())
     for name, unit_sources in pure_sal_runtime_groups(ROOT, triple):
         ll, obj = directory / f"{name}.ll", directory / f"{name}.o"
-        invoke([options.sal, "emit", "llvm", "--elide-proved", "--triple", triple, *unit_sources, "-o", ll])
+        rel = [p.relative_to(ROOT).as_posix() for p in unit_sources]
+        invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", triple, *rel, "-o", ll], cwd=ROOT)
         if options.asan:
             ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address",
                                  ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")

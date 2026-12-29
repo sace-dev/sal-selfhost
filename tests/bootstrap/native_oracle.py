@@ -40,8 +40,8 @@ def cases(source):
         raise ValueError(f"{source}: no run/trap directives")
 
 
-def invoke(command, check=True, env=None):
-    process = subprocess.run(command, capture_output=True, timeout=240, env=env)
+def invoke(command, check=True, env=None, cwd=None):
+    process = subprocess.run(command, capture_output=True, timeout=240, env=env, cwd=str(cwd) if cwd else None)
     if ((check and process.returncode) or process.returncode < 0 or
             re.search(rb"Sanitizer|runtime error:", process.stderr)):
         raise ValueError(f"{command[0]} exited {process.returncode}: {process.stderr!r}")

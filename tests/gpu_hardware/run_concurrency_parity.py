@@ -10,8 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SAL = os.environ.get("SAL_BIN") or shutil.which("sal3") or shutil.which("sal") or "sal3"
+SAL = (shutil.which(SAL) or SAL) if ("/" not in SAL and "\\" not in SAL) else str(Path(SAL).resolve())
 NODE = shutil.which("node")
-FIXTURE = ROOT / "tests/gpu_hardware/concurrency_parity.sal"
+FIXTURE = Path("tests/gpu_hardware/concurrency_parity.sal")
 WEB_RUNTIME = ROOT / "packages/sal-web/sal_web_runtime.mjs"
 
 CASES = [
@@ -22,8 +23,8 @@ CASES = [
 ]
 
 
-def run(cmd, timeout=30):
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+def run(cmd, timeout=30, cwd=ROOT):
+    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, cwd=str(cwd) if cwd else None)
     if proc.returncode != 0:
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}")
     return proc.stdout.strip()

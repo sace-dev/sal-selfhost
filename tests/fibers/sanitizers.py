@@ -40,15 +40,16 @@ with tempfile.TemporaryDirectory() as tmp:
 """
 
 
-def invoke(command, environment=None):
+def invoke(command, environment=None, cwd=None):
     settings = {**os.environ, "SAL_RUNTIME": str(ROOT / "runtime"), **(environment or {})}
     return subprocess.run([str(part) for part in command], capture_output=True, text=True, env=settings,
-                          timeout=600, check=False)
+                          cwd=str(cwd) if cwd else None, timeout=600, check=False)
 
 
 def abi_objects(compiler, folder, kind="", extra_flags=()):
     """Emit and compile all 10 pure-SAL runtime ABI objects + 4 grouped runtime units."""
-    compiler = compiler or shutil.which("sal3") or (Path.home() / ".local" / "bin" / "sal3")
+    compiler = str(compiler or shutil.which("sal3") or (Path.home() / ".local" / "bin" / "sal3"))
+    compiler = (shutil.which(compiler) or compiler) if ("/" not in compiler and "\\" not in compiler) else str(Path(compiler).resolve())
     probe = subprocess.run(["clang", "-x", "c", "-S", "-emit-llvm", "-o", "-", "-"],
                            input="", capture_output=True, text=True, check=False).stdout
     triple = next((l.split('"')[1] for l in probe.splitlines() if l.startswith("target triple =")),
@@ -61,7 +62,7 @@ def abi_objects(compiler, folder, kind="", extra_flags=()):
         raw_ll = folder / f"{name}.ll"
         if not raw_ll.exists():
             res = invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", triple,
-                          *unit_sources, "-o", raw_ll])
+                          *(p.relative_to(ROOT).as_posix() for p in unit_sources), "-o", raw_ll], cwd=ROOT)
             if res.returncode:
                 sys.exit(f"emit {name} failed:\n{res.stdout}{res.stderr}"[:4000])
         ll_path = folder / f"{name}.{attr}.ll" if attr else raw_ll

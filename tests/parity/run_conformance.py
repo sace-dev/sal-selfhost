@@ -7,6 +7,7 @@ from conformance_c11_rt import ensure_runtime_object, run_c11
 from conformance_hosts import run_js, run_kotlin, run_swift
 from conformance_native import run_native, run_vm, run_wasm
 from conformance_rust import run_rust
+from conformance_paths import is_repo_tests_dir, resolve_executable
 from conformance_types import ALL_BACKENDS, DEFAULT_TIMEOUT, Fixture, Outcome, discover_fixtures, is_pinned_unsupported, matches_reference
 
 HERE = Path(__file__).resolve().parent
@@ -100,12 +101,14 @@ def main() -> int:
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     fixtures = discover_fixtures(args.fixtures_dir)
     if not fixtures: return 2
-    with tempfile.TemporaryDirectory(prefix="sal-conformance-") as tmp_str:
+    compiler = resolve_executable(args.compiler)
+    temp_parent = HERE if is_repo_tests_dir(args.fixtures_dir) else None
+    with tempfile.TemporaryDirectory(prefix=".conformance_tmp_", dir=temp_parent) as tmp_str:
         root_tmp = Path(tmp_str)
         caches = {"dev": root_tmp / "cache_dev", "rel": root_tmp / "cache_rel"}
         for path in caches.values(): path.mkdir()
-        rt_obj = ensure_runtime_object(args.compiler, caches["dev"]) if "c11" in targets else None
-        report = {f.name: evaluate_fixture(f, targets, args.compiler, root_tmp, caches, rt_obj, args.timeout) for f in fixtures}
+        rt_obj = ensure_runtime_object(compiler, caches["dev"]) if "c11" in targets else None
+        report = {f.name: evaluate_fixture(f, targets, compiler, root_tmp, caches, rt_obj, args.timeout) for f in fixtures}
     if args.as_json:
         print(json.dumps(report, indent=2))
         bad = ("FAIL", "MISMATCH", "TOOL_MISSING") if args.require_tools else ("FAIL", "MISMATCH")

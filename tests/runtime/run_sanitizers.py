@@ -11,18 +11,25 @@ sys.path.insert(0, str(ROOT / "tests" / "fibers"))
 from sanitizers import SANITIZERS, WRAPPER, invoke
 
 TEST_FILES = [
-    ROOT / "stdlib/concurrent/types.sal", ROOT / "stdlib/concurrent/ffi.sal",
-    ROOT / "stdlib/concurrent/scope.sal", ROOT / "stdlib/concurrent/channel.sal",
-    ROOT / "stdlib/concurrent/language.sal", ROOT / "stdlib/net/types.sal",
-    ROOT / "stdlib/net/ffi.sal", ROOT / "stdlib/net/tcp.sal", ROOT / "stdlib/net/udp.sal",
-    ROOT / "tests/runtime/rt_strings_tests.sal", ROOT / "tests/runtime/rt_collections_tests.sal",
-    ROOT / "tests/runtime/rt_values_extra_tests.sal", ROOT / "tests/runtime/rt_fibers_tests.sal",
-    ROOT / "tests/runtime/rt_channel_owned_drop_tests.sal", ROOT / "tests/runtime/rt_os_tests.sal",
+    "stdlib/concurrent/types.sal", "stdlib/concurrent/ffi.sal",
+    "stdlib/concurrent/scope.sal", "stdlib/concurrent/channel.sal",
+    "stdlib/concurrent/language.sal", "stdlib/net/types.sal",
+    "stdlib/net/ffi.sal", "stdlib/net/tcp.sal", "stdlib/net/udp.sal",
+    "tests/runtime/rt_strings_tests.sal", "tests/runtime/rt_collections_tests.sal",
+    "tests/runtime/rt_values_extra_tests.sal", "tests/runtime/rt_fibers_tests.sal",
+    "tests/runtime/rt_channel_owned_drop_tests.sal", "tests/runtime/rt_os_tests.sal",
 ]
 
 
+def resolve_tool(raw):
+    text = str(raw)
+    if "/" not in text and "\\" not in text:
+        return Path(shutil.which(text) or text)
+    return Path(text).resolve()
+
+
 def main():
-    compiler = (Path(sys.argv[1]) if len(sys.argv) > 1 else
+    compiler = (resolve_tool(sys.argv[1]) if len(sys.argv) > 1 else
                 (ROOT / "build" / "sal3" if (ROOT / "build" / "sal3").is_file() else
                  Path(shutil.which("sal3") or (Path.home() / ".local" / "bin" / "sal3"))))
     failures = 0
@@ -35,7 +42,7 @@ def main():
                                               attribute=attribute, kind=kind), encoding="utf-8")
             wrapper.chmod(0o755)
             env = {**environment, "HOME": str(folder), "XDG_CACHE_HOME": str(folder / "cache"), "TMPDIR": str(folder), "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
-            res = invoke([compiler, "test", "--native", "--filter", "runtime::sal::rt_", *TEST_FILES], env)
+            res = invoke([compiler, "test", "--native", "--filter", "runtime::sal::rt_", *TEST_FILES], env, cwd=ROOT)
             failures += res.returncode != 0
             print(f"{'FAIL' if res.returncode else 'PASS'} pure-SAL runtime tests ({kind})")
             if res.returncode:

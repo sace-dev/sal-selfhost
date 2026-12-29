@@ -2,8 +2,7 @@
 import json
 import os
 from pathlib import Path
-import re
-import subprocess
+import re, shutil, subprocess
 import sys
 import tempfile
 
@@ -79,11 +78,14 @@ int main(void) {
     binary = directory / "recursive_drop"
     compiler, triple = resolve_compiler("sal3"), host_triple()
     rt_objs = []
+    raw_sal = str(compiler)
+    resolved = (shutil.which(raw_sal) or raw_sal) if ("/" not in raw_sal and "\\" not in raw_sal) else str(Path(raw_sal).resolve())
     for name, unit_sources in pure_sal_runtime_groups(ROOT, triple):
         unit_ll = directory / f"{name}.ll"
         unit_obj = directory / f"{name}.o"
-        invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", triple,
-                *unit_sources, "-o", unit_ll])
+        rel = [p.relative_to(ROOT).as_posix() for p in unit_sources]
+        invoke([resolved, "emit", "llvm", "--elide-proved", "--triple", triple,
+                *rel, "-o", unit_ll], cwd=ROOT)
         unit_ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address",
                                   unit_ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
         invoke(["clang", "-O2", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",

@@ -1,7 +1,6 @@
 """Run one generated case through `check`, the VM and natively compiled LLVM IR."""
 import functools
-import re
-import subprocess
+import re, shutil, subprocess
 from pathlib import Path
 from typing import NamedTuple
 
@@ -44,9 +43,9 @@ class Outcome(NamedTuple):
     trap: int
 
 
-def invoke(command):
+def invoke(command, cwd=None):
     try:
-        process = subprocess.run([str(part) for part in command], capture_output=True, timeout=TIMEOUT)
+        process = subprocess.run([str(part) for part in command], capture_output=True, timeout=TIMEOUT, cwd=str(cwd) if cwd else None)
     except subprocess.TimeoutExpired:
         raise Failure(f"timeout: {Path(str(command[0])).name} {command[1]}") from None
     if process.returncode < 0 or process.returncode > 127 or b"bootstrap runtime trap" in process.stderr:
@@ -82,9 +81,12 @@ def build_runtime(directory, sanitize, compiler=None):
     driver.write_text(DRIVER, encoding="utf-8")
     require(invoke([*clang(sanitize), "-std=c11", "-c", driver, "-o", driver_obj]), "driver build")
     objects, triple = [driver_obj], host_triple()
+    raw = str(compiler) if compiler else ""
+    resolved = (shutil.which(raw) or raw) if (raw and "/" not in raw and "\\" not in raw) else (str(Path(raw).resolve()) if raw else compiler)
     for name, unit_sources in pure_sal_runtime_groups(ROOT, triple):
         ll, obj = directory / f"{name}.ll", directory / f"{name}.o"
-        require(invoke([compiler, "emit", "llvm", "--elide-proved", "--triple", triple, *unit_sources, "-o", ll]), f"emit {name}")
+        rel = [p.relative_to(ROOT).as_posix() for p in unit_sources]
+        require(invoke([resolved, "emit", "llvm", "--elide-proved", "--triple", triple, *rel, "-o", ll], cwd=ROOT), f"emit {name}")
         if sanitize:
             ll.write_text(re.sub(r"^(attributes #\d+ = \{)", r"\1 sanitize_address", ll.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
         require(invoke([*clang(sanitize), "-x", "ir", "-c", ll, "-o", obj]), f"compile {name}")
