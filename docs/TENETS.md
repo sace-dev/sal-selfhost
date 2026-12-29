@@ -82,4 +82,4 @@ Mandatory check for every contributor and AI agent proposing a new language feat
 
 ---
 
-*See also: [`docs/THINKING_IN_SAL.md`](./THINKING_IN_SAL.md) for idiomatic SAL design, and [`docs/DEFERRED_TO_SAL2.md`](./DEFERRED_TO_SAL2.md) for work parked behind the bootstrap seed.*
+*See also: [`docs/THINKING_IN_SAL.md`](./THINKING_IN_SAL.md) for idiomatic SAL design, and [`docs/ROADMAP.md`](./ROADMAP.md) for open SAL v2.0 roadmap items and shipped milestones.*

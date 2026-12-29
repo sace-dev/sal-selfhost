@@ -1,0 +1,416 @@
+namespace lsp.local_walk
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::fiber_tags
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat::words
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use lsp::local_scope
+
+  use lsp::protocol
+
+  use lsp::workspace
+
+  record PatternBindContext
+    groupId: Int
+    orStart: Int
+    isOrTail: Bool
+    shorthandPrefix: String
+  end
+
+  private function walkChildExpressions(edit walker: LocalWalker, listId: Int, startIndex: Int) effects [alloc]
+  do
+    if listId == 0
+      return
+    end
+    let tree = walker.analysis.checked.index.tree
+    for position in startIndex..childListLength(tree, listId)
+      walkExpression(edit walker, childAt(tree, listId, position))
+    end
+  end
+
+  private function bindParameterList(edit walker: LocalWalker, target: ParameterListTarget) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    let groupId = allocateGroupId(edit walker)
+    let row = listGet(index.declarations, target.declarationRow)
+    let parameterDeclaration = if target.isFunction
+      target.declarationRow
+    else
+      0
+    end
+    for position in 0..childListLength(index.tree, target.listId)
+      let parameterNodeId = childAt(index.tree, target.listId, position)
+      let parameterNode = nodeAt(index.tree, parameterNodeId)
+      let defaultNode = parameterDefaultNode(index.tree, parameterNode)
+      if defaultNode != 0
+        walkExpression(edit walker, defaultNode)
+      end
+      let symbolId = leftOf(parameterNode)
+      let name = symbolText(index.types.names, symbolId)
+      let bounds = findParameterBounds(walker.source, nodeOffset(parameterNode), name)
+      let valueType = if row.node != 0 and position < row.memberCount
+        listGet(index.parameters, row.firstMember + position).valueType
+      else
+        bodyTypeOf(walker.analysis, parameterNodeId)
+      end
+      let _ = registerBinding(edit walker, LocalBinding(0, parameterNodeId, symbolId, name, bounds, valueType, groupId, parameterDeclaration), "")
+    end
+  end
+
+  private function bindPatternName(edit walker: LocalWalker, nodeId: Int, context: PatternBindContext) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    let node = nodeAt(index.tree, nodeId)
+    let symbolId = rightOf(node)
+    if symbolId == 0 or symbolId == wordUnderscore() or bodyTargetOf(walker.analysis, nodeId) != 0
+      return
+    end
+    let name = symbolText(index.types.names, symbolId)
+    if name == "" or name == "_"
+      return
+    end
+    let firstByte = stringByteAt(name, 0)
+    if firstByte >= 65 and firstByte <= 90
+      return
+    end
+    let offset = nodeOffset(node)
+    let bounds = ByteBounds(offset, offset + stringLength(name))
+    if context.isOrTail
+      for cursor in context.orStart..listLength(walker.scope)
+        let entry = listGet(walker.scope, cursor)
+        if entry.symbolId == symbolId
+          listPush(edit walker.occurrences, LocalOccurrence(entry.bindingId, nodeId, bounds, context.shorthandPrefix, true))
+          return
+        end
+      end
+    end
+    let valueType = bodyTypeOf(walker.analysis, nodeId)
+    let _ = registerBinding(edit walker, LocalBinding(0, nodeId, symbolId, name, bounds, valueType, context.groupId, 0), context.shorthandPrefix)
+  end
+
+  private function walkPattern(edit walker: LocalWalker, patternId: Int, context: PatternBindContext) effects [alloc]
+  do
+    if patternId == 0
+      return
+    end
+    let index = walker.analysis.checked.index
+    let tree = index.tree
+    let node = nodeAt(tree, patternId)
+    let tag = nodeTag(node)
+    if tag == tagPatternBind()
+      bindPatternName(edit walker, patternId, context)
+    else if tag == tagPatternVariant() or tag == tagPatternRecord()
+      let items = leftOf(node)
+      for position in 0..childListLength(tree, items)
+        walkPattern(edit walker, childAt(tree, items, position), context)
+      end
+    else if tag == tagPatternField()
+      let fieldSymbol = leftOf(node)
+      let subpattern = rightOf(node)
+      if subpattern != 0
+        let childNode = nodeAt(tree, subpattern)
+        let isShorthand = nodeTag(childNode) == tagPatternBind() and nodeOffset(childNode) == nodeOffset(node) and rightOf(childNode) == fieldSymbol
+        let prefix = if isShorthand
+          symbolText(index.types.names, fieldSymbol) + ": "
+        else
+          ""
+        end
+        walkPattern(edit walker, subpattern, PatternBindContext(context.groupId, context.orStart, context.isOrTail, prefix))
+      end
+    else if tag == tagPatternOr()
+      let branches = leftOf(node)
+      let branchCount = childListLength(tree, branches)
+      if branchCount > 0
+        let mark = listLength(walker.scope)
+        walkPattern(edit walker, childAt(tree, branches, 0), PatternBindContext(context.groupId, mark, false, ""))
+        for position in 1..branchCount
+          walkPattern(edit walker, childAt(tree, branches, position), PatternBindContext(context.groupId, mark, true, ""))
+        end
+      end
+    else if tag == tagPatternGuard()
+      walkPattern(edit walker, leftOf(node), context)
+      walkExpression(edit walker, rightOf(node))
+    end
+  end
+
+  private function walkBlock(edit walker: LocalWalker, listId: Int) effects [alloc]
+  do
+    if listId == 0
+      return
+    end
+    let tree = walker.analysis.checked.index.tree
+    let saved = listLength(walker.scope)
+    for position in 0..childListLength(tree, listId)
+      walkStatement(edit walker, childAt(tree, listId, position))
+    end
+    truncateScope(edit walker, saved)
+  end
+
+  private function walkControlFlow(edit walker: LocalWalker, nodeId: Int) effects [alloc]
+  do
+    let tree = walker.analysis.checked.index.tree
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagIf()
+      walkExpression(edit walker, leftOf(node))
+      walkBlock(edit walker, partOf(tree, rightOf(node), 0))
+      walkBlock(edit walker, partOf(tree, rightOf(node), 1))
+    else if tag == tagIfLet()
+      walkExpression(edit walker, partOf(tree, rightOf(node), 0))
+      let saved = listLength(walker.scope)
+      let groupId = allocateGroupId(edit walker)
+      walkPattern(edit walker, leftOf(node), PatternBindContext(groupId, saved, false, ""))
+      walkBlock(edit walker, partOf(tree, rightOf(node), 1))
+      truncateScope(edit walker, saved)
+      walkBlock(edit walker, partOf(tree, rightOf(node), 2))
+    else if tag == tagWhile()
+      walkExpression(edit walker, leftOf(node))
+      walkChildExpressions(edit walker, partOf(tree, rightOf(node), 0), 0)
+      walkExpression(edit walker, partOf(tree, rightOf(node), 1))
+      walkBlock(edit walker, partOf(tree, rightOf(node), 2))
+    else if tag == tagFor()
+      walkExpression(edit walker, partOf(tree, rightOf(node), 0))
+      walkExpression(edit walker, partOf(tree, rightOf(node), 1))
+      let saved = listLength(walker.scope)
+      bindKeywordLocal(edit walker, nodeId, leftOf(node))
+      walkChildExpressions(edit walker, partOf(tree, rightOf(node), 2), 0)
+      walkBlock(edit walker, partOf(tree, rightOf(node), 3))
+      truncateScope(edit walker, saved)
+    else if tag == tagMatch()
+      walkExpression(edit walker, leftOf(node))
+      let arms = rightOf(node)
+      for position in 0..childListLength(tree, arms)
+        let armNode = nodeAt(tree, childAt(tree, arms, position))
+        let saved = listLength(walker.scope)
+        let groupId = allocateGroupId(edit walker)
+        walkPattern(edit walker, leftOf(armNode), PatternBindContext(groupId, saved, false, ""))
+        walkBlock(edit walker, rightOf(armNode))
+        truncateScope(edit walker, saved)
+      end
+    else if tag == tagUnsafeBlock()
+      walkBlock(edit walker, rightOf(node))
+    end
+  end
+
+  private function walkFiberStatement(edit walker: LocalWalker, nodeId: Int) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    let tree = index.tree
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagScope()
+      let saved = listLength(walker.scope)
+      bindKeywordLocal(edit walker, nodeId, leftOf(node))
+      walkBlock(edit walker, rightOf(node))
+      truncateScope(edit walker, saved)
+    else if tag == tagSpawn()
+      walkChildExpressions(edit walker, leftOf(node), 0)
+      walkExpression(edit walker, rightOf(node))
+    else if tag == tagSelect()
+      let arms = rightOf(node)
+      for position in 0..childListLength(tree, arms)
+        let armId = childAt(tree, arms, position)
+        let armNode = nodeAt(tree, armId)
+        walkChildExpressions(edit walker, partOf(tree, leftOf(armNode), 0), 0)
+        let saved = listLength(walker.scope)
+        let binderSymbol = partOf(tree, leftOf(armNode), 1)
+        if binderSymbol != 0
+          let name = symbolText(index.types.names, binderSymbol)
+          let bounds = findSelectBinderBounds(walker.source, nodeOffset(armNode), name)
+          let armType = bodyTypeOf(walker.analysis, armId)
+          let _ = registerBinding(edit walker, LocalBinding(0, armId, binderSymbol, name, bounds, armType, 0, 0), "")
+        end
+        walkBlock(edit walker, rightOf(armNode))
+        truncateScope(edit walker, saved)
+      end
+    end
+  end
+
+  private function walkStatement(edit walker: LocalWalker, nodeId: Int) effects [alloc]
+  do
+    if nodeId == 0
+      return
+    end
+    let tree = walker.analysis.checked.index.tree
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagGroup() or tag == tagDefer()
+      walkStatement(edit walker, leftOf(node))
+    else if tag == tagLet() or tag == tagVariable()
+      let rawValue = rightOf(node)
+      let valueNode = if rawValue != 0 and nodeTag(nodeAt(tree, rawValue)) == tagAnnotated()
+        leftOf(nodeAt(tree, rawValue))
+      else
+        rawValue
+      end
+      walkExpression(edit walker, valueNode)
+      bindKeywordLocal(edit walker, nodeId, leftOf(node))
+    else if tag == tagLetPattern()
+      walkExpression(edit walker, rightOf(node))
+      let groupId = allocateGroupId(edit walker)
+      let scopeMark = listLength(walker.scope)
+      walkPattern(edit walker, leftOf(node), PatternBindContext(groupId, scopeMark, false, ""))
+    else if tag == tagAssign()
+      walkExpression(edit walker, leftOf(node))
+      walkExpression(edit walker, rightOf(node))
+    else if tag == tagIf() or tag == tagIfLet() or tag == tagWhile() or tag == tagFor() or tag == tagMatch() or tag == tagUnsafeBlock()
+      walkControlFlow(edit walker, nodeId)
+    else if tag == tagScope() or tag == tagSpawn() or tag == tagSelect()
+      walkFiberStatement(edit walker, nodeId)
+    else if tag == tagReturn()
+      walkExpression(edit walker, leftOf(node))
+    else if tag != tagBreak() and tag != tagContinue()
+      walkExpression(edit walker, nodeId)
+    end
+  end
+
+  private function walkArgument(edit walker: LocalWalker, nodeId: Int) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    let colonOffset = punnedArgumentColonOffset(index, walker.source, nodeId)
+    if colonOffset >= 0
+      let node = nodeAt(index.tree, nodeId)
+      let valueId = leftOf(node)
+      let name = symbolText(index.types.names, rightOf(node))
+      let start = nodeOffset(nodeAt(index.tree, valueId))
+      recordReference(edit walker, ReferenceSite(valueId, ByteBounds(start, colonOffset + 1), name + ": "))
+      return
+    end
+    walkExpression(edit walker, leftOf(nodeAt(index.tree, nodeId)))
+  end
+
+  private function walkExpression(edit walker: LocalWalker, nodeId: Int) effects [alloc]
+  do
+    if nodeId == 0
+      return
+    end
+    let index = walker.analysis.checked.index
+    let tree = index.tree
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagName()
+      if not hasFlag(node, flagQualified())
+        let name = symbolText(index.types.names, rightOf(node))
+        let start = nodeOffset(node)
+        recordReference(edit walker, ReferenceSite(nodeId, ByteBounds(start, start + stringLength(name)), ""))
+      end
+    else if tag == tagArgument()
+      walkArgument(edit walker, nodeId)
+    else if tag == tagFieldAccess() or tag == tagUnary() or tag == tagTry() or tag == tagOld() or tag == tagCast() or tag == tagUnitWrap() or tag == tagGroup()
+      walkExpression(edit walker, leftOf(node))
+    else if tag == tagBinary() or tag == tagIndex() or tag == tagArrayRepeat()
+      walkExpression(edit walker, leftOf(node))
+      walkExpression(edit walker, rightOf(node))
+    else if tag == tagCall()
+      walkExpression(edit walker, leftOf(node))
+      walkChildExpressions(edit walker, rightOf(node), nodeExtra(node))
+    else if tag == tagArray()
+      walkChildExpressions(edit walker, leftOf(node), 0)
+    else if tag == tagInterpolated()
+      let parts = leftOf(node)
+      for position in 0..childListLength(tree, parts)
+        let partId = childAt(tree, parts, position)
+        if nodeTag(nodeAt(tree, partId)) != tagTextPart()
+          walkExpression(edit walker, partId)
+        end
+      end
+    else if tag == tagLambda()
+      let saved = listLength(walker.scope)
+      let parts = leftOf(node)
+      bindParameterList(edit walker, ParameterListTarget(0, partOf(tree, parts, 1), false))
+      walkBlock(edit walker, partOf(tree, parts, 2))
+      truncateScope(edit walker, saved)
+    else if tag == tagQuantifier()
+      let parts = leftOf(node)
+      walkExpression(edit walker, partOf(tree, parts, 0))
+      walkExpression(edit walker, partOf(tree, parts, 1))
+      let saved = listLength(walker.scope)
+      bindKeywordLocal(edit walker, nodeId, rightOf(node))
+      walkExpression(edit walker, partOf(tree, parts, 2))
+      truncateScope(edit walker, saved)
+    else if tag == tagIf() or tag == tagIfLet() or tag == tagMatch() or tag == tagUnsafeBlock()
+      walkControlFlow(edit walker, nodeId)
+    end
+  end
+
+  private function walkDeclaration(edit walker: LocalWalker, declarationRow: Int) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    if declarationRow <= 0 or declarationRow >= listLength(index.declarations)
+      return
+    end
+    let row = listGet(index.declarations, declarationRow)
+    let kind = declarationKind(row)
+    let tree = index.tree
+    let declarationNode = nodeAt(tree, row.node)
+    if kind == declaredFunction()
+      let parts = rightOf(declarationNode)
+      let saved = listLength(walker.scope)
+      bindParameterList(edit walker, ParameterListTarget(declarationRow, partOf(tree, parts, 2), true))
+      let contracts = partOf(tree, parts, 3)
+      for position in 0..childListLength(tree, contracts)
+        walkExpression(edit walker, leftOf(nodeAt(tree, childAt(tree, contracts, position))))
+      end
+      walkBlock(edit walker, partOf(tree, parts, 4))
+      let overrides = partOf(tree, parts, 5)
+      for position in 0..childListLength(tree, overrides)
+        walkBlock(edit walker, rightOf(nodeAt(tree, childAt(tree, overrides, position))))
+      end
+      truncateScope(edit walker, saved)
+    else if kind == declaredTest()
+      walkBlock(edit walker, rightOf(declarationNode))
+    else if kind == declaredLaw()
+      let parts = rightOf(declarationNode)
+      let saved = listLength(walker.scope)
+      bindParameterList(edit walker, ParameterListTarget(declarationRow, partOf(tree, parts, 0), false))
+      let clauses = partOf(tree, parts, 1)
+      for position in 0..childListLength(tree, clauses)
+        let clauseId = childAt(tree, clauses, position)
+        let clauseTag = nodeTag(nodeAt(tree, clauseId))
+        if clauseTag == tagRequires() or clauseTag == tagEnsures()
+          walkExpression(edit walker, leftOf(nodeAt(tree, clauseId)))
+        else
+          walkStatement(edit walker, clauseId)
+        end
+      end
+      truncateScope(edit walker, saved)
+    end
+  end
+
+  function collectDeclarationLocals(
+    analysis: WorkspaceAnalysis,
+    fileIndex: Int,
+    declarationRow: Int
+  ) returns LocalScopeResult
+    effects [alloc]
+  do
+    if fileIndex < 0 or fileIndex >= listLength(analysis.files) or declarationRow <= 0
+      return emptyLocalScopeResult()
+    end
+    var walker = newLocalWalker(analysis, fileIndex, RenameConflictQuery(declarationRow, 0, ""))
+    walkDeclaration(edit walker, declarationRow)
+    return LocalScopeResult(walker.bindings, walker.occurrences, false)
+  end
+
+  function hasLocalRenameConflict(analysis: WorkspaceAnalysis, fileIndex: Int, query: RenameConflictQuery) returns Bool
+    effects [alloc]
+  do
+    if fileIndex < 0 or fileIndex >= listLength(analysis.files) or query.declarationRow <= 0 or query.targetBindingId <= 0
+      return false
+    end
+    var walker = newLocalWalker(analysis, fileIndex, query)
+    walkDeclaration(edit walker, query.declarationRow)
+    return walker.hasConflict
+  end
+end

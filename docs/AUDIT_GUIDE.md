@@ -35,7 +35,7 @@ SAL is an independent compiled systems language with its own memory, concurrency
 | **Stage 0 (`sal0`)** | Retired Rust bootstrap compiler in a separate repo. | Never run `sal0` or cite it as proof of current Stage 1 behavior. |
 | **Stage 1 (`0.x`, `sal` / `sal3`)** | This self-hosted compiler repo (`sal-selfhost`). | The `sal3` binary name is Stage 1, not a "v3" language. |
 | **`sal3` / `sal4` (`tests/bootstrap/bootstrap.sh`)** | Consecutive self-compile generations (`seed -> sal3 -> sal4`). When the seed predates HEAD codegen, `sal4` is promoted to `sal3` and recompiled into a fresh `sal4`, then `sha256(sal3) == sha256(sal4)` is asserted. | Standard 3-stage fixed-point verification. Expecting `sal2 == sal3` across a codegen change is mathematically impossible. |
-| **SAL 2** | Future v2.0 language roadmap (`docs/DEFERRED_TO_SAL2.md`). | **Not** a bootstrap stage or intermediate compiler binary. |
+| **SAL 2** | Future v2.0 language roadmap (`docs/ROADMAP.md`). | **Not** a bootstrap stage or intermediate compiler binary. |
 
 ---
 

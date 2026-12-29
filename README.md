@@ -158,7 +158,7 @@ Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) are explored b
 
 ### Not implemented in Stage 1
 
-- `sal3 prove` starts no external solver unless `--solver` names one; open obligations exit 1. See [`docs/spec/PROVER_GUIDE.md`](./docs/spec/PROVER_GUIDE.md) and [`docs/DEFERRED_TO_SAL2.md`](./docs/DEFERRED_TO_SAL2.md).
+- `sal3 prove` starts no external solver unless `--solver` names one; open obligations exit 1. See [`docs/spec/PROVER_GUIDE.md`](./docs/spec/PROVER_GUIDE.md) and [`docs/ROADMAP.md`](./docs/ROADMAP.md).
 
 ## Running the Tests
 

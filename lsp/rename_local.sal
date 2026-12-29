@@ -1,0 +1,238 @@
+namespace lsp.rename_local
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::table
+
+  use lsp::local_scope
+
+  use lsp::local_walk
+
+  use lsp::protocol
+
+  use lsp::resolve
+
+  use lsp::workspace
+
+  private record ParameterRenameTarget
+    declarationRow: Int
+    binding: LocalBinding
+    newName: String
+  end
+
+  private record CallSiteRenameQuery
+    fileIndex: Int
+    target: ParameterRenameTarget
+    skippedPunnedValues: List<Int>
+  end
+
+  private function hasNodeId(values: List<Int>, target: Int) returns Bool
+  do
+    for index in 0..listLength(values)
+      if listGet(values, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function collectSelfPunnedValues(analysis: WorkspaceAnalysis, target: ParameterRenameTarget) returns List<Int>
+    effects [alloc]
+  do
+    var result: List<Int> = listNew()
+    let index = analysis.checked.index
+    let fileRow = listGet(index.files, analysis.targetFile)
+    let source = listGet(analysis.files, analysis.targetFile).text
+    for nodeId in fileRow.firstNode..fileRow.endNode
+      let node = nodeAt(index.tree, nodeId)
+      if nodeTag(node) != tagCall() or bodyTargetOf(analysis, nodeId) != target.declarationRow
+        continue
+      end
+      let argumentList = rightOf(node)
+      for position in nodeExtra(node)..childListLength(index.tree, argumentList)
+        let argumentId = childAt(index.tree, argumentList, position)
+        let argumentNode = nodeAt(index.tree, argumentId)
+        if nodeTag(argumentNode) == tagArgument() and rightOf(argumentNode) == target.binding.symbolId
+          if punnedArgumentColonOffset(index, source, argumentId) >= 0
+            listPush(edit result, leftOf(argumentNode))
+          end
+        end
+      end
+    end
+    return result
+  end
+
+  private function collectCallSiteParameterEdits(
+    analysis: WorkspaceAnalysis,
+    query: CallSiteRenameQuery
+  ) returns List<LspTextEdit>
+    effects [alloc]
+  do
+    var edits: List<LspTextEdit> = listNew()
+    let index = analysis.checked.index
+    let fileRow = listGet(index.files, query.fileIndex)
+    let fileSource = listGet(analysis.files, query.fileIndex).text
+    let targetName = query.target.binding.name
+    let targetLength = stringLength(targetName)
+    for nodeId in fileRow.firstNode..fileRow.endNode
+      let node = nodeAt(index.tree, nodeId)
+      if nodeTag(node) != tagCall() or bodyTargetOf(analysis, nodeId) != query.target.declarationRow
+        continue
+      end
+      let argumentList = rightOf(node)
+      for position in nodeExtra(node)..childListLength(index.tree, argumentList)
+        let argumentId = childAt(index.tree, argumentList, position)
+        let argumentNode = nodeAt(index.tree, argumentId)
+        if nodeTag(argumentNode) != tagArgument() or rightOf(argumentNode) != query.target.binding.symbolId
+          continue
+        end
+        let colonOffset = punnedArgumentColonOffset(index, fileSource, argumentId)
+        if colonOffset >= 0
+          let valueId = leftOf(argumentNode)
+          if query.fileIndex == analysis.targetFile and hasNodeId(query.skippedPunnedValues, valueId)
+            continue
+          end
+          let labelStart = nodeOffset(nodeAt(index.tree, valueId))
+          let replacement = query.target.newName + ": " + targetName
+          let editRange = byteBoundsToLspRange(fileSource, ByteBounds(labelStart, colonOffset + 1))
+          listPush(edit edits, LspTextEdit(editRange, replacement))
+        else
+          let labelStart = argumentLabelStart(fileSource, nodeOffset(argumentNode))
+          let labelEnd = labelStart + targetLength
+          if labelEnd <= stringLength(fileSource) and stringSlice(fileSource, labelStart, labelEnd) == targetName
+            let editRange = byteBoundsToLspRange(fileSource, ByteBounds(labelStart, labelEnd))
+            listPush(edit edits, LspTextEdit(editRange, query.target.newName))
+          end
+        end
+      end
+    end
+    return edits
+  end
+
+  function computeLocalRenameEdits(
+    analysis: WorkspaceAnalysis,
+    offset: Int,
+    newName: String
+  ) returns Option<List<LspFileEdits>>
+    effects [alloc]
+  do
+    let index = analysis.checked.index
+    let enclosing = enclosingDeclarationRow(index, analysis.targetFile, offset)
+    if enclosing <= 0
+      return None
+    end
+    let locals = collectDeclarationLocals(analysis, analysis.targetFile, enclosing)
+    let cursorOccurrence = match localOccurrenceAtOffset(locals, offset)
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    let binding = match localBindingById(locals, cursorOccurrence.bindingId)
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    let conflict = RenameConflictQuery(enclosing, binding.bindingId, newName)
+    if newName != binding.name and hasLocalRenameConflict(analysis, analysis.targetFile, conflict)
+      return None
+    end
+    let source = listGet(analysis.files, analysis.targetFile).text
+    let target = ParameterRenameTarget(binding.parameterDeclaration, binding, newName)
+    let selfPunnedValues = if binding.parameterDeclaration > 0
+      collectSelfPunnedValues(analysis, target)
+    else
+      listNew()
+    end
+    var handledSelfPunned: List<Int> = listNew()
+    var targetEdits: List<LspTextEdit> = listNew()
+    for itemIndex in 0..listLength(locals.occurrences)
+      let occurrence = listGet(locals.occurrences, itemIndex)
+      if occurrence.bindingId == binding.bindingId
+        if binding.parameterDeclaration > 0 and hasNodeId(selfPunnedValues, occurrence.nodeId)
+          listPush(edit handledSelfPunned, occurrence.nodeId)
+          let nameBounds = ByteBounds(occurrence.bounds.startOffset, occurrence.bounds.startOffset + stringLength(binding.name))
+          listPush(edit targetEdits, LspTextEdit(byteBoundsToLspRange(source, nameBounds), newName))
+        else
+          let replacement = occurrence.replacementPrefix + newName
+          listPush(edit targetEdits, LspTextEdit(byteBoundsToLspRange(source, occurrence.bounds), replacement))
+        end
+      end
+    end
+    if listLength(targetEdits) == 0
+      return None
+    end
+    var fileEdits: List<LspFileEdits> = listNew()
+    if binding.parameterDeclaration <= 0
+      listPush(edit fileEdits, LspFileEdits(listGet(analysis.uris, analysis.targetFile), targetEdits))
+      return Some(fileEdits)
+    end
+    for fileIndex in 0..listLength(analysis.files)
+      let callEdits = collectCallSiteParameterEdits(analysis, CallSiteRenameQuery(fileIndex, target, handledSelfPunned))
+      var combined: List<LspTextEdit> = listNew()
+      if fileIndex == analysis.targetFile
+        for editIndex in 0..listLength(targetEdits)
+          listPush(edit combined, listGet(targetEdits, editIndex))
+        end
+      end
+      for editIndex in 0..listLength(callEdits)
+        listPush(edit combined, listGet(callEdits, editIndex))
+      end
+      if listLength(combined) > 0
+        listPush(edit fileEdits, LspFileEdits(listGet(analysis.uris, fileIndex), combined))
+      end
+    end
+    return Some(fileEdits)
+  end
+
+  function computePrepareRename(workspace: WorkspaceState, query: CursorQuery) returns Option<LspRange> effects [alloc]
+  do
+    let analysis = analyzeWorkspace(workspace, query.uri)
+    if analysis.targetFile < 0
+      return None
+    end
+    let source = listGet(analysis.files, analysis.targetFile).text
+    let offset = lspPositionToUtf8Offset(source, query.position)
+    let identifier = match identifierAtOffset(source, offset)
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    if not isValidRenameIdentifier(identifier.name) or identifier.afterDot
+      return None
+    end
+    let index = analysis.checked.index
+    let directDeclaration = declarationAtCursor(analysis, analysis.targetFile, identifier)
+    let tokenRange = byteBoundsToLspRange(source, ByteBounds(identifier.startOffset, identifier.endOffset))
+    if directDeclaration == 0 and not identifier.afterDoubleColon
+      let enclosing = enclosingDeclarationRow(index, analysis.targetFile, offset)
+      if enclosing > 0
+        let locals = collectDeclarationLocals(analysis, analysis.targetFile, enclosing)
+        if isSome(localOccurrenceAtOffset(locals, offset))
+          return Some(tokenRange)
+        end
+      end
+    end
+    let resolved = resolveNodeAtIdentifier(analysis, analysis.targetFile, identifier)
+    if resolved.fieldRow > 0 or resolved.variantRow > 0
+      return None
+    end
+    let targetDeclaration = if directDeclaration > 0
+      directDeclaration
+    else
+      resolved.declarationRow
+    end
+    if targetDeclaration > 0
+      if index.builtins.firstDeclaration > 0 and targetDeclaration >= index.builtins.firstDeclaration
+        return None
+      end
+      return Some(tokenRange)
+    end
+    return None
+  end
+end

@@ -1,0 +1,377 @@
+namespace lsp.local_scope
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat::words
+
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::table
+
+  use lsp::protocol
+
+  use lsp::workspace
+
+  record LocalBinding
+    bindingId: Int
+    declarationNode: Int
+    symbolId: Int
+    name: String
+    nameBounds: ByteBounds
+    valueType: Int
+    groupId: Int
+    parameterDeclaration: Int
+  end
+
+  record LocalOccurrence
+    bindingId: Int
+    nodeId: Int
+    bounds: ByteBounds
+    replacementPrefix: String
+    isDefinition: Bool
+  end
+
+  record ReferenceSite
+    nodeId: Int
+    bounds: ByteBounds
+    prefix: String
+  end
+
+  record LocalScopeResult
+    bindings: List<LocalBinding>
+    occurrences: List<LocalOccurrence>
+    hasConflict: Bool
+  end
+
+  record ParameterListTarget
+    declarationRow: Int
+    listId: Int
+    isFunction: Bool
+  end
+
+  record RenameConflictQuery
+    declarationRow: Int
+    targetBindingId: Int
+    newName: String
+  end
+
+  record ScopeEntry
+    bindingId: Int
+    symbolId: Int
+    name: String
+    groupId: Int
+  end
+
+  record LocalWalker
+    analysis: WorkspaceAnalysis
+    fileIndex: Int
+    source: String
+    bindings: List<LocalBinding>
+    occurrences: List<LocalOccurrence>
+    scope: List<ScopeEntry>
+    nextBindingId: Int
+    nextGroupId: Int
+    conflictTarget: Int
+    conflictGroup: Int
+    conflictName: String
+    hasConflict: Bool
+  end
+
+  function emptyLocalScopeResult() returns LocalScopeResult effects [alloc]
+  do
+    return LocalScopeResult(listNew(), listNew(), false)
+  end
+
+  function isReservedKeyword(name: String) returns Bool effects [alloc]
+  do
+    let reserved = words("unit record must choice function returns extern effects none requires ensures do end let mut if else match case while return read edit take true false and or not as old try for break continue")
+    return listHas(reserved, name)
+  end
+
+  function isValidRenameIdentifier(name: String) returns Bool effects [alloc]
+  do
+    if name == "_" or not isValidIdentifier(name)
+      return false
+    end
+    return not isReservedKeyword(name)
+  end
+
+  function bodyTargetOf(analysis: WorkspaceAnalysis, nodeId: Int) returns Int
+  do
+    let slot = nodeSlot(analysis.checked.bodies.firstNode, nodeId)
+    if slot <= 0 or slot >= listLength(analysis.checked.bodies.nodeTargets)
+      return 0
+    end
+    return listGet(analysis.checked.bodies.nodeTargets, slot) as Int
+  end
+
+  function bodyTypeOf(analysis: WorkspaceAnalysis, nodeId: Int) returns Int
+  do
+    let slot = nodeSlot(analysis.checked.bodies.firstNode, nodeId)
+    if slot <= 0 or slot >= listLength(analysis.checked.bodies.nodeTypes)
+      return 0
+    end
+    return listGet(analysis.checked.bodies.nodeTypes, slot) as Int
+  end
+
+  function skipTrivia(source: String, offset: Int) returns Int
+  do
+    let limit = stringLength(source)
+    var cursor = min(max(offset, 0), limit)
+    while cursor < limit
+      let byte = stringByteAt(source, cursor)
+      if byte == 32 or byte == 9 or byte == 10 or byte == 13
+        cursor = cursor + 1
+      else if byte == 45 and cursor + 1 < limit and stringByteAt(source, cursor + 1) == 45
+        cursor = cursor + 2
+        while cursor < limit and stringByteAt(source, cursor) != 10
+          cursor = cursor + 1
+        end
+      else
+        break
+      end
+    end
+    return cursor
+  end
+
+  function argumentLabelStart(source: String, offset: Int) returns Int effects [alloc]
+  do
+    let limit = stringLength(source)
+    let cursor = min(max(offset, 0), limit)
+    var wordEnd = cursor
+    while wordEnd < limit and isIdentifierByte(stringByteAt(source, wordEnd))
+      wordEnd = wordEnd + 1
+    end
+    let word = stringSlice(source, cursor, wordEnd)
+    if word == "read" or word == "edit" or word == "take"
+      return skipTrivia(source, wordEnd)
+    end
+    return cursor
+  end
+
+  function punnedArgumentColonOffset(index: FlatIndex, source: String, argumentNodeId: Int) returns Int effects [alloc]
+  do
+    let argumentNode = nodeAt(index.tree, argumentNodeId)
+    if nodeTag(argumentNode) != tagArgument()
+      return -1
+    end
+    let valueId = leftOf(argumentNode)
+    let labelSymbol = rightOf(argumentNode)
+    if labelSymbol == 0 or valueId == 0
+      return -1
+    end
+    let valueNode = nodeAt(index.tree, valueId)
+    if nodeTag(valueNode) != tagName() or hasFlag(valueNode, flagQualified()) or rightOf(valueNode) != labelSymbol
+      return -1
+    end
+    let labelStart = argumentLabelStart(source, nodeOffset(argumentNode))
+    if nodeOffset(valueNode) != labelStart
+      return -1
+    end
+    let name = symbolText(index.types.names, labelSymbol)
+    let colonOffset = skipTrivia(source, labelStart + stringLength(name))
+    if colonOffset >= stringLength(source) or stringByteAt(source, colonOffset) != 58
+      return -1
+    end
+    return colonOffset
+  end
+
+  function skipLeadingWord(source: String, offset: Int) returns Int
+  do
+    let limit = stringLength(source)
+    var cursor = min(max(offset, 0), limit)
+    while cursor < limit and isIdentifierByte(stringByteAt(source, cursor))
+      cursor = cursor + 1
+    end
+    while cursor < limit and (stringByteAt(source, cursor) == 32 or stringByteAt(source, cursor) == 9)
+      cursor = cursor + 1
+    end
+    return cursor
+  end
+
+  function findBindingBounds(source: String, hintOffset: Int, name: String) returns ByteBounds effects [alloc]
+  do
+    let afterFirst = skipLeadingWord(source, hintOffset)
+    let firstWord = stringSlice(source, min(max(hintOffset, 0), stringLength(source)), afterFirst)
+    var searchStart = afterFirst
+    if startsWith(firstWord, "ghost")
+      searchStart = skipLeadingWord(source, afterFirst)
+    end
+    return findNameOffsetInLine(source, searchStart, name)
+  end
+
+  function findSelectBinderBounds(source: String, hintOffset: Int, name: String) returns ByteBounds effects [alloc]
+  do
+    let lineEnd = lineEndOffset(source, hintOffset)
+    var cursor = min(max(hintOffset, 0), lineEnd)
+    while cursor + 1 < lineEnd
+      if stringByteAt(source, cursor) == 61 and stringByteAt(source, cursor + 1) == 62
+        return findNameOffsetInLine(source, cursor + 2, name)
+      end
+      cursor = cursor + 1
+    end
+    return findNameOffsetInLine(source, hintOffset, name)
+  end
+
+  function findParameterBounds(source: String, hintOffset: Int, name: String) returns ByteBounds effects [alloc]
+  do
+    let limit = stringLength(source)
+    var cursor = min(max(hintOffset, 0), limit)
+    let nextCursor = skipLeadingWord(source, cursor)
+    let leading = trimLeftSpaces(stringSlice(source, cursor, nextCursor))
+    if leading == "read " or leading == "edit " or leading == "take " or leading == "read\t" or leading == "edit\t" or leading == "take\t"
+      cursor = nextCursor
+    end
+    return findNameOffsetInLine(source, cursor, name)
+  end
+
+  function newLocalWalker(analysis: WorkspaceAnalysis, fileIndex: Int, conflict: RenameConflictQuery) returns LocalWalker
+    effects [alloc]
+  do
+    let source = listGet(analysis.files, fileIndex).text
+    return LocalWalker(analysis, fileIndex, source, listNew(), listNew(), listNew(), 1, 1, conflict.targetBindingId, 0, conflict.newName, false)
+  end
+
+  function allocateGroupId(edit walker: LocalWalker) returns Int
+  do
+    let allocated = walker.nextGroupId
+    walker.nextGroupId = allocated + 1
+    return allocated
+  end
+
+  function truncateScope(edit walker: LocalWalker, savedCount: Int) effects [alloc]
+  do
+    while listLength(walker.scope) > savedCount
+      let _ = listPop(edit walker.scope)
+    end
+  end
+
+  function scopeIndexBySymbol(walker: LocalWalker, symbolId: Int) returns Int
+  do
+    var cursor = listLength(walker.scope)
+    while cursor > 0
+      cursor = cursor - 1
+      if listGet(walker.scope, cursor).symbolId == symbolId
+        return cursor
+      end
+    end
+    return -1
+  end
+
+  function scopeIndexByName(walker: LocalWalker, name: String) returns Int
+  do
+    var cursor = listLength(walker.scope)
+    while cursor > 0
+      cursor = cursor - 1
+      if listGet(walker.scope, cursor).name == name
+        return cursor
+      end
+    end
+    return -1
+  end
+
+  function scopeIndexByBinding(walker: LocalWalker, bindingId: Int) returns Int
+  do
+    var cursor = listLength(walker.scope)
+    while cursor > 0
+      cursor = cursor - 1
+      if listGet(walker.scope, cursor).bindingId == bindingId
+        return cursor
+      end
+    end
+    return -1
+  end
+
+  function registerBinding(edit walker: LocalWalker, binding: LocalBinding, prefix: String) returns Int effects [alloc]
+  do
+    if binding.symbolId == 0 or binding.symbolId == wordUnderscore() or binding.name == "" or binding.name == "_"
+      return 0
+    end
+    let assignedId = walker.nextBindingId
+    walker.nextBindingId = assignedId + 1
+    if walker.conflictTarget > 0
+      if assignedId == walker.conflictTarget
+        walker.conflictGroup = binding.groupId
+      end
+      if binding.groupId > 0 and binding.name == walker.conflictName and walker.conflictGroup == binding.groupId and assignedId != walker.conflictTarget
+        walker.hasConflict = true
+      end
+      if binding.groupId > 0 and assignedId == walker.conflictTarget
+        for index in 0..listLength(walker.scope)
+          let existing = listGet(walker.scope, index)
+          if existing.groupId == binding.groupId and existing.name == walker.conflictName
+            walker.hasConflict = true
+          end
+        end
+      end
+    end
+    let stored = LocalBinding(assignedId, binding.declarationNode, binding.symbolId, binding.name, binding.nameBounds, binding.valueType, binding.groupId, binding.parameterDeclaration)
+    listPush(edit walker.bindings, stored)
+    listPush(edit walker.scope, ScopeEntry(assignedId, binding.symbolId, binding.name, binding.groupId))
+    listPush(edit walker.occurrences, LocalOccurrence(assignedId, binding.declarationNode, binding.nameBounds, prefix, true))
+    return assignedId
+  end
+
+  function bindKeywordLocal(edit walker: LocalWalker, nodeId: Int, symbolId: Int) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    let name = symbolText(index.types.names, symbolId)
+    let bounds = findBindingBounds(walker.source, nodeOffset(nodeAt(index.tree, nodeId)), name)
+    let valueType = bodyTypeOf(walker.analysis, nodeId)
+    let _ = registerBinding(edit walker, LocalBinding(0, nodeId, symbolId, name, bounds, valueType, 0, 0), "")
+  end
+
+  function recordReference(edit walker: LocalWalker, site: ReferenceSite) effects [alloc]
+  do
+    let index = walker.analysis.checked.index
+    let node = nodeAt(index.tree, site.nodeId)
+    let symbolId = rightOf(node)
+    let name = symbolText(index.types.names, symbolId)
+    let resolvedIndex = scopeIndexBySymbol(walker, symbolId)
+    if walker.conflictTarget > 0
+      if resolvedIndex >= 0 and listGet(walker.scope, resolvedIndex).bindingId == walker.conflictTarget
+        let shadowIndex = scopeIndexByName(walker, walker.conflictName)
+        if shadowIndex > resolvedIndex
+          walker.hasConflict = true
+        end
+      else if name == walker.conflictName
+        let targetIndex = scopeIndexByBinding(walker, walker.conflictTarget)
+        if targetIndex >= 0 and (resolvedIndex < 0 or targetIndex > resolvedIndex)
+          walker.hasConflict = true
+        end
+      end
+      return
+    end
+    if resolvedIndex >= 0
+      let entry = listGet(walker.scope, resolvedIndex)
+      listPush(edit walker.occurrences, LocalOccurrence(entry.bindingId, site.nodeId, site.bounds, site.prefix, false))
+    end
+  end
+
+  function localOccurrenceAtOffset(result: LocalScopeResult, offset: Int) returns Option<LocalOccurrence>
+  do
+    for index in 0..listLength(result.occurrences)
+      let item = listGet(result.occurrences, index)
+      if offset >= item.bounds.startOffset and offset <= item.bounds.endOffset
+        return Some(item)
+      end
+    end
+    return None
+  end
+
+  function localBindingById(result: LocalScopeResult, bindingId: Int) returns Option<LocalBinding>
+  do
+    for index in 0..listLength(result.bindings)
+      let item = listGet(result.bindings, index)
+      if item.bindingId == bindingId
+        return Some(item)
+      end
+    end
+    return None
+  end
+end

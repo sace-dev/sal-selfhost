@@ -41,7 +41,9 @@ def main():
             wrapper.write_text(WRAPPER.format(python=sys.executable, clang=shutil.which("clang"),
                                               attribute=attribute, kind=kind), encoding="utf-8")
             wrapper.chmod(0o755)
-            env = {**environment, "HOME": str(folder), "XDG_CACHE_HOME": str(folder / "cache"), "TMPDIR": str(folder), "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+            san_cache = Path(os.environ["SAL_SANITIZER_CACHE_DIR"]) / attribute if os.environ.get("SAL_SANITIZER_CACHE_DIR") else folder / "cache"
+            san_cache.mkdir(parents=True, exist_ok=True)
+            env = {**environment, "HOME": str(folder), "XDG_CACHE_HOME": str(san_cache), "TMPDIR": str(folder), "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
             res = invoke([compiler, "test", "--native", "--filter", "runtime::sal::rt_", *TEST_FILES], env, cwd=ROOT)
             failures += res.returncode != 0
             print(f"{'FAIL' if res.returncode else 'PASS'} pure-SAL runtime tests ({kind})")

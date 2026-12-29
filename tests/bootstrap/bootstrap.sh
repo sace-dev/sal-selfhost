@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 die() { echo "bootstrap: $*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
-usage: bash tests/bootstrap/bootstrap.sh [--seed SEED] [--fast-stage1] [--skip-rungs] [--dry-run]
+usage: bash tests/bootstrap/bootstrap.sh [--seed SEED] [--obj-cache DIR] [--fast-stage1] [--skip-rungs] [--dry-run]
   --seed SEED       the sal3 seed to start from (default: $SAL3_SEED, then sal3 on
                     PATH, then ~/.local/bin/sal3; --from-sal2 is kept as a legacy alias)
   --skip-rungs      stop at the fixed point, without the probe and the oracle
@@ -17,6 +17,7 @@ EOF
 }
 
 seed=${SAL3_SEED:-}
+obj_cache=${SAL_OBJ_CACHE_DIR:-}
 skip_rungs=false
 fast_stage1=false
 dry=false
@@ -24,6 +25,11 @@ while (($#)); do
     case $1 in
         --dry-run) dry=true ;;
         --fast-stage1) fast_stage1=true ;;
+        --obj-cache)
+            (($# >= 2)) && [[ -n $2 ]] || { usage >&2; exit 2; }
+            shift
+            obj_cache=$1
+            ;;
         --seed|--from-sal2)
             (($# >= 2)) && [[ -n $2 ]] || { usage >&2; exit 2; }
             shift
@@ -197,15 +203,44 @@ clear_stage() {
 }
 
 link_stage() {
-    local folder=$1 opt_flag=${2:--O2} stage_lto=${3-$lto}
+    local folder=$1 opt_flag=${2:--O2} stage_lto=${3-$lto} used_dir=""
+    if [[ -n $obj_cache ]]; then
+        mkdir -p "$obj_cache"
+        used_dir="$work/used_${folder##*/}"
+        rm -rf "$used_dir"
+        mkdir -p "$used_dir"
+    fi
     # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
     printf '%s\n' "$folder"/*.ll "$bridge" | xargs -P "$jobs" -n 1 bash -c '
-        case $4 in
-            *.ll) clang ${1:+"$1"} -Wall -Wextra -Werror "$2" -x ir -c - -o "${4%.ll}.o" < "$4" ;;
-            *.c)  name=${4##*/}
-                  clang ${1:+"$1"} -Wall -Wextra -Werror "$2" -std=c11 -pthread -DSAL_SELFHOST -c "$4" -o "$3/${name%.c}.o" ;;
+        set -euo pipefail
+        stage_lto=$1 opt_flag=$2 folder=$3 obj_cache=$4 used_dir=$5 meta=$6 hash_cmd=$7 target=$8
+        case $target in
+            *.ll)
+                out=${target%.ll}.o
+                if [[ -n $obj_cache ]]; then
+                    file_hash=$($hash_cmd < "$target" | awk "{print \$1}")
+                    key=$(printf "%s\n%s\n" "$meta" "$file_hash" | $hash_cmd | awk "{print \$1}")
+                    [[ -n $file_hash && -n $key ]] || exit 1
+                    cached="$obj_cache/$key.o"
+                    : > "$used_dir/$key"
+                    if [[ -f $cached ]]; then
+                        cp "$cached" "$out"
+                        exit 0
+                    fi
+                    clang ${stage_lto:+"$stage_lto"} -Wall -Wextra -Werror "$opt_flag" -x ir -c - -o "$out" < "$target"
+                    tmp="$obj_cache/$key.tmp.$$"
+                    cp "$out" "$tmp" && mv -f "$tmp" "$cached"
+                else
+                    clang ${stage_lto:+"$stage_lto"} -Wall -Wextra -Werror "$opt_flag" -x ir -c - -o "$out" < "$target"
+                fi
+                ;;
+            *.c)
+                name=${target##*/}
+                clang ${stage_lto:+"$stage_lto"} -Wall -Wextra -Werror "$opt_flag" -std=c11 -pthread -DSAL_SELFHOST -c "$target" -o "$folder/${name%.c}.o"
+                ;;
         esac
-    ' _ "$stage_lto" "$opt_flag" "$folder"
+    ' _ "$stage_lto" "$opt_flag" "$folder" "$obj_cache" "$used_dir" \
+        "${clang_ver}|${host_triple}|${opt_flag}|${stage_lto}" "$hash_tool"
     (cd "$folder" && clang ${stage_lto:+"$stage_lto"} ${linker:+"$linker"} "$opt_flag" -pthread ./*.o -lm -o compiler)
 }
 split_shards() {
@@ -363,7 +398,15 @@ for candidate in -fuse-ld=lld ""; do
         fi
     done
 done
-echo "Bootstrap optimization: -O2 ${lto:-without LTO} $linker"
+if [[ -z $linker ]] && clang -Werror -fuse-ld=lld -x c - -o "$work/probe" <<< "int main(void) { return 0; }" >/dev/null 2>&1; then
+    linker=-fuse-ld=lld
+fi
+clang_ver=$(clang --version | head -n 1)
+hash_tool=sha256sum
+if ! command -v sha256sum >/dev/null 2>&1; then
+    hash_tool="shasum -a 256"
+fi
+echo "Bootstrap optimization: -O2 ${lto:-without LTO} $linker${obj_cache:+ (obj-cache: $obj_cache)}"
 
 compiler=$seed
 if ! can_emit_slab "$compiler"; then
@@ -390,6 +433,14 @@ if ! same_modules sal3 sal4; then
     build_stage ./build/sal3 sal4
 fi
 compare_stages sal3 sal4
+if [[ -n $obj_cache && "${SAL_OBJ_CACHE_PRUNE:-0}" == "1" && -d "$work/used_sal4" ]]; then
+    rm -f "$obj_cache"/*.tmp.*
+    for cached_obj in "$obj_cache"/*.o; do
+        [[ -e $cached_obj ]] || continue
+        stem=${cached_obj##*/}
+        [[ -e "$work/used_sal4/${stem%.o}" ]] || rm -f "$cached_obj"
+    done
+fi
 if $skip_rungs; then exit 0; fi
 probe_list_match ./build/sal3
 bash tests/oracle/run_oracle.sh --mode run --compiler ./build/sal3

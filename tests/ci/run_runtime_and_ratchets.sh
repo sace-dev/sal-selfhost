@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export ASAN_OPTIONS=detect_leaks=1
+export SAL_SANITIZER_CACHE_DIR="${SAL_SANITIZER_CACHE_DIR:-$HOME/.cache/sal-sanitizers}"
 
 echo "=== Pure-SAL runtime tests (native + ASan+UBSan+LSan and TSan) ==="
 ./build/sal3 test --native --filter runtime::sal::rt_ \

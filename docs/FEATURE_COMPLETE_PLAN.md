@@ -2,7 +2,7 @@
 
 > **Goal:** Take SAL from a verified, self-hosting systems compiler to a **100% feature-complete, daily-driver language**—combining **Gleam + Zig simplicity**, **C/Rust native speed**, **built-in formal verification**, and **modern developer ergonomics** across macOS, Linux, Windows, Web/WASM, mobile, and embedded targets.
 >
-> *Companion documents:* [`TENETS.md`](./TENETS.md), [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md) (strictly audited 13-backend capability matrix), [`DEFERRED_TO_SAL2.md`](./DEFERRED_TO_SAL2.md), [`GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md), and the 5 field guides (`RUST_BRAIN.md`, `C_BRAIN.md`, `GO_BRAIN.md`, `PYTHON_BRAIN.md`, `TS_BRAIN.md`).
+> *Companion documents:* [`TENETS.md`](./TENETS.md), [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md) (strictly audited 13-backend capability matrix), [`ROADMAP.md`](./ROADMAP.md), [`GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md), and the 5 field guides (`RUST_BRAIN.md`, `C_BRAIN.md`, `GO_BRAIN.md`, `PYTHON_BRAIN.md`, `TS_BRAIN.md`).
 
 ---
 
@@ -27,7 +27,7 @@ Every core milestone in this plan (`F0`–`F5` and `G0`–`G5`) has landed in `s
 | **F2 — Developer Experience** | **Complete** | DWARF `-g` + symbolicated traps, `sal lsp` + VS Code/Zed extensions, `sal pkg` + Cloudflare R2/D1 registry, `sal doc`, `sal repl` | Ongoing LSP incremental tuning & registry rollout |
 | **F3 — Standard Library** | **Complete** | 155 prod / 68 test stdlib files covering formats, compression/archives, HTTP/2, WS, DNS, PQ TLS 1.3, `sync`, `path`/`args`, `tensor`, `ai/*`, `gpu/*` | Continuous fuzzing & live interop benchmarks |
 | **F4 — Platforms & Distribution** | **Complete** | Pure-SAL Win32/IOCP + Win64 fibers, WASM JSPI fibers + `sal-web`, cross-compile bundler, Homebrew/Winget, `sal-lang.org` + installers | Apple notarization secrets in live release runs |
-| **F5 — Throughput & Formal Polish** | **Complete** | Inline headers (`D12`), Tarjan SCC + `LineOffsetIndex` (`D13`), parallel shard emitter (`D14`), VOPR `sim_faults.sal`, D2/D3/D4/D8/D9 | Const-generic `Simd<T, N>` & `bv_decide` automation (`DEFERRED_TO_SAL2.md`) |
+| **F5 — Throughput & Formal Polish** | **Complete** | Inline headers (`D12`), Tarjan SCC + `LineOffsetIndex` (`D13`), parallel shard emitter (`D14`), VOPR `sim_faults.sal`, D2/D3/D4/D8/D9 | Const-generic `Simd<T, N>` & `bv_decide` automation ([`ROADMAP.md`](./ROADMAP.md)) |
 | **G0–G5 — Unified GPU Stack** | **Complete** | Unified math, `gpu_layout`, barrier uniformity, GPU-VM, `stdlib/gpu` (easy/compute/canvas/scene), direct SPIR-V 1.6 + Vulkan 1.3, Apple MSL 3.1 + Metal 3, RT/Mesh/CoopMat/Graph/Profiler, iOS/Android bundlers | Wire `spirv`/`msl` directly into `sal emit` CLI (`shell/emit_targets.sal`) |
 
 ---

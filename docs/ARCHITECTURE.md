@@ -27,10 +27,9 @@ sal-selfhost/
   sace.toml
   docs/
     ARCHITECTURE.md           # This document
-    ROADMAP.md                # Completed Waves 0–6 historical record
+    ROADMAP.md                # Open SAL v2.0 roadmap & completed Waves 0–6 / D1–D16 ledger
     FEATURE_COMPLETE_PLAN.md  # Active forward feature roadmap
     GPU_ARCHITECTURE_PLAN.md  # Active unified GPU roadmap
-    DEFERRED_TO_SAL2.md       # Post-bootstrap / sal2 upgrade backlog
     TENETS.md                 # Core tenets, hard nos, proposal gate
     spec/
       GRAMMAR.md              # Tokens, operator precedence, syntax
