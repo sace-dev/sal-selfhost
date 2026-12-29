@@ -1,0 +1,412 @@
+namespace shell.native_entry
+  use shell::object_cache
+
+  use shell::standard_library
+
+  use shell::symbol_cache
+
+  use util::text
+
+  -- Compiles one batch of symbol LLVM units, hitting the content-addressed object cache on
+  -- unchanged units and atomically populating `<cache>/<key>.o` + `.sha256` on misses.
+  private function compileCachedSymbolBatch(
+    edit session: SymbolSession,
+    objects: List<SymbolObject>,
+    texts: List<String>
+  ) returns Bool
+    effects [alloc, ffi]
+  do
+    let flags = codeFlags(session.build)
+    let cacheEnabled = not session.objectCache.disabled and session.objectCache.folder != ""
+    let processId = currentProcessId()
+    var commands: List<HostCommand> = listNew()
+    var keys: List<String> = listNew()
+    var pending: List<PendingCachedCompile> = listNew()
+    for position in 0..listLength(objects)
+      let object = listGet(objects, position)
+      let llvmText = listGet(texts, position)
+      let staged = stagedObject(session.store, object.objectKey)
+      listPush(edit keys, object.objectKey)
+      if cacheEnabled
+        let cacheKey = sessionCacheKey(session.objectCache, flags, llvmText)
+        let cachedPath = objectCacheEntryPath(session.objectCache.folder, cacheKey)
+        if not session.objectCache.bypass and isVerifiedCachedObject(cachedPath)
+          if copyVerifiedObjectAtomic(cachedPath, staged)
+            session.store.isUsed = true
+            session.objectCache.usedCache = true
+            continue
+          end
+        end
+        let temporaryPath = objectCacheTemporaryPath(session.objectCache.folder, cacheKey, CacheStageSlot(processId, position))
+        listPush(edit commands, compileText(CompileTask(flags, llvmText, temporaryPath)))
+        listPush(edit pending, PendingCachedCompile(temporaryPath, cachedPath, staged, position))
+        listPush(edit session.report.compiled, object.name)
+      else
+        listPush(edit commands, compileText(CompileTask(flags, llvmText, staged)))
+        listPush(edit session.report.compiled, object.name)
+      end
+    end
+    if listLength(commands) > 0 and not runSymbolStep(edit session, commands)
+      cleanupPendingCompiles(pending)
+      return false
+    end
+    for index in 0..listLength(pending)
+      let item = listGet(pending, index)
+      if commitCachedObjectAtomic(item.temporaryPath, item.cachedPath)
+        if not copyVerifiedObjectAtomic(item.cachedPath, item.destinationPath)
+          cleanupPendingCompilesFrom(pending, index + 1)
+          session.report.failure = "cannot copy cached object " + item.cachedPath
+          return false
+        end
+      else if not fallbackStageTemporaryObject(item.temporaryPath, item.destinationPath)
+        cleanupPendingCompilesFrom(pending, index)
+        session.report.failure = "cannot stage compiled object " + item.destinationPath
+        return false
+      end
+    end
+    return storeObjects(edit session, keys)
+  end
+
+  -- Compiles a single standalone `.ll -> .o` unit (e.g. `--no-runtime -o out.o`) through the object cache.
+  private function compileCachedSingleObject(edit session: SymbolSession, task: CompileTask) returns Bool effects [alloc, ffi]
+  do
+    if session.objectCache.disabled or session.objectCache.folder == ""
+      var compiles: List<HostCommand> = listNew()
+      listPush(edit compiles, compileText(task))
+      return runSymbolStep(edit session, compiles)
+    end
+    let cacheKey = sessionCacheKey(session.objectCache, task.flags, task.source)
+    let cachedPath = objectCacheEntryPath(session.objectCache.folder, cacheKey)
+    if not session.objectCache.bypass and isVerifiedCachedObject(cachedPath)
+      if copyVerifiedObjectAtomic(cachedPath, task.object)
+        session.objectCache.usedCache = true
+        return true
+      end
+    end
+    let temporaryPath = objectCacheTemporaryPath(session.objectCache.folder, cacheKey, CacheStageSlot(currentProcessId(), 0))
+    var compiles: List<HostCommand> = listNew()
+    listPush(edit compiles, compileText(CompileTask(task.flags, task.source, temporaryPath)))
+    if not runSymbolStep(edit session, compiles)
+      let _ = removeObjectFileQuietly(temporaryPath)
+      return false
+    end
+    if commitCachedObjectAtomic(temporaryPath, cachedPath)
+      if copyVerifiedObjectAtomic(cachedPath, task.object)
+        return true
+      end
+      session.report.failure = "cannot copy cached object " + cachedPath
+      return false
+    end
+    if fallbackStageTemporaryObject(temporaryPath, task.object)
+      return true
+    end
+    session.report.failure = "cannot write compiled object " + task.object
+    return false
+  end
+
+  private function collectRuntimeSources(session: SymbolSession, runnerSources: List<String>) returns List<String>
+    effects [alloc, ffi]
+  do
+    var paths: List<String> = listNew()
+    match runtimeStageTargets(session.build.executablePath, session.target.triple)
+      case None
+        return paths
+      case Some(targets)
+        for index in 0..listLength(targets)
+          let sources = listGet(targets, index).sources
+          for sourceIndex in 0..listLength(sources)
+            listPush(edit paths, listGet(sources, sourceIndex))
+          end
+        end
+    end
+    for index in 0..listLength(runnerSources)
+      listPush(edit paths, listGet(runnerSources, index))
+    end
+    return paths
+  end
+
+  private function collectTestRuntimeSources(build: TestBuild) returns List<String> effects [alloc, ffi]
+  do
+    var paths: List<String> = listNew()
+    match runtimeStageTargets(build.executablePath, build.triple)
+      case None
+        return paths
+      case Some(targets)
+        for index in 0..listLength(targets)
+          let sources = listGet(targets, index).sources
+          for sourceIndex in 0..listLength(sources)
+            listPush(edit paths, listGet(sources, sourceIndex))
+          end
+        end
+    end
+    let runnerSources = abiRuntimeSources(build.executablePath, "rt_test_runner")
+    for index in 0..listLength(runnerSources)
+      listPush(edit paths, listGet(runnerSources, index))
+    end
+    return paths
+  end
+
+  private function testRuntimeObjectCachePath(build: TestBuild, cache: ObjectCacheSession) returns String effects [alloc, ffi]
+  do
+    if cache.disabled or cache.folder == ""
+      return ""
+    end
+    let sourceDigest = hashRuntimeSourcePaths(collectTestRuntimeSources(build))
+    if sourceDigest == ""
+      return ""
+    end
+    let flags = "test-runtime:-x ir -O2 --target=" + build.triple
+    let key = sessionCacheKey(cache, flags, "test-runtime\n" + sourceDigest)
+    return objectCacheEntryPath(cache.folder, key)
+  end
+
+  private function publishJoinedTestRuntime(joinedPath: String, cachedPath: String) effects [alloc, ffi]
+  do
+    if cachedPath == ""
+      return
+    end
+    let temporaryPath = cachedPath + ".tmp." + integerText(currentProcessId()) + ".rt"
+    if nativeKeepFile(asStrSlice(joinedPath), asStrSlice(temporaryPath)) == 0
+      let _ = removeObjectFileQuietly(temporaryPath)
+      return
+    end
+    if not commitCachedObjectAtomic(temporaryPath, cachedPath)
+      let _ = removeObjectFileQuietly(temporaryPath)
+    end
+  end
+
+  private function devRuntimeCacheKey(session: SymbolSession, unitLabel: String, runnerSources: List<String>) returns String
+    effects [alloc, ffi]
+  do
+    if session.objectCache.disabled or session.objectCache.folder == ""
+      return ""
+    end
+    return runtimeObjectCacheKey(session, unitLabel, hashRuntimeSourcePaths(collectRuntimeSources(session, runnerSources)))
+  end
+
+  private function runtimeObjectCacheKey(session: SymbolSession, unitLabel: String, sourceDigest: String) returns String
+    effects [alloc]
+  do
+    if sourceDigest == ""
+      return ""
+    end
+    let runtimeFlags = if session.build.isRelease
+      "runtime-release:-x ir " + codeFlags(session.build) + " --target=" + session.target.triple
+    else
+      "runtime-standard:-x ir -O2 --target=" + session.target.triple
+    end
+    let payload = unitLabel + "\n" + sourceDigest
+    let input = ObjectCacheKeyInput(session.objectCache.compilerStamp, session.objectCache.policyDigest, session.objectCache.targetTriple, runtimeFlags, session.objectCache.sanitizerFlags, session.objectCache.clangIdentity, payload)
+    return computeObjectCacheKey(input)
+  end
+
+  -- Looks up a precompiled pure-SAL runtime unit in the shared object cache using full SHA-256 verification.
+  private function lookupCachedRuntimeObject(edit session: SymbolSession, cacheKey: String, destinationPath: String) returns Bool
+    effects [alloc, ffi]
+  do
+    if session.objectCache.disabled or session.objectCache.folder == "" or session.objectCache.bypass or cacheKey == ""
+      return false
+    end
+    let cachedPath = objectCacheEntryPath(session.objectCache.folder, cacheKey)
+    if not isVerifiedCachedObject(cachedPath)
+      return false
+    end
+    if not copyVerifiedObjectAtomic(cachedPath, destinationPath)
+      return false
+    end
+    session.store.isUsed = true
+    session.objectCache.usedCache = true
+    return true
+  end
+
+  private function publishCachedRuntimeObject(session: SymbolSession, cacheKey: String, sourcePath: String) effects [alloc, ffi]
+  do
+    if session.objectCache.disabled or session.objectCache.folder == "" or cacheKey == ""
+      return
+    end
+    let cachedPath = objectCacheEntryPath(session.objectCache.folder, cacheKey)
+    let temporaryPath = objectCacheTemporaryPath(session.objectCache.folder, cacheKey, CacheStageSlot(currentProcessId(), 9999))
+    if nativeKeepFile(asStrSlice(sourcePath), asStrSlice(temporaryPath)) == 0
+      let _ = removeObjectFileQuietly(temporaryPath)
+      return
+    end
+    if not commitCachedObjectAtomic(temporaryPath, cachedPath)
+      let _ = removeObjectFileQuietly(temporaryPath)
+    end
+  end
+
+  private function reuseCachedRuntimeObject(edit session: SymbolSession, runtimeKey: String, cacheKey: String) returns Bool
+    effects [alloc, ffi]
+  do
+    let destination = stagedObject(session.store, runtimeKey)
+    if not lookupCachedRuntimeObject(edit session, cacheKey, destination)
+      return false
+    end
+    return storeObjects(edit session, oneText(runtimeKey))
+  end
+
+  private function storeAndPublishRuntimeObject(edit session: SymbolSession, runtimeKey: String, cacheKey: String) returns Bool
+    effects [alloc, ffi]
+  do
+    if not storeObjects(edit session, oneText(runtimeKey))
+      return false
+    end
+    publishCachedRuntimeObject(session, cacheKey, symbolObjectPath(session.build.cacheFolder, runtimeKey))
+    return true
+  end
+
+  private record TestUnitCompileInput
+    flags: String
+    sourcePath: String
+    objectPath: String
+    stageSlot: CacheStageSlot
+  end
+
+  private function queueCachedTestFile(
+    edit cache: ObjectCacheSession,
+    target: TestUnitCompileInput,
+    edit commands: List<HostCommand>
+  ) returns Option<PendingCachedCompile>
+    effects [alloc, ffi]
+  do
+    let cacheEnabled = not cache.disabled and cache.folder != ""
+    let sourceHandle = if cacheEnabled
+      nativeReadFile(asStrSlice(target.sourcePath))
+    else
+      0
+    end
+    if cacheEnabled and sourceHandle != 0
+      let sourceText = nativeText(sourceHandle)
+      let cacheKey = sessionCacheKey(cache, target.flags, sourceText)
+      let cachedPath = objectCacheEntryPath(cache.folder, cacheKey)
+      if not cache.bypass and isVerifiedCachedObject(cachedPath)
+        cache.usedCache = true
+        return Some(PendingCachedCompile("", cachedPath, target.objectPath, target.stageSlot.slotIndex))
+      end
+      let temporaryPath = objectCacheTemporaryPath(cache.folder, cacheKey, target.stageSlot)
+      listPush(edit commands, compileStep(CompileTask(target.flags, target.sourcePath, temporaryPath)))
+      return Some(PendingCachedCompile(temporaryPath, cachedPath, target.objectPath, target.stageSlot.slotIndex))
+    end
+    listPush(edit commands, compileStep(CompileTask(target.flags, target.sourcePath, target.objectPath)))
+    return None
+  end
+
+  -- Compiles emitted `sal3 test --native` shards + test table C file using the content-addressed object cache.
+  private function compileCachedTestShards(
+    edit build: TestBuild,
+    edit cache: ObjectCacheSession,
+    shards: Int
+  ) returns List<String>
+    effects [alloc, ffi]
+  do
+    let shardFlags = "-O0 -ffunction-sections -Wno-override-module"
+    let tableFlags = "-std=c11 -O0"
+    let processId = currentProcessId()
+    var commands: List<HostCommand> = listNew()
+    var objects: List<String> = listNew()
+    var pending: List<PendingCachedCompile> = listNew()
+    for index in 0..shards
+      let digits = integerText(10000 + index)
+      let base = joinPath(build.folder, "shards/shard_" + stringSlice(digits, 1, stringLength(digits)))
+      let target = TestUnitCompileInput(shardFlags, base + ".ll", base + ".o", CacheStageSlot(processId, index))
+      listPush(edit objects, target.objectPath)
+      match queueCachedTestFile(edit cache, target, edit commands)
+        case Some(entry)
+          if entry.temporaryPath == ""
+            listSet(edit objects, index, entry.cachedPath)
+          else
+            listPush(edit pending, entry)
+          end
+        case None
+      end
+    end
+    let tableBase = joinPath(build.folder, "tests")
+    let tableSlot = listLength(objects)
+    let tableTarget = TestUnitCompileInput(tableFlags, tableBase + ".c", tableBase + ".o", CacheStageSlot(processId, tableSlot))
+    listPush(edit objects, tableTarget.objectPath)
+    match queueCachedTestFile(edit cache, tableTarget, edit commands)
+      case Some(entry)
+        if entry.temporaryPath == ""
+          listSet(edit objects, tableSlot, entry.cachedPath)
+        else
+          listPush(edit pending, entry)
+        end
+      case None
+    end
+    let cachedRuntimePath = testRuntimeObjectCachePath(build, cache)
+    var runtime = if cachedRuntimePath != "" and not cache.bypass and isVerifiedCachedObject(cachedRuntimePath)
+      cache.usedCache = true
+      RuntimeObject(cachedRuntimePath, listNew())
+    else
+      planRuntime(edit build, edit commands)
+    end
+    if listLength(runtime.parts) > 0
+      runtime.kept = cachedRuntimePath
+    end
+    if build.failure != ""
+      cleanupPendingCompiles(pending)
+      return listNew()
+    end
+    if listLength(commands) > 0 and not runBuildStep(edit build, commands)
+      cleanupPendingCompiles(pending)
+      return listNew()
+    end
+    let publishFailure = publishPendingObjectSlots(pending, edit objects)
+    if publishFailure != ""
+      build.failure = publishFailure
+      return listNew()
+    end
+    if listLength(runtime.parts) == 0
+      listPush(edit objects, runtime.kept)
+      return objects
+    end
+    keepRuntime(runtime, build.folder)
+    for index in 0..listLength(runtime.parts)
+      listPush(edit objects, listGet(runtime.parts, index))
+    end
+    return objects
+  end
+
+  -- Compiles in-memory shard LLVM texts (used by `symbol_run::shardObjects`) via the object cache.
+  private function compileCachedShardTexts(edit session: SymbolSession, parts: List<String>, mark: String) returns List<String>
+    effects [alloc, ffi]
+  do
+    let flags = "-O0"
+    let cacheEnabled = not session.objectCache.disabled and session.objectCache.folder != ""
+    let processId = currentProcessId()
+    var paths: List<String> = listNew()
+    var commands: List<HostCommand> = listNew()
+    var pending: List<PendingCachedCompile> = listNew()
+    for position in 1..listLength(parts)
+      let shardText = mark + listGet(parts, position)
+      let fallbackPath = session.build.outputPath + "-" + integerText(position) + ".o"
+      if cacheEnabled
+        let cacheKey = sessionCacheKey(session.objectCache, flags, shardText)
+        let cachedPath = objectCacheEntryPath(session.objectCache.folder, cacheKey)
+        if not session.objectCache.bypass and isVerifiedCachedObject(cachedPath)
+          listPush(edit paths, cachedPath)
+          session.store.isUsed = true
+          session.objectCache.usedCache = true
+          continue
+        end
+        let temporaryPath = objectCacheTemporaryPath(session.objectCache.folder, cacheKey, CacheStageSlot(processId, position))
+        listPush(edit paths, fallbackPath)
+        listPush(edit commands, compileText(CompileTask(flags, shardText, temporaryPath)))
+        listPush(edit pending, PendingCachedCompile(temporaryPath, cachedPath, fallbackPath, listLength(paths) - 1))
+      else
+        listPush(edit paths, fallbackPath)
+        listPush(edit commands, compileText(CompileTask(flags, shardText, fallbackPath)))
+      end
+    end
+    if listLength(commands) > 0 and not runSymbolStep(edit session, commands)
+      cleanupPendingCompiles(pending)
+      return listNew()
+    end
+    let publishFailure = publishPendingObjectSlots(pending, edit paths)
+    if publishFailure != ""
+      session.report.failure = publishFailure
+      return listNew()
+    end
+    return paths
+  end
+end

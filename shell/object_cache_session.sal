@@ -1,0 +1,347 @@
+namespace shell.native_entry
+  use prove::release_elision
+
+  use shell::cli_args
+
+  use shell::object_cache
+
+  use shell::symbol_cache
+
+  use util::sha256
+
+  use util::text
+
+  -- Per-command session state for the content-addressed `.ll -> .o` object cache and ThinLTO cache.
+  private record ObjectCacheSession
+    disabled: Bool
+    lldAvailable: Bool
+    folder: String
+    thinLtoFolder: String
+    compilerStamp: String
+    policyDigest: String
+    targetTriple: String
+    sanitizerFlags: String
+    clangIdentity: String
+    bypass: Bool
+    usedCache: Bool
+  end
+
+  private record PendingCachedCompile
+    temporaryPath: String
+    cachedPath: String
+    destinationPath: String
+    slotIndex: Int
+  end
+
+  private function disabledObjectCacheSession(disabled: Bool, lldAvailable: Bool) returns ObjectCacheSession
+  do
+    return ObjectCacheSession(disabled, lldAvailable, "", "", "", "", "", "", "", false, false)
+  end
+
+  private function readObjectCacheEnvironment() returns EnvironmentState effects [alloc, ffi]
+  do
+    if not isEnvironmentVariableDefined("SAL_OBJ_CACHE_DIR")
+      return EnvironmentMissing
+    end
+    let configured = environmentText("SAL_OBJ_CACHE_DIR")
+    if configured == ""
+      return EnvironmentEmpty
+    end
+    return EnvironmentValue(configured)
+  end
+
+  -- Probes whether Clang can invoke lld on non-Darwin platforms so GNU ld never sees lld-only flags.
+  private function probeLldAvailable(triple: String) returns Bool effects [alloc, ffi]
+  do
+    if isDarwinTriple(triple)
+      return false
+    end
+    let result = listGet(runHostCommands(oneCommand(words("clang -fuse-ld=lld -Wl,--version")), 0), 0)
+    return result.exitCode == Some(0) and not result.timedOut
+  end
+
+  private function loadSavedSymbolManifest(session: SymbolSession, manifestPath: String) returns SymbolManifest
+    effects [alloc, ffi]
+  do
+    if session.objectCache.disabled
+      return emptySymbolManifest()
+    end
+    return decodeSymbolManifest(cacheText(manifestPath))
+  end
+
+  private function saveSymbolManifestIfEnabled(session: SymbolSession, manifestPath: String, manifest: SymbolManifest)
+    effects [alloc, ffi]
+  do
+    if session.objectCache.disabled
+      return
+    end
+    let encoded = encodeSymbolManifest(manifest)
+    let _ = nativeCachePublish(asStrSlice(manifestPath), asStrSlice(encoded))
+    saveFastSymbolManifest(session, manifest.outputStamp)
+  end
+
+  private function appendLinuxLinkerFlags(session: SymbolSession, edit command: List<String>) effects [alloc]
+  do
+    if usesLldLinker(session)
+      listPush(edit command, "-fuse-ld=lld")
+      listPush(edit command, "-Wl,--threads=4")
+    end
+    listPush(edit command, "-Wl,--gc-sections")
+  end
+
+  private function usesLldLinker(session: SymbolSession) returns Bool
+  do
+    return not isDarwinTriple(session.target.triple) and not session.build.noRuntime and session.objectCache.lldAvailable
+  end
+
+  -- Queries `clang --version` once per invocation and preserves the complete version/driver output.
+  private function readClangIdentity() returns String effects [alloc, ffi]
+  do
+    let result = listGet(runHostCommands(oneCommand(words("clang --version")), 0), 0)
+    if result.exitCode != Some(0) or result.timedOut
+      return ""
+    end
+    return joinText(textLines(result.output.standardOutput), "\n")
+  end
+
+  private function readWorkspacePolicyStamp() returns String effects [alloc, ffi]
+  do
+    let tomlPath = "sal.toml"
+    let lockPath = "sal.lock"
+    let tomlHandle = nativeReadFile(asStrSlice(tomlPath))
+    let tomlText = if tomlHandle != 0
+      nativeText(tomlHandle)
+    else
+      ""
+    end
+    let lockHandle = nativeReadFile(asStrSlice(lockPath))
+    let lockText = if lockHandle != 0
+      nativeText(lockHandle)
+    else
+      ""
+    end
+    return policyStamp(tomlText, lockText)
+  end
+
+  private function readSanitizerFlags() returns String effects [alloc, ffi]
+  do
+    return environmentText("SAL_SANITIZE")
+  end
+
+  private function symbolCompilerIdentity(executablePath: String) returns String effects [alloc, ffi]
+  do
+    return compilerSemanticStamp() + ":" + stampText(compilerStamp(executablePath))
+  end
+
+  -- Computes a length-framed SHA-256 over the full contents of all runtime source files.
+  private function hashRuntimeSourcePaths(paths: List<String>) returns String effects [alloc, ffi]
+  do
+    if listLength(paths) == 0
+      return ""
+    end
+    var payload = bytesFromString("sal-runtime-sources-v1\n")
+    for index in 0..listLength(paths)
+      let sourcePath = listGet(paths, index)
+      let handle = nativeReadFile(asStrSlice(sourcePath))
+      if handle == 0
+        return ""
+      end
+      let content = nativeText(handle)
+      bytesAppend(edit payload, bytesFromString(integerText(stringLength(sourcePath)) + ":" + sourcePath + "\n"))
+      bytesAppend(edit payload, bytesFromString(integerText(stringLength(content)) + ":" + content + "\n"))
+    end
+    return sha256HexBytes(payload)
+  end
+
+  private function buildSymbolPolicyDigest(build: SymbolBuild) returns String effects [alloc, ffi]
+  do
+    var parts: List<String> = listNew()
+    listPush(edit parts, "policy=" + readWorkspacePolicyStamp())
+    listPush(edit parts, "verify=" + verifyModeText(symbolVerifyMode(build)))
+    listPush(edit parts, "optimization=" + integerText(build.optimization))
+    listPush(edit parts, if build.elideProved
+      "elide=" + elisionProverVersion()
+    else
+      "elide=none"
+    end)
+    listPush(edit parts, if build.emitNoalias
+      "noalias=1"
+    else
+      "noalias=0"
+    end)
+    listPush(edit parts, if build.emitDebug
+      "debug=1"
+    else
+      "debug=0"
+    end)
+    listPush(edit parts, if build.isRelease
+      "release=1"
+    else
+      "release=0"
+    end)
+    listPush(edit parts, if build.noRuntime
+      "noruntime=1"
+    else
+      "noruntime=0"
+    end)
+    return joinText(parts, "|")
+  end
+
+  private function buildTestPolicyDigest(build: TestBuild) returns String effects [alloc, ffi]
+  do
+    let verifyMode = resolvedTestVerifyMode(build, environmentText("SAL_VERIFY_MIR"))
+    return "policy=" + readWorkspacePolicyStamp() + "|verify=" + verifyModeText(verifyMode) + "|mode=native-test"
+  end
+
+  private function fallbackRuntimeObjectCacheFolder() returns String effects [alloc, ffi]
+  do
+    let runtimeCache = nativeRuntimeCache()
+    if runtimeCache == 0
+      return ""
+    end
+    return nativeText(runtimeCache) + "/obj"
+  end
+
+  private function resolveWritableCacheFolder(config: ObjectCacheConfig) returns String effects [alloc, ffi]
+  do
+    let preferred = resolveObjectCacheFolder(config)
+    if preferred == ""
+      return ""
+    end
+    if ensureObjectCacheFolder(preferred)
+      return preferred
+    end
+    let fallback = fallbackRuntimeObjectCacheFolder()
+    if fallback != "" and fallback != preferred and ensureObjectCacheFolder(fallback)
+      return fallback
+    end
+    return ""
+  end
+
+  private function openSymbolObjectCache(build: SymbolBuild, explicitFolder: String) returns ObjectCacheSession
+    effects [alloc, ffi]
+  do
+    let triple = if build.triple != ""
+      build.triple
+    else
+      hostTriple()
+    end
+    let lldAvailable = not build.noRuntime and probeLldAvailable(triple)
+    let environmentState = readObjectCacheEnvironment()
+    let explicitlyDisabled = build.noCache or environmentState == EnvironmentEmpty
+    if explicitlyDisabled
+      return disabledObjectCacheSession(true, lldAvailable)
+    end
+    let config = ObjectCacheConfig(false, environmentState, explicitFolder, "")
+    let folder = resolveWritableCacheFolder(config)
+    if folder == ""
+      return disabledObjectCacheSession(false, lldAvailable)
+    end
+    let clangIdentity = readClangIdentity()
+    if clangIdentity == ""
+      return disabledObjectCacheSession(false, lldAvailable)
+    end
+    var thinLtoFolder = resolveThinLtoCacheFolder(config)
+    if thinLtoFolder != "" and not ensureObjectCacheFolder(thinLtoFolder)
+      thinLtoFolder = ""
+    end
+    return ObjectCacheSession(false, lldAvailable, folder, thinLtoFolder, symbolCompilerIdentity(build.executablePath), buildSymbolPolicyDigest(build), triple, readSanitizerFlags(), clangIdentity, false, false)
+  end
+
+  private function openTestObjectCache(build: TestBuild) returns ObjectCacheSession effects [alloc, ffi]
+  do
+    let environmentState = readObjectCacheEnvironment()
+    let explicitlyDisabled = build.noCache or environmentState == EnvironmentEmpty
+    if explicitlyDisabled
+      return disabledObjectCacheSession(true, false)
+    end
+    let config = ObjectCacheConfig(false, environmentState, "", "")
+    let folder = resolveWritableCacheFolder(config)
+    if folder == ""
+      return disabledObjectCacheSession(false, false)
+    end
+    let clangIdentity = readClangIdentity()
+    if clangIdentity == ""
+      return disabledObjectCacheSession(false, false)
+    end
+    return ObjectCacheSession(false, false, folder, "", symbolCompilerIdentity(build.executablePath), buildTestPolicyDigest(build), build.triple, readSanitizerFlags(), clangIdentity, false, false)
+  end
+
+  private function isVerifiedCachedObject(path: String) returns Bool effects [alloc, ffi]
+  do
+    return verifyCachedObjectIntegrity(path)
+  end
+
+  private function copyVerifiedObjectAtomic(sourcePath: String, destinationPath: String) returns Bool effects [alloc, ffi]
+  do
+    let expected = readObjectDigestFile(objectCacheDigestPath(sourcePath))
+    if expected == ""
+      return false
+    end
+    let sourceDigest = sha256ObjectFile(sourcePath)
+    if sourceDigest == "" or sourceDigest != expected
+      return false
+    end
+    if nativeKeepFile(asStrSlice(sourcePath), asStrSlice(destinationPath)) == 0
+      return false
+    end
+    return sha256ObjectFile(destinationPath) == expected
+  end
+
+  -- Fallback when publishing into the shared cache fails: move or verified-copy the preserved temp file,
+  -- unlinking the temp only after fallback succeeds or fails.
+  private function fallbackStageTemporaryObject(temporaryPath: String, destinationPath: String) returns Bool effects [alloc, ffi]
+  do
+    let expected = sha256ObjectFile(temporaryPath)
+    if expected == ""
+      let _ = removeObjectFileQuietly(temporaryPath)
+      return false
+    end
+    if renameObjectFileAtomic(temporaryPath, destinationPath)
+      return sha256ObjectFile(destinationPath) == expected
+    end
+    let copied = nativeKeepFile(asStrSlice(temporaryPath), asStrSlice(destinationPath)) != 0 and sha256ObjectFile(destinationPath) == expected
+    let _ = removeObjectFileQuietly(temporaryPath)
+    return copied
+  end
+
+  private function cleanupPendingCompilesFrom(pending: List<PendingCachedCompile>, startIndex: Int) effects [alloc, ffi]
+  do
+    for index in startIndex..listLength(pending)
+      let temporaryPath = listGet(pending, index).temporaryPath
+      let _ = removeObjectFileQuietly(temporaryPath)
+      let _ = removeObjectFileQuietly(objectCacheDigestPath(temporaryPath))
+    end
+  end
+
+  private function cleanupPendingCompiles(pending: List<PendingCachedCompile>) effects [alloc, ffi]
+  do
+    cleanupPendingCompilesFrom(pending, 0)
+  end
+
+  private function sessionCacheKey(cache: ObjectCacheSession, compileFlags: String, llvmSourceText: String) returns String
+    effects [alloc]
+  do
+    let input = ObjectCacheKeyInput(cache.compilerStamp, cache.policyDigest, cache.targetTriple, compileFlags, cache.sanitizerFlags, cache.clangIdentity, llvmSourceText)
+    return computeObjectCacheKey(input)
+  end
+
+  -- Atomically publishes compiled temporary objects into the cache and records their final paths.
+  -- Cleans up all remaining pending temp files on any failure.
+  private function publishPendingObjectSlots(pending: List<PendingCachedCompile>, edit objectPaths: List<String>) returns String
+    effects [alloc, ffi]
+  do
+    for index in 0..listLength(pending)
+      let item = listGet(pending, index)
+      if commitCachedObjectAtomic(item.temporaryPath, item.cachedPath)
+        listSet(edit objectPaths, item.slotIndex, item.cachedPath)
+      else if fallbackStageTemporaryObject(item.temporaryPath, item.destinationPath)
+        listSet(edit objectPaths, item.slotIndex, item.destinationPath)
+      else
+        cleanupPendingCompilesFrom(pending, index)
+        return "cannot publish compiled shard object " + item.destinationPath
+      end
+    end
+    return ""
+  end
+end

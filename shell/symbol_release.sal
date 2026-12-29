@@ -7,6 +7,8 @@ namespace shell.native_entry
 
   use shell::standard_library
 
+  use shell::object_cache
+
   use shell::symbol_cache
 
   use util::text
@@ -217,24 +219,31 @@ namespace shell.native_entry
   do
     var options = words("-flto=thin")
     listPush(edit options, "-O" + integerText(session.build.optimization))
-    listPush(edit options, "-Wl,-mllvm,-cold-callsite-rel-freq=0")
-    listPush(edit options, "-Wl,-mllvm,-import-instr-limit=300")
-    listPush(edit options, "-Wl,-mllvm,-inline-threshold=400")
-    let folder = session.build.cacheFolder + "/thinlto"
-    listPush(edit options, "-Xlinker")
-    if isDarwinTriple(session.target.triple)
-      listPush(edit options, "-cache_path_lto")
-      listPush(edit options, "-Xlinker")
-      listPush(edit options, folder)
+    let isDarwin = isDarwinTriple(session.target.triple)
+    let usesLld = usesLldLinker(session)
+    if isDarwin or usesLld
+      listPush(edit options, "-Wl,-mllvm,-cold-callsite-rel-freq=0")
+      listPush(edit options, "-Wl,-mllvm,-import-instr-limit=300")
+      listPush(edit options, "-Wl,-mllvm,-inline-threshold=400")
+    end
+    let folder = if session.objectCache.disabled
+      ""
+    else if session.objectCache.thinLtoFolder != ""
+      session.objectCache.thinLtoFolder
     else
-      listPush(edit options, "--thinlto-cache-dir=" + folder)
+      session.build.cacheFolder + "/thinlto"
+    end
+    let cacheFlags = thinLtoCacheLinkFlags(session.target.triple, folder, usesLld)
+    for index in 0..listLength(cacheFlags)
+      listPush(edit options, listGet(cacheFlags, index))
+    end
+    if usesLld
       listPush(edit options, "-Wl,--thinlto-jobs=" + integerText(session.linkJobs))
     end
     return options
   end
 
   -- Adds the pure-SAL runtime to the libraries as ThinLTO bitcode objects (ABIs + groups).
-  -- @sace-calls takeObject
   -- @sace-calls storeObjects
   private function useReleaseRuntime(edit session: SymbolSession) returns Bool effects [alloc, ffi]
   do
@@ -253,21 +262,43 @@ namespace shell.native_entry
     let compiler = stampText(compilerStamp(session.build.executablePath))
     let irFlags = "-x ir " + codeFlags(session.build) + " --target=" + session.target.triple
     var releaseBatch = AbiStageBatch(listNew(), listNew(), listNew())
+    var publishCacheKeys: List<String> = listNew()
     for index in 0..listLength(targets)
       let target = listGet(targets, index)
       let sourceVersion = integerText(slabSourceHash(target.sources))
       let objectKey = "thinlto-" + target.objectName + "-" + session.target.triple + "-" + sourceVersion + "-" + compiler
+      let cacheKey = if session.objectCache.disabled or session.objectCache.folder == ""
+        ""
+      else
+        runtimeObjectCacheKey(session, "release:" + target.objectName, hashRuntimeSourcePaths(target.sources))
+      end
       listPush(edit session.libraries, symbolObjectPath(session.build.cacheFolder, objectKey))
-      if not takeObject(edit session.store, objectKey)
-        let moduleObject = stagedObject(session.store, objectKey)
+      let moduleObject = stagedObject(session.store, objectKey)
+      let reused = if cacheKey != "" and lookupCachedRuntimeObject(edit session, cacheKey, moduleObject)
+        if not storeObjects(edit session, oneText(objectKey))
+          return false
+        end
+        true
+      else
+        false
+      end
+      if not reused
         let task = RuntimeQueueTask(session.build.executablePath, session.target.triple, irFlags, moduleObject + ".ll", moduleObject, objectKey, symbolVerifyMode(session.build))
         queueRuntimeUnit(edit releaseBatch, task, target.sources)
+        listPush(edit publishCacheKeys, cacheKey)
       end
     end
     if listLength(releaseBatch.outputs) == 0
       return true
     end
-    return runSymbolStep(edit session, releaseBatch.emits) and runSymbolStep(edit session, releaseBatch.compiles) and storeObjects(edit session, releaseBatch.outputs)
+    if not runSymbolStep(edit session, releaseBatch.emits) or not runSymbolStep(edit session, releaseBatch.compiles) or not storeObjects(edit session, releaseBatch.outputs)
+      return false
+    end
+    for index in 0..listLength(releaseBatch.outputs)
+      let key = listGet(releaseBatch.outputs, index)
+      publishCachedRuntimeObject(session, listGet(publishCacheKeys, index), symbolObjectPath(session.build.cacheFolder, key))
+    end
+    return true
   end
 
   -- Probes whether the host Clang + platform linker can compile and link a minimal ThinLTO bitcode object.
@@ -319,10 +350,10 @@ namespace shell.native_entry
 
   private function exampleSession(isRelease: Bool, triple: String) returns SymbolSession effects [alloc]
   do
-    let build = SymbolBuild(listNew(), "my,cache", "app", 2, "main", triple, "", false, isRelease, false, false, false, false)
+    let build = SymbolBuild(listNew(), "my,cache", "app", 2, "main", triple, "", false, isRelease, false, false, false, false, false, false)
     let report = SymbolBuildReport("", listNew(), 0, listNew(), listNew(), 0, listNew(), false)
     let target = SymbolTarget(triple, 2, compilerMark(build, "7"), isRelease, false, false, false)
-    return SymbolSession(build, target, words("runtime.o"), "", report, emptyStore("my,cache"), 6, false, listNew(), ir::verify_raw::emptyCertifiedRawTable())
+    return SymbolSession(build, target, words("runtime.o"), "", report, emptyStore("my,cache"), 6, false, listNew(), ir::verify_raw::emptyCertifiedRawTable(), disabledObjectCacheSession(false, true))
   end
 
   test "both modes share a cache, but no key and no manifest" effects [alloc]
@@ -366,5 +397,15 @@ namespace shell.native_entry
     let mac = driverLink(exampleSession(true, "arm64-apple-macosx14.0.0"), words("a.o"), "app")
     let folder = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Wl,-mllvm,-import-instr-limit=300 -Wl,-mllvm,-inline-threshold=400 -Xlinker -cache_path_lto -Xlinker my,cache/thinlto"
     assertEq(joinText(mac, " "), "clang -pthread --target=arm64-apple-macosx14.0.0 -Wl,-dead_strip " + folder + " a.o -lm -ldl -o app")
+    var noCacheLinux = exampleSession(true, "x86_64-pc-linux-gnu")
+    noCacheLinux.objectCache.disabled = true
+    assert(not containsText(joinText(driverLink(noCacheLinux, words("a.o"), "app"), " "), "--thinlto-cache-dir"))
+    var gnuLdLinux = exampleSession(true, "x86_64-pc-linux-gnu")
+    gnuLdLinux.objectCache.lldAvailable = false
+    let gnuLink = joinText(driverLink(gnuLdLinux, words("a.o"), "app"), " ")
+    assert(not containsText(gnuLink, "-fuse-ld=lld"))
+    assert(not containsText(gnuLink, "-Wl,-mllvm"))
+    assert(not containsText(gnuLink, "--thinlto-cache-dir"))
+    assert(not containsText(gnuLink, "--thinlto-jobs"))
   end
 end
