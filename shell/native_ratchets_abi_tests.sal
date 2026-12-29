@@ -1,4 +1,8 @@
 namespace shell.native_ratchets_tests
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
   use frontend::flat::ast
 
   use frontend::flat::interner
@@ -8,6 +12,14 @@ namespace shell.native_ratchets_tests
   use frontend::flat::parser
 
   use frontend::flat::tags
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
 
   use util::text
 
@@ -29,6 +41,23 @@ namespace shell.native_ratchets_tests
     definitions: List<FunctionAbiSignature>
     definitionIndex: TextIndex
     externalCalls: List<ExternCheckEntry>
+    declaredRecords: TextIndex
+  end
+
+  private record TypeLookupContext
+    parser: FlatParser
+    declaredRecords: TextIndex
+  end
+
+  private record AbiClassPair
+    externalClass: String
+    targetClass: String
+  end
+
+  private record ItemWalkRequest
+    parser: FlatParser
+    filePath: String
+    namespacePrefix: String
   end
 
   private function hexNibble(byteValue: Int) returns Int
@@ -65,105 +94,144 @@ namespace shell.native_ratchets_tests
     return bytesToString(output)
   end
 
-  private function typeAbiClass(parser: FlatParser, typeNodeId: Int, isExternal: Bool) returns String effects [alloc]
+  private function primitiveAbiClass(name: String) returns String
+  do
+    return if name == "Bool"
+      "i1"
+    else if name == "Int8" or name == "UInt8"
+      "i8"
+    else if name == "Int16" or name == "UInt16"
+      "i16"
+    else if name == "Int32" or name == "UInt32"
+      "i32"
+    else if name == "UInt64"
+      "u64"
+    else if name == "Int" or name == "Int64"
+      "i64"
+    else if name == "Int128" or name == "UInt128"
+      "i128"
+    else if name == "Float32"
+      "f32"
+    else if name == "Float64"
+      "f64"
+    else if name == "Unit"
+      "void"
+    else if name == "Pointer" or name == "Ptr"
+      "raw_pointer"
+    else if name == "String" or name == "Bytes" or name == "List" or name == "Map" or name == "Set" or name == "Queue" or name == "Pool" or name == "Own" or name == "Id"
+      "handle_i64"
+    else
+      ""
+    end
+  end
+
+  private function typeAbiClass(context: TypeLookupContext, typeNodeId: Int) returns String effects [alloc]
   do
     if typeNodeId == 0
       return "void"
     end
-    let typeNode = nodeAt(parser.tree, typeNodeId)
+    let typeNode = nodeAt(context.parser.tree, typeNodeId)
     if nodeTag(typeNode) == tagTypeMode()
       if hasFlag(typeNode, flagEdit())
-        return "pointer"
+        return "slot_pointer"
       end
-      return typeAbiClass(parser, leftOf(typeNode), isExternal)
+      return typeAbiClass(context, leftOf(typeNode))
     end
     if nodeTag(typeNode) != tagTypeName()
-      return "pointer"
+      return "unknown:non_named_type"
     end
-    let name = leafNameOfNode(parser, typeNode, rightOf(typeNode))
-    if name == "Bool"
-      return "i1"
+    let name = leafNameOfNode(context.parser, typeNode, rightOf(typeNode))
+    let known = primitiveAbiClass(name)
+    if known != ""
+      return known
     end
-    if name == "Int8" or name == "UInt8"
-      return "i8"
+    if textPosition(context.declaredRecords, name) >= 0
+      return "record_pointer"
     end
-    if name == "Int16" or name == "UInt16"
-      return "i16"
-    end
-    if name == "Int32" or name == "UInt32"
-      return "i32"
-    end
-    if name == "UInt64"
-      return if isExternal
-        "u64"
-      else
-        "i64"
-      end
-    end
-    if name == "Int" or name == "Int64"
-      return "i64"
-    end
-    if name == "Int128" or name == "UInt128"
-      return "i128"
-    end
-    if name == "Float32"
-      return "f32"
-    end
-    if name == "Float64"
-      return "f64"
-    end
-    if name == "Unit"
-      return "void"
-    end
-    if name == "String" or name == "Bytes" or name == "List" or name == "Map" or name == "Set" or name == "Queue" or name == "Pool" or name == "Own" or name == "Id"
-      return "i64"
-    end
-    return "pointer"
+    return "unknown:" + name
   end
 
-  private function abiClassesCompatible(externalClass: String, targetClass: String) returns Bool
+  private function isAllowedHostBridge(filePath: String, qualifiedName: String) returns Bool effects [alloc]
   do
-    if externalClass == targetClass
+    if not startsWith(filePath, "runtime/sal/rt_host_")
+      return false
+    end
+    let allowed = words("shell::native_entry::nativeFlatSession shell::native_entry::nativeFlatParse shell::native_entry::nativeFlatCheck shell::native_entry::nativeFlatWorker shell::native_entry::nativeFlatFile shell::native_entry::nativeFlatHeader shell::native_entry::nativeScanRun shell::native_entry::nativeStartJoin shell::native_entry::nativeJoinScan shell::native_entry::nativeProgramRows shell::native_entry::nativeMovedRows shell::native_entry::nativeResolveRun shell::native_entry::nativeAddResolved shell::native_entry::nativeFinishJoin shell::native_entry::nativeEmitAssemble shell::native_entry::nativeEmitShard shell::native_entry::nativeEmitLower shell::native_entry::nativeEmitRoutines")
+    return listHas(allowed, qualifiedName)
+  end
+
+  private function abiClassesCompatible(pair: AbiClassPair, allowHostBridge: Bool) returns Bool effects [alloc]
+  do
+    if startsWith(pair.externalClass, "unknown:") or startsWith(pair.targetClass, "unknown:")
+      return false
+    end
+    if pair.externalClass == pair.targetClass
       return true
     end
-    if externalClass == "u64" and (targetClass == "i64" or targetClass == "pointer")
+    let isWordPair = pair.externalClass == "u64" and pair.targetClass == "i64" or pair.externalClass == "i64" and pair.targetClass == "u64"
+    if isWordPair
       return true
     end
-    if externalClass == "i64" and targetClass == "u64"
-      return true
+    if allowHostBridge
+      if pair.externalClass == "i64" and pair.targetClass == "handle_i64"
+        return true
+      end
+      if pair.externalClass == "u64" and (pair.targetClass == "slot_pointer" or pair.targetClass == "record_pointer")
+        return true
+      end
     end
     return false
   end
 
-  private function extractFunctionSignature(parser: FlatParser, nodeId: Int, qualifiedName: String) returns FunctionAbiSignature
+  private function extractFunctionSignature(
+    context: TypeLookupContext,
+    nodeId: Int,
+    qualifiedName: String
+  ) returns FunctionAbiSignature
     effects [alloc]
   do
-    let node = nodeAt(parser.tree, nodeId)
-    let isExternal = hasFlag(node, flagExtern())
+    let node = nodeAt(context.parser.tree, nodeId)
     let parts = rightOf(node)
-    let returnNodeId = partOf(parser.tree, parts, 0)
-    let parameterList = partOf(parser.tree, parts, 2)
-    let parameterCount = childListLength(parser.tree, parameterList)
+    let returnNodeId = partOf(context.parser.tree, parts, 0)
+    let parameterList = partOf(context.parser.tree, parts, 2)
+    let parameterCount = childListLength(context.parser.tree, parameterList)
     var parameterClasses: List<String> = listNew()
     for index in 0..parameterCount
-      let parameterNode = nodeAt(parser.tree, childAt(parser.tree, parameterList, index))
-      let isEdit = hasFlag(parameterNode, flagEdit())
-      let parameterClass = if isEdit
-        "pointer"
+      let parameterNode = nodeAt(context.parser.tree, childAt(context.parser.tree, parameterList, index))
+      let parameterClass = if hasFlag(parameterNode, flagEdit())
+        "slot_pointer"
       else
-        typeAbiClass(parser, parameterTypeNode(parser.tree, parameterNode), isExternal)
+        typeAbiClass(context, parameterTypeNode(context.parser.tree, parameterNode))
       end
       listPush(edit parameterClasses, parameterClass)
     end
-    let returnClass = typeAbiClass(parser, returnNodeId, isExternal)
-    return FunctionAbiSignature(qualifiedName, parameterClasses, returnClass)
+    return FunctionAbiSignature(qualifiedName, parameterClasses, typeAbiClass(context, returnNodeId))
   end
 
-  private record ItemWalkRequest
-    parser: FlatParser
-    filePath: String
-    namespacePrefix: String
-    collectExternals: Bool
+  private function collectDeclaredRecordsInItems(edit records: TextIndex, parser: FlatParser, itemsList: Int) effects [alloc]
+  do
+    let itemCount = childListLength(parser.tree, itemsList)
+    for index in 0..itemCount
+      let itemId = childAt(parser.tree, itemsList, index)
+      let itemNode = nodeAt(parser.tree, itemId)
+      let tag = nodeTag(itemNode)
+      if tag == tagNamespace()
+        collectDeclaredRecordsInItems(edit records, parser, rightOf(itemNode))
+      else if tag == tagRecord()
+        let _ = indexFirstText(edit records, symbolText(parser.lexer.names, leftOf(itemNode)), 1)
+      end
+    end
+  end
+
+  private function externalLinkageSymbol(parser: FlatParser, itemNode: AstNode) returns String effects [alloc]
+  do
+    if hasFlag(itemNode, flagLinkName())
+      let linkSymbol = partOf(parser.tree, rightOf(itemNode), 6)
+      if linkSymbol != 0
+        return symbolText(parser.lexer.names, linkSymbol)
+      end
+    end
+    return symbolText(parser.lexer.names, leftOf(itemNode))
   end
 
   private function recordItems(edit collected: CollectedSignatures, request: ItemWalkRequest, itemsList: Int) effects [alloc]
@@ -180,33 +248,33 @@ namespace shell.native_ratchets_tests
         else
           request.namespacePrefix + "::" + nestedName
         end
-        let nestedRequest = ItemWalkRequest(request.parser, request.filePath, nextPrefix, request.collectExternals)
-        recordItems(edit collected, nestedRequest, rightOf(itemNode))
+        recordItems(edit collected, ItemWalkRequest(request.parser, request.filePath, nextPrefix), rightOf(itemNode))
       else if tag == tagFunction()
-        let rawName = symbolText(request.parser.lexer.names, leftOf(itemNode))
+        let context = TypeLookupContext(request.parser, collected.declaredRecords)
         if hasFlag(itemNode, flagExtern())
-          if request.collectExternals and startsWith(rawName, "sal_fn_")
-            let signature = extractFunctionSignature(request.parser, itemId, rawName)
-            listPush(edit collected.externalCalls, ExternCheckEntry(request.filePath, rawName, signature))
+          let linkageName = externalLinkageSymbol(request.parser, itemNode)
+          if startsWith(linkageName, "sal_fn_")
+            let signature = extractFunctionSignature(context, itemId, linkageName)
+            listPush(edit collected.externalCalls, ExternCheckEntry(request.filePath, linkageName, signature))
           end
         else
+          let rawName = symbolText(request.parser.lexer.names, leftOf(itemNode))
           let qualifiedName = if request.namespacePrefix == ""
             rawName
           else
             request.namespacePrefix + "::" + rawName
           end
-          let signature = extractFunctionSignature(request.parser, itemId, qualifiedName)
           if textPosition(collected.definitionIndex, qualifiedName) < 0
             let position = listLength(collected.definitions)
             let _ = indexFirstText(edit collected.definitionIndex, qualifiedName, position)
-            listPush(edit collected.definitions, signature)
+            listPush(edit collected.definitions, extractFunctionSignature(context, itemId, qualifiedName))
           end
         end
       end
     end
   end
 
-  private function scanFolderSignatures(edit collected: CollectedSignatures, folder: String, collectExternals: Bool)
+  private function scanFolder(edit collected: CollectedSignatures, folder: String, collectRecordsOnly: Bool)
     effects [alloc, ffi, hw]
   do
     let paths = listSalFilesInFolder(folder)
@@ -219,42 +287,83 @@ namespace shell.native_ratchets_tests
       var parser = newParser()
       let syntax = parseFile(edit parser, source, index as UInt32)
       assertEq(listLength(parser.diagnostics), 0)
-      let request = ItemWalkRequest(parser, path, "", collectExternals)
-      recordItems(edit collected, request, syntax.items)
+      if collectRecordsOnly
+        collectDeclaredRecordsInItems(edit collected.declaredRecords, parser, syntax.items)
+      else
+        recordItems(edit collected, ItemWalkRequest(parser, path, ""), syntax.items)
+      end
     end
   end
 
   private function verifyExternalSignature(entry: ExternCheckEntry, target: FunctionAbiSignature) returns String effects [alloc]
   do
+    let allowHostBridge = isAllowedHostBridge(entry.filePath, target.qualifiedName)
     let externalCount = listLength(entry.signature.parameterClasses)
     let targetCount = listLength(target.parameterClasses)
     if externalCount != targetCount
       return entry.filePath + ": " + entry.symbolName + " parameter count " + integerText(externalCount) + " != " + integerText(targetCount)
     end
     for index in 0..externalCount
-      let externalClass = listGet(entry.signature.parameterClasses, index)
-      let targetClass = listGet(target.parameterClasses, index)
-      if not abiClassesCompatible(externalClass, targetClass)
-        return entry.filePath + ": " + entry.symbolName + " parameter " + integerText(index) + " " + externalClass + " != " + targetClass
+      let pair = AbiClassPair(listGet(entry.signature.parameterClasses, index), listGet(target.parameterClasses, index))
+      if not abiClassesCompatible(pair, allowHostBridge)
+        return entry.filePath + ": " + entry.symbolName + " parameter " + integerText(index) + " " + pair.externalClass + " != " + pair.targetClass
       end
     end
-    if not abiClassesCompatible(entry.signature.returnClass, target.returnClass)
-      return entry.filePath + ": " + entry.symbolName + " return " + entry.signature.returnClass + " != " + target.returnClass
+    let returnPair = AbiClassPair(entry.signature.returnClass, target.returnClass)
+    let returnMatches = if returnPair.targetClass == "slot_pointer" or returnPair.targetClass == "record_pointer"
+      false
+    else
+      abiClassesCompatible(returnPair, allowHostBridge)
+    end
+    if not returnMatches
+      return entry.filePath + ": " + entry.symbolName + " return " + returnPair.externalClass + " != " + returnPair.targetClass
     end
     return ""
+  end
+
+  private function emitModuleLlvmInProcess(source: String) returns String effects [alloc]
+  do
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let entries: List<String> = listNew()
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), noProvedFacts())
+    return match lowerFlatMir(edit checked, take request)
+      case MirReady(moduleValue)
+        let emitted = emitMirModuleToLlvm(moduleValue)
+        assertEq(listLength(emitted.errors), 0)
+        emitted.llvmText
+      else
+        assert(false)
+        ""
+    end
   end
 
   test "W6 ratchet 4: 1-to-1 extern function sal_fn_* signature parity across runtime/sal and shell" effects [alloc, ffi, hw]
   do
     assertEq(unmangleSalFunction("sal_fn_runtime_3a_3asal_3a_3aslab_5fabi_3a_3aslabCellHome"), "runtime::sal::slab_abi::slabCellHome")
-    assert(not abiClassesCompatible("i8", "i64"))
-    assert(not abiClassesCompatible("i32", "i64"))
-    assert(not abiClassesCompatible("i1", "i64"))
-    assert(not abiClassesCompatible("void", "i64"))
+    assert(not abiClassesCompatible(AbiClassPair("i8", "i64"), false))
+    assert(not abiClassesCompatible(AbiClassPair("i32", "i64"), false))
+    assert(not abiClassesCompatible(AbiClassPair("i1", "i64"), false))
+    assert(not abiClassesCompatible(AbiClassPair("void", "i64"), false))
+    assert(not abiClassesCompatible(AbiClassPair("u64", "raw_pointer"), true))
+    assert(not abiClassesCompatible(AbiClassPair("u64", "slot_pointer"), false))
+    assert(not abiClassesCompatible(AbiClassPair("i64", "slot_pointer"), true))
+    assert(not abiClassesCompatible(AbiClassPair("u64", "unknown:Bogus"), true))
+    assert(not isAllowedHostBridge("runtime/sal/rt_core_slab.sal", "shell::native_entry::nativeFlatParse"))
+    assert(not isAllowedHostBridge("runtime/sal/rt_host_check_flat.sal", "shell::native_entry::arbitraryOther"))
 
-    var collected = CollectedSignatures(listNew(), newTextIndex(), listNew())
-    scanFolderSignatures(edit collected, "runtime/sal", true)
-    scanFolderSignatures(edit collected, "shell", false)
+    var aliasParser = newParser()
+    let aliasSyntax = parseFile(edit aliasParser, "extern \"sal_fn_runtime_3a_3asal_3a_3aslab_5fabi_3a_3aslabCellHome\" function aliasedHome(cell: UInt64) returns UInt64 effects [ffi]\n", 0 as UInt32)
+    var aliasCollected = CollectedSignatures(listNew(), newTextIndex(), listNew(), newTextIndex())
+    recordItems(edit aliasCollected, ItemWalkRequest(aliasParser, "alias_probe.sal", ""), aliasSyntax.items)
+    assertEq(listLength(aliasCollected.externalCalls), 1)
+    assertEq(listGet(aliasCollected.externalCalls, 0).symbolName, "sal_fn_runtime_3a_3asal_3a_3aslab_5fabi_3a_3aslabCellHome")
+
+    var collected = CollectedSignatures(listNew(), newTextIndex(), listNew(), newTextIndex())
+    scanFolder(edit collected, "runtime/sal", true)
+    scanFolder(edit collected, "shell", true)
+    scanFolder(edit collected, "runtime/sal", false)
+    scanFolder(edit collected, "shell", false)
     assert(listLength(collected.externalCalls) >= 80)
 
     var mismatches: List<String> = listNew()
@@ -273,5 +382,32 @@ namespace shell.native_ratchets_tests
       end
     end
     assertEq(joinText(mismatches, "\n"), "")
+  end
+
+  test "W6 ratchet 5: non-secret LLVM IR has zero secret-scrubbing overhead and uses fast listPop" effects [alloc]
+  do
+    let source = "namespace demo.clean_oracle\n" + "  record Pair\n    first: Int\n    second: Int\n  end\n" + "  function exerciseClean(seed: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    listPush(edit items, seed + 1)\n    listPush(edit items, seed + 2)\n    listSet(edit items, 1, seed + 10)\n    let popped = listPop(edit items)\n    listTruncate(edit items, 1)\n    let boxed = own(seed + 5)\n    let pair = Pair(first: unbox(boxed), second: listGet(items, 0))\n    match popped\n      case Some(value)\n        return value + pair.first + pair.second\n      case None\n        return pair.first + pair.second\n    end\n  end\n" + "end\n"
+    let llvmText = emitModuleLlvmInProcess(source)
+    assert(not containsText(llvmText, "@__sal_cb_drop_secret_"))
+    assert(not containsText(llvmText, "@__sal_drop_secret_bytes_"))
+    assert(not containsText(llvmText, "@__sal_drop_secret_scalar_"))
+    assert(not containsText(llvmText, "@__sal_mark_private_handle"))
+    assert(not containsText(llvmText, "@rt_core_mark_private"))
+    assert(not containsText(llvmText, "@sal_rt_list_pop_slot_private"))
+    assert(not containsText(llvmText, "llvm.memset"))
+    assert(not containsText(llvmText, "volatile"))
+    let marker = "define i64 @sal_fn_demo_3a_3aclean_5foracle_3a_3aexerciseClean("
+    assert(containsText(llvmText, marker))
+    let functionTail = listGet(splitText(llvmText, marker), 1)
+    let functionBody = listGet(splitText(functionTail, "\n}\n"), 0)
+    assert(not containsText(functionBody, "sal_rt_set_hooks"))
+    assert(not containsText(functionBody, "sal_rt_secret_scrub"))
+    assert(not containsText(functionBody, "sal_rt_own_scrub"))
+    assert(not containsText(functionBody, "sal_rt_zeroize_mem"))
+    assert(not containsText(functionBody, "or i64 "))
+    assert(not containsText(functionBody, "atomicrmw or"))
+    assert(not containsText(functionBody, "or i8 "))
+    assert(not containsText(functionBody, "i8 1"))
+    assert(containsText(functionBody, "call i64 @sal_rt_list_pop_slot("))
   end
 end
