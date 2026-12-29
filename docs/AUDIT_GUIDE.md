@@ -10,6 +10,7 @@
 SAL is an independent compiled systems language with its own memory, concurrency, and effect model — **not** a Rust dialect:
 
 - **Memory & value model:** Mutable Value Semantics (MVS: `read` / `edit` / `take`) + O(1) Copy-on-Write containers + single-owner heap box `Own<T>` (deep-copied inside non-`must` aggregates, not unconditionally linear) + linear `must` records and linear `Memory<item>`.
+- **Two-layer ownership architecture:** See [`ir/OWNERSHIP_MODEL.md`](../ir/OWNERSHIP_MODEL.md) — one shared IR semantic truth (`ir/ownership_plan.sal`, `ir/verify_ownership.sal`, `ir/secret_types.sal`) lowered idiomatically per backend (do **not** flag non-LLVM backends for lacking LLVM `$own.install_hooks` or the slab ABI).
 - **Concurrency:** Stackful fibers with structured concurrency.
 - **Effects:** Explicit 7-bit `effects [...]` mask (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`).
 
