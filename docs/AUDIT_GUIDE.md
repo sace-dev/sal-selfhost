@@ -9,7 +9,7 @@
 
 SAL is an independent compiled systems language with its own memory, concurrency, and effect model — **not** a Rust dialect:
 
-- **Memory & value model:** Mutable Value Semantics (MVS: `read` / `edit` / `take`) + O(1) Copy-on-Write containers + linear `Own<T>` / `Memory<item>`.
+- **Memory & value model:** Mutable Value Semantics (MVS: `read` / `edit` / `take`) + O(1) Copy-on-Write containers + single-owner heap box `Own<T>` (deep-copied inside non-`must` aggregates, not unconditionally linear) + linear `must` records and linear `Memory<item>`.
 - **Concurrency:** Stackful fibers with structured concurrency.
 - **Effects:** Explicit 7-bit `effects [...]` mask (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`).
 
@@ -19,8 +19,8 @@ SAL is an independent compiled systems language with its own memory, concurrency
 | --- | --- |
 | `unsafe_op_in_unsafe_fn` / `unsafe` blocks | SAL enforces safety via explicit `effects [...]`, `Memory<item>`, and FFI seams — not Rust's `unsafe` lints. |
 | Borrow-checker lifetimes (`'a`, `&mut`) | MVS (`read` / `edit` / `take`) + CoW eliminate reference lifetimes by design. |
-| `Drop` / RAII implicit destructors | Linear `Own<T>` / `Memory<item>` and explicit lifecycle rules replace implicit RAII. |
-| `RefCell` interior mutability | Values are exclusively mutated via `edit`; no native runtime borrow cells. |
+| `Drop` / RAII implicit destructors | Linear `must` records, linear `Memory<item>`, and explicit lifecycle rules replace implicit RAII. |
+| `RefCell` interior mutability | Mutation is explicit on `var` locals, `edit` parameters, and uniquely owned `take` parameters; no native runtime borrow cells. |
 | Cargo crate DAGs / `#[panic_handler]` | SAL uses SACE/namespace modules and explicit target trap lowering (`--no-runtime`). |
 
 - **Authoritative sources:** [`docs/TENETS.md`](TENETS.md), [`docs/RUST_BRAIN.md`](RUST_BRAIN.md), [`docs/spec/SEMANTICS.md`](spec/SEMANTICS.md), and live `sal3` probes.

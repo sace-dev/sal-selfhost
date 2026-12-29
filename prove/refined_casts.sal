@@ -1,0 +1,362 @@
+namespace prove.refined_casts
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use ir::fir_types
+
+  use prove::refined_ids
+
+  use prove::refined_predicates
+
+  private record CastInstrumentState
+    program: CheckedFlatProgram
+    ownerName: String
+    extracted: ExtractedFunctionCasts
+    castCursor: Int
+    matchedLiteralCasts: Int
+    seenLiterals: ir::mir_util::MirNameIndex<Int>
+    nextSiteId: UInt32
+    nextVariableId: UInt32
+    addedSitesReversed: FirSeq<ObligationSite>
+    skipped: List<String>
+  end
+
+  private record RefinedWrapInput
+    castNode: Int
+    predicateNodes: List<Int>
+    rebuilt: FirExpression
+    targetWidth: FirIntegerWidth
+  end
+
+  private record NegatedLiteralMatch
+    matched: Bool
+    magnitude: Int128
+    width: FirIntegerWidth
+  end
+
+  private function hasAnyRefinedCast(extracted: ExtractedFunctionCasts) returns Bool
+  do
+    if listLength(extracted.literalCasts) > 0
+      return true
+    end
+    for index in 0..listLength(extracted.casts)
+      if listLength(listGet(extracted.casts, index).predicateNodes) > 0
+        return true
+      end
+    end
+    return false
+  end
+
+  private function wrapRefinedPredicates(edit state: CastInstrumentState, input: RefinedWrapInput) returns FirExpression
+    effects [alloc]
+  do
+    if listLength(input.predicateNodes) == 0
+      return input.rebuilt
+    end
+    let freshId = state.nextVariableId
+    state.nextVariableId = freshId + 1 as UInt32
+    let binding = FirBinding(freshId, FirTypeInteger(input.targetWidth), "$refined_cast")
+    let emptyFields: List<String> = listNew()
+    var inner: FirExpression = FirExpressionVariable(freshId)
+    var position = listLength(input.predicateNodes)
+    while position > 0
+      position = position - 1
+      let predicateNode = listGet(input.predicateNodes, position)
+      let bindings = PredicateBindings(FirExpressionVariable(freshId), Some(input.targetWidth), emptyFields)
+      match lowerPredicateNode(state.program, predicateNode, bindings)
+        case Some(predicate)
+          let siteId = state.nextSiteId
+          state.nextSiteId = siteId + 1 as UInt32
+          let origin = "refined:cast:" + state.ownerName + ":" + integerText(input.castNode) + ":" + integerText(position)
+          let site = ObligationSite(siteId, SiteContract, PartBody, None, None, origin)
+          state.addedSitesReversed = FirCons(own(site), own(state.addedSitesReversed))
+          inner = ir::fir_expression::firRefinedCastCheck(ir::fir_expression::RefinedCastObligation(siteId, predicate, inner))
+        case None
+          listPush(edit state.skipped, "refined cast predicate in " + state.ownerName + " was skipped")
+      end
+    end
+    return FirExpressionLet(FirCons(own(binding), own(FirNil)), own(input.rebuilt), own(inner))
+  end
+
+  private function wrapRefinedCast(
+    edit state: CastInstrumentState,
+    rebuiltCast: FirExpression,
+    targetWidth: FirIntegerWidth
+  ) returns FirExpression
+    effects [alloc]
+  do
+    if state.castCursor >= listLength(state.extracted.casts)
+      state.castCursor = state.castCursor + 1
+      return rebuiltCast
+    end
+    let item = listGet(state.extracted.casts, state.castCursor)
+    state.castCursor = state.castCursor + 1
+    return wrapRefinedPredicates(edit state, RefinedWrapInput(item.castNode, item.predicateNodes, rebuiltCast, targetWidth))
+  end
+
+  private function matchLiteralCast(
+    edit state: CastInstrumentState,
+    input: LiteralKeyInput,
+    expression: FirExpression
+  ) returns FirExpression
+    effects [alloc]
+  do
+    let baseKey = integerLiteralBaseKey(input)
+    let previous = unwrapOr(ir::mir_util::indexedName(state.seenLiterals, baseKey), 0)
+    let ordinal = previous + 1
+    ir::mir_util::indexName(edit state.seenLiterals, baseKey, own(ordinal))
+    let slotKey = integerLiteralSlotKey(baseKey, ordinal)
+    return match ir::mir_util::indexedName(state.extracted.literalIndex, slotKey)
+      case Some(item)
+        state.matchedLiteralCasts = state.matchedLiteralCasts + 1
+        wrapRefinedPredicates(edit state, RefinedWrapInput(item.castNode, item.predicateNodes, expression, item.targetWidth))
+      case None
+        expression
+    end
+  end
+
+  private function isOperatorValidityCondition(condition: FirExpression) returns Bool
+  do
+    return match condition
+      case FirExpressionPrimitive(primitive, _)
+        match primitive
+          case FirPrimitiveAddValid(_)
+            true
+          case FirPrimitiveSubtractValid(_)
+            true
+          case FirPrimitiveMultiplyValid(_)
+            true
+          case FirPrimitiveDivideValid(_)
+            true
+          case FirPrimitiveNonZero(_)
+            true
+          case FirPrimitiveCountValid(_)
+            true
+          case FirPrimitiveNegateValid(_)
+            true
+          case FirPrimitiveCastValid(_, _)
+            true
+          case FirPrimitiveIndexValid(_)
+            true
+          case FirPrimitiveSliceIndexValid
+            true
+          case FirPrimitiveSubsliceValid
+            true
+          case FirPrimitiveSequenceIndexValid
+            true
+          case FirPrimitiveSequenceSliceValid
+            true
+          case FirPrimitiveDecimalAddValid
+            true
+          case FirPrimitiveDecimalSubtractValid
+            true
+          case FirPrimitiveDecimalMultiplyValid
+            true
+          else
+            false
+        end
+      else
+        false
+    end
+  end
+
+  private function matchNegatedLiteralCheck(expression: FirExpression) returns NegatedLiteralMatch
+  do
+    match expression
+      case FirExpressionCheck(_, condition, _, continuation)
+        match unbox(condition)
+          case FirExpressionPrimitive(FirPrimitiveNegateValid(_), _)
+            match unbox(continuation)
+              case FirExpressionPrimitive(FirPrimitiveNegate(width), arguments)
+                match arguments
+                  case FirCons(head, tail)
+                    match unbox(tail)
+                      case FirNil
+                        match unbox(head)
+                          case FirExpressionLiteral(FirLiteralInteger(magnitude, literalWidth))
+                            if literalWidth == width
+                              return NegatedLiteralMatch(true, magnitude, width)
+                            end
+                          else
+                        end
+                      else
+                    end
+                  else
+                end
+              else
+            end
+          else
+        end
+      else
+    end
+    return NegatedLiteralMatch(false, 0, FirInt64)
+  end
+
+  private function instrumentCastSequence(edit state: CastInstrumentState, items: FirSeq<FirExpression>) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    return match items
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let nextHead = instrumentCastExpression(edit state, unbox(head))
+        FirCons(own(nextHead), own(instrumentCastSequence(edit state, unbox(tail))))
+    end
+  end
+
+  private function instrumentCastFields(
+    edit state: CastInstrumentState,
+    fields: FirSeq<FirFieldInitializer>
+  ) returns FirSeq<FirFieldInitializer>
+    effects [alloc]
+  do
+    return match fields
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let field = unbox(head)
+        let nextValue = instrumentCastExpression(edit state, field.value)
+        FirCons(own(FirFieldInitializer(field.name, nextValue)), own(instrumentCastFields(edit state, unbox(tail))))
+    end
+  end
+
+  private function instrumentCastArms(edit state: CastInstrumentState, arms: FirSeq<FirArm>) returns FirSeq<FirArm>
+    effects [alloc]
+  do
+    return match arms
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let arm = unbox(head)
+        let nextBody = instrumentCastExpression(edit state, arm.body)
+        FirCons(own(FirArm(arm.pattern, nextBody)), own(instrumentCastArms(edit state, unbox(tail))))
+    end
+  end
+
+  private function instrumentCastExpression(edit state: CastInstrumentState, expression: FirExpression) returns FirExpression
+    effects [alloc]
+  do
+    let negated = matchNegatedLiteralCheck(expression)
+    if negated.matched
+      return matchLiteralCast(edit state, LiteralKeyInput(negated.magnitude, true, negated.width), expression)
+    end
+    return match expression
+      case FirExpressionLiteral(FirLiteralInteger(value, width))
+        matchLiteralCast(edit state, LiteralKeyInput(value, false, width), expression)
+      case FirExpressionPrimitive(primitive, arguments)
+        let nextArguments = instrumentCastSequence(edit state, arguments)
+        let rebuilt = FirExpressionPrimitive(primitive, nextArguments)
+        match primitive
+          case FirPrimitiveCast(_, targetWidth)
+            wrapRefinedCast(edit state, rebuilt, targetWidth)
+          else
+            rebuilt
+        end
+      case FirExpressionLet(bindings, value, body)
+        let nextValue = instrumentCastExpression(edit state, unbox(value))
+        FirExpressionLet(bindings, own(nextValue), own(instrumentCastExpression(edit state, unbox(body))))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        let nextCondition = instrumentCastExpression(edit state, unbox(condition))
+        let nextThen = instrumentCastExpression(edit state, unbox(thenBranch))
+        FirExpressionIfThenElse(own(nextCondition), own(nextThen), own(instrumentCastExpression(edit state, unbox(elseBranch))))
+      case FirExpressionMatch(scrutinee, arms)
+        let nextScrutinee = instrumentCastExpression(edit state, unbox(scrutinee))
+        FirExpressionMatch(own(nextScrutinee), instrumentCastArms(edit state, arms))
+      case FirExpressionCall(callee, arguments)
+        FirExpressionCall(callee, instrumentCastSequence(edit state, arguments))
+      case FirExpressionRequires(callee, clause, arguments)
+        FirExpressionRequires(callee, clause, instrumentCastSequence(edit state, arguments))
+      case FirExpressionConstructor(valueType, variant, fields)
+        FirExpressionConstructor(valueType, variant, instrumentCastFields(edit state, fields))
+      case FirExpressionField(base, field)
+        FirExpressionField(own(instrumentCastExpression(edit state, unbox(base))), field)
+      case FirExpressionWith(base, field, value)
+        let nextBase = instrumentCastExpression(edit state, unbox(base))
+        FirExpressionWith(own(nextBase), field, own(instrumentCastExpression(edit state, unbox(value))))
+      case FirExpressionTuple(elements)
+        FirExpressionTuple(instrumentCastSequence(edit state, elements))
+      case FirExpressionArray(elements)
+        FirExpressionArray(instrumentCastSequence(edit state, elements))
+      case FirExpressionCheck(site, condition, fault, continuation)
+        if isOperatorValidityCondition(unbox(condition))
+          FirExpressionCheck(site, condition, fault, own(instrumentCastExpression(edit state, unbox(continuation))))
+        else
+          let nextCondition = instrumentCastExpression(edit state, unbox(condition))
+          FirExpressionCheck(site, own(nextCondition), fault, own(instrumentCastExpression(edit state, unbox(continuation))))
+        end
+      case FirExpressionReturn(value)
+        FirExpressionReturn(own(instrumentCastExpression(edit state, unbox(value))))
+      case FirExpressionForRange(loopVariable, rangeStart, rangeEnd, invariants, clauseSites, stateBindings, initialState, body)
+        let nextStart = instrumentCastExpression(edit state, unbox(rangeStart))
+        let nextEnd = instrumentCastExpression(edit state, unbox(rangeEnd))
+        let nextInitial = instrumentCastSequence(edit state, initialState)
+        FirExpressionForRange(loopVariable, own(nextStart), own(nextEnd), invariants, clauseSites, stateBindings, nextInitial, own(instrumentCastExpression(edit state, unbox(body))))
+      case FirExpressionWhile(condition, invariants, clauseSites, decreases, body, stateBindings, initialState)
+        let nextCondition = instrumentCastExpression(edit state, unbox(condition))
+        let nextInitial = instrumentCastSequence(edit state, initialState)
+        FirExpressionWhile(own(nextCondition), invariants, clauseSites, decreases, own(instrumentCastExpression(edit state, unbox(body))), stateBindings, nextInitial)
+      else
+        expression
+    end
+  end
+
+  private record CastFunctionContext
+    program: CheckedFlatProgram
+    declarationMap: ir::mir_util::MirNameIndex<Int>
+  end
+
+  private function instrumentFunctionCasts(
+    context: CastFunctionContext,
+    concrete: FirFunction,
+    edit skipped: List<String>
+  ) returns FirFunction
+    effects [alloc]
+  do
+    let extracted = extractFunctionCasts(context.program, context.declarationMap, concrete.name)
+    if not hasAnyRefinedCast(extracted)
+      return concrete
+    end
+    var state = CastInstrumentState(context.program, concrete.name, extracted, 0, 0, ir::mir_util::MirNameEmpty, nextSiteId(concrete.sites), nextFunctionVariableId(concrete), FirNil, listNew())
+    let body = instrumentCastExpression(edit state, concrete.body)
+    if state.castCursor != listLength(extracted.casts) or state.matchedLiteralCasts != listLength(extracted.literalCasts)
+      listPush(edit state.skipped, "refined cast site mismatch in " + concrete.name)
+    end
+    for index in 0..listLength(state.skipped)
+      listPush(edit skipped, listGet(state.skipped, index))
+    end
+    let combinedSites = appendSites(concrete.sites, orderedFir(state.addedSitesReversed))
+    return FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, body, combinedSites, concrete.hasTargetOverrides)
+  end
+
+  -- Instruments every refined-alias cast (`raw as RefinedAlias`, including refined integer
+  -- literal casts and nested casts) in `moduleValue` with explicit FIR `SiteContract`
+  -- obligations matching executable MIR cast checks.
+  function instrumentModuleRefinedCasts(
+    moduleValue: FirModule,
+    program: CheckedFlatProgram,
+    edit skipped: List<String>
+  ) returns FirModule
+    effects [alloc]
+  do
+    let declarationMap = indexFunctionDeclarations(program.index)
+    let context = CastFunctionContext(program, declarationMap)
+    var cursor = moduleValue.functions
+    var reversed: FirSeq<FirFunction> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let updated = instrumentFunctionCasts(context, unbox(head), edit skipped)
+          reversed = FirCons(own(updated), own(reversed))
+          cursor = unbox(tail)
+      end
+    end
+    return FirModule(moduleValue.records, moduleValue.choices, orderedFir(reversed), moduleValue.laws)
+  end
+end

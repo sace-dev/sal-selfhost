@@ -1,0 +1,431 @@
+namespace ir.flat_contracts
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::contracts_function_types
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use ir::flat_emit
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  private function newLexicalWalk(targetNode: Int, bindings: List<SymbolBinding>) returns LexicalWalk effects [alloc]
+  do
+    return LexicalWalk(targetNode, false, emptyContractDescriptor(), bindings, 0, false, listNew(), false, listNew())
+  end
+
+  private function recordContinueEdge(state: FlatState, edit walk: LexicalWalk) effects [alloc]
+  do
+    if walk.loopOuterCount <= 0
+      return
+    end
+    let snapshot = truncateBindings(walk.bindings, walk.loopOuterCount)
+    if not walk.hasContinue
+      walk.hasContinue = true
+      walk.continueBindings = snapshot
+    else
+      joinBranchBindings(state, edit walk.continueBindings, BranchJoinInput(snapshot, walk.loopOuterCount))
+    end
+  end
+
+  private function recordBreakEdge(state: FlatState, edit walk: LexicalWalk) effects [alloc]
+  do
+    if walk.loopOuterCount <= 0
+      return
+    end
+    let snapshot = truncateBindings(walk.bindings, walk.loopOuterCount)
+    if not walk.hasBreak
+      walk.hasBreak = true
+      walk.breakBindings = snapshot
+    else
+      joinBranchBindings(state, edit walk.breakBindings, BranchJoinInput(snapshot, walk.loopOuterCount))
+    end
+  end
+
+  private function evaluateBlockContract(state: FlatState, edit walk: LexicalWalk, list: Int) returns ContractDescriptor
+    effects [alloc]
+  do
+    let count = childListLength(state.index.tree, list)
+    if count <= 0
+      return emptyContractDescriptor()
+    end
+    var last = emptyContractDescriptor()
+    for position in 0..count
+      let statementId = childAt(state.index.tree, list, position)
+      last = walkStatement(state, edit walk, statementId)
+      if walk.found
+        return walk.result
+      end
+    end
+    return last
+  end
+
+  private function evaluateCallContract(state: FlatState, edit walk: LexicalWalk, id: Int) returns ContractDescriptor
+    effects [alloc]
+  do
+    let tree = state.index.tree
+    let node = flatNode(state, id)
+    let _ = evaluateExpression(state, edit walk, leftOf(node))
+    if walk.found
+      return walk.result
+    end
+    let arguments = rightOf(node)
+    for position in 0..childListLength(tree, arguments)
+      let _ = evaluateExpression(state, edit walk, childAt(tree, arguments, position))
+      if walk.found
+        return walk.result
+      end
+    end
+    let target = flatTarget(state, id)
+    if target > 0 and target < listLength(state.index.declarations)
+      let row = listGet(state.index.declarations, target)
+      if row.node != 0 and declarationKind(row) == declaredFunction()
+        let returnNode = partOf(tree, rightOf(flatNode(state, row.node)), 0)
+        let targetFile = listGet(state.index.importScopes.rows, row.scope).file
+        return contractFromTypeNode(state, returnNode, targetFile)
+      end
+    end
+    return emptyContractDescriptor()
+  end
+
+  private function evaluateIfContract(state: FlatState, edit walk: LexicalWalk, id: Int) returns ContractDescriptor
+    effects [alloc]
+  do
+    let tree = state.index.tree
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    let _ = evaluateExpression(state, edit walk, leftOf(node))
+    if walk.found
+      return walk.result
+    end
+    let parts = rightOf(node)
+    let thenList = if tag == tagIf()
+      partOf(tree, parts, 0)
+    else
+      partOf(tree, parts, 1)
+    end
+    let elseList = if tag == tagIf()
+      partOf(tree, parts, 1)
+    else
+      partOf(tree, parts, 2)
+    end
+    let outerCount = listLength(walk.bindings)
+    let beforeBindings = cloneBindings(walk.bindings)
+    let thenDescriptor = evaluateBlockContract(state, edit walk, thenList)
+    if walk.found
+      return walk.result
+    end
+    let afterThen = truncateBindings(walk.bindings, outerCount)
+    walk.bindings = beforeBindings
+    let elseDescriptor = evaluateBlockContract(state, edit walk, elseList)
+    if walk.found
+      return walk.result
+    end
+    var joined = afterThen
+    joinBranchBindings(state, edit joined, BranchJoinInput(walk.bindings, outerCount))
+    walk.bindings = joined
+    return mergeBranchDescriptors(state, thenDescriptor, elseDescriptor)
+  end
+
+  private function evaluateMatchContract(state: FlatState, edit walk: LexicalWalk, id: Int) returns ContractDescriptor
+    effects [alloc]
+  do
+    let tree = state.index.tree
+    let node = flatNode(state, id)
+    let _ = evaluateExpression(state, edit walk, leftOf(node))
+    if walk.found
+      return walk.result
+    end
+    let arms = rightOf(node)
+    let outerCount = listLength(walk.bindings)
+    let beforeBindings = cloneBindings(walk.bindings)
+    var hasArm = false
+    var combined = emptyContractDescriptor()
+    var joined = beforeBindings
+    for armIndex in 0..childListLength(tree, arms)
+      let armNode = flatNode(state, childAt(tree, arms, armIndex))
+      walk.bindings = cloneBindings(beforeBindings)
+      let armDescriptor = evaluateBlockContract(state, edit walk, rightOf(armNode))
+      if walk.found
+        return walk.result
+      end
+      if not hasArm
+        hasArm = true
+        combined = armDescriptor
+        joined = truncateBindings(walk.bindings, outerCount)
+      else
+        combined = mergeBranchDescriptors(state, combined, armDescriptor)
+        joinBranchBindings(state, edit joined, BranchJoinInput(walk.bindings, outerCount))
+      end
+    end
+    walk.bindings = joined
+    return combined
+  end
+
+  private function evaluateExpression(state: FlatState, edit walk: LexicalWalk, id: Int) returns ContractDescriptor
+    effects [alloc]
+  do
+    if id == 0
+      return emptyContractDescriptor()
+    end
+    let tree = state.index.tree
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    var descriptor = emptyContractDescriptor()
+    if tag == tagGroup() or tag == tagUnitWrap() or tag == tagUnary() or tag == tagTry() or tag == tagOld() or tag == tagArgument()
+      descriptor = evaluateExpression(state, edit walk, leftOf(node))
+    else if tag == tagAnnotated()
+      let inner = evaluateExpression(state, edit walk, leftOf(node))
+      if walk.found
+        return walk.result
+      end
+      let direct = contractFromTypeNode(state, rightOf(node), state.file)
+      descriptor = if not descriptorIsEmpty(direct)
+        direct
+      else
+        inner
+      end
+    else if tag == tagFieldAccess()
+      let baseNode = leftOf(node)
+      let _ = evaluateExpression(state, edit walk, baseNode)
+      if walk.found
+        return walk.result
+      end
+      let baseType = if baseNode > 0 and baseNode < listLength(state.facts.nodeTypes)
+        listGet(state.facts.nodeTypes, baseNode) as Int
+      else
+        0
+      end
+      descriptor = resolveFieldContract(state, FieldLookup(baseType, rightOf(node)))
+    else if tag == tagCall()
+      descriptor = evaluateCallContract(state, edit walk, id)
+    else if tag == tagBinary() or tag == tagIndex()
+      let _ = evaluateExpression(state, edit walk, leftOf(node))
+      if not walk.found
+        let _ = evaluateExpression(state, edit walk, rightOf(node))
+      end
+    else if tag == tagArray()
+      let elements = leftOf(node)
+      for position in 0..childListLength(tree, elements)
+        let _ = evaluateExpression(state, edit walk, childAt(tree, elements, position))
+        if walk.found
+          return walk.result
+        end
+      end
+    else if tag == tagIf() or tag == tagIfLet()
+      descriptor = evaluateIfContract(state, edit walk, id)
+    else if tag == tagMatch()
+      descriptor = evaluateMatchContract(state, edit walk, id)
+    else if tag == tagUnsafeBlock()
+      let outerCount = listLength(walk.bindings)
+      descriptor = evaluateBlockContract(state, edit walk, leftOf(node))
+      if not walk.found
+        walk.bindings = truncateBindings(walk.bindings, outerCount)
+      end
+    else if tag == tagName() and not hasFlag(node, flagQualified())
+      descriptor = lookupBinding(walk.bindings, rightOf(node))
+    end
+    if not walk.found and id == walk.targetNode
+      walk.found = true
+      walk.result = descriptor
+    end
+    return descriptor
+  end
+
+  private function walkLoopStatement(state: FlatState, edit walk: LexicalWalk, node: AstNode) returns ContractDescriptor
+    effects [alloc]
+  do
+    let tree = state.index.tree
+    let tag = nodeTag(node)
+    var bodyList = 0
+    if tag == tagWhile()
+      bodyList = partOf(tree, rightOf(node), 2)
+    else
+      let parts = rightOf(node)
+      let _ = evaluateExpression(state, edit walk, partOf(tree, parts, 0))
+      if walk.found
+        return walk.result
+      end
+      let _ = evaluateExpression(state, edit walk, partOf(tree, parts, 1))
+      if walk.found
+        return walk.result
+      end
+      bodyList = partOf(tree, parts, 3)
+    end
+    let outerCount = listLength(walk.bindings)
+    var loopHead = cloneBindings(walk.bindings)
+    var hasExitBreak = false
+    var exitBreak: List<SymbolBinding> = listNew()
+    var changed = true
+    while changed
+      var dryWalk = newLexicalWalk(0, cloneBindings(loopHead))
+      dryWalk.loopOuterCount = outerCount
+      let _ = evaluateBlockContract(state, edit dryWalk, bodyList)
+      let postDry = truncateBindings(dryWalk.bindings, outerCount)
+      var nextHead = cloneBindings(loopHead)
+      joinBranchBindings(state, edit nextHead, BranchJoinInput(postDry, outerCount))
+      if dryWalk.hasContinue
+        joinBranchBindings(state, edit nextHead, BranchJoinInput(dryWalk.continueBindings, outerCount))
+      end
+      if dryWalk.hasBreak
+        if not hasExitBreak
+          hasExitBreak = true
+          exitBreak = cloneBindings(dryWalk.breakBindings)
+        else
+          joinBranchBindings(state, edit exitBreak, BranchJoinInput(dryWalk.breakBindings, outerCount))
+        end
+      end
+      changed = false
+      for slot in 0..outerCount
+        let beforeEntry = listGet(loopHead, slot)
+        let afterEntry = listGet(nextHead, slot)
+        if beforeEntry.requiresNodes != afterEntry.requiresNodes or beforeEntry.ensuresNode != afterEntry.ensuresNode
+          changed = true
+        end
+      end
+      loopHead = nextHead
+    end
+    let savedOuter = walk.loopOuterCount
+    let savedHasContinue = walk.hasContinue
+    let savedContinue = walk.continueBindings
+    let savedHasBreak = walk.hasBreak
+    let savedBreak = walk.breakBindings
+    walk.loopOuterCount = outerCount
+    walk.hasContinue = false
+    walk.continueBindings = listNew()
+    walk.hasBreak = false
+    walk.breakBindings = listNew()
+    walk.bindings = cloneBindings(loopHead)
+    if tag == tagWhile()
+      let _ = evaluateExpression(state, edit walk, leftOf(node))
+      if walk.found
+        return walk.result
+      end
+    end
+    let _ = evaluateBlockContract(state, edit walk, bodyList)
+    if walk.found
+      return walk.result
+    end
+    var exitBindings = cloneBindings(loopHead)
+    if hasExitBreak
+      joinBranchBindings(state, edit exitBindings, BranchJoinInput(exitBreak, outerCount))
+    end
+    if walk.hasBreak
+      joinBranchBindings(state, edit exitBindings, BranchJoinInput(walk.breakBindings, outerCount))
+    end
+    walk.loopOuterCount = savedOuter
+    walk.hasContinue = savedHasContinue
+    walk.continueBindings = savedContinue
+    walk.hasBreak = savedHasBreak
+    walk.breakBindings = savedBreak
+    walk.bindings = exitBindings
+    return emptyContractDescriptor()
+  end
+
+  private function walkStatement(state: FlatState, edit walk: LexicalWalk, id: Int) returns ContractDescriptor effects [alloc]
+  do
+    if id == 0
+      return emptyContractDescriptor()
+    end
+    let node = flatNode(state, id)
+    let tag = nodeTag(node)
+    if tag == tagLet() or tag == tagVariable()
+      let valueDescriptor = evaluateExpression(state, edit walk, rightOf(node))
+      if walk.found
+        return walk.result
+      end
+      listPush(edit walk.bindings, makeSymbolBinding(leftOf(node), valueDescriptor))
+      return emptyContractDescriptor()
+    end
+    if tag == tagLetPattern()
+      let _ = evaluateExpression(state, edit walk, rightOf(node))
+      if walk.found
+        return walk.result
+      end
+      bindPatternContracts(state, edit walk.bindings, leftOf(node))
+      return emptyContractDescriptor()
+    end
+    if tag == tagAssign()
+      let valueDescriptor = evaluateExpression(state, edit walk, rightOf(node))
+      if walk.found
+        return walk.result
+      end
+      let targetNode = flatNode(state, leftOf(node))
+      if nodeTag(targetNode) == tagName() and not hasFlag(targetNode, flagQualified())
+        updateBinding(edit walk.bindings, rightOf(targetNode), valueDescriptor)
+      end
+      return emptyContractDescriptor()
+    end
+    if tag == tagContinue()
+      recordContinueEdge(state, edit walk)
+      return emptyContractDescriptor()
+    end
+    if tag == tagBreak()
+      recordBreakEdge(state, edit walk)
+      return emptyContractDescriptor()
+    end
+    if tag == tagReturn() or tag == tagDefer()
+      return evaluateExpression(state, edit walk, leftOf(node))
+    end
+    if tag == tagWhile() or tag == tagFor()
+      return walkLoopStatement(state, edit walk, node)
+    end
+    if tag == frontend::flat::fiber_tags::tagScope()
+      let outerCount = listLength(walk.bindings)
+      let _ = evaluateBlockContract(state, edit walk, rightOf(node))
+      if not walk.found
+        walk.bindings = truncateBindings(walk.bindings, outerCount)
+      end
+      return emptyContractDescriptor()
+    end
+    return evaluateExpression(state, edit walk, id)
+  end
+
+  -- Resolves the interned `Fn` contract descriptor ID for any closure callee expression
+  -- in exact lexical order (handling arbitrary alias chains, shadowing, reassignment,
+  -- record fields, destructuring, and branch-consistent `if`/`match`/loop expressions).
+  function resolveClosureContract(state: FlatState, callee: Int) returns ContractDescriptor effects [alloc]
+  do
+    let tree = state.index.tree
+    var bindings: List<SymbolBinding> = listNew()
+    var bodyList = 0
+    if state.instance.lambda != 0
+      let lambdaNode = flatNode(state, state.instance.lambda)
+      let parameters = partOf(tree, leftOf(lambdaNode), 1)
+      for position in 0..childListLength(tree, parameters)
+        let parameterNode = flatNode(state, childAt(tree, parameters, position))
+        let typeNode = parameterTypeNode(tree, parameterNode)
+        let found = contractFromTypeNode(state, typeNode, state.file)
+        listPush(edit bindings, makeSymbolBinding(leftOf(parameterNode), found))
+      end
+      bodyList = partOf(tree, leftOf(lambdaNode), 2)
+    else if state.instance.declaration > 0
+      let row = listGet(state.index.declarations, state.instance.declaration)
+      if declarationKind(row) == declaredTest()
+        bodyList = rightOf(flatNode(state, row.node))
+      else
+        for position in row.firstMember..row.firstMember + row.memberCount
+          let parameter = listGet(state.index.parameters, position)
+          let typeNode = parameterTypeNode(tree, flatNode(state, parameter.node))
+          let found = contractFromTypeNode(state, typeNode, state.file)
+          listPush(edit bindings, makeSymbolBinding(parameter.symbol, found))
+        end
+        bodyList = targetBody(state, state.instance.declaration)
+      end
+    end
+    var walk = newLexicalWalk(callee, bindings)
+    if bodyList != 0
+      let _ = evaluateBlockContract(state, edit walk, bodyList)
+      if walk.found
+        return walk.result
+      end
+    end
+    return evaluateExpression(state, edit walk, callee)
+  end
+end

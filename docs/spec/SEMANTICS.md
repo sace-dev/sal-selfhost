@@ -117,7 +117,7 @@ Functions default to `effects none` (pure). Callers must declare a superset of e
 
 ## 8. `unsafe`, Transitive Policy & `sal.lock` Namespace Auditing
 
-- Raw pointer/register access, `extern unsafe` FFI, ambient mutable state (`global var` / `thread_local var`), and `unsafeAssume(cond)` require an `unsafe do ... end` block or `unsafe function`; ambient hardware/global state access is tracked orthogonally via `effects [hw]`.
+- Raw pointer/register access, `unsafe extern` FFI, ambient mutable state (`global var` / `thread_local var`), and `unsafeAssume(cond)` require an `unsafe do ... end` block or `unsafe function`; ambient hardware/global state access is tracked orthogonally via `effects [hw]`.
 - `sal.toml` `[unsafe]` (`pkg/unsafe_policy.sal`) enforces `default = "forbid"` + namespace `allow = [...]` **transitively** across local and dependency namespaces.
 - `sal check --audit --write-lock` (`pkg/unsafe_audit.sal`) pins whole-namespace SHA-256 hashes under `[unsafe_hashes]` in `sal.lock` and audits `unsafe`, `assume(cond)`, and `board:manifest` obligations.
 

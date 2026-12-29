@@ -18,7 +18,7 @@ def check_prove_directives(compiler: str, path: str, modes: list) -> list:
     env.setdefault("SAL_CACHE_DIR", os.path.expanduser("~/.cache/sal"))
     for pmode in modes:
         if pmode == "tier0":
-            cmd, timeout = [compiler, "prove", "--solver", "rust"], 120
+            cmd, timeout = [compiler, "prove"], 120
         elif pmode == "lean":
             cmd, timeout = [compiler, "prove", "--lean"], 240
         else:

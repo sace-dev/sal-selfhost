@@ -9,19 +9,13 @@ namespace frontend.flat_check.gpu_uniformity
 
   use frontend::flat_check::gpu_uniformity_state
 
-  use frontend::flat_check::notes
-
-  use frontend::flat_check::reports
+  use frontend::flat_check::gpu_uniformity_worklist
 
   use frontend::flat_check::safety_state
 
   use frontend::flat_check::table
 
-  private function checkExpressionUniformity(
-    edit walk: SafetyWalk,
-    nodeId: Int,
-    edit state: UniformityState
-  ) returns UniformityValue
+  private function checkExpressionUniformity(edit walk: SafetyWalk, nodeId: Int, edit run: UniformityRun) returns UniformityValue
     effects [alloc]
   do
     if nodeId == 0
@@ -33,298 +27,322 @@ namespace frontend.flat_check.gpu_uniformity
       return uniformValue()
     end
     if tag == tagName()
-      if hasFlag(node, flagQualified())
-        return uniformValue()
+      return if hasFlag(node, flagQualified())
+        uniformValue()
+      else
+        lookupLocalUniformity(run.state, rightOf(node))
       end
-      return lookupLocalUniformity(state, rightOf(node))
     end
     if tag == tagUnary() or tag == tagTry() or tag == tagCast() or tag == tagUnitWrap() or tag == tagFieldAccess() or tag == tagGroup()
-      return checkExpressionUniformity(edit walk, leftOf(node), edit state)
+      return checkExpressionUniformity(edit walk, leftOf(node), edit run)
     end
     if tag == tagBinary() or tag == tagIndex() or tag == tagArrayRepeat()
-      let leftStatus = checkExpressionUniformity(edit walk, leftOf(node), edit state)
-      let rightStatus = checkExpressionUniformity(edit walk, rightOf(node), edit state)
+      let leftStatus = checkExpressionUniformity(edit walk, leftOf(node), edit run)
+      let rightStatus = checkExpressionUniformity(edit walk, rightOf(node), edit run)
       return joinUniformity(leftStatus, rightStatus)
     end
     if tag == tagArray()
       var combined = uniformValue()
-      for position in 0..childListLength(walk.index.tree, leftOf(node))
+      let count = childListLength(walk.index.tree, leftOf(node))
+      for position in 0..count
         let itemId = childAt(walk.index.tree, leftOf(node), position)
-        let itemStatus = checkExpressionUniformity(edit walk, itemId, edit state)
-        combined = joinUniformity(combined, itemStatus)
+        combined = joinUniformity(combined, checkExpressionUniformity(edit walk, itemId, edit run))
       end
       return combined
     end
     if tag == tagCall()
-      return checkCallUniformity(edit walk, nodeId, edit state)
+      return checkCallUniformity(edit walk, nodeId, edit run)
     end
-    if tag == tagIf() or tag == tagIfLet() or tag == tagMatch() or tag == tagUnsafeBlock()
-      let beforeFlow = state.controlFlow
-      checkStatementUniformity(edit walk, nodeId, edit state)
-      return joinUniformity(beforeFlow, state.controlFlow)
+    if tag == tagIf() or tag == tagIfLet()
+      return checkIfUniformity(edit walk, nodeId, edit run)
+    end
+    if tag == tagMatch()
+      return checkMatchUniformity(edit walk, nodeId, edit run)
+    end
+    if tag == tagUnsafeBlock()
+      return checkBranchValueUniformity(edit walk, rightOf(node), edit run)
     end
     return uniformValue()
   end
 
-  private function checkCallUniformity(
+  private function runHelperProbe(edit walk: SafetyWalk, calleeRow: DeclarationRow, edit run: UniformityRun) effects [alloc]
+  do
+    let functionNode = nodeOf(walk, calleeRow.node)
+    let defaultBody = partOf(walk.index.tree, rightOf(functionNode), 4)
+    let overrides = partOf(walk.index.tree, rightOf(functionNode), 5)
+    let savedLocals = cloneUniformityLocals(run.state.locals)
+    let _ = checkBlockValueUniformity(edit walk, defaultBody, edit run)
+    var combinedReturn = joinUniformity(run.state.returnValueStatus, run.state.returnedNonUniform)
+    var mutatedLocals = run.state.locals
+    let overrideCount = childListLength(walk.index.tree, overrides)
+    for position in 0..overrideCount
+      let overrideBody = rightOf(nodeOf(walk, childAt(walk.index.tree, overrides, position)))
+      run.state.locals = cloneUniformityLocals(savedLocals)
+      enterBranchFlow(edit run.state, uniformValue())
+      run.state.returnValueStatus = uniformValue()
+      let _ = checkBlockValueUniformity(edit walk, overrideBody, edit run)
+      combinedReturn = joinUniformity(combinedReturn, joinUniformity(run.state.returnValueStatus, run.state.returnedNonUniform))
+      mergeMutatedLocals(edit mutatedLocals, run.state.locals)
+    end
+    run.state.locals = mutatedLocals
+    run.state.returnValueStatus = combinedReturn
+  end
+
+  private function summarizeHelper(
     edit walk: SafetyWalk,
-    callNodeId: Int,
-    edit state: UniformityState
-  ) returns UniformityValue
+    declarationId: Int,
+    edit worklist: UniformityWorklist
+  ) returns HelperUniformitySummary
+    effects [alloc]
+  do
+    let savedCollecting = worklist.collectingProbe
+    let savedNonUniform = worklist.probeNonUniformBarrier
+    let savedUnconditional = worklist.probeUnconditionalBarrier
+    let calleeRow = listGet(walk.index.declarations, declarationId)
+    let helperNamespace = pathParent(walk.index, calleeRow.path)
+    listPush(edit worklist.activeDeclarations, declarationId)
+    var baseRun = newProbeRun(buildProbeLocals(walk, calleeRow, -1), helperNamespace, worklist)
+    runHelperProbe(edit walk, calleeRow, edit baseRun)
+    let intrinsicReturn = baseRun.state.returnValueStatus
+    let intrinsicBarrier = baseRun.worklist.probeNonUniformBarrier
+    let unconditionalBarrier = baseRun.worklist.probeUnconditionalBarrier
+    let mutatedOut = extractLocalStatuses(baseRun.state.locals, calleeRow.memberCount)
+    worklist = baseRun.worklist
+    var parameterTaintsReturn: List<Bool> = listNew()
+    var parameterBarriers: List<UniformityBarrierSite> = listNew()
+    var parameterTaintsOutput: List<Bool> = listNew()
+    for targetOffset in 0..calleeRow.memberCount
+      var probeRun = newProbeRun(buildProbeLocals(walk, calleeRow, targetOffset), helperNamespace, worklist)
+      runHelperProbe(edit walk, calleeRow, edit probeRun)
+      listPush(edit parameterTaintsReturn, probeRun.state.returnValueStatus.isNonUniform and not intrinsicReturn.isNonUniform)
+      let foundBarrier = probeRun.worklist.probeNonUniformBarrier
+      let barrierSite = if foundBarrier.nodeId != 0 and intrinsicBarrier.nodeId == 0
+        foundBarrier
+      else
+        emptyBarrierSite()
+      end
+      listPush(edit parameterBarriers, barrierSite)
+      for outputOffset in 0..calleeRow.memberCount
+        let tainted = outputOffset != targetOffset and listGet(probeRun.state.locals, outputOffset).status.isNonUniform
+        listPush(edit parameterTaintsOutput, tainted)
+      end
+      worklist = probeRun.worklist
+    end
+    worklist.collectingProbe = savedCollecting
+    worklist.probeNonUniformBarrier = savedNonUniform
+    worklist.probeUnconditionalBarrier = savedUnconditional
+    popActiveDeclaration(edit worklist)
+    let summary = HelperUniformitySummary(declarationId, calleeRow.memberCount, intrinsicReturn, parameterTaintsReturn, unconditionalBarrier, intrinsicBarrier, parameterBarriers, mutatedOut, parameterTaintsOutput)
+    listPush(edit worklist.summaries, summary)
+    return summary
+  end
+
+  private function checkCallUniformity(edit walk: SafetyWalk, callNodeId: Int, edit run: UniformityRun) returns UniformityValue
     effects [alloc]
   do
     let node = nodeOf(walk, callNodeId)
-    let declaration = resolveGpuCallDeclaration(walk, callNodeId, state.namespacePath)
+    let declaration = resolveGpuCallDeclaration(walk, callNodeId, run.state.namespacePath)
     let name = gpuCallNameOf(walk, callNodeId, declaration)
-    let typeCount = nodeExtra(node)
-    let totalArguments = childListLength(walk.index.tree, rightOf(node))
     var argumentValues: List<UniformityValue> = listNew()
+    var argumentNodes: List<Int> = listNew()
     var combined = uniformValue()
-    for position in typeCount..totalArguments
-      let argumentNode = childAt(walk.index.tree, rightOf(node), position)
-      let argumentRow = nodeOf(walk, argumentNode)
-      let argumentValueId = if nodeTag(argumentRow) == tagArgument()
-        leftOf(argumentRow)
-      else
-        argumentNode
-      end
-      let valueStatus = checkExpressionUniformity(edit walk, argumentValueId, edit state)
+    let totalArguments = childListLength(walk.index.tree, rightOf(node))
+    for position in nodeExtra(node)..totalArguments
+      let argumentValueId = argumentValueNode(walk, childAt(walk.index.tree, rightOf(node), position))
+      let valueStatus = checkExpressionUniformity(edit walk, argumentValueId, edit run)
       listPush(edit argumentValues, valueStatus)
+      listPush(edit argumentNodes, argumentValueId)
       combined = joinUniformity(combined, valueStatus)
     end
     if isGpuBarrierName(name)
-      if state.controlFlow.isNonUniform and state.emitDiagnostics and not hasGpuInteger(state.reportedBarriers, callNodeId)
-        let message = "call to `" + name + "()` inside non-uniform control flow (" + state.controlFlow.reason + ")"
-        let hint = "move `" + name + "()` outside the non-uniform branch or loop, or compute the controlling condition from uniform values"
-        reportNode(edit walk.index, stageSafety(), Note(callNodeId, message, hint))
-        listPush(edit state.reportedBarriers, callNodeId)
+      let site = UniformityBarrierSite(callNodeId, name, run.state.controlFlow.reason)
+      let nonUniformFlow = run.state.controlFlow.isNonUniform
+      recordProbeBarrier(edit run, site, nonUniformFlow)
+      if nonUniformFlow
+        reportBarrierViolation(edit walk, edit run, site)
       end
       return uniformValue()
     end
     if isGpuNonUniformSource(name)
       return nonUniformValue(callNodeId, "non-uniform GPU builtin `" + name + "()`")
     end
-    if declaration > 0 and declaration < walk.index.builtins.firstDeclaration and state.callDepth < 8
+    if declaration > 0 and declaration < walk.index.builtins.firstDeclaration
       let calleeRow = listGet(walk.index.declarations, declaration)
       if declarationKind(calleeRow) == declaredFunction() and not declarationHas(calleeRow, declarationExtern())
-        var helperLocals: List<LocalUniformity> = listNew()
-        for offset in 0..calleeRow.memberCount
-          let parameter = listGet(walk.index.parameters, calleeRow.firstMember + offset)
-          let passed = if offset < listLength(argumentValues)
-            listGet(argumentValues, offset)
-          else
-            uniformValue()
-          end
-          listPush(edit helperLocals, LocalUniformity(parameter.symbol, passed))
+        if hasGpuInteger(run.worklist.activeDeclarations, declaration)
+          return nonUniformValue(callNodeId, "recursive GPU helper call")
         end
-        let helperNamespace = pathParent(walk.index, calleeRow.path)
-        var helperState = UniformityState(helperLocals, state.controlFlow, uniformValue(), uniformValue(), uniformValue(), state.emitDiagnostics, state.callDepth + 1, helperNamespace, state.reportedBarriers)
-        let helperBody = partOf(walk.index.tree, rightOf(nodeOf(walk, calleeRow.node)), 4)
-        checkBlockUniformity(edit walk, helperBody, edit helperState)
-        state.reportedBarriers = helperState.reportedBarriers
-        return joinUniformity(helperState.returnValueStatus, helperState.returnedNonUniform)
+        let summary = match lookupHelperSummary(run.worklist, declaration)
+          case Some(cached)
+            cached
+          case None
+            summarizeHelper(edit walk, declaration, edit run.worklist)
+        end
+        let ordered = reorderGpuCallArguments(walk, GpuCallReorderInput(calleeRow, callNodeId, FormalCallArguments(argumentValues, argumentNodes)))
+        return applyHelperSummary(edit walk, edit run, HelperCallContext(summary, ordered.argumentValues, ordered.argumentNodes))
       end
     end
     return combined
   end
 
-  private function checkBlockUniformity(edit walk: SafetyWalk, statements: Int, edit state: UniformityState) effects [alloc]
+  private function checkBlockValueUniformity(
+    edit walk: SafetyWalk,
+    statements: Int,
+    edit run: UniformityRun
+  ) returns UniformityValue
+    effects [alloc]
   do
     let count = childListLength(walk.index.tree, statements)
-    for position in 0..count
-      let statementId = childAt(walk.index.tree, statements, position)
-      checkStatementUniformity(edit walk, statementId, edit state)
+    if count == 0
+      return uniformValue()
     end
+    for position in 0..count - 1
+      let statementId = childAt(walk.index.tree, statements, position)
+      checkStatementUniformity(edit walk, statementId, edit run)
+    end
+    let lastId = childAt(walk.index.tree, statements, count - 1)
+    if isStatementOnlyTag(nodeTag(nodeOf(walk, lastId)))
+      checkStatementUniformity(edit walk, lastId, edit run)
+      return uniformValue()
+    end
+    let tailStatus = checkExpressionUniformity(edit walk, lastId, edit run)
+    return joinUniformity(run.state.controlFlow, tailStatus)
   end
 
-  private function checkBranchStatements(edit walk: SafetyWalk, statements: Int, edit state: UniformityState) effects [alloc]
+  private function checkBranchValueUniformity(
+    edit walk: SafetyWalk,
+    statements: Int,
+    edit run: UniformityRun
+  ) returns UniformityValue
+    effects [alloc]
   do
-    let floor = listLength(state.locals)
-    checkBlockUniformity(edit walk, statements, edit state)
-    truncateUniformityLocals(edit state, floor)
+    let floor = listLength(run.state.locals)
+    let valueStatus = checkBlockValueUniformity(edit walk, statements, edit run)
+    truncateUniformityLocals(edit run.state, floor)
+    return valueStatus
   end
 
-  private function checkIfUniformity(edit walk: SafetyWalk, nodeId: Int, edit state: UniformityState) effects [alloc]
+  private function checkIfUniformity(edit walk: SafetyWalk, nodeId: Int, edit run: UniformityRun) returns UniformityValue
+    effects [alloc]
   do
     let node = nodeOf(walk, nodeId)
     let isIfLet = nodeTag(node) == tagIfLet()
-    let conditionId = if isIfLet
-      partOf(walk.index.tree, rightOf(node), 0)
-    else
-      leftOf(node)
-    end
-    let conditionStatus = checkExpressionUniformity(edit walk, conditionId, edit state)
-    let outerFlow = state.controlFlow
-    let outerReturned = state.returnedNonUniform
-    let outerLoopExited = state.loopExitedNonUniform
-    let branchFlow = if conditionStatus.isNonUniform and not outerFlow.isNonUniform
-      let label = if isIfLet
-        "divergent `if let` scrutinee tainted by "
-      else
-        "divergent `if` condition tainted by "
-      end
-      nonUniformValue(nodeId, label + conditionStatus.reason)
-    else
-      outerFlow
-    end
-    let thenPart = if isIfLet
-      1
-    else
-      0
-    end
-    state.controlFlow = branchFlow
-    state.returnedNonUniform = uniformValue()
-    state.loopExitedNonUniform = uniformValue()
-    let floor = listLength(state.locals)
-    if isIfLet
-      bindPatternUniformity(walk, leftOf(node), edit state)
-    end
+    let conditionId = ifBranchConditionNode(walk, node)
+    let conditionStatus = checkExpressionUniformity(edit walk, conditionId, edit run)
+    let snapshot = snapshotBranchFlow(run.state)
+    let branchFlow = divergentFlowWithLabel(nodeId, snapshot.outerFlow, labeledReason(ifBranchLabel(node), conditionStatus))
+    let thenPart = ifBranchThenPart(node)
     let thenBody = partOf(walk.index.tree, rightOf(node), thenPart)
-    checkBlockUniformity(edit walk, thenBody, edit state)
-    truncateUniformityLocals(edit state, floor)
-    let thenReturned = state.returnedNonUniform
-    let thenLoopExited = state.loopExitedNonUniform
-    var elseReturned = uniformValue()
-    var elseLoopExited = uniformValue()
-    if hasFlag(node, flagSecond())
-      state.controlFlow = branchFlow
-      state.returnedNonUniform = uniformValue()
-      state.loopExitedNonUniform = uniformValue()
-      let elseBody = partOf(walk.index.tree, rightOf(node), thenPart + 1)
-      checkBranchStatements(edit walk, elseBody, edit state)
-      elseReturned = state.returnedNonUniform
-      elseLoopExited = state.loopExitedNonUniform
+    enterBranchFlow(edit run.state, branchFlow)
+    let floor = listLength(run.state.locals)
+    if isIfLet
+      bindPatternUniformity(walk, leftOf(node), edit run.state)
     end
-    let branchReturned = joinUniformity(thenReturned, elseReturned)
-    let branchLoopExited = joinUniformity(thenLoopExited, elseLoopExited)
-    state.returnedNonUniform = joinUniformity(outerReturned, branchReturned)
-    state.loopExitedNonUniform = joinUniformity(outerLoopExited, branchLoopExited)
-    state.controlFlow = joinUniformity(outerFlow, joinUniformity(branchReturned, branchLoopExited))
+    let thenValue = checkBlockValueUniformity(edit walk, thenBody, edit run)
+    truncateUniformityLocals(edit run.state, floor)
+    var joinedReturned = run.state.returnedNonUniform
+    var joinedLoopExited = run.state.loopExitedNonUniform
+    var elseValue = uniformValue()
+    if hasFlag(node, flagSecond())
+      let elseBody = partOf(walk.index.tree, rightOf(node), thenPart + 1)
+      enterBranchFlow(edit run.state, branchFlow)
+      elseValue = checkBranchValueUniformity(edit walk, elseBody, edit run)
+      joinedReturned = joinUniformity(joinedReturned, run.state.returnedNonUniform)
+      joinedLoopExited = joinUniformity(joinedLoopExited, run.state.loopExitedNonUniform)
+    end
+    mergeBranchExit(edit run.state, snapshot, BranchFlowSnapshot(branchFlow, joinedReturned, joinedLoopExited))
+    return joinUniformity(branchFlow, joinUniformity(thenValue, elseValue))
   end
 
-  private function checkMatchUniformity(edit walk: SafetyWalk, nodeId: Int, edit state: UniformityState) effects [alloc]
+  private function checkMatchUniformity(edit walk: SafetyWalk, nodeId: Int, edit run: UniformityRun) returns UniformityValue
+    effects [alloc]
   do
     let node = nodeOf(walk, nodeId)
-    let scrutineeStatus = checkExpressionUniformity(edit walk, leftOf(node), edit state)
-    let outerFlow = state.controlFlow
-    let outerReturned = state.returnedNonUniform
-    let outerLoopExited = state.loopExitedNonUniform
-    let armFlow = if scrutineeStatus.isNonUniform and not outerFlow.isNonUniform
-      nonUniformValue(nodeId, "divergent `match` scrutinee tainted by " + scrutineeStatus.reason)
-    else
-      outerFlow
-    end
+    let scrutineeStatus = checkExpressionUniformity(edit walk, leftOf(node), edit run)
+    let snapshot = snapshotBranchFlow(run.state)
+    let branchFlow = divergentFlowWithLabel(nodeId, snapshot.outerFlow, labeledReason("divergent `match` scrutinee tainted by ", scrutineeStatus))
+    let arms = rightOf(node)
+    let armCount = childListLength(walk.index.tree, arms)
     var joinedReturned = uniformValue()
     var joinedLoopExited = uniformValue()
-    let armCount = childListLength(walk.index.tree, rightOf(node))
-    for position in 0..armCount
-      let armId = childAt(walk.index.tree, rightOf(node), position)
-      let arm = nodeOf(walk, armId)
-      let floor = listLength(state.locals)
-      state.controlFlow = armFlow
-      state.returnedNonUniform = uniformValue()
-      state.loopExitedNonUniform = uniformValue()
+    var joinedValue = branchFlow
+    for index in 0..armCount
+      let arm = nodeOf(walk, childAt(walk.index.tree, arms, index))
       let patternId = leftOf(arm)
-      bindPatternUniformity(walk, patternId, edit state)
+      enterBranchFlow(edit run.state, branchFlow)
+      let floor = listLength(run.state.locals)
+      bindPatternUniformity(walk, patternId, edit run.state)
       if patternId != 0 and nodeTag(nodeOf(walk, patternId)) == tagPatternGuard()
         let guardNodeId = rightOf(nodeOf(walk, patternId))
-        let guardStatus = checkExpressionUniformity(edit walk, guardNodeId, edit state)
-        if guardStatus.isNonUniform and not state.controlFlow.isNonUniform
-          state.controlFlow = nonUniformValue(patternId, "divergent `match` guard tainted by " + guardStatus.reason)
-        end
+        let guardStatus = checkExpressionUniformity(edit walk, guardNodeId, edit run)
+        run.state.controlFlow = divergentFlowWithLabel(patternId, run.state.controlFlow, labeledReason("divergent `match` guard tainted by ", guardStatus))
       end
-      checkBlockUniformity(edit walk, rightOf(arm), edit state)
-      truncateUniformityLocals(edit state, floor)
-      joinedReturned = joinUniformity(joinedReturned, state.returnedNonUniform)
-      joinedLoopExited = joinUniformity(joinedLoopExited, state.loopExitedNonUniform)
+      let armValue = checkBlockValueUniformity(edit walk, rightOf(arm), edit run)
+      joinedValue = joinUniformity(joinedValue, joinUniformity(run.state.controlFlow, armValue))
+      truncateUniformityLocals(edit run.state, floor)
+      joinedReturned = joinUniformity(joinedReturned, run.state.returnedNonUniform)
+      joinedLoopExited = joinUniformity(joinedLoopExited, run.state.loopExitedNonUniform)
     end
-    state.returnedNonUniform = joinUniformity(outerReturned, joinedReturned)
-    state.loopExitedNonUniform = joinUniformity(outerLoopExited, joinedLoopExited)
-    state.controlFlow = joinUniformity(outerFlow, joinUniformity(joinedReturned, joinedLoopExited))
+    mergeBranchExit(edit run.state, snapshot, BranchFlowSnapshot(branchFlow, joinedReturned, joinedLoopExited))
+    return joinedValue
   end
 
-  private function checkLoopUniformity(edit walk: SafetyWalk, nodeId: Int, edit state: UniformityState) effects [alloc]
+  private function evaluateLoopStep(edit walk: SafetyWalk, nodeId: Int, edit run: UniformityRun) effects [alloc]
   do
     let node = nodeOf(walk, nodeId)
     let isFor = nodeTag(node) == tagFor()
-    let outerFlow = state.controlFlow
-    let outerLoopExited = state.loopExitedNonUniform
-    let outerEmit = state.emitDiagnostics
-    let floor = listLength(state.locals)
-    var baseFlow = outerFlow
-    var binderStatus = outerFlow
+    if not isFor
+      let conditionStatus = checkExpressionUniformity(edit walk, leftOf(node), edit run)
+      run.state.controlFlow = divergentWhileFlow(nodeId, run.state.controlFlow, conditionStatus)
+    end
+    run.state.loopExitedNonUniform = uniformValue()
+    let floor = listLength(run.state.locals)
     if isFor
+      listPush(edit run.state.locals, LocalUniformity(leftOf(node), run.state.controlFlow))
+    end
+    let bodyList = loopBodyList(walk, node)
+    let _ = checkBlockValueUniformity(edit walk, bodyList, edit run)
+    truncateUniformityLocals(edit run.state, floor)
+  end
+
+  private function checkLoopUniformity(edit walk: SafetyWalk, nodeId: Int, edit run: UniformityRun) effects [alloc]
+  do
+    let node = nodeOf(walk, nodeId)
+    let outerFlow = run.state.controlFlow
+    let outerLoopExited = run.state.loopExitedNonUniform
+    let outerEmit = run.state.emitDiagnostics
+    var baseFlow = outerFlow
+    if nodeTag(node) == tagFor()
       let startId = partOf(walk.index.tree, rightOf(node), 0)
       let finishId = partOf(walk.index.tree, rightOf(node), 1)
-      let startStatus = checkExpressionUniformity(edit walk, startId, edit state)
-      let finishStatus = checkExpressionUniformity(edit walk, finishId, edit state)
-      let boundStatus = joinUniformity(startStatus, finishStatus)
-      binderStatus = joinUniformity(outerFlow, boundStatus)
-      if boundStatus.isNonUniform and not outerFlow.isNonUniform
-        baseFlow = nonUniformValue(nodeId, "divergent `for` loop bound tainted by " + boundStatus.reason)
-      end
+      let startStatus = checkExpressionUniformity(edit walk, startId, edit run)
+      let finishStatus = checkExpressionUniformity(edit walk, finishId, edit run)
+      baseFlow = divergentFlowWithLabel(nodeId, outerFlow, labeledReason("divergent `for` loop bound tainted by ", joinUniformity(startStatus, finishStatus)))
     end
-    let bodyList = if isFor
-      partOf(walk.index.tree, rightOf(node), 3)
-    else
-      partOf(walk.index.tree, rightOf(node), 2)
-    end
+    var mutatedSymbols: List<Int> = listNew()
+    collectListDefs(walk, loopBodyList(walk, node), edit mutatedSymbols)
     var carriedExit = uniformValue()
-    state.emitDiagnostics = false
-    for _ in 0..6
-      let beforeCount = countNonUniformLocals(state.locals, floor)
-      var passFlow = joinUniformity(baseFlow, carriedExit)
-      if not isFor
-        let conditionStatus = checkExpressionUniformity(edit walk, leftOf(node), edit state)
-        if conditionStatus.isNonUniform and not passFlow.isNonUniform
-          let message = if util::text::startsWith(conditionStatus.reason, "divergent ")
-            conditionStatus.reason
-          else
-            "divergent `while` condition tainted by " + conditionStatus.reason
-          end
-          passFlow = nonUniformValue(nodeId, message)
-        end
-      end
-      state.controlFlow = passFlow
-      state.loopExitedNonUniform = uniformValue()
-      if isFor
-        listPush(edit state.locals, LocalUniformity(leftOf(node), joinUniformity(passFlow, binderStatus)))
-      end
-      checkBlockUniformity(edit walk, bodyList, edit state)
-      truncateUniformityLocals(edit state, floor)
-      let grewExit = state.loopExitedNonUniform.isNonUniform and not carriedExit.isNonUniform
+    run.state.emitDiagnostics = false
+    for _ in 0..listLength(mutatedSymbols) + 3
+      let beforeFlips = run.worklist.localFlips
+      run.state.controlFlow = joinUniformity(baseFlow, carriedExit)
+      evaluateLoopStep(edit walk, nodeId, edit run)
+      let grewExit = run.state.loopExitedNonUniform.isNonUniform and not carriedExit.isNonUniform
       if grewExit
-        carriedExit = state.loopExitedNonUniform
+        carriedExit = run.state.loopExitedNonUniform
       end
-      if not grewExit and countNonUniformLocals(state.locals, floor) == beforeCount
+      if not grewExit and run.worklist.localFlips == beforeFlips
         break
       end
     end
-    state.emitDiagnostics = outerEmit
-    var finalFlow = joinUniformity(baseFlow, carriedExit)
-    if not isFor
-      let finalCondition = checkExpressionUniformity(edit walk, leftOf(node), edit state)
-      if finalCondition.isNonUniform and not finalFlow.isNonUniform
-        let message = if util::text::startsWith(finalCondition.reason, "divergent ")
-          finalCondition.reason
-        else
-          "divergent `while` condition tainted by " + finalCondition.reason
-        end
-        finalFlow = nonUniformValue(nodeId, message)
-      end
-    end
-    state.controlFlow = finalFlow
-    state.loopExitedNonUniform = uniformValue()
-    if isFor
-      listPush(edit state.locals, LocalUniformity(leftOf(node), joinUniformity(finalFlow, binderStatus)))
-    end
-    checkBlockUniformity(edit walk, bodyList, edit state)
-    truncateUniformityLocals(edit state, floor)
-    state.loopExitedNonUniform = outerLoopExited
-    state.controlFlow = joinUniformity(outerFlow, state.returnedNonUniform)
+    run.state.emitDiagnostics = outerEmit
+    run.state.controlFlow = joinUniformity(baseFlow, carriedExit)
+    evaluateLoopStep(edit walk, nodeId, edit run)
+    run.state.loopExitedNonUniform = outerLoopExited
+    run.state.controlFlow = joinUniformity(outerFlow, run.state.returnedNonUniform)
   end
 
-  private function checkStatementUniformity(edit walk: SafetyWalk, nodeId: Int, edit state: UniformityState) effects [alloc]
+  private function checkStatementUniformity(edit walk: SafetyWalk, nodeId: Int, edit run: UniformityRun) effects [alloc]
   do
     if nodeId == 0
       return
@@ -332,54 +350,50 @@ namespace frontend.flat_check.gpu_uniformity
     let node = nodeOf(walk, nodeId)
     let tag = nodeTag(node)
     if tag == tagLet() or tag == tagVariable()
-      let rawValue = rightOf(node)
-      let valueId = if rawValue != 0 and nodeTag(nodeOf(walk, rawValue)) == tagAnnotated()
-        leftOf(nodeOf(walk, rawValue))
-      else
-        rawValue
-      end
-      let valueStatus = checkExpressionUniformity(edit walk, valueId, edit state)
-      listPush(edit state.locals, LocalUniformity(leftOf(node), joinUniformity(state.controlFlow, valueStatus)))
+      let valueId = unwrappedBindingValue(walk, rightOf(node))
+      let valueStatus = checkExpressionUniformity(edit walk, valueId, edit run)
+      let boundStatus = joinUniformity(run.state.controlFlow, valueStatus)
+      listPush(edit run.state.locals, LocalUniformity(leftOf(node), boundStatus))
     else if tag == tagLetPattern()
-      let valueStatus = checkExpressionUniformity(edit walk, rightOf(node), edit state)
-      let savedFlow = state.controlFlow
-      state.controlFlow = joinUniformity(savedFlow, valueStatus)
-      bindPatternUniformity(walk, leftOf(node), edit state)
-      state.controlFlow = savedFlow
+      let valueStatus = checkExpressionUniformity(edit walk, rightOf(node), edit run)
+      let savedFlow = run.state.controlFlow
+      run.state.controlFlow = joinUniformity(savedFlow, valueStatus)
+      bindPatternUniformity(walk, leftOf(node), edit run.state)
+      run.state.controlFlow = savedFlow
     else if tag == tagAssign()
-      let targetStatus = checkExpressionUniformity(edit walk, leftOf(node), edit state)
-      let valueStatus = checkExpressionUniformity(edit walk, rightOf(node), edit state)
+      let targetStatus = checkExpressionUniformity(edit walk, leftOf(node), edit run)
+      let valueStatus = checkExpressionUniformity(edit walk, rightOf(node), edit run)
       let targetSymbol = rootPlaceSymbol(walk, leftOf(node))
       if targetSymbol != 0
-        let assigned = joinUniformity(state.controlFlow, joinUniformity(targetStatus, valueStatus))
-        assignLocalUniformity(edit state, targetSymbol, assigned)
+        let assigned = joinUniformity(run.state.controlFlow, joinUniformity(targetStatus, valueStatus))
+        assignLocalMonotonic(edit run, targetSymbol, assigned)
       end
     else if tag == tagIf() or tag == tagIfLet()
-      checkIfUniformity(edit walk, nodeId, edit state)
+      let _ = checkIfUniformity(edit walk, nodeId, edit run)
     else if tag == tagWhile() or tag == tagFor()
-      checkLoopUniformity(edit walk, nodeId, edit state)
+      checkLoopUniformity(edit walk, nodeId, edit run)
     else if tag == tagMatch()
-      checkMatchUniformity(edit walk, nodeId, edit state)
+      let _ = checkMatchUniformity(edit walk, nodeId, edit run)
     else if tag == tagReturn()
-      let valueStatus = checkExpressionUniformity(edit walk, leftOf(node), edit state)
-      state.returnValueStatus = joinUniformity(state.returnValueStatus, joinUniformity(state.controlFlow, valueStatus))
-      if state.controlFlow.isNonUniform
-        state.returnedNonUniform = nonUniformValue(nodeId, "non-uniform early `return` after " + state.controlFlow.reason)
+      let valueStatus = checkExpressionUniformity(edit walk, leftOf(node), edit run)
+      run.state.returnValueStatus = joinUniformity(run.state.returnValueStatus, joinUniformity(run.state.controlFlow, valueStatus))
+      if run.state.controlFlow.isNonUniform
+        run.state.returnedNonUniform = nonUniformValue(nodeId, "non-uniform early `return` after " + run.state.controlFlow.reason)
       end
     else if tag == tagBreak() or tag == tagContinue()
-      if state.controlFlow.isNonUniform
-        state.loopExitedNonUniform = nonUniformValue(nodeId, "non-uniform loop exit after " + state.controlFlow.reason)
+      if run.state.controlFlow.isNonUniform
+        run.state.loopExitedNonUniform = nonUniformValue(nodeId, "non-uniform loop exit after " + run.state.controlFlow.reason)
       end
     else if tag == tagDefer()
-      checkStatementUniformity(edit walk, leftOf(node), edit state)
+      checkStatementUniformity(edit walk, leftOf(node), edit run)
     else if tag == tagUnsafeBlock()
-      checkBranchStatements(edit walk, rightOf(node), edit state)
+      let _ = checkBranchValueUniformity(edit walk, rightOf(node), edit run)
     else
-      let _ = checkExpressionUniformity(edit walk, nodeId, edit state)
+      let _ = checkExpressionUniformity(edit walk, nodeId, edit run)
     end
   end
 
-  -- Runs recursion rejection (all GPU stages) and WGSL-aligned barrier-uniformity analysis (`gpu compute`)
+  -- Runs recursion rejection (all GPU stages) and sparse def-use monotonic barrier-uniformity analysis
   -- across both the default body and every `target(...)` override body.
   function checkGpuFunctionSafety(edit walk: SafetyWalk, row: DeclarationRow) effects [alloc]
   do
@@ -389,21 +403,19 @@ namespace frontend.flat_check.gpu_uniformity
     if stageNodeId == 0 or nodeExtra(nodeOf(walk, stageNodeId)) != gpuStageCompute()
       return
     end
-    var locals: List<LocalUniformity> = listNew()
-    for position in row.firstMember..row.firstMember + row.memberCount
-      let parameter = listGet(walk.index.parameters, position)
-      listPush(edit locals, LocalUniformity(parameter.symbol, uniformValue()))
-    end
-    let body = partOf(walk.index.tree, rightOf(functionNode), 4)
+    let locals = buildProbeLocals(walk, row, -1)
+    let defaultBody = partOf(walk.index.tree, rightOf(functionNode), 4)
     let overrides = partOf(walk.index.tree, rightOf(functionNode), 5)
     let namespacePath = pathParent(walk.index, row.path)
-    var state = UniformityState(locals, uniformValue(), uniformValue(), uniformValue(), uniformValue(), true, 0, namespacePath, listNew())
-    checkBlockUniformity(edit walk, body, edit state)
-    for position in 0..childListLength(walk.index.tree, overrides)
+    var run = UniformityRun(newRootUniformityState(locals, namespacePath, listNew()), newUniformityWorklist())
+    let _ = checkBlockValueUniformity(edit walk, defaultBody, edit run)
+    let overrideCount = childListLength(walk.index.tree, overrides)
+    for position in 0..overrideCount
       let changed = rightOf(nodeOf(walk, childAt(walk.index.tree, overrides, position)))
-      var overrideState = UniformityState(locals, uniformValue(), uniformValue(), uniformValue(), uniformValue(), true, 0, namespacePath, state.reportedBarriers)
-      checkBlockUniformity(edit walk, changed, edit overrideState)
-      state.reportedBarriers = overrideState.reportedBarriers
+      var overrideRun = UniformityRun(newRootUniformityState(cloneUniformityLocals(locals), namespacePath, run.state.reportedBarriers), run.worklist)
+      let _ = checkBlockValueUniformity(edit walk, changed, edit overrideRun)
+      run.state.reportedBarriers = overrideRun.state.reportedBarriers
+      run.worklist = overrideRun.worklist
     end
   end
 end

@@ -54,7 +54,7 @@
 ### 1.5 Formal Verification Targets (Target #19 Group: SMT-LIB2, Lean 4, Quint)
 | Backend | Scope | CLI |
 |---|---|---|
-| **Formal (`smt`/`smt2`, `lean`, `quint`)** | Pure `FIR` specifications, refinement/contract proof obligations, and `--mbt` Quint state machines; see [`spec/PROVER_GUIDE.md`](./spec/PROVER_GUIDE.md) | `sal emit smt\|lean\|quint [--mbt]`, `sal prove [--solver rust\|auto\|z3\|lean]` |
+| **Formal (`smt`/`smt2`, `lean`, `quint`)** | Pure `FIR` specifications, refinement/contract proof obligations, and `--mbt` Quint state machines; see [`spec/PROVER_GUIDE.md`](./spec/PROVER_GUIDE.md) | `sal emit smt\|lean\|quint [--mbt]`, `sal prove [--solver tier0\|auto\|z3\|lean]` |
 
 ---
 

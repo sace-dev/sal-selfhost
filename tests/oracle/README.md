@@ -24,7 +24,7 @@ SAL line comments begin with `--` (never `//`). Every fixture **must** declare a
 | `-- EXPECT: run(<fn>, <a1>, <a2>, ...) == <val>` | `sal run <file> <fn> <a1> <a2> ...` must exit 0 and return `<val>`. |
 | `-- EXPECT: trap(<fn>, <a1>, ...) -> <kind>` | `sal run <file> <fn> ...` must exit non-zero with a trap matching `<kind>` (e.g. `overflow`, `division by zero`, `cast out of range`, `contract violated`, `index out of bounds`, `assertion failed`). |
 | `-- CROSS_CHECK: wasm` | Also compiles with `sal build --target wasm` and executes the WASM module via `node` (required; fails closed if missing) to cross-vote against native/VM execution. |
-| `-- PROVE: tier0` | Runs `sal prove --solver rust --no-cache` and requires `0 refuted, 0 unknown`. |
+| `-- PROVE: tier0` | Runs `sal prove --no-cache` (Tier-0 only, equivalent to `--solver tier0`) and requires `0 refuted, 0 unknown`. |
 | `-- PROVE: lean` | Runs `sal prove --lean --no-cache` and requires `0 refuted, 0 unknown` and `kernel` trust. |
 
 ---

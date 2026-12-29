@@ -1,0 +1,405 @@
+namespace backends.devices.gpu_pipeline
+  use types::mir
+
+  use kernels::effect
+
+  use kernels::mir_verify
+
+  use ir::check_lower
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use ir::simd_operations
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use backends::caps
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::gpu_math
+
+  use backends::devices::gpu_raw_ops
+
+  use backends::devices::gpu_reach
+
+  use frontend::flat_check::effect_sets
+
+  use util::text
+
+  -- Single mandatory GPU compilation choke point shared by WGSL, GLSL, HLSL, CUDA, MSL, and SPIR-V.
+  -- Filters to the GPU-reachable slice, enforces `effectAllowedOnTarget` and target capabilities,
+  -- runs `verifyMirModule(StageLowered)` -> `lowerCheckedOperations` -> `verifyMirModule(StageChecked)`,
+  -- desugars `MirOperatorImplies`, and computes transitive per-function fault presence.
+
+  record VerifiedDeviceModule
+    targetId: TargetId
+    module: MirModule
+    lowered: GpuLoweredModule
+    faultingFunctions: List<String>
+  end
+
+  private function gpuBuiltinRecordDeclarations(records: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration>
+    effects [alloc]
+  do
+    let names = ["Float16", "Vec2h", "Vec4h", "Vec2f", "Vec3f", "Vec4f", "Vec2i", "Vec3i", "Vec4i", "Vec2u", "Vec3u", "Vec4u", "Mat2f", "Mat3f", "Mat4f"]
+    var updated = records
+    for index in 0..15
+      let name = arrayGet(names, index)
+      if isNone(findRecordDeclaration(updated, name))
+        let declaration = MirRecordDeclaration(name, MirNil, simdTypeBytes(name) as UInt32, simdTypeAlign(name) as UInt32, false, false, 0)
+        updated = MirCons(own(declaration), own(updated))
+      end
+    end
+    return updated
+  end
+
+  private function filterGpuSlice(
+    program: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    filterReachable: Bool
+  ) returns MirModule
+    effects [alloc]
+  do
+    let noShaders: MirSeq<GpuShaderDescriptor> = MirNil
+    var reachableNames: List<String> = listNew()
+    var allowedRecords = words("*")
+    var allowedChoices = words("*")
+    let useReachable = filterReachable and shaders != noShaders
+    if useReachable
+      reachableNames = gpuCollectReachableFunctions(program.functions, shaders)
+      let reachedTypes = gpuCollectReachableTypes(program, reachableNames, shaders)
+      allowedRecords = reachedTypes.recordNames
+      allowedChoices = reachedTypes.choiceNames
+    end
+    var keptRecords: MirSeq<MirRecordDeclaration> = MirNil
+    var recordCursor = program.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if listHas(allowedRecords, "*") or listHas(allowedRecords, declaration.name) or isGpuBuiltinRecord(declaration.name)
+            keptRecords = MirCons(head, own(keptRecords))
+          end
+          recordCursor = unbox(tail)
+      end
+    end
+    var keptChoices: MirSeq<MirChoiceDeclaration> = MirNil
+    var choiceCursor = program.choices
+    while true
+      match choiceCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if listHas(allowedChoices, "*") or listHas(allowedChoices, declaration.name)
+            keptChoices = MirCons(head, own(keptChoices))
+          end
+          choiceCursor = unbox(tail)
+      end
+    end
+    var keptExterns: MirSeq<MirExtern> = if useReachable
+      MirNil
+    else
+      program.externs
+    end
+    if useReachable
+      var externCursor = program.externs
+      while true
+        match externCursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            if listHas(reachableNames, unbox(head).name)
+              keptExterns = MirCons(head, own(keptExterns))
+            end
+            externCursor = unbox(tail)
+        end
+      end
+      keptExterns = orderedMir(keptExterns)
+    end
+    var keptFunctions: MirSeq<MirFunction> = MirNil
+    var functionCursor = program.functions
+    while true
+      match functionCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          let keep = if useReachable
+            listHas(reachableNames, definition.name)
+          else
+            not gpuIsHostMain(definition.name)
+          end
+          if keep
+            keptFunctions = MirCons(head, own(keptFunctions))
+          end
+          functionCursor = unbox(tail)
+      end
+    end
+    return MirModule(orderedMir(keptRecords), orderedMir(keptChoices), keptExterns, orderedMir(keptFunctions), program.trapSites)
+  end
+
+  private function gpuTypeProblem(target: TargetCapabilities, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeFloat64
+        if not target.hasFloat64
+          "64-bit floating-point type `Float64`"
+        else
+          ""
+        end
+      case MirTypeInteger(width)
+        if mirIntegerBits(width) == 128 and not target.hasInt128
+          "128-bit integer type"
+        else
+          ""
+        end
+      case MirTypeSecret(_)
+        "Secret<T>"
+      case MirTypeString
+        "heap String (needs the heap runtime)"
+      case MirTypeBytes
+        "heap Bytes (needs the heap runtime)"
+      case MirTypeOwn(_)
+        "heap Own<T> (needs the heap runtime)"
+      case MirTypeContainer(name, _)
+        if name == "List" or name == "Map" or name == "Channel" or name == "Buffer"
+          "heap " + name + " (needs the heap runtime)"
+        else
+          ""
+        end
+      case MirTypeArray(element, _)
+        gpuTypeProblem(target, unbox(element))
+      else
+        ""
+    end
+  end
+
+  private function refusedGpuEffects(targetId: TargetId, mask: EffectMask) returns Int
+  do
+    var refused = 0
+    var bit = 1
+    while bit <= allEffectBits()
+      let single = effectMaskOf(bit)
+      if effectSubset(single, mask) and not effectAllowedOnTarget(executionKind(targetId), single)
+        refused = refused | bit
+      end
+      bit = bit * 2
+    end
+    return refused
+  end
+
+  private function validateGpuSlice(target: TargetCapabilities, module: MirModule) returns String effects [alloc]
+  do
+    match module.externs
+      case MirCons(head, _)
+        return "extern function `" + unbox(head).name + "`"
+      case MirNil
+    end
+    var records = module.records
+    while true
+      match records
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var fields = unbox(head).fields
+          while true
+            match fields
+              case MirNil
+                break
+              case MirCons(fieldHead, fieldTail)
+                let problem = gpuTypeProblem(target, unbox(fieldHead).valueType)
+                if problem != ""
+                  return problem
+                end
+                fields = unbox(fieldTail)
+            end
+          end
+          records = unbox(tail)
+      end
+    end
+    var functions = module.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          let refused = refusedGpuEffects(target.id, definition.effectMask)
+          if refused != 0
+            return "effects [" + effectNames(refused) + "] in function `" + definition.name + "`"
+          end
+          var parameters = definition.parameters
+          while true
+            match parameters
+              case MirNil
+                break
+              case MirCons(parameterHead, parameterTail)
+                let problem = gpuTypeProblem(target, unbox(parameterHead).valueType)
+                if problem != ""
+                  return problem
+                end
+                parameters = unbox(parameterTail)
+            end
+          end
+          let returnProblem = gpuTypeProblem(target, definition.returnType)
+          if returnProblem != ""
+            return returnProblem
+          end
+          let bodyProblem = backends::devices::gpu_layout_emit::gpuBlockTypeProblem(target, definition.body)
+          if bodyProblem != ""
+            return bodyProblem
+          end
+          functions = unbox(tail)
+      end
+    end
+    return ""
+  end
+
+  private function collectTransitiveFaults(lowered: GpuLoweredModule) returns List<String> effects [alloc]
+  do
+    var faulting: List<String> = listNew()
+    var changed = true
+    while changed
+      changed = false
+      var helperCursor = lowered.helpers
+      while true
+        match helperCursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let helper = unbox(head)
+            let usage = gpuScanFunctionUsage(helper)
+            var hasFault = usage.usesTrap or usage.usesStorageBounds or usage.usesWorkgroupBounds
+            for index in 0..listLength(usage.calledNames)
+              if listHas(faulting, listGet(usage.calledNames, index))
+                hasFault = true
+              end
+            end
+            if hasFault and not listHas(faulting, helper.name)
+              listPush(edit faulting, helper.name)
+              changed = true
+            end
+            helperCursor = unbox(tail)
+        end
+      end
+    end
+    var entryCursor = lowered.entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let entry = unbox(head)
+          let usage = gpuScanFunctionUsage(entry.definition)
+          var hasFault = entry.usesFault or usage.usesTrap or usage.usesStorageBounds or usage.usesWorkgroupBounds
+          for index in 0..listLength(usage.calledNames)
+            if listHas(faulting, listGet(usage.calledNames, index))
+              hasFault = true
+            end
+          end
+          if hasFault and not listHas(faulting, entry.definition.name)
+            listPush(edit faulting, entry.definition.name)
+          end
+          entryCursor = unbox(tail)
+      end
+    end
+    return faulting
+  end
+
+  private function patchEntryFaultFlags(entries: MirSeq<GpuEntryUnit>, faulting: List<String>) returns MirSeq<GpuEntryUnit>
+    effects [alloc]
+  do
+    return match entries
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        var entry = unbox(head)
+        entry.usesFault = listHas(faulting, entry.definition.name)
+        MirCons(own(entry), own(patchEntryFaultFlags(unbox(tail), faulting)))
+    end
+  end
+
+  private function pipelineErrorText(targetId: TargetId, reason: MirCheckError, detail: String) returns String effects [alloc]
+  do
+    let problem = match reason
+      case ErrorMissingHeap
+        "heap allocation (needs the heap runtime)"
+      case ErrorMissingInt128
+        "128-bit integers"
+      case ErrorMissingFloat64
+        "64-bit floating-point type `Float64`"
+      case ErrorLocalOutOfRange
+        "out-of-range SIMD lane or local index"
+      case ErrorTypeMismatch
+        "ill-typed MIR"
+      case ErrorReadUninitialized
+        "MIR reading a local before it is bound"
+      else
+        "MIR that fails verification"
+    end
+    let full = if detail != ""
+      problem + " in function " + detail
+    else
+      problem
+    end
+    return unsupportedFeatureDiagnostic(targetId, full)
+  end
+
+  -- Single mandatory GPU device compilation choke point.
+  function compileDeviceModule(
+    program: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    options: GpuLowerOptions
+  ) returns Result<VerifiedDeviceModule, String>
+    effects [alloc]
+  do
+    let target = capabilitiesFor(options.targetId)
+    let sliced = filterGpuSlice(program, shaders, options.filterUnreachableHelpers)
+    let staticProblem = validateGpuSlice(target, sliced)
+    if staticProblem != ""
+      return Err(unsupportedFeatureDiagnostic(options.targetId, staticProblem))
+    end
+    var verifyTarget = target
+    verifyTarget.hasHeap = true
+    verifyTarget.hasCheckedOperations = false
+    let normalizedFunctions = desugarImpliesFunctions(sliced.functions)
+    let preparedInput = MirModule(gpuBuiltinRecordDeclarations(sliced.records), sliced.choices, sliced.externs, normalizedFunctions, sliced.trapSites)
+    if not functionsContainRawOperations(normalizedFunctions)
+      let preReport = verifyMirModule(preparedInput, StageLowered, verifyTarget)
+      if listLength(preReport.errors) > 0
+        let rejection = listGet(preReport.errors, 0)
+        return Err(pipelineErrorText(options.targetId, rejection.error, rejection.functionName))
+      end
+    end
+    let checked = match lowerCheckedOperations(preparedInput, verifyTarget)
+      case Ok(module)
+        module
+      case Err(reason)
+        return Err(pipelineErrorText(options.targetId, reason, ""))
+    end
+    let postReport = verifyMirModule(checked, StageChecked, verifyTarget)
+    if listLength(postReport.errors) > 0
+      let rejection = listGet(postReport.errors, 0)
+      return Err(pipelineErrorText(options.targetId, rejection.error, rejection.functionName))
+    end
+    let desugared = MirModule(sliced.records, checked.choices, checked.externs, checked.functions, checked.trapSites)
+    var lowered = match lowerGpuModule(desugared, shaders, options)
+      case Err(reason)
+        return Err(reason)
+      case Ok(module)
+        module
+    end
+    let faulting = collectTransitiveFaults(lowered)
+    lowered.entries = patchEntryFaultFlags(lowered.entries, faulting)
+    lowered.usesAnyFault = listLength(faulting) > 0
+    return Ok(VerifiedDeviceModule(options.targetId, desugared, lowered, faulting))
+  end
+end

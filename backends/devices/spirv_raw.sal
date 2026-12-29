@@ -1,0 +1,416 @@
+namespace backends.devices.spirv_raw
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_bindings
+
+  use backends::devices::spirv_intrinsics
+
+  use util::text
+
+  -- SPIR-V 1.6 lowering for `$raw.*` checked-op intrinsics, wrapping arithmetic,
+  -- zero constants, fixed-array/record composites, place pointers (`PlaceField` via
+  -- `OpAccessChain`), and array element stores (`MirArraySet` / `$raw.store`).
+
+  function spirvConstantNull(edit emitter: SpirvEmitter, typeId: UInt32) returns UInt32 effects [alloc]
+  do
+    let key = "const_null:" + integerText(typeId as Int)
+    let existing = spirvLookupInterned(emitter.constantKeys, emitter.constantIds, key)
+    if existing != 0
+      return existing
+    end
+    let constantId = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.typesGlobals, 46, SpirvTernaryOperands(typeId, constantId, 0))
+    listPush(edit emitter.constantKeys, key)
+    listPush(edit emitter.constantIds, constantId)
+    return constantId
+  end
+
+  private function recordNameOf(valueType: MirType) returns String
+  do
+    return match valueType
+      case MirTypeRecord(name)
+        name
+      case MirTypeContainer(name, _)
+        name
+      else
+        ""
+    end
+  end
+
+  function spirvFindFieldIndex(records: MirSeq<MirRecordDeclaration>, valueType: MirType, fieldName: String) returns Int effects [alloc]
+  do
+    match findRecordDeclaration(records, recordNameOf(valueType))
+      case Some(declaration)
+        var cursor = declaration.fields
+        var index = 0
+        while true
+          match cursor
+            case MirNil
+              return -1
+            case MirCons(head, tail)
+              if unbox(head).name == fieldName
+                return index
+              end
+              index = index + 1
+              cursor = unbox(tail)
+          end
+        end
+      case None
+    end
+    return -1
+  end
+
+  -- Resolves any `MirPlace` (`PlaceLocal` or nested `PlaceField`) to a `Function`-storage SPIR-V pointer.
+  function spirvPlacePointer(edit emitter: SpirvEmitter, place: MirPlace) returns UInt32 effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        match spirvFindLocal(emitter, name)
+          case Some(entry)
+            entry.variableId
+          case None
+            spirvFail(edit emitter, "unknown SPIR-V local place `" + name + "`")
+        end
+      case PlaceField(baseBox, fieldName, fieldType)
+        let basePlace = unbox(baseBox)
+        let basePointer = spirvPlacePointer(edit emitter, basePlace)
+        if basePointer == 0
+          0
+        else
+          let fieldIndex = spirvFindFieldIndex(emitter.records, placeType(basePlace), fieldName)
+          if fieldIndex < 0
+            spirvFail(edit emitter, "unknown SPIR-V field place `" + fieldName + "`")
+          else
+            let fieldTypeId = spirvMirType(edit emitter, fieldType)
+            let fieldPointerType = spirvTypePointer(edit emitter, 7, fieldTypeId)
+            let indexId = spirvConstantUInt32(edit emitter, fieldIndex as UInt32)
+            let pointerId = spirvNextId(edit emitter)
+            spirvAppendBinary(edit emitter.sections.functions, 65, SpirvBinaryTriple(fieldPointerType, pointerId, basePointer, indexId))
+            pointerId
+          end
+        end
+    end
+  end
+
+  function spirvStoreArrayElement(
+    edit emitter: SpirvEmitter,
+    place: MirPlace,
+    operands: SpirvTernaryOperands
+  ) effects [alloc]
+  do
+    let arrayPointer = spirvPlacePointer(edit emitter, place)
+    if arrayPointer == 0
+      return
+    end
+    let elementTypeId = match placeType(place)
+      case MirTypeArray(elementBox, _)
+        spirvMirType(edit emitter, unbox(elementBox))
+      else
+        let _ = spirvFail(edit emitter, "SPIR-V array store target is not an Array")
+        return
+    end
+    let elementPointerType = spirvTypePointer(edit emitter, 7, elementTypeId)
+    backends::devices::gpu_trap_emit::spirvGuardedIndexedStore(edit emitter, elementPointerType, SpirvTernaryOperands(arrayPointer, operands.firstId, operands.secondId))
+  end
+
+  function spirvEmitWrappingOperation(
+    edit emitter: SpirvEmitter,
+    operator: MirWrappingOperator,
+    operands: SpirvTernaryOperands
+  ) returns UInt32
+    effects [alloc]
+  do
+    let opcode: UInt32 = match operator
+      case MirWrappingAdd
+        128
+      case MirWrappingSubtract
+        130
+      case MirWrappingMultiply
+        132
+    end
+    let resultId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, opcode, SpirvBinaryTriple(operands.firstId, resultId, operands.secondId, operands.thirdId))
+    return resultId
+  end
+
+  private function spirvEmitFloatOutOfRange(
+    edit emitter: SpirvEmitter,
+    operandId: UInt32,
+    targetType: MirType
+  ) returns UInt32
+    effects [alloc]
+  do
+    let boolType = spirvTypeBool(edit emitter)
+    let lowerValue: Float32 = match targetType
+      case MirTypeInteger(MirInt8)
+        -128.0
+      case MirTypeInteger(MirInt16)
+        -32768.0
+      case MirTypeInteger(MirInt32)
+        -2147483648.0
+      else
+        0.0
+    end
+    let upperValue: Float32 = match targetType
+      case MirTypeInteger(MirInt8)
+        128.0
+      case MirTypeInteger(MirUInt8)
+        256.0
+      case MirTypeInteger(MirInt16)
+        32768.0
+      case MirTypeInteger(MirUInt16)
+        65536.0
+      case MirTypeInteger(MirInt32)
+        2147483648.0
+      case MirTypeInteger(MirUInt32)
+        4294967296.0
+      else
+        2147483648.0
+    end
+    let lowerId = spirvConstantFloat32(edit emitter, lowerValue)
+    let upperId = spirvConstantFloat32(edit emitter, upperValue)
+    let isNanId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 183, SpirvBinaryTriple(boolType, isNanId, operandId, operandId))
+    let belowId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 184, SpirvBinaryTriple(boolType, belowId, operandId, lowerId))
+    let aboveId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 190, SpirvBinaryTriple(boolType, aboveId, operandId, upperId))
+    let nanOrBelow = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 166, SpirvBinaryTriple(boolType, nanOrBelow, isNanId, belowId))
+    let resultId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 166, SpirvBinaryTriple(boolType, resultId, nanOrBelow, aboveId))
+    return resultId
+  end
+
+  record SpirvCastTypes
+    sourceType: MirType
+    targetType: MirType
+  end
+
+  function spirvEmitCastValue(
+    edit emitter: SpirvEmitter,
+    castTypes: SpirvCastTypes,
+    operandId: UInt32
+  ) returns UInt32
+    effects [alloc]
+  do
+    let sourceType = castTypes.sourceType
+    let targetType = castTypes.targetType
+    let resultType = spirvMirType(edit emitter, targetType)
+    if sourceType == targetType
+      return operandId
+    end
+    var opcode: UInt32 = if spirvIsFloatType(targetType)
+      115
+    else if spirvIsUnsignedType(targetType)
+      113
+    else
+      114
+    end
+    if spirvIsFloatType(targetType) and not spirvIsFloatType(sourceType)
+      opcode = if spirvIsUnsignedType(sourceType)
+        112
+      else
+        111
+      end
+    else if not spirvIsFloatType(targetType) and spirvIsFloatType(sourceType)
+      opcode = if spirvIsUnsignedType(targetType)
+        109
+      else
+        110
+      end
+    end
+    let resultId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, opcode, SpirvTernaryOperands(resultType, resultId, operandId))
+    return resultId
+  end
+
+  function spirvEmitArrayRead(
+    edit emitter: SpirvEmitter,
+    elementType: MirType,
+    operands: SpirvTernaryOperands
+  ) returns UInt32
+    effects [alloc]
+  do
+    let arrayTypeId = operands.firstId
+    let arrayValueId = operands.secondId
+    let indexId = operands.thirdId
+    let slot = spirvNextId(edit emitter)
+    let pointerType = spirvTypePointer(edit emitter, 7, arrayTypeId)
+    spirvAppendThree(edit emitter.hoistedVariables, 59, SpirvTernaryOperands(pointerType, slot, 7))
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(slot, arrayValueId, 0))
+    let elementTypeId = spirvMirType(edit emitter, elementType)
+    let elementPointerType = spirvTypePointer(edit emitter, 7, elementTypeId)
+    let elementPointer = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 65, SpirvBinaryTriple(elementPointerType, elementPointer, slot, indexId))
+    let loadedId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(elementTypeId, loadedId, elementPointer))
+    return loadedId
+  end
+
+  function spirvEmitRawRuntime(
+    edit emitter: SpirvEmitter,
+    expression: MirExpression,
+    operandIds: List<UInt32>
+  ) returns UInt32
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let resultType = spirvMirType(edit emitter, expression.valueType)
+        return match classifyRaw(symbol)
+          case Some(RawDivide)
+            let opcode: UInt32 = if spirvIsFloatType(expression.valueType)
+              136
+            else if spirvIsUnsignedType(expression.valueType)
+              134
+            else
+              135
+            end
+            let divisorId = if spirvIsFloatType(expression.valueType)
+              listGet(operandIds, 1)
+            else
+              let oneId = spirvConstantInteger(edit emitter, expression.valueType, 1)
+              backends::devices::gpu_trap_emit::spirvSelectOnLaneFaulted(edit emitter, SpirvTernaryOperands(resultType, oneId, listGet(operandIds, 1)))
+            end
+            let resultId = spirvNextId(edit emitter)
+            spirvAppendBinary(edit emitter.sections.functions, opcode, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), divisorId))
+            resultId
+          case Some(RawRemainder)
+            let opcode: UInt32 = if spirvIsFloatType(expression.valueType)
+              141
+            else if spirvIsUnsignedType(expression.valueType)
+              137
+            else
+              138
+            end
+            let divisorId = if spirvIsFloatType(expression.valueType)
+              listGet(operandIds, 1)
+            else
+              let oneId = spirvConstantInteger(edit emitter, expression.valueType, 1)
+              backends::devices::gpu_trap_emit::spirvSelectOnLaneFaulted(edit emitter, SpirvTernaryOperands(resultType, oneId, listGet(operandIds, 1)))
+            end
+            let resultId = spirvNextId(edit emitter)
+            spirvAppendBinary(edit emitter.sections.functions, opcode, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), divisorId))
+            resultId
+          case Some(RawShiftLeft)
+            let resultId = spirvNextId(edit emitter)
+            spirvAppendBinary(edit emitter.sections.functions, 196, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+            resultId
+          case Some(RawShiftRight)
+            let opcode: UInt32 = if spirvIsUnsignedType(expression.valueType)
+              194
+            else
+              195
+            end
+            let resultId = spirvNextId(edit emitter)
+            spirvAppendBinary(edit emitter.sections.functions, opcode, SpirvBinaryTriple(resultType, resultId, listGet(operandIds, 0), listGet(operandIds, 1)))
+            resultId
+          case Some(RawCast)
+            match arguments
+              case MirCons(head, _)
+                spirvEmitCastValue(edit emitter, SpirvCastTypes(unbox(head).valueType, expression.valueType), listGet(operandIds, 0))
+              case MirNil
+                spirvFail(edit emitter, "missing operand in SPIR-V $raw.cast")
+            end
+          case Some(RawCastOutOfRange)
+            match arguments
+              case MirCons(_, tailBox)
+                match unbox(tailBox)
+                  case MirCons(witnessBox, _)
+                    spirvEmitFloatOutOfRange(edit emitter, listGet(operandIds, 0), unbox(witnessBox).valueType)
+                  case MirNil
+                    spirvFail(edit emitter, "missing target witness in SPIR-V $raw.cast_oob")
+                end
+              case MirNil
+                spirvFail(edit emitter, "missing operands in SPIR-V $raw.cast_oob")
+            end
+          case Some(RawArrayGet)
+            match arguments
+              case MirCons(arrayBox, tailBox)
+                let arrayTypeId = spirvMirType(edit emitter, unbox(arrayBox).valueType)
+                let indexType = match unbox(tailBox)
+                  case MirCons(indexBox, _)
+                    unbox(indexBox).valueType
+                  case MirNil
+                    MirTypeInteger(MirUInt32)
+                end
+                let indexTypeId = spirvMirType(edit emitter, indexType)
+                let zeroIndex = spirvConstantInteger(edit emitter, indexType, 0)
+                let safeIndex = backends::devices::gpu_trap_emit::spirvSelectOnLaneFaulted(edit emitter, SpirvTernaryOperands(indexTypeId, zeroIndex, listGet(operandIds, 1)))
+                spirvEmitArrayRead(edit emitter, expression.valueType, SpirvTernaryOperands(arrayTypeId, listGet(operandIds, 0), safeIndex))
+              case MirNil
+                spirvFail(edit emitter, "missing array operand in SPIR-V $raw.get")
+            end
+          else
+            spirvFail(edit emitter, "unsupported SPIR-V raw intrinsic " + symbol)
+        end
+      else
+        return spirvFail(edit emitter, "invalid SPIR-V raw runtime expression")
+    end
+  end
+
+  function spirvCompositeConstruct(edit emitter: SpirvEmitter, resultType: UInt32, memberIds: List<UInt32>) returns UInt32
+    effects [alloc]
+  do
+    let resultId = spirvNextId(edit emitter)
+    var operands: List<UInt32> = listNew()
+    listPush(edit operands, resultType)
+    listPush(edit operands, resultId)
+    for index in 0..listLength(memberIds)
+      listPush(edit operands, listGet(memberIds, index))
+    end
+    spirvAppendInstruction(edit emitter.sections.functions, 80, operands)
+    return resultId
+  end
+
+  function spirvFloatMathInstruction(operator: MirFloatOperation) returns UInt32
+  do
+    let operations: Array<MirFloatOperation, 14> = [MirFloatAbsolute, MirFloatFloor, MirFloatCeiling, MirFloatTruncate, MirFloatSquareRoot, MirFloatSine, MirFloatCosine, MirFloatTangent, MirFloatExponential, MirFloatNaturalLog, MirFloatPower, MirFloatArcTangent2, MirFloatMinimum, MirFloatMaximum]
+    let codes: Array<UInt32, 14> = [4, 8, 9, 3, 31, 13, 14, 15, 27, 28, 26, 25, 37, 40]
+    for index in 0..14
+      if operator == arrayGet(operations, index)
+        return arrayGet(codes, index)
+      end
+    end
+    return 0
+  end
+
+  function spirvEmitFloatMath(
+    edit emitter: SpirvEmitter,
+    expression: MirExpression,
+    operandIds: List<UInt32>
+  ) returns UInt32
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionFloatMath(operator, _)
+        let glslInstruction = spirvFloatMathInstruction(operator)
+        if glslInstruction == 0
+          return spirvFail(edit emitter, "unsupported SPIR-V float math operation")
+        end
+        let resultType = spirvMirType(edit emitter, expression.valueType)
+        let resultId = spirvNextId(edit emitter)
+        var operands: List<UInt32> = listNew()
+        let header = [resultType, resultId, emitter.glslExtendedId, glslInstruction]
+        for index in 0..4
+          listPush(edit operands, arrayGet(header, index))
+        end
+        for index in 0..listLength(operandIds)
+          listPush(edit operands, listGet(operandIds, index))
+        end
+        spirvAppendInstruction(edit emitter.sections.functions, 12, operands)
+        return resultId
+      else
+        return spirvFail(edit emitter, "invalid SPIR-V float math expression")
+    end
+  end
+end

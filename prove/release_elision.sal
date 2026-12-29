@@ -136,18 +136,13 @@ namespace prove.release_elision
   ) returns Option<ProvedReleaseModule>
     effects [alloc]
   do
-    let proofRequest = LowerRequest(listClone(entries), target, ProofMir)
-    let proofLowered = lowerFlatCheckedProgram(edit program, take proofRequest)
-    if listLength(proofLowered.errors) > 0
+    let request = prove::source::CheckedFirRequest(entries, target, true)
+    let prepared = prove::source::prepareFirFromChecked(edit program, request)
+    if listLength(prepared.errors) > 0 or listLength(prepared.skipped) > 0
       return None
     end
-    let fir = lowerFir(proofLowered)
-    let refined = prove::refined_params::applyCheckedRefinements(fir.module, program)
-    if listLength(refined.skipped) > 0
-      return None
-    end
-    let report = proveTier0Module(refined.moduleValue)
-    return Some(ProvedReleaseModule(refined.moduleValue, report))
+    let report = proveTier0Module(prepared.moduleValue)
+    return Some(ProvedReleaseModule(prepared.moduleValue, report))
   end
 
   private function releaseFactsFor(index: FlatIndex, proved: ProvedReleaseModule, executable: MirModule) returns ProvedFactSet
@@ -189,11 +184,12 @@ namespace prove.release_elision
     return false
   end
 
-  private function routineCertifiedOrigins(concrete: FirFunction, facts: List<ProvedFact>) returns MirSeq<String> effects [alloc]
+  private function routineCertifiedOrigins(concrete: FirFunction, facts: List<ProvedFact>) returns MirSeq<String>
+    effects [alloc]
   do
     let isGeneric = containsText(concrete.name, "<") or startsWith(concrete.name, "__sal_m_")
-    let proved = ProvedRoutine(concrete, FactCertified, facts)
-    if listLength(facts) == 0 or isGeneric or not allProofOnlySitesCertified(proved)
+    let index = buildRoutineElisionIndex(facts, concrete.sites)
+    if listLength(facts) == 0 or isGeneric or not index.proofOnlyCertified
       return MirNil
     end
     var origins: MirSeq<String> = MirNil
@@ -206,7 +202,7 @@ namespace prove.release_elision
           let site = unbox(head)
           let isArithOrCast = startsWith(site.origin, "arith:") or startsWith(site.origin, "cast:")
           if isArithOrCast and not hasOrigin(origins, site.origin)
-            let certified = originCertifiedCount(proved, site.origin, Overflow) > 0 or originCertifiedCount(proved, site.origin, DivZero) > 0 or originCertifiedCount(proved, site.origin, Cast) > 0
+            let certified = indexedOriginCertifiedCount(index, site.origin, Overflow) > 0 or indexedOriginCertifiedCount(index, site.origin, DivZero) > 0 or indexedOriginCertifiedCount(index, site.origin, Cast) > 0
             if certified
               origins = MirCons(head: own(site.origin), tail: own(origins))
             end
@@ -242,11 +238,17 @@ namespace prove.release_elision
     return entries
   end
 
-  private function elideWithProved(
+  -- Post-elision module paired with exact per-site raw-operation certificates.
+  record ElidedReleaseResult
+    module: MirModule
+    certificates: ir::verify_raw::CertifiedRawTable
+  end
+
+  private function elideWithProvedCertified(
     index: FlatIndex,
     proved: Option<ProvedReleaseModule>,
     request: ReleaseElisionRequest
-  ) returns MirModule
+  ) returns ElidedReleaseResult
     effects [alloc]
   do
     return match proved
@@ -259,7 +261,9 @@ namespace prove.release_elision
         end
         let gpuSites = prove::gpu_elision::collectGpuBoundsSitesForIndex(index, lowered)
         let gpuFacts = mergeInvariantFacts(noProvedFacts(), gpuSites)
-        applyElision(lowered, gpuFacts)
+        let certificates = prove::elision::collectProvedRawCertificates(lowered, gpuFacts, request.target)
+        let elided = applyElision(lowered, gpuFacts)
+        ElidedReleaseResult(elided, certificates)
       case Some(ready)
         let certified = certifiedArithOrigins(ready.firModule, ready.report)
         let lowered = match lowerCheckedForCertifiedOrigins(request.executable, request.target, certified)
@@ -269,21 +273,41 @@ namespace prove.release_elision
             request.executable
         end
         let facts = releaseFactsFor(index, ready, lowered)
-        applyElision(lowered, facts)
+        let certificates = prove::elision::collectProvedRawCertificates(lowered, facts, request.target)
+        let elided = applyElision(lowered, facts)
+        ElidedReleaseResult(elided, certificates)
     end
+  end
+
+  function elideReleaseModuleCertified(
+    edit program: CheckedFlatProgram,
+    take request: ReleaseElisionRequest
+  ) returns ElidedReleaseResult
+    effects [alloc]
+  do
+    let proved = proveReleaseModule(edit program, request.entries, request.target)
+    return elideWithProvedCertified(program.index, proved, request)
   end
 
   function elideReleaseModule(edit program: CheckedFlatProgram, take request: ReleaseElisionRequest) returns MirModule
     effects [alloc]
   do
-    let proved = proveReleaseModule(edit program, request.entries, request.target)
-    return elideWithProved(program.index, proved, request)
+    let baseline = request.executable
+    let target = request.target
+    let proved = proveReleaseModule(edit program, request.entries, target)
+    let result = elideWithProvedCertified(program.index, proved, request)
+    let verifyRequest = ir::verify::StageElidedVerifyRequest(StageLowered, target, result.certificates)
+    let report = ir::verify::verifyRewrittenRoutinesAtStage(baseline, result.module, verifyRequest)
+    if listLength(report.errors) > 0
+      return baseline
+    end
+    return result.module
   end
 
   -- Lowers a checked program with Tier 0 proof-based elision enabled through the
   -- full MIR pipeline, including post-`check_lower` arithmetic and cast elision.
-  -- Runs the ProofMir -> FIR -> Tier 0 proof pass once and reuses the proved
-  -- report across both pre- and post-`check_lower` elision.
+  -- Retains `VerifyStandard` for release builds and proportionally verifies every
+  -- routine rewritten by elision against its exact per-site raw certificates.
   record ElidedMirRequest
     entries: List<String>
     target: TargetCapabilities
@@ -297,7 +321,7 @@ namespace prove.release_elision
   ) returns PipelineMirResult
     effects [alloc]
   do
-    return lowerFlatMirElidedWithMode(edit program, ElidedMirRequest(entries, target, VerifyStrict))
+    return lowerFlatMirElidedWithMode(edit program, ElidedMirRequest(entries, target, VerifyStandard))
   end
 
   function lowerFlatMirElidedWithMode(
@@ -327,7 +351,15 @@ namespace prove.release_elision
             MirFailed(stage, errors)
           case MirReady(checked)
             let postRequest = ReleaseElisionRequest(listClone(request.entries), request.target, checked)
-            MirReady(elideWithProved(program.index, proved, postRequest))
+            let elided = elideWithProvedCertified(program.index, proved, postRequest)
+            if request.mode != VerifyDisabled
+              let verifyRequest = ir::verify::ElidedVerifyRequest(request.target, elided.certificates)
+              let postReport = ir::verify::verifyRewrittenRoutines(checked, elided.module, verifyRequest)
+              if listLength(postReport.errors) > 0
+                return MirFailed(StageChecked, VerificationErrors(postReport.errors))
+              end
+            end
+            MirReady(elided.module)
         end
     end
   end

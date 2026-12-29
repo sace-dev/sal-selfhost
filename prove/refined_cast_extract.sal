@@ -1,0 +1,368 @@
+namespace prove.refined_casts
+  use types::fir
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use prove::refined_predicates
+
+  -- One non-literal cast expression recorded in AST postorder within a function body.
+  record ExtractedCast
+    castNode: Int
+    predicateNodes: List<Int>
+  end
+
+  -- One refined integer-width literal cast (e.g., `-1 as Positive`, `5 as Positive`).
+  record ExtractedLiteralCast
+    castNode: Int
+    literalKey: String
+    targetWidth: FirIntegerWidth
+    predicateNodes: List<Int>
+  end
+
+  -- Extracted non-literal casts and indexed refined literal casts for one function.
+  record ExtractedFunctionCasts
+    casts: List<ExtractedCast>
+    literalCasts: List<ExtractedLiteralCast>
+    literalIndex: ir::mir_util::MirNameIndex<ExtractedLiteralCast>
+  end
+
+  private record BareIntegerMatch
+    integerNode: Int
+    isNegated: Bool
+  end
+
+  private record LiteralOccurrenceInput
+    integerNode: Int
+    width: FirIntegerWidth
+    isNegated: Bool
+  end
+
+  private record CastExtractState
+    program: CheckedFlatProgram
+    casts: List<ExtractedCast>
+    literalCasts: List<ExtractedLiteralCast>
+    literalIndex: ir::mir_util::MirNameIndex<ExtractedLiteralCast>
+    seenLiterals: ir::mir_util::MirNameIndex<Int>
+  end
+
+  function widthTag(width: FirIntegerWidth) returns String
+  do
+    return match width
+      case FirInt8
+        "i8"
+      case FirInt16
+        "i16"
+      case FirInt32
+        "i32"
+      case FirInt64
+        "i64"
+      case FirInt128
+        "i128"
+      case FirUInt8
+        "u8"
+      case FirUInt16
+        "u16"
+      case FirUInt32
+        "u32"
+      case FirUInt64
+        "u64"
+      case FirUInt128
+        "u128"
+    end
+  end
+
+  record LiteralKeyInput
+    magnitude: Int128
+    isNegated: Bool
+    width: FirIntegerWidth
+  end
+
+  function integerLiteralBaseKey(input: LiteralKeyInput) returns String effects [alloc]
+  do
+    let isNegativeValue = input.magnitude < 0
+    let unsignedMagnitude = if isNegativeValue
+      (0 - input.magnitude) as UInt128
+    else
+      input.magnitude as UInt128
+    end
+    let signPrefix = if input.isNegated or isNegativeValue
+      "-"
+    else
+      ""
+    end
+    return signPrefix + unsignedText(unsignedMagnitude) + ":" + widthTag(input.width)
+  end
+
+  function integerLiteralSlotKey(baseKey: String, ordinal: Int) returns String effects [alloc]
+  do
+    return baseKey + "#" + integerText(ordinal)
+  end
+
+  function scalarFirWidth(index: FlatIndex, typeId: Int) returns Option<FirIntegerWidth>
+  do
+    let shaped = frontend::flat_check::safety_state::shapeOf(index, typeId)
+    if shaped == typeInteger() or shaped == typeInt64()
+      return Some(FirInt64)
+    end
+    if shaped == typeInt8()
+      return Some(FirInt8)
+    end
+    if shaped == typeInt16()
+      return Some(FirInt16)
+    end
+    if shaped == typeInt32()
+      return Some(FirInt32)
+    end
+    if shaped == typeInt128()
+      return Some(FirInt128)
+    end
+    if shaped == typeUInt8()
+      return Some(FirUInt8)
+    end
+    if shaped == typeUInt16()
+      return Some(FirUInt16)
+    end
+    if shaped == typeUInt32()
+      return Some(FirUInt32)
+    end
+    if shaped == typeUInt64()
+      return Some(FirUInt64)
+    end
+    if shaped == typeUInt128()
+      return Some(FirUInt128)
+    end
+    return None
+  end
+
+  -- Matches `ir/flat_expressions.sal::bareNumber` exactly (does NOT unwrap `tagGroup`!).
+  private function matchBareInteger(tree: SyntaxTree, nodeId: Int) returns BareIntegerMatch
+  do
+    if nodeId == 0
+      return BareIntegerMatch(0, false)
+    end
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagInteger()
+      return BareIntegerMatch(nodeId, false)
+    end
+    if tag == tagUnary() and nodeOperator(node) == kindMinus()
+      let operandNode = leftOf(node)
+      if operandNode != 0 and nodeTag(nodeAt(tree, operandNode)) == tagInteger()
+        return BareIntegerMatch(operandNode, true)
+      end
+    end
+    return BareIntegerMatch(0, false)
+  end
+
+  private function castAliasPredicates(index: FlatIndex, typeId: Int) returns List<Int> effects [alloc]
+  do
+    var aliases: List<Int> = listNew()
+    var current = declaredOf(index.types, typeId)
+    while current.kind == declaredAlias()
+      listPush(edit aliases, current.declaration)
+      let base = listGet(index.declarations, current.declaration).valueType
+      current = declaredOf(index.types, base)
+    end
+    var predicates: List<Int> = listNew()
+    var position = listLength(aliases)
+    while position > 0
+      position = position - 1
+      let row = listGet(index.declarations, listGet(aliases, position))
+      if row.node != 0
+        let predicate = partOf(index.tree, rightOf(nodeAt(index.tree, row.node)), 1)
+        if predicate != 0
+          listPush(edit predicates, predicate)
+        end
+      end
+    end
+    return predicates
+  end
+
+  private function recordSeenLiteral(edit seen: ir::mir_util::MirNameIndex<Int>, baseKey: String) returns Int
+    effects [alloc]
+  do
+    let previous = unwrapOr(ir::mir_util::indexedName(seen, baseKey), 0)
+    let ordinal = previous + 1
+    ir::mir_util::indexName(edit seen, baseKey, own(ordinal))
+    return ordinal
+  end
+
+  private function recordLiteralOccurrence(edit state: CastExtractState, input: LiteralOccurrenceInput) returns String
+    effects [alloc]
+  do
+    let node = nodeAt(state.program.index.tree, input.integerNode)
+    match literalAt(state.program.index, node)
+      case Some(wide)
+        let negated = input.isNegated != wide.isNegative
+        let baseKey = integerLiteralBaseKey(LiteralKeyInput(wide.magnitude as Int128, negated, input.width))
+        let ordinal = recordSeenLiteral(edit state.seenLiterals, baseKey)
+        return integerLiteralSlotKey(baseKey, ordinal)
+      case None
+        return ""
+    end
+  end
+
+  private function collectCastsFromList(edit state: CastExtractState, listId: Int) effects [alloc]
+  do
+    if listId == 0
+      return
+    end
+    let tree = state.program.index.tree
+    for position in 0..childListLength(tree, listId)
+      collectCastsFromNode(edit state, childAt(tree, listId, position))
+    end
+  end
+
+  private function collectCastsFromNode(edit state: CastExtractState, nodeId: Int) effects [alloc]
+  do
+    if nodeId == 0
+      return
+    end
+    let tree = state.program.index.tree
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagCast()
+      let operand = leftOf(node)
+      let targetType = checkedNodeTypeOf(state.program, nodeId)
+      let predicates = if targetType > 0
+        castAliasPredicates(state.program.index, targetType)
+      else
+        listNew()
+      end
+      let bare = matchBareInteger(tree, operand)
+      let widthOption = if bare.integerNode != 0 and targetType > 0
+        scalarFirWidth(state.program.index, targetType)
+      else
+        None
+      end
+      match widthOption
+        case Some(targetWidth)
+          let slotKey = recordLiteralOccurrence(edit state, LiteralOccurrenceInput(bare.integerNode, targetWidth, bare.isNegated))
+          if listLength(predicates) > 0 and slotKey != ""
+            let extracted = ExtractedLiteralCast(nodeId, slotKey, targetWidth, predicates)
+            listPush(edit state.literalCasts, extracted)
+            ir::mir_util::indexName(edit state.literalIndex, slotKey, own(extracted))
+          end
+          return
+        case None
+      end
+      collectCastsFromNode(edit state, operand)
+      listPush(edit state.casts, ExtractedCast(nodeId, predicates))
+      return
+    end
+    if tag == tagInteger()
+      let literalType = checkedNodeTypeOf(state.program, nodeId)
+      match scalarFirWidth(state.program.index, literalType)
+        case Some(width)
+          let _ = recordLiteralOccurrence(edit state, LiteralOccurrenceInput(nodeId, width, false))
+        case None
+      end
+      return
+    end
+    if tag == tagUnary() and nodeOperator(node) == kindMinus()
+      let operand = leftOf(node)
+      if operand != 0 and nodeTag(nodeAt(tree, operand)) == tagInteger()
+        let literalType = checkedNodeTypeOf(state.program, nodeId)
+        match scalarFirWidth(state.program.index, literalType)
+          case Some(width)
+            let _ = recordLiteralOccurrence(edit state, LiteralOccurrenceInput(operand, width, true))
+          case None
+        end
+        return
+      end
+    end
+    if tag == tagGroup() or tag == tagUnitWrap() or tag == tagUnary() or tag == tagTry() or tag == tagOld() or tag == tagAnnotated() or tag == tagFieldAccess() or tag == tagReturn() or tag == tagDefer() or tag == tagArgument()
+      collectCastsFromNode(edit state, leftOf(node))
+    else if tag == tagBinary() or tag == tagAssign() or tag == tagIndex()
+      collectCastsFromNode(edit state, leftOf(node))
+      collectCastsFromNode(edit state, rightOf(node))
+    else if tag == tagLet() or tag == tagVariable() or tag == tagLetPattern()
+      collectCastsFromNode(edit state, rightOf(node))
+    else if tag == tagCall()
+      collectCastsFromNode(edit state, leftOf(node))
+      collectCastsFromList(edit state, rightOf(node))
+    else if tag == tagArray() or tag == tagUnsafeBlock()
+      collectCastsFromList(edit state, leftOf(node))
+    else if tag == tagIf()
+      collectCastsFromNode(edit state, leftOf(node))
+      let branches = rightOf(node)
+      collectCastsFromList(edit state, partOf(tree, branches, 0))
+      collectCastsFromList(edit state, partOf(tree, branches, 1))
+    else if tag == tagIfLet()
+      collectCastsFromNode(edit state, leftOf(node))
+      let parts = rightOf(node)
+      collectCastsFromList(edit state, partOf(tree, parts, 1))
+      collectCastsFromList(edit state, partOf(tree, parts, 2))
+    else if tag == tagWhile()
+      collectCastsFromNode(edit state, leftOf(node))
+      collectCastsFromList(edit state, partOf(tree, rightOf(node), 2))
+    else if tag == tagFor()
+      let parts = rightOf(node)
+      collectCastsFromNode(edit state, partOf(tree, parts, 0))
+      collectCastsFromNode(edit state, partOf(tree, parts, 1))
+      collectCastsFromList(edit state, partOf(tree, parts, 3))
+    else if tag == tagMatch()
+      collectCastsFromNode(edit state, leftOf(node))
+      let arms = rightOf(node)
+      for armIndex in 0..childListLength(tree, arms)
+        let armNode = nodeAt(tree, childAt(tree, arms, armIndex))
+        collectCastsFromList(edit state, rightOf(armNode))
+      end
+    else if tag == frontend::flat::fiber_tags::tagScope()
+      collectCastsFromList(edit state, rightOf(node))
+    end
+  end
+
+  -- Builds a single O(N) declaration lookup map once per module.
+  function indexFunctionDeclarations(index: FlatIndex) returns ir::mir_util::MirNameIndex<Int> effects [alloc]
+  do
+    var table: ir::mir_util::MirNameIndex<Int> = ir::mir_util::MirNameEmpty
+    let limit = index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(index.declarations, declaration)
+      if row.node == 0 or row.path == 0 or declarationKind(row) != declaredFunction()
+        continue
+      end
+      ir::mir_util::indexName(edit table, pathName(index.types, row.path, "::"), own(declaration))
+    end
+    return table
+  end
+
+  function extractFunctionCasts(
+    program: CheckedFlatProgram,
+    declarationMap: ir::mir_util::MirNameIndex<Int>,
+    ownerName: String
+  ) returns ExtractedFunctionCasts
+    effects [alloc]
+  do
+    var state = CastExtractState(program, listNew(), listNew(), ir::mir_util::MirNameEmpty, ir::mir_util::MirNameEmpty)
+    match ir::mir_util::indexedName(declarationMap, ownerName)
+      case Some(declaration)
+        let row = listGet(program.index.declarations, declaration)
+        let bodyList = partOf(program.index.tree, rightOf(nodeAt(program.index.tree, row.node)), 4)
+        collectCastsFromList(edit state, bodyList)
+      case None
+    end
+    return ExtractedFunctionCasts(state.casts, state.literalCasts, state.literalIndex)
+  end
+end

@@ -1,0 +1,428 @@
+namespace backends.devices.gpu_raw_ops
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  -- Shared MIR desugaring (`MirOperatorImplies` -> `(!left) || right`), checked-stage detection,
+  -- and shared `$raw.*` text-emitter lowering helpers for MSL, HLSL, CUDA, and SPIR-V.
+
+  record RawStoreParts
+    place: MirPlace
+    index: MirExpression
+    value: MirExpression
+  end
+
+  function extractRawStoreParts(arguments: MirSeq<MirArgument>) returns Option<RawStoreParts> effects [alloc]
+  do
+    var targetPlace: Option<MirPlace> = None
+    var operands: MirSeq<MirExpression> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(place)
+              targetPlace = Some(place)
+            case MirArgumentValue(value)
+              operands = MirCons(own(value), own(operands))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    match targetPlace
+      case Some(place)
+        match fixedOperands(operands)
+          case TwoOperands(value, index)
+            return Some(RawStoreParts(place, index, value))
+          else
+            return None
+        end
+      case None
+        return None
+    end
+  end
+
+  private function expressionListHasRawOperation(values: MirSeq<MirExpression>) returns Bool
+  do
+    return match values
+      case MirNil
+        false
+      case MirCons(head, tail)
+        expressionHasRawOperation(unbox(head)) or expressionListHasRawOperation(unbox(tail))
+    end
+  end
+
+  private function expressionHasRawOperation(value: MirExpression) returns Bool
+  do
+    return match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        util::text::startsWith(symbol, "$raw.") or expressionListHasRawOperation(arguments)
+      case MirExpressionCall(callee, _)
+        callee == "$raw.store"
+      case MirExpressionUnary(_, operand)
+        expressionHasRawOperation(unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionHasRawOperation(unbox(left)) or expressionHasRawOperation(unbox(right))
+      case MirExpressionWrapping(_, left, right)
+        expressionHasRawOperation(unbox(left)) or expressionHasRawOperation(unbox(right))
+      case MirExpressionCast(operand)
+        expressionHasRawOperation(unbox(operand))
+      case MirExpressionField(base, _)
+        expressionHasRawOperation(unbox(base))
+      case MirExpressionArrayGet(array, index)
+        expressionHasRawOperation(unbox(array)) or expressionHasRawOperation(unbox(index))
+      case MirExpressionDeepClone(inner)
+        expressionHasRawOperation(unbox(inner))
+      else
+        false
+    end
+  end
+
+  private function blockHasRawOperation(statements: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let found = match unbox(head)
+            case MirLet(_, _, value)
+              expressionHasRawOperation(value)
+            case MirAssign(_, value)
+              expressionHasRawOperation(value)
+            case MirArraySet(_, index, value)
+              expressionHasRawOperation(index) or expressionHasRawOperation(value)
+            case MirIf(condition, thenBody, elseBody)
+              expressionHasRawOperation(condition) or blockHasRawOperation(thenBody) or blockHasRawOperation(elseBody)
+            case MirWhile(condition, body)
+              expressionHasRawOperation(condition) or blockHasRawOperation(body)
+            case MirForRange(_, _, rangeStart, rangeEnd, body)
+              expressionHasRawOperation(rangeStart) or expressionHasRawOperation(rangeEnd) or blockHasRawOperation(body)
+            case MirReturn(Some(value))
+              expressionHasRawOperation(value)
+            case MirExpressionStatement(value)
+              expressionHasRawOperation(value)
+            case MirTrapIf(condition, _, _)
+              expressionHasRawOperation(condition)
+            else
+              false
+          end
+          if found
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function functionsContainRawOperations(routines: MirSeq<MirFunction>) returns Bool effects [alloc]
+  do
+    var cursor = routines
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if blockHasRawOperation(unbox(head).body)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function desugarImpliesList(values: MirSeq<MirExpression>) returns MirSeq<MirExpression> effects [alloc]
+  do
+    return match values
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        MirCons(own(desugarImpliesExpression(unbox(head))), own(desugarImpliesList(unbox(tail))))
+    end
+  end
+
+  private function desugarImpliesFields(fields: MirSeq<MirFieldInitializer>) returns MirSeq<MirFieldInitializer> effects [alloc]
+  do
+    return match fields
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let item = unbox(head)
+        MirCons(own(MirFieldInitializer(item.name, desugarImpliesExpression(item.value))), own(desugarImpliesFields(unbox(tail))))
+    end
+  end
+
+  private function desugarImpliesArguments(arguments: MirSeq<MirArgument>) returns MirSeq<MirArgument> effects [alloc]
+  do
+    return match arguments
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let updated = match unbox(head)
+          case MirArgumentValue(value)
+            MirArgumentValue(desugarImpliesExpression(value))
+          case MirArgumentPlace(place)
+            MirArgumentPlace(place)
+        end
+        MirCons(own(updated), own(desugarImpliesArguments(unbox(tail))))
+    end
+  end
+
+  function desugarImpliesExpression(value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let kind = match value.kind
+      case MirExpressionField(base, field)
+        MirExpressionField(own(desugarImpliesExpression(unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        MirExpressionArrayLiteral(desugarImpliesList(elements))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(desugarImpliesExpression(unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        let nextLeft = desugarImpliesExpression(unbox(left))
+        let nextRight = desugarImpliesExpression(unbox(right))
+        if operator == MirOperatorImplies
+          let negated = mirExpressionOf(MirExpressionUnary(MirOperatorNot, own(nextLeft)), MirTypeBool)
+          MirExpressionBinary(MirOperatorOr, own(negated), own(nextRight))
+        else
+          MirExpressionBinary(operator, own(nextLeft), own(nextRight))
+        end
+      case MirExpressionCast(operand)
+        let inner = desugarImpliesExpression(unbox(operand))
+        if value.valueType == MirTypeFloat32
+          match inner.kind
+            case MirExpressionFloat(number)
+              MirExpressionFloat(number)
+            else
+              MirExpressionCast(own(inner))
+          end
+        else
+          MirExpressionCast(own(inner))
+        end
+      case MirExpressionRotate(direction, operand, count)
+        MirExpressionRotate(direction, own(desugarImpliesExpression(unbox(operand))), own(desugarImpliesExpression(unbox(count))))
+      case MirExpressionBitCount(operator, operand)
+        MirExpressionBitCount(operator, own(desugarImpliesExpression(unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        MirExpressionWrapping(operator, own(desugarImpliesExpression(unbox(left))), own(desugarImpliesExpression(unbox(right))))
+      case MirExpressionFloatMath(operator, arguments)
+        MirExpressionFloatMath(operator, desugarImpliesList(arguments))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, desugarImpliesFields(fields))
+      case MirExpressionVariant(name, tag, fields)
+        MirExpressionVariant(name, tag, desugarImpliesFields(fields))
+      case MirExpressionArrayGet(array, index)
+        MirExpressionArrayGet(own(desugarImpliesExpression(unbox(array))), own(desugarImpliesExpression(unbox(index))))
+      case MirExpressionView(operator, arguments)
+        MirExpressionView(operator, desugarImpliesList(arguments))
+      case MirExpressionCall(callee, arguments)
+        MirExpressionCall(callee, desugarImpliesArguments(arguments))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        MirExpressionRuntime(symbol, desugarImpliesList(arguments), checkError)
+      case MirExpressionOwnNew(operand)
+        MirExpressionOwnNew(own(desugarImpliesExpression(unbox(operand))))
+      case MirExpressionUnbox(boxed, consumeBox)
+        MirExpressionUnbox(own(desugarImpliesExpression(unbox(boxed))), consumeBox)
+      case MirExpressionDeepClone(operand)
+        MirExpressionDeepClone(own(desugarImpliesExpression(unbox(operand))))
+      else
+        return value
+    end
+    return mirExpressionOf(kind, value.valueType)
+  end
+
+  private function desugarImpliesArms(arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    return match arms
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let arm = unbox(head)
+        MirCons(own(MirArm(arm.pattern, desugarImpliesBlock(arm.body))), own(desugarImpliesArms(unbox(tail))))
+    end
+  end
+
+  function desugarImpliesBlock(statements: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return match statements
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let rewritten = match unbox(head)
+          case MirLet(name, valueType, value)
+            MirLet(name, valueType, desugarImpliesExpression(value))
+          case MirAssign(place, value)
+            MirAssign(place, desugarImpliesExpression(value))
+          case MirArraySet(place, index, value)
+            MirArraySet(place, desugarImpliesExpression(index), desugarImpliesExpression(value))
+          case MirIf(condition, thenBody, elseBody)
+            MirIf(desugarImpliesExpression(condition), desugarImpliesBlock(thenBody), desugarImpliesBlock(elseBody))
+          case MirWhile(condition, body)
+            MirWhile(desugarImpliesExpression(condition), desugarImpliesBlock(body))
+          case MirForRange(name, valueType, rangeStart, rangeEnd, body)
+            MirForRange(name, valueType, desugarImpliesExpression(rangeStart), desugarImpliesExpression(rangeEnd), desugarImpliesBlock(body))
+          case MirMatch(scrutinee, arms)
+            MirMatch(desugarImpliesExpression(scrutinee), desugarImpliesArms(arms))
+          case MirReturn(returned)
+            match returned
+              case Some(value)
+                MirReturn(Some(desugarImpliesExpression(value)))
+              case None
+                MirReturn(None)
+            end
+          case MirExpressionStatement(value)
+            MirExpressionStatement(desugarImpliesExpression(value))
+          case MirTrapIf(condition, code, message)
+            MirTrapIf(desugarImpliesExpression(condition), code, message)
+          else
+            unbox(head)
+        end
+        MirCons(own(rewritten), own(desugarImpliesBlock(unbox(tail))))
+    end
+  end
+
+  function desugarImpliesFunctions(routines: MirSeq<MirFunction>) returns MirSeq<MirFunction> effects [alloc]
+  do
+    return match routines
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        var definition = unbox(head)
+        definition.body = desugarImpliesBlock(definition.body)
+        MirCons(own(definition), own(desugarImpliesFunctions(unbox(tail))))
+    end
+  end
+
+  -- NaN/Inf/range check for float-to-int casts without libc `<math.h>` dependency:
+  -- `(x != x)` catches NaN, `(x < min)` catches `-Inf` and underflow, `(x >= max)` catches `+Inf` and overflow.
+  function gpuFloatCastOutOfRangeText(operandText: String, targetType: MirType, isDouble: Bool) returns String
+    effects [alloc]
+  do
+    let suffix = if isDouble
+      ""
+    else
+      "f"
+    end
+    let lowerText = match targetType
+      case MirTypeInteger(MirInt8)
+        "-128.0" + suffix
+      case MirTypeInteger(MirInt16)
+        "-32768.0" + suffix
+      case MirTypeInteger(MirInt32)
+        "-2147483648.0" + suffix
+      case MirTypeInteger(MirInt64)
+        "-9223372036854775808.0" + suffix
+      else
+        "0.0" + suffix
+    end
+    let upperText = match targetType
+      case MirTypeInteger(MirInt8)
+        "128.0" + suffix
+      case MirTypeInteger(MirUInt8)
+        "256.0" + suffix
+      case MirTypeInteger(MirInt16)
+        "32768.0" + suffix
+      case MirTypeInteger(MirUInt16)
+        "65536.0" + suffix
+      case MirTypeInteger(MirInt32)
+        "2147483648.0" + suffix
+      case MirTypeInteger(MirUInt32)
+        "4294967296.0" + suffix
+      case MirTypeInteger(MirInt64)
+        "9223372036854775808.0" + suffix
+      case MirTypeInteger(MirUInt64)
+        "18446744073709551616.0" + suffix
+      else
+        "2147483648.0" + suffix
+    end
+    return "((" + operandText + " != " + operandText + ") || (" + operandText + " < " + lowerText + ") || (" + operandText + " >= " + upperText + "))"
+  end
+
+  -- Formats a `$raw.*` expression for C-like GPU languages (MSL, HLSL, CUDA).
+  -- Returns `""` if `symbol` is not a recognized `$raw.*` intrinsic.
+  function formatCLikeRawOperation(
+    symbol: String,
+    operandTexts: List<String>,
+    castPrefix: String
+  ) returns String
+    effects [alloc]
+  do
+    return match classifyRaw(symbol)
+      case Some(RawDivide)
+        if listLength(operandTexts) == 2
+          "(" + listGet(operandTexts, 0) + " / " + listGet(operandTexts, 1) + ")"
+        else
+          ""
+        end
+      case Some(RawRemainder)
+        if listLength(operandTexts) == 2
+          "(" + listGet(operandTexts, 0) + " % " + listGet(operandTexts, 1) + ")"
+        else
+          ""
+        end
+      case Some(RawShiftLeft)
+        if listLength(operandTexts) == 2
+          "(" + listGet(operandTexts, 0) + " << " + listGet(operandTexts, 1) + ")"
+        else
+          ""
+        end
+      case Some(RawShiftRight)
+        if listLength(operandTexts) == 2
+          "(" + listGet(operandTexts, 0) + " >> " + listGet(operandTexts, 1) + ")"
+        else
+          ""
+        end
+      case Some(RawCast)
+        if listLength(operandTexts) == 1
+          castPrefix + "(" + listGet(operandTexts, 0) + ")"
+        else
+          ""
+        end
+      case Some(RawArrayGet)
+        if listLength(operandTexts) == 2
+          listGet(operandTexts, 0) + "[" + listGet(operandTexts, 1) + "]"
+        else
+          ""
+        end
+      else
+        ""
+    end
+  end
+
+  -- Formats a C-like `$raw.*` runtime call including float cast range checks.
+  function formatCLikeRawRuntime(
+    expression: MirExpression,
+    operandTexts: List<String>,
+    castPrefix: String
+  ) returns String
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if classifyRaw(symbol) == Some(RawCastOutOfRange)
+          match arguments
+            case MirCons(sourceBox, tailBox)
+              match unbox(tailBox)
+                case MirCons(witnessBox, _)
+                  if listLength(operandTexts) >= 1
+                    let isDouble = unbox(sourceBox).valueType == MirTypeFloat64
+                    return gpuFloatCastOutOfRangeText(listGet(operandTexts, 0), unbox(witnessBox).valueType, isDouble)
+                  end
+                case MirNil
+              end
+            case MirNil
+          end
+          return ""
+        end
+        return formatCLikeRawOperation(symbol, operandTexts, castPrefix)
+      else
+        return ""
+    end
+  end
+end

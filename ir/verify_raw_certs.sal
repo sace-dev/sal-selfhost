@@ -1,0 +1,371 @@
+namespace ir.verify_raw
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use kernels::mir_verify
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use ir::check_lower_state
+
+  -- Authorizes a single unguarded `$raw.*` operation at an exact
+  -- `(functionName, statementIndex, expressionOrdinal, symbol)` site.
+  record CertifiedRawSite
+    functionName: String
+    statementIndex: Int
+    expressionOrdinal: Int
+    symbol: String
+  end
+
+  -- Indexed per-site raw-op authorization table (O(1) lookup by composite key).
+  -- `allowGuardedRaw` allows guarded `$raw.*` ops emitted by `lowerCheckedForElision`
+  -- before `StageChecked`, while still rejecting every unguarded uncertified `$raw.*` op.
+  record CertifiedRawTable
+    slots: MirNameIndex<Bool>
+    keys: List<String>
+    allowGuardedRaw: Bool
+  end
+
+  private record RawCheckWalk
+    functionName: String
+    span: Option<Span>
+    target: TargetCapabilities
+    certificates: CertifiedRawTable
+    statementIndex: Int
+    expressionOrdinal: Int
+    errors: List<MirRejection>
+  end
+
+  function emptyCertifiedRawTable() returns CertifiedRawTable effects [alloc]
+  do
+    return CertifiedRawTable(MirNameEmpty, listNew(), false)
+  end
+
+  function certifiedRawKey(site: CertifiedRawSite) returns String effects [alloc]
+  do
+    return site.functionName + "#" + integerText(site.statementIndex) + "#" + integerText(site.expressionOrdinal) + "#" + site.symbol
+  end
+
+  function certifyRawSite(edit table: CertifiedRawTable, site: CertifiedRawSite) effects [alloc]
+  do
+    let key = certifiedRawKey(site)
+    match indexedName(table.slots, key)
+      case Some(_)
+        return
+      case None
+        indexName(edit table.slots, key, own(true))
+        listPush(edit table.keys, key)
+    end
+  end
+
+  function isCertifiedRawSite(table: CertifiedRawTable, site: CertifiedRawSite) returns Bool effects [alloc]
+  do
+    return match indexedName(table.slots, certifiedRawKey(site))
+      case Some(allowed)
+        allowed
+      case None
+        false
+    end
+  end
+
+  function serializeCertifiedRawTable(table: CertifiedRawTable) returns String effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    if table.allowGuardedRaw
+      listPush(edit entries, "$guarded")
+    end
+    for index in 0..listLength(table.keys)
+      listPush(edit entries, listGet(table.keys, index))
+    end
+    return joinText(entries, "\n")
+  end
+
+  function parseCertifiedRawTable(serialized: String) returns CertifiedRawTable effects [alloc]
+  do
+    var table = emptyCertifiedRawTable()
+    if serialized == ""
+      return table
+    end
+    let lines = splitText(serialized, "\n")
+    for index in 0..listLength(lines)
+      let key = listGet(lines, index)
+      if key == "$guarded"
+        table.allowGuardedRaw = true
+      else if key != ""
+        indexName(edit table.slots, key, own(true))
+        listPush(edit table.keys, key)
+      end
+    end
+    return table
+  end
+
+  private function recordRawFailure(edit walk: RawCheckWalk) effects [alloc]
+  do
+    let rejection = MirRejection(StageChecked, walk.functionName, walk.span, walk.statementIndex, ErrorUnloweredCheckedOperation)
+    listPush(edit walk.errors, rejection)
+  end
+
+  private function checkRawValues(edit walk: RawCheckWalk, edit path: LivePath, values: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checkRawExpression(edit walk, edit path, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function checkRawInitializers(edit walk: RawCheckWalk, edit path: LivePath, fields: MirSeq<MirFieldInitializer>)
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checkRawExpression(edit walk, edit path, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function checkRawCallValueArguments(
+    edit walk: RawCheckWalk,
+    edit path: LivePath,
+    arguments: MirSeq<MirArgument>
+  ) returns Bool
+    effects [alloc]
+  do
+    var hasPlace = false
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              checkRawExpression(edit walk, edit path, value)
+            case MirArgumentPlace(_)
+              hasPlace = true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return hasPlace
+  end
+
+  private function checkRawExpression(edit walk: RawCheckWalk, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionField(base, _)
+        checkRawExpression(edit walk, edit path, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        checkRawValues(edit walk, edit path, elements)
+      case MirExpressionUnary(_, operand)
+        checkRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        checkRawExpression(edit walk, edit path, unbox(left))
+        checkRawExpression(edit walk, edit path, unbox(right))
+      case MirExpressionCast(operand)
+        checkRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        checkRawExpression(edit walk, edit path, unbox(operand))
+        checkRawExpression(edit walk, edit path, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        checkRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        checkRawExpression(edit walk, edit path, unbox(left))
+        checkRawExpression(edit walk, edit path, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        checkRawValues(edit walk, edit path, arguments)
+      case MirExpressionRecord(_, fields)
+        checkRawInitializers(edit walk, edit path, fields)
+      case MirExpressionVariant(_, _, fields)
+        checkRawInitializers(edit walk, edit path, fields)
+      case MirExpressionArrayGet(array, index)
+        checkRawExpression(edit walk, edit path, unbox(array))
+        checkRawExpression(edit walk, edit path, unbox(index))
+      case MirExpressionView(_, arguments)
+        checkRawValues(edit walk, edit path, arguments)
+      case MirExpressionCall(callee, arguments)
+        let hasPlace = checkRawCallValueArguments(edit walk, edit path, arguments)
+        if startsWith(callee, rawPrefix())
+          walk.expressionOrdinal = walk.expressionOrdinal + 1
+          let status = if classifyRaw(callee) == Some(RawStore) and value.valueType == MirTypeUnit
+            validRawStoreStatus(path, walk.target, arguments)
+          else
+            0
+          end
+          let site = CertifiedRawSite(walk.functionName, walk.statementIndex, walk.expressionOrdinal, callee)
+          if status == 0 or status == 1 and not isCertifiedRawSite(walk.certificates, site)
+            recordRawFailure(edit walk)
+          end
+        end
+        if hasPlace
+          path.excluded = MirNil
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        if startsWith(symbol, rawPrefix())
+          walk.expressionOrdinal = walk.expressionOrdinal + 1
+          let status = validRawShapeAndGuard(path, walk.target, value)
+          let site = CertifiedRawSite(walk.functionName, walk.statementIndex, walk.expressionOrdinal, symbol)
+          if status == 0 or status == 1 and not isCertifiedRawSite(walk.certificates, site)
+            recordRawFailure(edit walk)
+          end
+        end
+        checkRawValues(edit walk, edit path, arguments)
+      case MirExpressionOwnNew(operand)
+        checkRawExpression(edit walk, edit path, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        checkRawExpression(edit walk, edit path, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        checkRawExpression(edit walk, edit path, unbox(operand))
+      else
+    end
+  end
+
+  private function checkRawArms(edit walk: RawCheckWalk, path: LivePath, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var armPath = path
+          let _ = checkRawBlock(edit walk, edit armPath, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Exhaustively traverses all 13 `MirStatement` variants and mirrors `ir/verify.sal::keepGuards`
+  -- so any assignment, mutating call subexpression, loop, or non-guard statement invalidates stale guards.
+  private function checkRawBlock(edit walk: RawCheckWalk, edit path: LivePath, body: MirSeq<MirStatement>) returns Bool
+    effects [alloc]
+  do
+    var fallsThrough = true
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          walk.statementIndex = walk.statementIndex + 1
+          walk.expressionOrdinal = 0
+          match statement
+            case MirLet(_, _, value)
+              checkRawExpression(edit walk, edit path, value)
+              path.excluded = MirNil
+            case MirAssign(_, value)
+              checkRawExpression(edit walk, edit path, value)
+              path.excluded = MirNil
+            case MirArraySet(_, index, value)
+              checkRawExpression(edit walk, edit path, index)
+              checkRawExpression(edit walk, edit path, value)
+              path.excluded = MirNil
+            case MirExpressionStatement(value)
+              checkRawExpression(edit walk, edit path, value)
+              path.excluded = MirNil
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  checkRawExpression(edit walk, edit path, value)
+                case None
+              end
+              path.excluded = MirNil
+              fallsThrough = false
+            case MirTrapIf(condition, _, _)
+              checkRawExpression(edit walk, edit path, condition)
+              if expressionMutatesPlace(condition)
+                path.excluded = MirNil
+              else
+                excludeCondition(edit path, condition)
+              end
+              match condition.kind
+                case MirExpressionBool(always)
+                  if always
+                    fallsThrough = false
+                  end
+                else
+              end
+            case MirIf(condition, thenBody, elseBody)
+              checkRawExpression(edit walk, edit path, condition)
+              let mutatesCondition = expressionMutatesPlace(condition)
+              if mutatesCondition
+                path.excluded = MirNil
+              end
+              var thenPath = path
+              var elsePath = path
+              if not mutatesCondition
+                assumeBranch(edit thenPath, edit elsePath, condition)
+              end
+              let thenFalls = checkRawBlock(edit walk, edit thenPath, thenBody)
+              let elseFalls = checkRawBlock(edit walk, edit elsePath, elseBody)
+              if not mutatesCondition and not thenFalls and not ir::lower_request::hasItems(elseBody)
+                path.excluded = elsePath.excluded
+              else
+                path.excluded = MirNil
+              end
+              if not thenFalls and not elseFalls
+                fallsThrough = false
+              end
+            case MirWhile(condition, inner)
+              var loopPath = emptyPath()
+              checkRawExpression(edit walk, edit loopPath, condition)
+              let _ = checkRawBlock(edit walk, edit loopPath, inner)
+              path.excluded = MirNil
+            case MirForRange(_, _, lower, upper, inner)
+              checkRawExpression(edit walk, edit path, lower)
+              checkRawExpression(edit walk, edit path, upper)
+              var loopPath = emptyPath()
+              let _ = checkRawBlock(edit walk, edit loopPath, inner)
+              path.excluded = MirNil
+            case MirMatch(scrutinee, arms)
+              checkRawExpression(edit walk, edit path, scrutinee)
+              checkRawArms(edit walk, path, arms)
+              path.excluded = MirNil
+            case MirBreak
+              path.excluded = MirNil
+              fallsThrough = false
+            case MirContinue
+              path.excluded = MirNil
+              fallsThrough = false
+            case MirDrop(_)
+              path.excluded = MirNil
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return fallsThrough
+  end
+
+  -- Verifies every `$raw.*` operation in `routine` is either dominated by its canonical guard
+  -- or explicitly authorized at `(routine.name, statementIndex, expressionOrdinal, symbol)` in `certificates`.
+  function verifyRoutineRawCertificates(
+    routine: MirFunction,
+    target: TargetCapabilities,
+    certificates: CertifiedRawTable
+  ) returns List<MirRejection>
+    effects [alloc]
+  do
+    var walk = RawCheckWalk(routine.name, routine.span, target, certificates, 0, 0, listNew())
+    var path = emptyPath()
+    let _ = checkRawBlock(edit walk, edit path, routine.body)
+    return walk.errors
+  end
+end

@@ -1,0 +1,409 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  private record ElementReadQuery
+    sequence: MirExpression
+    index: MirExpression
+  end
+
+  private function spillFaultResult(edit builder: SourceBuilder, value: PendingValue, valueType: MirType) returns PendingValue
+    effects [alloc]
+  do
+    if plainType(valueType) == MirTypeUnit
+      line(edit builder, value.operand.text + ";")
+      emitFaultCheckBranch(edit builder)
+      return pendingAtom("", EffectNone)
+    end
+    let spelling = cType(edit builder, valueType)
+    let named = spillValue(edit builder, value, spelling)
+    if typeContainsSecret(builder.records, builder.choices, valueType)
+      let scrub = scrubHelper(edit builder)
+      pushOwner(edit builder, OwnedValue(named.operand.text, scrub + "(&" + named.operand.text + ", sizeof " + named.operand.text + ");"))
+    end
+    emitFaultCheckBranch(edit builder)
+    return named
+  end
+
+  private function faultElementRead(
+    edit builder: SourceBuilder,
+    mayFault: MirNameIndex<Bool>,
+    query: ElementReadQuery
+  ) returns PendingValue
+    effects [alloc]
+  do
+    var base = faultFlagValue(edit builder, mayFault, query.sequence)
+    if inlineSequence(query.sequence)
+      base = stableValue(edit builder, base, query.sequence.valueType)
+    end
+    let position = faultFlagValue(edit builder, mayFault, query.index)
+    let parts = sequenceParts(edit builder, base.operand, query.sequence.valueType)
+    if literalWithin(query.index, parts.length)
+      return pendingAtom(parts.data + "[" + position.operand.text + "]", EffectReads)
+    end
+    let offset = indexText(edit builder, position, query.index.valueType)
+    let indexSlot = temporaryName(edit builder)
+    line(edit builder, "int64_t " + indexSlot + " = " + offset + ";")
+    openBrace(edit builder.output, "if (" + indexSlot + " < 0 || " + indexSlot + " >= " + parts.length + ")")
+    emitFaultRaiseJump(edit builder, 5)
+    closeBrace(edit builder.output, "")
+    return pendingAtom(parts.data + "[" + indexSlot + "]", EffectReads)
+  end
+
+  private function faultSubsliceRead(
+    edit builder: SourceBuilder,
+    mayFault: MirNameIndex<Bool>,
+    expression: MirExpression
+  ) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionView(_, arguments)
+        match fixedOperands(arguments)
+          case ThreeOperands(source, startOperand, endOperand)
+            let evaluatedSource = faultFlagValue(edit builder, mayFault, source)
+            let base = stableValue(edit builder, evaluatedSource, expression.valueType)
+            let startValue = faultFlagValue(edit builder, mayFault, startOperand)
+            let endValue = faultFlagValue(edit builder, mayFault, endOperand)
+            let startOffset = indexText(edit builder, startValue, startOperand.valueType)
+            let endOffset = indexText(edit builder, endValue, endOperand.valueType)
+            let startSlot = temporaryName(edit builder)
+            let endSlot = temporaryName(edit builder)
+            line(edit builder, "int64_t " + startSlot + " = " + startOffset + ";")
+            line(edit builder, "int64_t " + endSlot + " = " + endOffset + ";")
+            let lengthText = memberText(base.operand, "length")
+            let dataText = memberText(base.operand, "data")
+            openBrace(edit builder.output, "if (" + startSlot + " < 0 || " + endSlot + " < " + startSlot + " || " + endSlot + " > " + lengthText + ")")
+            emitFaultRaiseJump(edit builder, 5)
+            closeBrace(edit builder.output, "")
+            if plainType(expression.valueType) == MirTypeStringSlice
+              let utfCondition = "(" + startSlot + " < " + lengthText + " && (" + dataText + "[" + startSlot + "] & 0xC0) == 0x80) || (" + endSlot + " < " + lengthText + " && (" + dataText + "[" + endSlot + "] & 0xC0) == 0x80)"
+              openBrace(edit builder.output, "if (" + utfCondition + ")")
+              emitFaultRaiseJump(edit builder, 5)
+              closeBrace(edit builder.output, "")
+            end
+            openBrace(edit builder.output, "if (" + endSlot + " > " + startSlot + ")")
+            line(edit builder, dataText + " += " + startSlot + ";")
+            closeBrace(edit builder.output, "")
+            line(edit builder, lengthText + " = " + endSlot + " - " + startSlot + ";")
+            return base
+          else
+            return pendingAtom(rejectSource(edit builder, "invalid subslice"), EffectNone)
+        end
+      else
+        return pendingAtom(rejectSource(edit builder, "invalid subslice"), EffectNone)
+    end
+  end
+
+  private function faultLogical(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(operator, left, right)
+        let first = faultFlagValue(edit builder, mayFault, unbox(left))
+        let name = temporaryName(edit builder)
+        let seedText = if operator == MirOperatorImplies
+          "!" + groupedText(first.operand, BindsPrefix)
+        else
+          first.operand.text
+        end
+        line(edit builder, "bool " + name + " = " + seedText + ";")
+        let condition = if operator == MirOperatorAnd
+          name
+        else
+          "!" + name
+        end
+        openBrace(edit builder.output, "if (" + condition + ")")
+        let second = faultFlagValue(edit builder, mayFault, unbox(right))
+        line(edit builder, name + " = " + second.operand.text + ";")
+        closeBrace(edit builder.output, "")
+        return pendingAtom(name, EffectNone)
+      else
+        return pendingAtom(rejectSource(edit builder, "expected logical expression"), EffectNone)
+    end
+  end
+
+  private function faultBinary(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionBinary(operator, left, right)
+        if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+          return faultLogical(edit builder, mayFault, expression)
+        end
+        let firstOperand = unbox(left)
+        let secondOperand = unbox(right)
+        var first = faultFlagValue(edit builder, mayFault, firstOperand)
+        if expressionMayFault(mayFault, secondOperand) and effectRank(first.effect) >= 1 and not typeContainsSecret(builder.records, builder.choices, firstOperand.valueType)
+          let firstType = cType(edit builder, firstOperand.valueType)
+          first = spillValue(edit builder, first, firstType)
+        end
+        let second = faultFlagValue(edit builder, mayFault, secondOperand)
+        var values: List<PendingValue> = listNew()
+        listPush(edit values, first)
+        listPush(edit values, second)
+        let operandType = plainType(firstOperand.valueType)
+        let combined = match operandType
+          case MirTypeInteger(_)
+            if operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+              shiftValue(edit builder, ShiftOperation(arithmeticName(operator), plainType(secondOperand.valueType)), ShiftRequest(values, operandType))
+            else
+              integerBinary(edit builder, BinaryRequest(operator, operandType), values)
+            end
+          case MirTypeStringSlice
+            viewBinary(edit builder, operator, values)
+          case MirTypeChoice(_)
+            var tags: List<PendingValue> = listNew()
+            listPush(edit tags, pendingAtom(groupedText(first.operand, BindsPostfix) + ".tag", first.effect))
+            listPush(edit tags, pendingAtom(groupedText(second.operand, BindsPostfix) + ".tag", second.effect))
+            scalarBinary(edit builder, BinaryRequest(operator, wordType()), tags)
+          else
+            scalarBinary(edit builder, BinaryRequest(operator, operandType), values)
+        end
+        if isCheckedIntegerBinary(operator, operandType)
+          return spillFaultResult(edit builder, combined, expression.valueType)
+        end
+        return combined
+      else
+        return pendingAtom(rejectSource(edit builder, "expected binary expression"), EffectNone)
+    end
+  end
+
+  private function faultCall(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(callee, arguments)
+        var settled: List<PendingValue> = listNew()
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentPlace(place)
+                  let placeText = placeOperand(edit builder, place)
+                  listPush(edit settled, pendingAtom(addressText(placeText), EffectNone))
+                case MirArgumentValue(value)
+                  var evaluated = faultFlagValue(edit builder, mayFault, value)
+                  if effectRank(evaluated.effect) >= 1 and not typeContainsSecret(builder.records, builder.choices, value.valueType)
+                    let valueSpelling = cType(edit builder, value.valueType)
+                    evaluated = spillValue(edit builder, evaluated, valueSpelling)
+                  end
+                  listPush(edit settled, evaluated)
+              end
+              cursor = unbox(tail)
+          end
+        end
+        let invoked = invocation(functionSymbol(callee), settled, EffectMutates)
+        if isSome(indexedName(mayFault, callee))
+          return spillFaultResult(edit builder, invoked, expression.valueType)
+        end
+        return invoked
+      else
+        return pendingAtom(rejectSource(edit builder, "expected call expression"), EffectNone)
+    end
+  end
+
+  private function faultUnary(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionUnary(operator, operand)
+        let innerOperand = unbox(operand)
+        let inner = faultFlagValue(edit builder, mayFault, innerOperand)
+        let operandType = plainType(innerOperand.valueType)
+        if operator == MirOperatorNot
+          return PendingValue(TextOperand("!" + groupedText(inner.operand, BindsPrefix), BindsPrefix), inner.effect)
+        end
+        match operandType
+          case MirTypeInteger(width)
+            if operator == MirOperatorNegate
+              let helperName = checkedOperation(edit builder, "sub", width)
+              let negated = pendingAtom(helperName + "(0, " + inner.operand.text + ")", EffectTraps)
+              if mirIntegerSigned(width)
+                return spillFaultResult(edit builder, negated, expression.valueType)
+              end
+              return negated
+            end
+            return PendingValue(TextOperand("(" + cIntegerType(width) + ")~" + groupedText(inner.operand, BindsPrefix), BindsPrefix), inner.effect)
+          else
+            return PendingValue(TextOperand("-" + groupedText(inner.operand, BindsPostfix), BindsPrefix), inner.effect)
+        end
+      else
+        return pendingAtom(rejectSource(edit builder, "expected unary expression"), EffectNone)
+    end
+  end
+
+  private function faultCast(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCast(operand)
+        let innerOperand = unbox(operand)
+        let inner = faultFlagValue(edit builder, mayFault, innerOperand)
+        let origin = plainType(innerOperand.valueType)
+        let target = plainType(expression.valueType)
+        if origin == target
+          return inner
+        end
+        if floating(target)
+          let targetSpelling = cType(edit builder, target)
+          return convertedOperand("(" + targetSpelling + ")", inner, EffectNone)
+        end
+        match target
+          case MirTypeInteger(targetWidth)
+            match origin
+              case MirTypeInteger(originWidth)
+                let helper = castHelper(edit builder, originWidth, targetWidth)
+                let converted = convertedOperand(helper, inner, EffectTraps)
+                if castMayFault(origin, target)
+                  return spillFaultResult(edit builder, converted, expression.valueType)
+                end
+                return converted
+              case MirTypeBool
+                return convertedOperand("(" + cIntegerType(targetWidth) + ")", inner, EffectNone)
+              else
+                if floating(origin)
+                  let helper = floatCastHelper(edit builder, targetWidth)
+                  let converted = convertedOperand(helper, inner, EffectTraps)
+                  return spillFaultResult(edit builder, converted, expression.valueType)
+                end
+            end
+          else
+        end
+        return inner
+      else
+        return pendingAtom(rejectSource(edit builder, "expected cast expression"), EffectNone)
+    end
+  end
+
+  private function faultFields(
+    edit builder: SourceBuilder,
+    mayFault: MirNameIndex<Bool>,
+    expression: MirExpression
+  ) returns PendingValue
+    effects [alloc]
+  do
+    let layout = cType(edit builder, expression.valueType)
+    var header = ""
+    var path = ""
+    var fields: MirSeq<MirFieldInitializer> = MirNil
+    match expression.kind
+      case MirExpressionRecord(_, recordFields)
+        fields = recordFields
+      case MirExpressionVariant(_, tag, variantFields)
+        header = ".tag = " + integerText(tag)
+        path = ".as." + variantMember(tag)
+        fields = variantFields
+      else
+        return ownedValue(edit builder, expression)
+    end
+    var parts: List<String> = listNew()
+    if header != ""
+      listPush(edit parts, header)
+    end
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let evaluated = faultFlagValue(edit builder, mayFault, field.value)
+          listPush(edit parts, path + "." + fieldName(field.name) + " = " + evaluated.operand.text)
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) == 0
+      listPush(edit parts, "0")
+    end
+    return pendingAtom("(" + layout + "){" + joinText(parts, ", ") + "}", EffectNone)
+  end
+
+  function faultFlagValue(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    if not expressionMayFault(mayFault, expression)
+      return ownedValue(edit builder, expression)
+    end
+    match expression.kind
+      case MirExpressionArrayGet(array, index)
+        return faultElementRead(edit builder, mayFault, ElementReadQuery(unbox(array), unbox(index)))
+      case MirExpressionView(operator, arguments)
+        if operator == MirViewSliceGet or operator == MirViewStringByteAt
+          match fixedOperands(arguments)
+            case TwoOperands(sequence, index)
+              return faultElementRead(edit builder, mayFault, ElementReadQuery(sequence, index))
+            else
+              return pendingAtom(rejectSource(edit builder, "invalid slice read"), EffectNone)
+          end
+        end
+        if operator == MirViewSubslice or operator == MirViewStringSubslice
+          return faultSubsliceRead(edit builder, mayFault, expression)
+        end
+        return ownedValue(edit builder, expression)
+      case MirExpressionBinary(_, _, _)
+        return faultBinary(edit builder, mayFault, expression)
+      case MirExpressionUnary(_, _)
+        return faultUnary(edit builder, mayFault, expression)
+      case MirExpressionCast(_)
+        return faultCast(edit builder, mayFault, expression)
+      case MirExpressionRotate(rotateLeft, valueOperand, countOperand)
+        let first = faultFlagValue(edit builder, mayFault, unbox(valueOperand))
+        let second = faultFlagValue(edit builder, mayFault, unbox(countOperand))
+        var values: List<PendingValue> = listNew()
+        listPush(edit values, first)
+        listPush(edit values, second)
+        let name = if rotateLeft
+          "rotl"
+        else
+          "rotr"
+        end
+        let rotated = shiftValue(edit builder, ShiftOperation(name, plainType(unbox(countOperand).valueType)), ShiftRequest(values, plainType(expression.valueType)))
+        return spillFaultResult(edit builder, rotated, expression.valueType)
+      case MirExpressionCall(_, _)
+        return faultCall(edit builder, mayFault, expression)
+      case MirExpressionField(base, field)
+        let owner = faultFlagValue(edit builder, mayFault, unbox(base))
+        return pendingAtom(memberText(owner.operand, field), owner.effect)
+      case MirExpressionRecord(_, _)
+        return faultFields(edit builder, mayFault, expression)
+      case MirExpressionVariant(_, _, _)
+        return faultFields(edit builder, mayFault, expression)
+      case MirExpressionArrayLiteral(elements)
+        var items: List<String> = listNew()
+        var cursor = elements
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let evaluated = faultFlagValue(edit builder, mayFault, unbox(head))
+              listPush(edit items, evaluated.operand.text)
+              cursor = unbox(tail)
+          end
+        end
+        if listLength(items) == 0
+          return PendingValue(aggregateZero(edit builder, expression.valueType), EffectNone)
+        end
+        let layout = cType(edit builder, expression.valueType)
+        return pendingAtom("(" + layout + "){{" + joinText(items, ", ") + "}}", EffectNone)
+      else
+        let evaluated = ownedValue(edit builder, expression)
+        return spillFaultResult(edit builder, evaluated, expression.valueType)
+    end
+  end
+end

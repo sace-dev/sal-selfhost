@@ -1,0 +1,373 @@
+namespace shell.native_entry
+  use diag::render
+
+  use shell::check_report
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  use shell::main
+
+  use shell::outcome
+
+  use util::text
+
+  -- Commands that compile, verify, emit, run, or test user SAL sources must pass the shared `[unsafe]` policy gate.
+  function commandRequiresUnsafePolicyGate(command: ShellCommand) returns Bool
+  do
+    if listLength(command.inputPaths) == 0
+      return false
+    end
+    return match command.kind
+      case CommandCheck
+        true
+      case CommandProve
+        true
+      case CommandBuild
+        true
+      case CommandEmit
+        true
+      case CommandRun
+        true
+      case CommandTest
+        true
+      else
+        false
+    end
+  end
+
+  private function readPolicySources(paths: List<String>) returns Option<List<String>> effects [alloc, ffi]
+  do
+    var sources: List<String> = listNew()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        let message = "cannot read " + path
+        nativeErrorLine(asStrSlice(message))
+        return None
+      end
+      listPush(edit sources, nativeText(handle))
+    end
+    return Some(sources)
+  end
+
+  private function printPolicyOutputLines(lines: List<String>) effects [alloc, io]
+  do
+    for index in 0..listLength(lines)
+      printText(listGet(lines, index))
+    end
+  end
+
+  private function printPolicyErrorLines(lines: List<String>) effects [alloc, ffi]
+  do
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      nativeErrorLine(asStrSlice(line))
+    end
+  end
+
+  record PolicyReadStatus
+    loaded: Option<String>
+    pathExists: Bool
+  end
+
+  -- Fails closed whenever a policy file exists on disk (regular file, directory, or symlink) but could not be read.
+  function classifyPolicyRead(path: String, status: PolicyReadStatus) returns Result<Option<String>, String>
+    effects [alloc]
+  do
+    match status.loaded
+      case Some(text)
+        return Ok(Some(text))
+      case None
+        if status.pathExists
+          return Err("cannot read existing " + path + " (unreadable file or directory)")
+        end
+        return Ok(None)
+    end
+  end
+
+  private function nativePathExistsOnDisk(path: String) returns Bool effects [alloc, ffi]
+  do
+    if nativeFileStamp(asStrSlice(path)) != 0
+      return true
+    end
+    var probeWords = words("sh -c")
+    listPush(edit probeWords, "[ -e \"$1\" -o -L \"$1\" ] || exit 3")
+    listPush(edit probeWords, "sh")
+    listPush(edit probeWords, path)
+    let result = listGet(runHostCommands(oneCommand(probeWords), 0), 0)
+    return result.exitCode != Some(3)
+  end
+
+  function readNativePolicyFile(path: String) returns Result<Option<String>, String> effects [alloc, ffi]
+  do
+    let handle = nativeReadFile(asStrSlice(path))
+    if handle != 0
+      return Ok(Some(nativeText(handle)))
+    end
+    return classifyPolicyRead(path, PolicyReadStatus(None, nativePathExistsOnDisk(path)))
+  end
+
+  -- Appends workspace `sal.toml` and `sal.lock` to a virtual file list when present, failing closed if unreadable.
+  function nativeAppendPolicyConfigFiles(edit files: List<SourceFile>) returns Option<String> effects [alloc, ffi]
+  do
+    let tomlPath = "sal.toml"
+    if isNone(findVirtualFileText(files, tomlPath))
+      match readNativePolicyFile(tomlPath)
+        case Err(message)
+          return Some(message)
+        case Ok(Some(text))
+          listPush(edit files, SourceFile(tomlPath, text))
+        case Ok(None)
+      end
+    end
+    let lockPath = "sal.lock"
+    if isNone(findVirtualFileText(files, lockPath))
+      match readNativePolicyFile(lockPath)
+        case Err(message)
+          return Some(message)
+        case Ok(Some(text))
+          listPush(edit files, SourceFile(lockPath, text))
+        case Ok(None)
+      end
+    end
+    return None
+  end
+
+  -- Shared mandatory pre-command authorization gate enforcing `sal.toml` / `sal.lock` `[unsafe]` policy.
+  function nativePolicyGate(command: ShellCommand) returns Int effects [alloc, ffi]
+  do
+    if not commandRequiresUnsafePolicyGate(command)
+      return 0
+    end
+    if command.kind == CommandCheck and (command.showsAudit or command.writesLock)
+      return 0
+    end
+    var configFiles: List<SourceFile> = listNew()
+    match nativeAppendPolicyConfigFiles(edit configFiles)
+      case Some(message)
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      case None
+    end
+    if isNone(findVirtualFileText(configFiles, "sal.toml"))
+      return 0
+    end
+    let sources = match readPolicySources(command.inputPaths)
+      case None
+        return 1
+      case Some(loaded)
+        loaded
+    end
+    return match enforceSalTomlPolicyIfPresent(command.inputPaths, sources, configFiles)
+      case None
+        0
+      case Some(failure)
+        printPolicyErrorLines(failure.errorLines)
+        failure.exitCode
+    end
+  end
+
+  -- Production cache manifest key combining compiler semantic stamp with active `sal.toml` / `sal.lock` policy digest.
+  function nativeManifestStampKey(strictImports: Bool) returns ManifestStampKey effects [alloc, ffi]
+  do
+    let tomlText = match readNativePolicyFile("sal.toml")
+      case Ok(Some(text))
+        text
+      case Ok(None)
+        ""
+      case Err(_)
+        "<unreadable-sal-toml>"
+    end
+    let lockText = match readNativePolicyFile("sal.lock")
+      case Ok(Some(text))
+        text
+      case Ok(None)
+        ""
+      case Err(_)
+        "<unreadable-sal-lock>"
+    end
+    return ManifestStampKey(strictImports, compilerSemanticStamp() + ":" + policyStamp(tomlText, lockText))
+  end
+
+  function workspaceProbeCommand(rootDirectory: String) returns ShellCommand effects [alloc]
+  do
+    var probe = defaultCommand()
+    probe.kind = CommandCheck
+    listPush(edit probe.inputPaths, rootDirectory)
+    return probe
+  end
+
+  -- Expands `rootDirectory` with `CommandCheck` so sibling `.sal` files on disk are discovered for
+  -- `--audit --write-lock`, failing closed if folder listing or any sibling file read fails.
+  function appendDiskWorkspaceSources(edit configFiles: List<SourceFile>, rootDirectory: String) returns Option<String>
+    effects [alloc, ffi, io]
+  do
+    if isNone(findVirtualFileText(configFiles, "sal.toml"))
+      return None
+    end
+    var probe = workspaceProbeCommand(rootDirectory)
+    var ignoredDetail = ""
+    if not nativeExpandFolders(edit probe, edit ignoredDetail)
+      return Some("cannot scan workspace directory `" + rootDirectory + "` during --audit --write-lock")
+    end
+    for index in 0..listLength(probe.inputPaths)
+      let path = listGet(probe.inputPaths, index)
+      if endsWith(path, ".sal") and isNone(findVirtualFileText(configFiles, path))
+        let handle = nativeReadFile(asStrSlice(path))
+        if handle == 0
+          return Some("cannot read workspace file `" + path + "` during --audit --write-lock")
+        end
+        listPush(edit configFiles, SourceFile(path, nativeText(handle)))
+      end
+    end
+    return None
+  end
+
+  -- Runs `--audit` / `--write-lock` on the native path and reports lockfile writes only after disk persistence succeeds.
+  function nativePolicyAuditReport(command: ShellCommand) returns Int effects [alloc, ffi, io]
+  do
+    let sources = match readPolicySources(command.inputPaths)
+      case None
+        return 1
+      case Some(loaded)
+        loaded
+    end
+    var configFiles: List<SourceFile> = listNew()
+    match nativeAppendPolicyConfigFiles(edit configFiles)
+      case Some(message)
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      case None
+    end
+    if command.writesLock
+      match appendDiskWorkspaceSources(edit configFiles, ".")
+        case Some(message)
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        case None
+      end
+    end
+    let result = executeCheckAudit(command, sources, configFiles)
+    var wroteLock = false
+    match result.lockfileContent
+      case Some(lockText)
+        let lockPath = "sal.lock"
+        if auditPublishFailed(nativeCachePublish(asStrSlice(lockPath), asStrSlice(lockText)))
+          let message = "failed to write " + lockPath
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        end
+        wroteLock = true
+      case None
+    end
+    printPolicyOutputLines(result.outcome.outputLines)
+    if wroteLock
+      printText("wrote sal.lock [unsafe_hashes]")
+    end
+    printPolicyErrorLines(result.outcome.errorLines)
+    return result.outcome.exitCode
+  end
+
+  -- Runs `check --verify-mir` inside the native check pipeline so `sal.toml` policy is enforced and `--write-lock` persists `sal.lock`.
+  function nativeVerifyMirCheck(command: ShellCommand) returns Int effects [alloc, ffi, io]
+  do
+    if command.showsDiscarded and listLength(command.inputPaths) == 0
+      return nativeDiscardedCheck(command)
+    end
+    var files: List<SourceFile> = listNew()
+    var verifyCommand = command
+    if not nativeLoadSourcesWithStdlib(edit verifyCommand, edit files)
+      return 1
+    end
+    let auditRequested = command.showsAudit or command.writesLock
+    if not auditRequested
+      match nativeAppendPolicyConfigFiles(edit files)
+        case Some(message)
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        case None
+      end
+    end
+    verifyCommand.showsAudit = false
+    verifyCommand.writesLock = false
+    let outcome = executeParsedCommand(take verifyCommand, files)
+    if outcome.exitCode != 0
+      printPolicyOutputLines(outcome.outputLines)
+      printPolicyErrorLines(outcome.errorLines)
+      return outcome.exitCode
+    end
+    if auditRequested
+      return nativePolicyAuditReport(command)
+    end
+    printPolicyOutputLines(outcome.outputLines)
+    printPolicyErrorLines(outcome.errorLines)
+    return 0
+  end
+
+  -- Unified pre-command check & `[unsafe]` policy gate for `runNativeCommand`.
+  -- Returns `-1` when execution should proceed, or an exit status (`>= 0`) when handled or rejected.
+  function nativeDispatchCheckOrPolicy(command: ShellCommand) returns Int effects [alloc, ffi, io]
+  do
+    let checksMir = command.verifyMode == ir::verify_state::VerifyStrict or command.verifyExplicit and command.verifyMode != ir::verify_state::VerifyDisabled
+    if command.kind == CommandCheck and (listLength(command.inputPaths) > 0 or command.showsDiscarded) and isSome(shellTarget(command.targetName))
+      if checksMir
+        return nativeVerifyMirCheck(command)
+      end
+      return nativeCheck(command)
+    end
+    if commandRequiresUnsafePolicyGate(command) and nativePolicyGate(command) != 0
+      return 1
+    end
+    return -1
+  end
+
+  -- Loads command inputs, preserves the 2-file `shard-delta` fast path before appending `sal.toml`/`sal.lock`,
+  -- and returns `0`/`1` when handled or `-1` when normal execution should continue.
+  private function nativeLoadSourcesWithStdlib(edit command: ShellCommand, edit files: List<SourceFile>) returns Bool
+    effects [alloc, ffi, io]
+  do
+    if not nativeLoadAll(edit files, command.inputPaths)
+      return false
+    end
+    if command.standardLibraryPath == ""
+      return true
+    end
+    for index in 0..listLength(command.inputPaths)
+      let diskPath = listGet(command.inputPaths, index)
+      let logicalPath = canonicalStdlibLogicalPath(command.standardLibraryPath, diskPath)
+      if logicalPath != diskPath
+        listSet(edit command.inputPaths, index, logicalPath)
+        if index < listLength(files)
+          let loaded = listGet(files, index)
+          listSet(edit files, index, SourceFile(logicalPath, loaded.text))
+        end
+      end
+    end
+    return true
+  end
+
+  function nativeLoadOrEmitShardDelta(edit command: ShellCommand, edit files: List<SourceFile>) returns Int
+    effects [alloc, ffi, io]
+  do
+    if not nativeLoadSourcesWithStdlib(edit command, edit files)
+      return 1
+    end
+    if command.kind == CommandEmit and command.targetName == "shard-delta" and listLength(files) == 2
+      let delta = shardDelta(listGet(files, 0), listGet(files, 1))
+      if nativeWriteFile(asStrSlice(command.outputPath), asStrSlice(delta)) == 0
+        return 1
+      end
+      return 0
+    end
+    match nativeAppendPolicyConfigFiles(edit files)
+      case Some(message)
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      case None
+    end
+    return -1
+  end
+end

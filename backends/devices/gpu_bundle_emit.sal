@@ -1,0 +1,219 @@
+namespace backends.devices.gpu_bundle_emit
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use backends::caps
+
+  use backends::devices::embed_shaders_support
+
+  use backends::devices::wgsl
+
+  use backends::devices::glsl
+
+  use backends::devices::msl_emit
+
+  use backends::devices::hlsl_emit
+
+  use backends::devices::cuda_emit
+
+  use backends::devices::spirv_emit
+
+  -- Per-target GPU shader lowering and fail-closed shader bundle emission (QA-34).
+  -- Each target lowers with its own `TargetCapabilities` (preserving `target(...)` overrides)
+  -- and propagates every target compilation error instead of swallowing GLSL failures to `""`.
+
+  record WebShaderBundle
+    wgslText: String
+    glslText: String
+  end
+
+  record WebEntryShader
+    descriptor: GpuShaderDescriptor
+    wgslText: String
+    glslText: String
+  end
+
+  function emitEntriesTargetShaderText(
+    edit program: CheckedFlatProgram,
+    entries: List<String>,
+    targetId: TargetId
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let request = LowerRequest(entries, capabilitiesFor(targetId), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return Err(joinText(lowered.errors, "; "))
+    end
+    let shaders = extractGpuShaders(program.index, lowered.module)
+    return match targetId
+      case TargetWgsl
+        emitWgslShaders(lowered.module, shaders)
+      case TargetGlsl
+        emitGlslShaders(lowered.module, shaders)
+      case TargetMsl
+        emitMslShaders(lowered.module, shaders)
+      case TargetHlsl
+        emitHlslShaders(lowered.module, shaders)
+      case TargetCuda
+        emitCudaShaders(lowered.module, shaders)
+      case TargetSpirv
+        match emitSpirvShaders(lowered.module, shaders)
+          case Ok(binary)
+            Ok(bytesToLowerHex(binary))
+          case Err(reason)
+            Err(reason)
+        end
+      else
+        Err("unsupported GPU shader bundle target")
+    end
+  end
+
+  function emitEntriesSpirvBytes(edit program: CheckedFlatProgram, entries: List<String>) returns Result<Bytes, String>
+    effects [alloc]
+  do
+    let request = LowerRequest(entries, capabilitiesFor(TargetSpirv), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return Err(joinText(lowered.errors, "; "))
+    end
+    let shaders = extractGpuShaders(program.index, lowered.module)
+    return emitSpirvShaders(lowered.module, shaders)
+  end
+
+  function emitTargetShaderText(edit program: CheckedFlatProgram, targetId: TargetId) returns Result<String, String>
+    effects [alloc]
+  do
+    return emitEntriesTargetShaderText(edit program, listNew(), targetId)
+  end
+
+  function emitEntryWebShader(edit program: CheckedFlatProgram, entryName: String) returns Result<WebEntryShader, String>
+    effects [alloc]
+  do
+    var wgslEntries: List<String> = listNew()
+    listPush(edit wgslEntries, entryName)
+    let wgslLower = lowerFlatCheckedProgram(edit program, take LowerRequest(wgslEntries, capabilitiesFor(TargetWgsl), ExecutableMir))
+    if listLength(wgslLower.errors) > 0
+      return Err("failed to lower GPU shader `" + entryName + "`: " + joinText(wgslLower.errors, "; "))
+    end
+    let wgslDescriptors = extractGpuShaders(program.index, wgslLower.module)
+    let descriptor = match findGpuShader(wgslDescriptors, entryName)
+      case Some(found)
+        found
+      case None
+        return Err("missing GPU shader descriptor for `" + entryName + "`")
+    end
+    let wgslText = match emitWgslShaders(wgslLower.module, wgslDescriptors)
+      case Ok(source)
+        source
+      case Err(reason)
+        return Err("failed to emit WGSL for shader `" + entryName + "`: " + reason)
+    end
+    var glslEntries: List<String> = listNew()
+    listPush(edit glslEntries, entryName)
+    let glslLower = lowerFlatCheckedProgram(edit program, take LowerRequest(glslEntries, capabilitiesFor(TargetGlsl), ExecutableMir))
+    if listLength(glslLower.errors) > 0
+      return Err("failed to lower GLSL shader `" + entryName + "`: " + joinText(glslLower.errors, "; "))
+    end
+    let glslDescriptors = extractGpuShaders(program.index, glslLower.module)
+    let glslText = match emitGlslShaders(glslLower.module, glslDescriptors)
+      case Ok(source)
+        source
+      case Err(reason)
+        return Err("failed to emit GLSL for shader `" + entryName + "`: " + reason)
+    end
+    return Ok(WebEntryShader(descriptor, wgslText, glslText))
+  end
+
+  -- Lowers WGSL and GLSL independently and returns the first failure instead of swallowing GLSL errors.
+  function emitWebShaderBundle(edit program: CheckedFlatProgram) returns Result<WebShaderBundle, String>
+    effects [alloc]
+  do
+    let wgslText = match emitTargetShaderText(edit program, TargetWgsl)
+      case Ok(text)
+        text
+      case Err(reason)
+        return Err(reason)
+    end
+    let glslText = match emitTargetShaderText(edit program, TargetGlsl)
+      case Ok(text)
+        text
+      case Err(reason)
+        return Err(reason)
+    end
+    return Ok(WebShaderBundle(wgslText, glslText))
+  end
+
+  test "W4.7b QA-34: target(wgsl/glsl/msl/hlsl/cuda/spirv) overrides lower per target and GLSL errors propagate" effects [alloc]
+  do
+    let overrideSource = "namespace demo\nfunction gain() returns UInt32\ndefault\n  return 1 as UInt32\ntarget(wgsl)\n  return 11 as UInt32\ntarget(glsl)\n  return 22 as UInt32\ntarget(msl)\n  return 33 as UInt32\ntarget(hlsl)\n  return 44 as UInt32\ntarget(cuda)\n  return 55 as UInt32\ntarget(spirv)\n  return 66 as UInt32\nend\ngpu compute(workgroup = (8, 1, 1)) function fill(edit output: StorageReadWrite<UInt32>)\ndo\n  storageWriteAt(edit output, 0 as UInt32, gain())\nend\nend\n"
+    var checked = checkFlatSource(overrideSource)
+    assertEq(listLength(checked.diagnostics), 0)
+
+    match emitWebShaderBundle(edit checked)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(bundle)
+        assert(containsText(bundle.wgslText, "11u"))
+        assert(not containsText(bundle.wgslText, "22u"))
+        assert(containsText(bundle.glslText, "22u"))
+        assert(not containsText(bundle.glslText, "11u"))
+        assert(containsText(bundle.glslText, "layout(local_size_x = 8"))
+    end
+
+    match emitTargetShaderText(edit checked, TargetMsl)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(mslText)
+        assert(containsText(mslText, "33u"))
+        assert(not containsText(mslText, "11u"))
+    end
+
+    match emitTargetShaderText(edit checked, TargetHlsl)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(hlslText)
+        assert(containsText(hlslText, "44u"))
+        assert(not containsText(hlslText, "11u"))
+    end
+
+    match emitTargetShaderText(edit checked, TargetCuda)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(cudaText)
+        assert(containsText(cudaText, "55u"))
+        assert(not containsText(cudaText, "11u"))
+    end
+
+    match emitTargetShaderText(edit checked, TargetSpirv)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(spirvHex)
+        assert(startsWith(spirvHex, "03022307"))
+    end
+
+    let badGlslSource = "namespace demo\nfunction doubleOnly() returns UInt32\ndefault\n  return 1 as UInt32\ntarget(glsl)\n  let wide: Float64 = 1.5\n  return wide as UInt32\nend\ngpu compute(workgroup = (1, 1, 1)) function failGlsl(edit output: StorageReadWrite<UInt32>)\ndo\n  storageWriteAt(edit output, 0 as UInt32, doubleOnly())\nend\nend\n"
+    var badChecked = checkFlatSource(badGlslSource)
+    assertEq(listLength(badChecked.diagnostics), 0)
+    match emitWebShaderBundle(edit badChecked)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "Float64"))
+    end
+
+    match emitTargetShaderText(edit checked, TargetVm)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "unsupported GPU shader bundle target"))
+    end
+  end
+end

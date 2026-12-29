@@ -90,10 +90,9 @@ end
   PayloadVariant(field: Type, ...)
 end
 
-[unsafe] extern function name[<t>](params...) [returns Type] [effects ...]
-extern [unsafe] function name[<t>](params...) [returns Type] [effects ...]
+[unsafe] extern ["link_sym"] function name[<t>](params...) [returns Type] [effects ...]
 
-[unsafe] export "c_sym" [unsafe] function name(params...) [returns Type] [effects ...]
+export "c_sym" [unsafe] function name(params...) [returns Type] [effects ...]
   [requires <BoolExpr>]*
   [ensures <BoolExpr>]*
   [decreases <IntExpr>]*
@@ -180,7 +179,7 @@ Valid target names (`frontend/flat/parse_contracts.sal::isTargetName`): `native`
 ## 5. Statements & Control Flow
 
 - **Immutable binding:** `let x [: Type] = expr` (`let mut` is a parse error—use `var`).
-- **Record destructuring:** `let Record(a, b) = take source` (moves a whole variable; `take` is mandatory).
+- **Record destructuring:** `let Record(a, b) = source` (copies a plain non-`must` record) or `let Record(a, b) = take source` (moves a whole variable; `take` is required for linear `must` records).
 - **Mutable binding:** `var x [: Type] = expr`.
 - **Assignment:** `place = expr` (variables or dotted record fields; array/slice mutation uses `arraySet`/`sliceSet`).
 - **Unsafe block:** `unsafe do <stmt>* end` (statement or block expression; requires `[unsafe]` policy compliance).

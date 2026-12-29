@@ -39,11 +39,12 @@ namespace prove.refined_fields
   private record InstrumentState
     ownerName: String
     records: FirSeq<FirRecordDeclaration>
+    choices: FirSeq<FirChoiceDeclaration>
     refinements: FirSeq<FieldRefinement>
     environment: TypeEnvironment
     nextSiteId: UInt32
     nextVariableId: UInt32
-    addedSites: FirSeq<ObligationSite>
+    addedSitesReversed: FirSeq<ObligationSite>
     obligations: List<RefinedFieldObligation>
   end
 
@@ -61,21 +62,24 @@ namespace prove.refined_fields
   private record CheckWrapInput
     refinements: FirSeq<FieldRefinement>
     variableId: UInt32
+    clauseOrdinal: Int
     remaining: FirSeq<PendingFieldCheck>
     inner: FirExpression
   end
 
   private record ModuleContext
     records: FirSeq<FirRecordDeclaration>
+    choices: FirSeq<FirChoiceDeclaration>
     refinements: FirSeq<FieldRefinement>
   end
 
-  private function allocateSite(edit state: InstrumentState, refinement: FieldRefinement) returns UInt32 effects [alloc]
+  private function allocateSite(edit state: InstrumentState, refinement: FieldRefinement, clauseOrdinal: Int) returns UInt32 effects [alloc]
   do
     let siteId = state.nextSiteId
     state.nextSiteId = siteId + 1
-    let site = ObligationSite(siteId, SiteContract, PartBody, None, refinement.span, "")
-    state.addedSites = appendSites(state.addedSites, FirCons(own(site), own(FirNil)))
+    let origin = prove::refined_variants::refinementSiteOrigin(state.choices, refinement, clauseOrdinal)
+    let site = ObligationSite(siteId, SiteContract, PartBody, None, refinement.span, origin)
+    state.addedSitesReversed = FirCons(own(site), own(state.addedSitesReversed))
     let entry = RefinedFieldObligation(state.ownerName, site, refinement.recordName, refinement.fieldName, refinement.refinedType)
     listPush(edit state.obligations, entry)
     return siteId
@@ -88,27 +92,22 @@ namespace prove.refined_fields
         wrapPendingChecks(edit state, input.remaining, input.inner)
       case FirCons(head, tail)
         let refinement = unbox(head)
-        let siteId = allocateSite(edit state, refinement)
+        let siteId = allocateSite(edit state, refinement, input.clauseOrdinal)
         let substitution = SelfSubstitution(refinement.selfVariable, FirExpressionVariable(input.variableId))
         let condition = substituteSelf(refinement.predicate, substitution)
-        let next = wrapChecks(edit state, CheckWrapInput(unbox(tail), input.variableId, input.remaining, input.inner))
+        let next = wrapChecks(edit state, CheckWrapInput(unbox(tail), input.variableId, input.clauseOrdinal + 1, input.remaining, input.inner))
         FirExpressionCheck(siteId, own(condition), Contract, own(next))
     end
   end
 
-  private function wrapPendingChecks(
-    edit state: InstrumentState,
-    pending: FirSeq<PendingFieldCheck>,
-    inner: FirExpression
-  ) returns FirExpression
-    effects [alloc]
+  private function wrapPendingChecks(edit state: InstrumentState, pending: FirSeq<PendingFieldCheck>, inner: FirExpression) returns FirExpression effects [alloc]
   do
     return match pending
       case FirNil
         inner
       case FirCons(head, tail)
         let check = unbox(head)
-        let checked = wrapChecks(edit state, CheckWrapInput(check.refinements, check.binding.variableId, unbox(tail), inner))
+        let checked = wrapChecks(edit state, CheckWrapInput(check.refinements, check.binding.variableId, 0, unbox(tail), inner))
         FirExpressionLet(FirCons(own(check.binding), own(FirNil)), own(check.value), own(checked))
     end
   end
@@ -132,7 +131,7 @@ namespace prove.refined_fields
         let matched = matchingRefinements(state.refinements, target)
         let tempId = state.nextVariableId
         state.nextVariableId = tempId + 1
-        let binding = FirBinding(tempId, fieldTypeIn(state.records, target), "field$" + initializer.name)
+        let binding = FirBinding(tempId, constructorFieldType(state.records, state.choices, target), "field$" + initializer.name)
         let updated = FirFieldInitializer(initializer.name, FirExpressionVariable(tempId))
         let rest = rewriteRecordFields(edit state, recordName, unbox(tail))
         RewrittenFields(FirCons(own(updated), own(rest.fields)), FirCons(own(PendingFieldCheck(binding, value, matched)), own(rest.pending)))
@@ -255,20 +254,15 @@ namespace prove.refined_fields
       case FirExpressionRequires(callee, clause, arguments)
         FirExpressionRequires(callee, clause, instrumentSequence(edit state, arguments))
       case FirExpressionConstructor(valueType, variant, fields)
-        match valueType
-          case FirTypeRecord(recordName)
-            match variant
-              case None
-                if hasAnyRefinedField(state.refinements, recordName, fields)
-                  let rewritten = rewriteRecordFields(edit state, recordName, fields)
-                  wrapPendingChecks(edit state, rewritten.pending, FirExpressionConstructor(valueType, None, rewritten.fields))
-                else
-                  FirExpressionConstructor(valueType, None, instrumentFields(edit state, fields))
-                end
-              case Some(_)
-                FirExpressionConstructor(valueType, variant, instrumentFields(edit state, fields))
+        match prove::refined_variants::constructorOwnerKey(valueType, variant)
+          case Some(ownerKey)
+            if hasAnyRefinedField(state.refinements, ownerKey, fields)
+              let rewritten = rewriteRecordFields(edit state, ownerKey, fields)
+              wrapPendingChecks(edit state, rewritten.pending, FirExpressionConstructor(valueType, variant, rewritten.fields))
+            else
+              FirExpressionConstructor(valueType, variant, instrumentFields(edit state, fields))
             end
-          else
+          case None
             FirExpressionConstructor(valueType, variant, instrumentFields(edit state, fields))
         end
       case FirExpressionField(base, field)
@@ -297,20 +291,16 @@ namespace prove.refined_fields
     end
   end
 
-  private function instrumentWithReturns(
-    concrete: FirFunction,
-    context: ModuleContext,
-    returnTypes: List<FunctionReturnEntry>
-  ) returns RefinedFunctionResult
-    effects [alloc]
+  private function instrumentWithReturns(concrete: FirFunction, context: ModuleContext, returnTypes: List<FunctionReturnEntry>) returns RefinedFunctionResult effects [alloc]
   do
     let startSite = nextSiteId(concrete.sites)
     let startVariable = nextRefinementsVariableId(context.refinements, nextFunctionVariableId(concrete))
     let environment = TypeEnvironment(listNew(), listNew())
-    var state = InstrumentState(concrete.name, context.records, context.refinements, environment, startSite, startVariable, FirNil, listNew())
+    var state = InstrumentState(concrete.name, context.records, context.choices, context.refinements, environment, startSite, startVariable, FirNil, listNew())
     populateTypeEnvironment(edit state.environment, concrete, returnTypes)
     let body = instrumentExpression(edit state, concrete.body)
-    let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, body, appendSites(concrete.sites, state.addedSites), concrete.hasTargetOverrides)
+    let combinedSites = appendSites(concrete.sites, ir::fir_types::orderedFir(state.addedSitesReversed))
+    let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, body, combinedSites, concrete.hasTargetOverrides)
     return RefinedFunctionResult(updated, state.obligations)
   end
 
@@ -321,7 +311,7 @@ namespace prove.refined_fields
   ) returns RefinedFunctionResult
     effects [alloc]
   do
-    return instrumentWithReturns(concrete, ModuleContext(records, refinements), listNew())
+    return instrumentWithReturns(concrete, ModuleContext(records, FirNil, refinements), listNew())
   end
 
   private function instrumentFunctions(
@@ -358,7 +348,7 @@ namespace prove.refined_fields
       else
     end
     let returnTypes = collectFunctionReturns(moduleValue.functions)
-    let result = instrumentFunctions(moduleValue.functions, ModuleContext(moduleValue.records, refinements), returnTypes)
+    let result = instrumentFunctions(moduleValue.functions, ModuleContext(moduleValue.records, moduleValue.choices, refinements), returnTypes)
     return RefinedModuleResult(FirModule(moduleValue.records, moduleValue.choices, result.moduleValue.functions, moduleValue.laws), result.obligations)
   end
 

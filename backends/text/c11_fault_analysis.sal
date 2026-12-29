@@ -1,0 +1,352 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  use backends::text::usage
+
+  function faultFlagModeActive(builder: SourceBuilder) returns Bool effects [alloc]
+  do
+    return isSome(indexedName(builder.defined, "__sal_fault_flag_mode"))
+  end
+
+  function enableFaultFlagMode(edit builder: SourceBuilder) effects [alloc]
+  do
+    let _ = claimName(edit builder.defined, "__sal_fault_flag_mode")
+  end
+
+  function markFaultExitUsed(edit builder: SourceBuilder) effects [alloc]
+  do
+    indexName(edit builder.names, "__sal_fault_exit_used", own("1"))
+  end
+
+  function faultExitWasUsed(builder: SourceBuilder) returns Bool effects [alloc]
+  do
+    return isSome(indexedName(builder.names, "__sal_fault_exit_used"))
+  end
+
+  function markTopSecretOwner(edit builder: SourceBuilder, placeName: String) effects [alloc]
+  do
+    indexName(edit builder.names, "__sal_top_owner:" + placeName, own("1"))
+  end
+
+  function hasNestedSecretOwner(builder: SourceBuilder) returns Bool effects [alloc]
+  do
+    for index in 0..builder.ownerCount
+      let owner = listGet(builder.owners, index)
+      let isTop = isSome(indexedName(builder.names, "__sal_top_owner:" + owner.place))
+      if not isTop and startsWith(owner.release, "sal_scrub(") and not alreadyReleased(builder, owner.place)
+        return true
+      end
+    end
+    return false
+  end
+
+  function emitNestedSecretScrubs(edit builder: SourceBuilder) effects [alloc]
+  do
+    var index = builder.ownerCount
+    while index > 0
+      index = index - 1
+      let owner = listGet(builder.owners, index)
+      let isTop = isSome(indexedName(builder.names, "__sal_top_owner:" + owner.place))
+      if not isTop and startsWith(owner.release, "sal_scrub(") and not alreadyReleased(builder, owner.place)
+        line(edit builder, owner.release)
+      end
+    end
+  end
+
+  function emitFaultCheckBranch(edit builder: SourceBuilder) effects [alloc]
+  do
+    markFaultExitUsed(edit builder)
+    if hasNestedSecretOwner(builder)
+      openBrace(edit builder.output, "if (sal_fault_code != 0u)")
+      emitNestedSecretScrubs(edit builder)
+      line(edit builder, "goto sal_fault_exit;")
+      closeBrace(edit builder.output, "")
+    else
+      line(edit builder, "if (sal_fault_code != 0u) goto sal_fault_exit;")
+    end
+  end
+
+  function emitFaultRaiseJump(edit builder: SourceBuilder, code: Int) effects [alloc]
+  do
+    markFaultExitUsed(edit builder)
+    line(edit builder, "sal_set_fault(" + integerText(code) + ");")
+    emitNestedSecretScrubs(edit builder)
+    line(edit builder, "goto sal_fault_exit;")
+  end
+
+  function isCheckedIntegerBinary(operator: MirBinaryOperator, valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeInteger(_)
+        return operator == MirOperatorAdd or operator == MirOperatorSubtract or operator == MirOperatorMultiply or operator == MirOperatorDivide or operator == MirOperatorRemainder or operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+      else
+        return false
+    end
+  end
+
+  function isBoundedFixedAccess(sequenceType: MirType, index: MirExpression) returns Bool effects [alloc]
+  do
+    match plainType(sequenceType)
+      case MirTypeArray(_, length)
+        return match index.kind
+          case MirExpressionInteger(value)
+            value >= 0 and value < (length as Int128)
+          else
+            false
+        end
+      else
+        return false
+    end
+  end
+
+  function castMayFault(originType: MirType, targetType: MirType) returns Bool effects [alloc]
+  do
+    let origin = plainType(originType)
+    let target = plainType(targetType)
+    if origin == target
+      return false
+    end
+    match target
+      case MirTypeInteger(targetWidth)
+        match origin
+          case MirTypeInteger(originWidth)
+            let below = mirIntegerSigned(originWidth) and (not mirIntegerSigned(targetWidth) or mirIntegerBits(targetWidth) < mirIntegerBits(originWidth))
+            let above = magnitudeBits(originWidth) > magnitudeBits(targetWidth)
+            return below or above
+          else
+            return floating(origin)
+        end
+      else
+        return false
+    end
+  end
+
+  private function sequenceMayFault(mayFault: MirNameIndex<Bool>, values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if expressionMayFault(mayFault, unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function fieldsMayFault(mayFault: MirNameIndex<Bool>, fields: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if expressionMayFault(mayFault, unbox(head).value)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function expressionMayFault(mayFault: MirNameIndex<Bool>, expression: MirExpression) returns Bool effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionField(base, _)
+        return expressionMayFault(mayFault, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        return sequenceMayFault(mayFault, elements)
+      case MirExpressionUnary(operator, operand)
+        let inner = unbox(operand)
+        if operator == MirOperatorNegate
+          match plainType(inner.valueType)
+            case MirTypeInteger(width)
+              if mirIntegerSigned(width)
+                return true
+              end
+            else
+          end
+        end
+        return expressionMayFault(mayFault, inner)
+      case MirExpressionBinary(operator, left, right)
+        let first = unbox(left)
+        let second = unbox(right)
+        if isCheckedIntegerBinary(operator, plainType(first.valueType))
+          return true
+        end
+        return expressionMayFault(mayFault, first) or expressionMayFault(mayFault, second)
+      case MirExpressionCast(operand)
+        let inner = unbox(operand)
+        return castMayFault(inner.valueType, expression.valueType) or expressionMayFault(mayFault, inner)
+      case MirExpressionRotate(_, _, _)
+        return true
+      case MirExpressionBitCount(_, operand)
+        return expressionMayFault(mayFault, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        return expressionMayFault(mayFault, unbox(left)) or expressionMayFault(mayFault, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        return sequenceMayFault(mayFault, arguments)
+      case MirExpressionRecord(_, fields)
+        return fieldsMayFault(mayFault, fields)
+      case MirExpressionVariant(_, _, fields)
+        return fieldsMayFault(mayFault, fields)
+      case MirExpressionArrayGet(array, index)
+        let base = unbox(array)
+        let position = unbox(index)
+        if not isBoundedFixedAccess(base.valueType, position)
+          return true
+        end
+        return expressionMayFault(mayFault, base) or expressionMayFault(mayFault, position)
+      case MirExpressionView(operator, arguments)
+        if operator == MirViewSliceGet or operator == MirViewSubslice or operator == MirViewStringSubslice or operator == MirViewStringByteAt
+          return true
+        end
+        return sequenceMayFault(mayFault, arguments)
+      case MirExpressionCall(callee, arguments)
+        if isSome(indexedName(mayFault, callee))
+          return true
+        end
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(value)
+                  if expressionMayFault(mayFault, value)
+                    return true
+                  end
+                case MirArgumentPlace(_)
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return false
+      case MirExpressionRuntime(_, arguments, checkError)
+        return checkError or sequenceMayFault(mayFault, arguments)
+      case MirExpressionOwnNew(value)
+        return expressionMayFault(mayFault, unbox(value))
+      case MirExpressionUnbox(_, _)
+        return true
+      case MirExpressionDeepClone(value)
+        return expressionMayFault(mayFault, unbox(value))
+      else
+        return false
+    end
+  end
+
+  function blockMayFault(mayFault: MirNameIndex<Bool>, body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              if expressionMayFault(mayFault, value)
+                return true
+              end
+            case MirAssign(_, value)
+              if expressionMayFault(mayFault, value)
+                return true
+              end
+            case MirArraySet(place, index, value)
+              if not isBoundedFixedAccess(placeExpression(place).valueType, index) or expressionMayFault(mayFault, index) or expressionMayFault(mayFault, value)
+                return true
+              end
+            case MirIf(condition, thenBody, elseBody)
+              if expressionMayFault(mayFault, condition) or blockMayFault(mayFault, thenBody) or blockMayFault(mayFault, elseBody)
+                return true
+              end
+            case MirWhile(condition, inner)
+              if expressionMayFault(mayFault, condition) or blockMayFault(mayFault, inner)
+                return true
+              end
+            case MirForRange(_, _, rangeStart, rangeEnd, inner)
+              if expressionMayFault(mayFault, rangeStart) or expressionMayFault(mayFault, rangeEnd) or blockMayFault(mayFault, inner)
+                return true
+              end
+            case MirMatch(scrutinee, arms)
+              if expressionMayFault(mayFault, scrutinee)
+                return true
+              end
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    if blockMayFault(mayFault, unbox(armHead).body)
+                      return true
+                    end
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  if expressionMayFault(mayFault, value)
+                    return true
+                  end
+                case None
+              end
+            case MirExpressionStatement(value)
+              if expressionMayFault(mayFault, value)
+                return true
+              end
+            case MirTrapIf(_, _, _)
+              return true
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function computeMayFaultMap(module: MirModule) returns MirNameIndex<Bool> effects [alloc]
+  do
+    var mayFault: MirNameIndex<Bool> = MirNameEmpty
+    var changed = true
+    while changed
+      changed = false
+      var cursor = module.functions
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let routine = unbox(head)
+            if not isSome(indexedName(mayFault, routine.name))
+              let reachesEnd = completes(routine.body) and plainType(routine.returnType) != MirTypeUnit
+              if reachesEnd or blockMayFault(mayFault, routine.body)
+                indexName(edit mayFault, routine.name, own(true))
+                changed = true
+              end
+            end
+            cursor = unbox(tail)
+        end
+      end
+    end
+    return mayFault
+  end
+end

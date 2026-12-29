@@ -1,0 +1,416 @@
+namespace backends.devices.gpu_layout_emit
+  use types::mir
+
+  use ir::device_operations
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  use ir::mono_gpu_layout
+
+  use backends::caps
+
+  use backends::devices::common
+
+  use backends::devices::names
+
+  use util::text
+
+  -- Shared GPU layout and intrinsic-classification helper translating `ir::mono_gpu_layout`
+  -- std430/std140/Metal metrics and `ir::device_operations::gpuIntrinsicMetadata` across all
+  -- six GPU backends (WGSL, GLSL, CUDA, MSL, HLSL, SPIR-V).
+
+  -- Returns 0=none, 1=uniform, 2=storageRead, 3=storageWrite, 4=workgroupRead, 5=workgroupWrite.
+  function gpuAccessKindCode(baseSymbol: String) returns Int effects [alloc]
+  do
+    return match gpuIntrinsicMetadata(baseSymbol)
+      case Some(metadata)
+        match metadata.category
+          case GpuUniformAccess
+            1
+          case GpuStorageAccess
+            if metadata.isMutating
+              3
+            else
+              2
+            end
+          case GpuWorkgroupAccess
+            if metadata.isMutating
+              5
+            else
+              4
+            end
+          else
+            0
+        end
+      case None
+        0
+    end
+  end
+
+  function gpuLayoutIndexFrom(
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>
+  ) returns LayoutIndex
+    effects [alloc]
+  do
+    return LayoutIndex(indexRecords(records), indexChoices(choices))
+  end
+
+  function gpuLayoutForRecord(
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>,
+    recordName: String
+  ) returns GpuRecordLayout
+    effects [alloc]
+  do
+    let layouts = gpuLayoutIndexFrom(records, choices)
+    return gpuRecordLayout(layouts, recordName)
+  end
+
+  function gpuTypeArrayStride(
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>,
+    valueType: MirType
+  ) returns UInt32
+    effects [alloc]
+  do
+    let layouts = gpuLayoutIndexFrom(records, choices)
+    let metrics = gpuTypeMetrics(layouts, valueType)
+    if metrics.isValid and metrics.std430Size > 0
+      return gpuAlignUp(metrics.std430Size, metrics.std430Align) as UInt32
+    end
+    return 16
+  end
+
+  function gpuExplicitAlignment(
+    declaration: MirRecordDeclaration,
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>
+  ) returns Int
+    effects [alloc]
+  do
+    if declaration.explicitAlign == 0
+      return 0
+    end
+    let layout = gpuLayoutForRecord(records, choices, declaration.name)
+    if layout.isValid and layout.alignment > 0
+      return layout.alignment
+    end
+    return declaration.explicitAlign as Int
+  end
+
+  function gpuTrailingPadWords(
+    declaration: MirRecordDeclaration,
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>
+  ) returns Int
+    effects [alloc]
+  do
+    let layouts = gpuLayoutIndexFrom(records, choices)
+    let layout = gpuRecordLayout(layouts, declaration.name)
+    if not layout.isValid
+      return 0
+    end
+    var naturalEnd = 0
+    var cursor = layout.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let fieldEnd = field.std430Offset + field.size
+          if fieldEnd > naturalEnd
+            naturalEnd = fieldEnd
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let naturalAlign = gpuNaturalStd430AlignDepth(layouts, MirTypeRecord(declaration.name), 16)
+    let naturalSize = gpuAlignUp(naturalEnd, naturalAlign)
+    let trailing = layout.std430Size - naturalSize
+    if trailing <= 0
+      return 0
+    end
+    return (trailing + 3) / 4
+  end
+
+  private function gpuNaturalStd430AlignDepth(layouts: LayoutIndex, valueType: MirType, depth: Int) returns Int effects [alloc]
+  do
+    if depth <= 0
+      return 4
+    end
+    return match valueType
+      case MirTypeFloat32
+        4
+      case MirTypeFloat64
+        8
+      case MirTypeBool
+        4
+      case MirTypeInteger(width)
+        if width == MirInt64 or width == MirUInt64
+          8
+        else
+          4
+        end
+      case MirTypeChoice(_)
+        4
+      case MirTypeContainer(name, _)
+        let builtin = gpuBuiltinMetrics(name)
+        if builtin.isValid
+          builtin.std430Align
+        else
+          4
+        end
+      case MirTypeArray(element, _)
+        gpuNaturalStd430AlignDepth(layouts, unbox(element), depth - 1)
+      case MirTypeRecord(name)
+        let builtin = gpuBuiltinMetrics(name)
+        if builtin.isValid
+          builtin.std430Align
+        else
+          match indexedName(layouts.records, name)
+            case None
+              4
+            case Some(nestedDeclaration)
+              var maximumAlign = 4
+              var cursor = nestedDeclaration.fields
+              while true
+                match cursor
+                  case MirNil
+                    break
+                  case MirCons(head, tail)
+                    let fieldAlign = gpuNaturalStd430AlignDepth(layouts, unbox(head).valueType, depth - 1)
+                    if fieldAlign > maximumAlign
+                      maximumAlign = fieldAlign
+                    end
+                    cursor = unbox(tail)
+                end
+              end
+              maximumAlign
+          end
+        end
+      else
+        4
+    end
+  end
+
+  function gpuRecordLeadingPadWords(
+    declaration: MirRecordDeclaration,
+    records: MirSeq<MirRecordDeclaration>,
+    choices: MirSeq<MirChoiceDeclaration>
+  ) returns List<Int>
+    effects [alloc]
+  do
+    var padCounts: List<Int> = listNew()
+    let layouts = gpuLayoutIndexFrom(records, choices)
+    let layout = gpuRecordLayout(layouts, declaration.name)
+    if not layout.isValid
+      return padCounts
+    end
+    var naturalCursor = 0
+    var cursor = layout.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let naturalAlign = gpuNaturalStd430AlignDepth(layouts, field.mirType, 16)
+          let naturalOffset = gpuAlignUp(naturalCursor, naturalAlign)
+          let gapBytes = field.std430Offset - naturalOffset
+          let leadingWords = if gapBytes > 0
+            (gapBytes + 3) / 4
+          else
+            0
+          end
+          listPush(edit padCounts, leadingWords)
+          naturalCursor = field.std430Offset + field.size
+          cursor = unbox(tail)
+      end
+    end
+    return padCounts
+  end
+
+  function appendGlslRecordPadding(writer: DeviceWriter, declaration: MirRecordDeclaration, edit texts: List<String>)
+    effects [alloc]
+  do
+    if writer.language != LanguageGlsl
+      return
+    end
+    let leadingPads = gpuRecordLeadingPadWords(declaration, writer.records, writer.choices)
+    let trailingPads = gpuTrailingPadWords(declaration, writer.records, writer.choices)
+    var hasLeading = false
+    for index in 0..listLength(leadingPads)
+      if listGet(leadingPads, index) > 0
+        hasLeading = true
+      end
+    end
+    if hasLeading
+      var rebuilt: List<String> = listNew()
+      for index in 0..listLength(texts)
+        if index < listLength(leadingPads)
+          for _ in 0..listGet(leadingPads, index)
+            listPush(edit rebuilt, "0u")
+          end
+        end
+        listPush(edit rebuilt, listGet(texts, index))
+      end
+      for _ in 0..trailingPads
+        listPush(edit rebuilt, "0u")
+      end
+      texts = rebuilt
+      return
+    end
+    for _ in 0..trailingPads
+      listPush(edit texts, "0u")
+    end
+  end
+
+  function appendHlslLeadingPadLines(leadingPads: List<Int>, fieldIndex: Int, edit lines: List<String>) effects [alloc]
+  do
+    if fieldIndex < listLength(leadingPads)
+      for padIndex in 0..listGet(leadingPads, fieldIndex)
+        listPush(edit lines, "  uint sal_pad_lead_" + integerText(fieldIndex) + "_" + integerText(padIndex) + ";\n")
+      end
+    end
+  end
+
+  function appendHlslTrailingPadLines(
+    declaration: MirRecordDeclaration,
+    records: MirSeq<MirRecordDeclaration>,
+    edit lines: List<String>
+  )
+    effects [alloc]
+  do
+    let padWords = gpuTrailingPadWords(declaration, records, MirNil)
+    for padIndex in 0..padWords
+      listPush(edit lines, "  uint sal_pad_" + integerText(padIndex) + ";\n")
+    end
+  end
+
+  function gpuFieldStd430Offset(layout: GpuRecordLayout, fieldName: String, fallbackOffset: UInt32) returns UInt32
+    effects [alloc]
+  do
+    if not layout.isValid
+      return fallbackOffset
+    end
+    var cursor = layout.fields
+    while true
+      match cursor
+        case MirNil
+          return fallbackOffset
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.name == fieldName
+            return field.std430Offset as UInt32
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return fallbackOffset
+  end
+
+  function gpuValueTypeProblem(target: TargetCapabilities, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeFloat64
+        if target.hasFloat64
+          ""
+        else
+          "64-bit floating-point type `Float64`"
+        end
+      case MirTypeInteger(width)
+        if not target.hasInt128 and (width == MirInt128 or width == MirUInt128)
+          "128-bit integers"
+        else
+          ""
+        end
+      case MirTypeSecret(_)
+        "Secret<T>"
+      case MirTypeString
+        "heap String (needs the heap runtime)"
+      case MirTypeBytes
+        "heap Bytes (needs the heap runtime)"
+      case MirTypeOwn(_)
+        "heap Own<T> (needs the heap runtime)"
+      case MirTypeContainer(name, _)
+        if name == "List" or name == "Map" or name == "Channel" or name == "Buffer"
+          "heap " + name + " (needs the heap runtime)"
+        else
+          ""
+        end
+      case MirTypeArray(element, _)
+        gpuValueTypeProblem(target, unbox(element))
+      else
+        ""
+    end
+  end
+
+  private function gpuArmsTypeProblem(target: TargetCapabilities, arms: MirSeq<MirArm>) returns String effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          return ""
+        case MirCons(head, tail)
+          let problem = gpuBlockTypeProblem(target, unbox(head).body)
+          if problem != ""
+            return problem
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+
+  function gpuBlockTypeProblem(target: TargetCapabilities, statements: MirSeq<MirStatement>) returns String
+    effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return ""
+        case MirCons(head, tail)
+          let problem = match unbox(head)
+            case MirLet(_, valueType, value)
+              let bindingProblem = gpuValueTypeProblem(target, valueType)
+              if bindingProblem != ""
+                bindingProblem
+              else
+                gpuValueTypeProblem(target, value.valueType)
+              end
+            case MirIf(_, thenBody, elseBody)
+              let thenProblem = gpuBlockTypeProblem(target, thenBody)
+              if thenProblem != ""
+                thenProblem
+              else
+                gpuBlockTypeProblem(target, elseBody)
+              end
+            case MirWhile(_, body)
+              gpuBlockTypeProblem(target, body)
+            case MirForRange(_, valueType, _, _, body)
+              let loopProblem = gpuValueTypeProblem(target, valueType)
+              if loopProblem != ""
+                loopProblem
+              else
+                gpuBlockTypeProblem(target, body)
+              end
+            case MirMatch(_, arms)
+              gpuArmsTypeProblem(target, arms)
+            else
+              ""
+          end
+          if problem != ""
+            return problem
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+end

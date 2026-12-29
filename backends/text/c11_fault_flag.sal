@@ -1,0 +1,403 @@
+namespace backends.text.c11
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  use backends::text::usage
+
+  private record FaultDeclareRequest
+    slot: MirParameter
+    value: MirExpression
+    mayFault: MirNameIndex<Bool>
+  end
+
+  private record FaultAssignRequest
+    place: MirPlace
+    value: MirExpression
+    mayFault: MirNameIndex<Bool>
+  end
+
+  private record FaultMatchRequest
+    scrutinee: MirExpression
+    arms: MirSeq<MirArm>
+    mayFault: MirNameIndex<Bool>
+  end
+
+  private function registerTopSecretScrubs(edit builder: SourceBuilder, routine: MirFunction) returns List<String>
+    effects [alloc]
+  do
+    var topScrubs: List<String> = listNew()
+    var formalCursor = routine.parameters
+    while true
+      match formalCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let formal = unbox(head)
+          if formal.mode != MirModeEdit and typeContainsSecret(builder.records, builder.choices, formal.valueType)
+            let name = localSpelling(edit builder, formal.name)
+            let scrub = scrubHelper(edit builder)
+            markTopSecretOwner(edit builder, name)
+            listPush(edit topScrubs, scrub + "(&" + name + ", sizeof " + name + ");")
+          end
+          formalCursor = unbox(tail)
+      end
+    end
+    var bodyCursor = routine.body
+    while true
+      match bodyCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(name, valueType, _)
+              if plainType(valueType) != MirTypeUnit and typeContainsSecret(builder.records, builder.choices, valueType)
+                let cName = bindLocal(edit builder, name, valueType)
+                let spelling = cType(edit builder, valueType)
+                let initialZero = zeroText(edit builder, valueType).text
+                line(edit builder, spelling + " " + cName + " = " + initialZero + ";")
+                if not flagSet(localUsage(builder, name).reads, name)
+                  line(edit builder, "(void)" + cName + ";")
+                end
+                let scrub = scrubHelper(edit builder)
+                let scrubLine = scrub + "(&" + cName + ", sizeof " + cName + ");"
+                indexName(edit builder.names, "__sal_predeclared:" + name, own(cName))
+                markTopSecretOwner(edit builder, cName)
+                pushOwner(edit builder, OwnedValue(cName, scrubLine))
+                listPush(edit topScrubs, scrubLine)
+              end
+            else
+          end
+          bodyCursor = unbox(tail)
+      end
+    end
+    return topScrubs
+  end
+
+  private function emitFaultDeclaration(edit builder: SourceBuilder, request: FaultDeclareRequest) effects [alloc]
+  do
+    if plainType(request.slot.valueType) == MirTypeUnit
+      emitFaultDiscarded(edit builder, request.mayFault, request.value)
+      return
+    end
+    let floor = builder.ownerCount
+    let initial = faultFlagValue(edit builder, request.mayFault, request.value)
+    match indexedName(builder.names, "__sal_predeclared:" + request.slot.name)
+      case Some(existingName)
+        line(edit builder, existingName + " = " + initial.operand.text + ";")
+        closeStatement(edit builder, floor)
+      case None
+        let name = declareLocal(edit builder, request.slot, initial)
+        closeStatement(edit builder, floor)
+        if typeContainsSecret(builder.records, builder.choices, request.slot.valueType)
+          let scrub = scrubHelper(edit builder)
+          pushOwner(edit builder, OwnedValue(name, scrub + "(&" + name + ", sizeof " + name + ");"))
+        end
+    end
+  end
+
+  private function emitFaultDiscarded(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression)
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, _, _)
+        if ir::ownership_plan::isOwnershipIntrinsic(symbol)
+          return
+        end
+      else
+    end
+    let floor = builder.ownerCount
+    let value = faultFlagValue(edit builder, mayFault, expression)
+    if value.operand.text != ""
+      if effectRank(value.effect) >= 2
+        if plainType(expression.valueType) == MirTypeUnit
+          line(edit builder, value.operand.text + ";")
+        else
+          line(edit builder, "(void)" + groupedText(value.operand, BindsPrefix) + ";")
+        end
+      else if startsWith(value.operand.text, "sal_v")
+        line(edit builder, "(void)" + value.operand.text + ";")
+      end
+    end
+    closeStatement(edit builder, floor)
+  end
+
+  private function emitFaultAssignment(edit builder: SourceBuilder, request: FaultAssignRequest) effects [alloc]
+  do
+    let valueType = placeExpression(request.place).valueType
+    if plainType(valueType) == MirTypeUnit
+      emitFaultDiscarded(edit builder, request.mayFault, request.value)
+      return
+    end
+    let floor = builder.ownerCount
+    var value = faultFlagValue(edit builder, request.mayFault, request.value)
+    let target = placeOperand(edit builder, request.place)
+    let isSecret = typeContainsSecret(builder.records, builder.choices, valueType)
+    if isSecret
+      value = spillTyped(edit builder, value, valueType)
+      let scrub = scrubHelper(edit builder)
+      line(edit builder, scrub + "(" + addressText(target) + ", sizeof " + groupedText(target, BindsPostfix) + ");")
+      line(edit builder, target.text + " = " + value.operand.text + ";")
+      line(edit builder, scrub + "(&" + value.operand.text + ", sizeof " + value.operand.text + ");")
+    else
+      line(edit builder, target.text + " = " + value.operand.text + ";")
+    end
+    closeStatement(edit builder, floor)
+  end
+
+  private function emitFaultMatch(edit builder: SourceBuilder, request: FaultMatchRequest) effects [alloc]
+  do
+    let floor = builder.ownerCount
+    var value = faultFlagValue(edit builder, request.mayFault, request.scrutinee)
+    if effectRank(value.effect) > 1 or value.operand.strength != BindsPostfix and value.effect != EffectReads
+      value = spillTyped(edit builder, value, request.scrutinee.valueType)
+    end
+    let variants = variantCount(edit builder, request.scrutinee.valueType)
+    let plan = planArms(request.arms, variants)
+    let count = listLength(plan.arms)
+    if plan.complete and count == 1 and startsWith(value.operand.text, "sal_v")
+      line(edit builder, "(void)" + value.operand.text + ";")
+    end
+    var cursor = request.arms
+    var position = 0
+    var printed = 0
+    while printed < count
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if listGet(plan.arms, printed) == position
+            let arm = unbox(head)
+            printed = printed + 1
+            let final = plan.complete and printed == count
+            let condition = armCondition(value.operand, request.scrutinee.valueType, arm.pattern)
+            if final and printed == 1
+              openBrace(edit builder.output, "")
+            else if final
+              continueBrace(edit builder.output, "else")
+            else if printed == 1
+              openBrace(edit builder.output, "if (" + condition + ")")
+            else
+              continueBrace(edit builder.output, "else if (" + condition + ")")
+            end
+            let armFloor = builder.ownerCount
+            builder.following = arm.body
+            bindPayload(edit builder, value.operand, arm.pattern)
+            emitFaultFlagBlock(edit builder, request.mayFault, arm.body)
+            if completes(arm.body)
+              releaseOwners(edit builder, armFloor, "")
+            end
+            builder.ownerCount = armFloor
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    if count == 0
+      emitFaultRaiseJump(edit builder, 4)
+    else
+      if not plan.complete
+        continueBrace(edit builder.output, "else")
+        emitFaultRaiseJump(edit builder, 4)
+      end
+      closeBrace(edit builder.output, "")
+    end
+    closeStatement(edit builder, floor)
+  end
+
+  private function emitFaultRange(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, statement: MirStatement)
+    effects [alloc]
+  do
+    match statement
+      case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+        let floor = builder.ownerCount
+        let startValue = faultFlagValue(edit builder, mayFault, rangeStart)
+        let limitValue = faultFlagValue(edit builder, mayFault, rangeEnd)
+        let spelling = cType(edit builder, valueType)
+        let limitSlot = temporaryName(edit builder)
+        line(edit builder, spelling + " " + limitSlot + " = " + limitValue.operand.text + ";")
+        let outerLoop = builder.loopFloor
+        builder.loopFloor = builder.ownerCount
+        let name = bindLocal(edit builder, loopVariable, valueType)
+        openBrace(edit builder.output, "for (" + spelling + " " + name + " = " + startValue.operand.text + "; " + name + " < " + limitSlot + "; ++" + name + ")")
+        if not flagSet(localUsage(builder, loopVariable).reads, loopVariable)
+          line(edit builder, "(void)" + name + ";")
+        end
+        emitFaultFlagBlock(edit builder, mayFault, body)
+        closeBrace(edit builder.output, "")
+        builder.loopFloor = outerLoop
+        closeStatement(edit builder, floor)
+      else
+    end
+  end
+
+  private function emitFaultReturn(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, expression: MirExpression)
+    effects [alloc]
+  do
+    if plainType(expression.valueType) == MirTypeUnit
+      emitFaultDiscarded(edit builder, mayFault, expression)
+      releaseOwners(edit builder, 0, "")
+      line(edit builder, "return;")
+      return
+    end
+    match expression.kind
+      case MirExpressionLocal(name)
+        let place = localSpelling(edit builder, name)
+        if ownsPlace(builder, place) and typeKey(expression.valueType) == typeKey(localType(builder, name))
+          releaseOwners(edit builder, 0, place)
+          line(edit builder, "return " + place + ";")
+          return
+        end
+      else
+    end
+    var value = faultFlagValue(edit builder, mayFault, expression)
+    if pendingRelease(builder) and value.effect != EffectNone
+      value = spillTyped(edit builder, value, expression.valueType)
+    end
+    releaseOwners(edit builder, 0, "")
+    line(edit builder, "return " + value.operand.text + ";")
+  end
+
+  private function emitFaultFlagStatement(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, statement: MirStatement)
+    effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        emitFaultDeclaration(edit builder, FaultDeclareRequest(MirParameter(name, valueType, MirModeRead), value, mayFault))
+      case MirAssign(place, value)
+        emitFaultAssignment(edit builder, FaultAssignRequest(place, value, mayFault))
+      case MirArraySet(place, index, value)
+        emitFaultArraySet(edit builder, FaultArraySetRequest(place, index, value, mayFault))
+      case MirIf(condition, thenBody, elseBody)
+        let floor = builder.ownerCount
+        let flag = faultFlagValue(edit builder, mayFault, condition)
+        openBrace(edit builder.output, "if (" + flag.operand.text + ")")
+        emitFaultFlagBlock(edit builder, mayFault, thenBody)
+        if ir::lower_request::hasItems(elseBody)
+          continueBrace(edit builder.output, "else")
+          emitFaultFlagBlock(edit builder, mayFault, elseBody)
+        end
+        closeBrace(edit builder.output, "")
+        closeStatement(edit builder, floor)
+      case MirWhile(condition, body)
+        let outerLoop = builder.loopFloor
+        builder.loopFloor = builder.ownerCount
+        openBrace(edit builder.output, "while (true)")
+        let flag = faultFlagValue(edit builder, mayFault, condition)
+        openBrace(edit builder.output, "if (!(" + flag.operand.text + "))")
+        line(edit builder, "break;")
+        closeBrace(edit builder.output, "")
+        emitFaultFlagBlock(edit builder, mayFault, body)
+        closeBrace(edit builder.output, "")
+        builder.loopFloor = outerLoop
+      case MirForRange(_, _, _, _, _)
+        emitFaultRange(edit builder, mayFault, statement)
+      case MirBreak
+        let loopFloor = builder.loopFloor
+        releaseOwners(edit builder, loopFloor, "")
+        line(edit builder, "break;")
+      case MirContinue
+        let loopFloor = builder.loopFloor
+        releaseOwners(edit builder, loopFloor, "")
+        line(edit builder, "continue;")
+      case MirMatch(scrutinee, arms)
+        emitFaultMatch(edit builder, FaultMatchRequest(scrutinee, arms, mayFault))
+      case MirReturn(returned)
+        match returned
+          case Some(expression)
+            emitFaultReturn(edit builder, mayFault, expression)
+          case None
+            releaseOwners(edit builder, 0, "")
+            line(edit builder, "return;")
+        end
+      case MirExpressionStatement(expression)
+        emitFaultDiscarded(edit builder, mayFault, expression)
+      case MirTrapIf(condition, code, _)
+        let number = trapCodeNumber(code) as Int
+        if condition.kind == MirExpressionBool(true)
+          emitFaultRaiseJump(edit builder, number)
+        else
+          let flag = faultFlagValue(edit builder, mayFault, condition)
+          openBrace(edit builder.output, "if (" + flag.operand.text + ")")
+          emitFaultRaiseJump(edit builder, number)
+          closeBrace(edit builder.output, "")
+        end
+      case MirDrop(place)
+        emitDrop(edit builder, place)
+    end
+  end
+
+  function emitFaultFlagBlock(edit builder: SourceBuilder, mayFault: MirNameIndex<Bool>, statements: MirSeq<MirStatement>)
+    effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let outerFloor = builder.blockFloor
+    let released = builder.releasedCount
+    builder.blockFloor = floor
+    var cursor = statements
+    var open = true
+    while open
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          builder.following = unbox(tail)
+          emitFaultFlagStatement(edit builder, mayFault, statement)
+          open = statementCompletes(statement)
+          cursor = unbox(tail)
+      end
+    end
+    if open
+      releaseOwners(edit builder, floor, "")
+    end
+    builder.ownerCount = floor
+    builder.blockFloor = outerFloor
+    builder.releasedCount = released
+  end
+
+  function emitFaultFlagRoutine(edit builder: SourceBuilder, routine: MirFunction, mayFault: MirNameIndex<Bool>) returns String
+    effects [alloc]
+  do
+    if not isSome(indexedName(mayFault, routine.name))
+      return emitRoutine(edit builder, routine)
+    end
+    let cleanRoutine = cleanTextRoutine(routine)
+    enterRoutine(edit builder, cleanRoutine)
+    let resultSpelling = cResultType(edit builder, cleanRoutine.returnType)
+    let formalsText = parameterTexts(edit builder, cleanRoutine)
+    let signature = resultSpelling + " " + functionSymbol(cleanRoutine.name) + "(" + formalsText + ")"
+    openBrace(edit builder.output, signature)
+    openParameters(edit builder, cleanRoutine)
+    let topScrubs = registerTopSecretScrubs(edit builder, cleanRoutine)
+    emitFaultFlagBlock(edit builder, mayFault, cleanRoutine.body)
+    if completes(cleanRoutine.body)
+      releaseOwners(edit builder, 0, "")
+      if plainType(routine.returnType) != MirTypeUnit
+        line(edit builder, "sal_set_fault(4);")
+        line(edit builder, zeroReturnForSpelling(resultSpelling))
+      else if faultExitWasUsed(builder)
+        line(edit builder, "return;")
+      end
+    end
+    if faultExitWasUsed(builder)
+      line(edit builder, "sal_fault_exit:")
+      for index in 0..listLength(topScrubs)
+        line(edit builder, listGet(topScrubs, index))
+      end
+      line(edit builder, zeroReturnForSpelling(resultSpelling))
+    end
+    closeBrace(edit builder.output, "\n")
+    return signature + ";"
+  end
+end

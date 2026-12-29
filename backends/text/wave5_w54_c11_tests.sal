@@ -1,0 +1,170 @@
+namespace backends.text.c11_embedded_tests
+  use util::text
+
+  use backends::text::c11
+
+  use backends::text::test_kit
+
+  use backends::llvm::embedded_targets
+
+  private function mustEmitFlag(source: String, entries: String) returns C11Artifacts effects [alloc]
+  do
+    let options = freestandingC11Options(FaultFlag, true, true)
+    return match emitC11WithOptions(compiledModule(source, entries), options)
+      case Ok(artifacts)
+        artifacts
+      case Err(reason)
+        assertEq("", reason)
+        C11Artifacts("", "")
+    end
+  end
+
+  private function extractFunctionBody(source: String, headerPrefix: String) returns String effects [alloc]
+  do
+    let parts = splitText(source, headerPrefix)
+    for index in 1..listLength(parts)
+      let segment = listGet(parts, index)
+      let firstLine = listGet(splitText(segment, "\n"), 0)
+      if endsWith(firstLine, "{")
+        let bodyOffset = stringLength(firstLine) + 1
+        let afterHeader = stringSlice(segment, bodyOffset, stringLength(segment))
+        return listGet(splitText(afterHeader, "\n}\n"), 0)
+      end
+    end
+    assert(false)
+    return ""
+  end
+
+  test "W5.4 QA-45: structural freestanding C11 --fault=flag checks bounds before store and omits checks on pure functions" effects [alloc]
+  do
+    let source = "function put(edit cells: Array<Int32, 2>, index: Int)\ndo\n  arraySet(edit cells, index, 9 as Int32)\nend\nfunction assignDiv(edit target: Int32, divisor: Int32)\ndo\n  target = (10 as Int32) / divisor\nend\nfunction pureAdd(left: Float32, right: Float32) returns Float32\ndo\n  return left + right\nend\n"
+    let artifacts = mustEmitFlag(source, "put assignDiv pureAdd")
+    assert(not containsText(artifacts.source, "sal_trap("))
+    assert(not containsText(artifacts.source, "sal_index("))
+    assert(containsText(artifacts.source, "sal_set_fault(5);"))
+    assert(containsText(artifacts.source, "goto sal_fault_exit;"))
+    assert(containsText(artifacts.source, "sal_fault_exit:"))
+    let putBody = extractFunctionBody(artifacts.source, "void sal_fn_put(")
+    assert(containsText(putBody, "goto sal_fault_exit;"))
+    assert(containsText(putBody, "->items["))
+    let faultOffset = stringLength(listGet(splitText(putBody, "goto sal_fault_exit;"), 0))
+    let storeOffset = stringLength(listGet(splitText(putBody, "->items["), 0))
+    assert(faultOffset < storeOffset)
+    let assignBody = extractFunctionBody(artifacts.source, "void sal_fn_assignDiv(")
+    let divFaultOffset = stringLength(listGet(splitText(assignBody, "goto sal_fault_exit;"), 0))
+    let targetWriteOffset = stringLength(listGet(splitText(assignBody, "*target = "), 0))
+    assert(divFaultOffset < targetWriteOffset)
+    let pureBody = extractFunctionBody(artifacts.source, "float sal_fn_pureAdd(")
+    assert(not containsText(pureBody, "sal_fault_exit"))
+  end
+
+  test "W5.4 Blind Astra C11: sal_fault_exit scrubs secret locals and arraySet scrubs spilled secret temp" effects [alloc]
+  do
+    let secretFaultSource = "function secretDiv(rawKey: Int, divisor: Int) returns Int\ndo\n  let key: Secret<Int> = secret(rawKey)\n  let quotient = 100 / divisor\n  let _ = key\n  return quotient\nend\n"
+    let faultArtifacts = mustEmitFlag(secretFaultSource, "secretDiv")
+    let secretBody = extractFunctionBody(faultArtifacts.source, "int64_t sal_fn_secretDiv(")
+    assert(containsText(secretBody, "sal_fault_exit:"))
+    let afterExit = listGet(splitText(secretBody, "sal_fault_exit:"), 1)
+    assert(containsText(afterExit, "sal_scrub(&"))
+
+    let ownedSecretArraySource = "record SealedEntry\n  label: String\n  code: Secret<Int>\nend\nfunction storeSealed(edit slots: Array<SealedEntry, 2>, index: Int, label: String, raw: Int)\ndo\n  arraySet(edit slots, index, SealedEntry(label: label, code: secret(raw)))\nend\n"
+    match emitC11Source(compiledModule(ownedSecretArraySource, "storeSealed"))
+      case Ok(hostedCode)
+        let hostedBody = extractFunctionBody(hostedCode, "void sal_fn_storeSealed(")
+        assert(containsText(hostedBody, "sal_scrub(&sal_v"))
+      case Err(reason)
+        assertEq("", reason)
+    end
+  end
+
+  test "W5.4 QA-46: freestanding C11 float-to-int cast uses inline sal_trunc_f64 without libc trunc or math.h" effects [alloc]
+  do
+    let source = "function roundDown(sample: Float64) returns Int32\ndo\n  return sample as Int32\nend\n"
+    let abortArtifacts = match emitC11WithOptions(compiledModule(source, "roundDown"), freestandingC11Options(FaultAbort, false, true))
+      case Ok(artifacts)
+        artifacts
+      case Err(reason)
+        assertEq("", reason)
+        C11Artifacts("", "")
+    end
+    assert(containsText(abortArtifacts.source, "static double sal_trunc_f64(double value)"))
+    assert(containsText(abortArtifacts.source, "value = sal_trunc_f64(value);"))
+    assert(not containsText(abortArtifacts.source, "value = trunc(value);"))
+    assert(not containsText(abortArtifacts.source, "<math.h>"))
+
+    let flagArtifacts = mustEmitFlag(source, "roundDown")
+    assert(containsText(flagArtifacts.source, "static double sal_trunc_f64(double value)"))
+    assert(not containsText(flagArtifacts.source, "value = trunc(value);"))
+    assert(not containsText(flagArtifacts.source, "<math.h>"))
+  end
+
+  test "W5.4 QA-46: 8 KiB call-chain stack budget rejects oversized frames, deep chains, and recursion on LLVM and C11" effects [alloc]
+  do
+    let bigFrameSource = "function hugeFrame(buffer: Array<Int32, 4096>) returns Int32\ndo\n  return buffer[0]\nend\n"
+    let bigModule = compiledModule(bigFrameSource, "hugeFrame")
+    let bigLlvm = joinText(validateEmbeddedModule(bigModule, "cortex-m4"), "\n")
+    assert(containsText(bigLlvm, "stack budget exceeded"))
+    match emitC11WithOptions(bigModule, freestandingC11Options(FaultAbort, false, false))
+      case Err(reason)
+        assert(containsText(reason, "stack budget exceeded"))
+      case Ok(_)
+        assert(false)
+    end
+
+    let chainSource = "function innerFrame(innerBuf: Array<Int32, 1280>) returns Int32\ndo\n  return innerBuf[0]\nend\nfunction outerFrame(outerBuf: Array<Int32, 1280>) returns Int32\ndo\n  return innerFrame(outerBuf) + outerBuf[0]\nend\n"
+    let chainModule = compiledModule(chainSource, "outerFrame")
+    let chainLlvm = joinText(validateEmbeddedModule(chainModule, "cortex-m4"), "\n")
+    assert(containsText(chainLlvm, "stack budget exceeded"))
+    match emitC11WithOptions(chainModule, freestandingC11Options(FaultAbort, false, false))
+      case Err(reason)
+        assert(containsText(reason, "stack budget exceeded"))
+      case Ok(_)
+        assert(false)
+    end
+
+    let recursiveSource = "function countdown(remaining: Int32) returns Int32\ndo\n  if remaining <= 0\n    return 0\n  end\n  return countdown(remaining - 1)\nend\n"
+    let recursiveModule = compiledModule(recursiveSource, "countdown")
+    let recursiveLlvm = joinText(validateEmbeddedModule(recursiveModule, "riscv32"), "\n")
+    assert(containsText(recursiveLlvm, "unbounded recursion"))
+    match emitC11WithOptions(recursiveModule, freestandingC11Options(FaultAbort, false, false))
+      case Err(reason)
+        assert(containsText(reason, "unbounded recursion"))
+      case Ok(_)
+        assert(false)
+    end
+
+    let smallSource = "function leafStep(small: Array<Int32, 16>) returns Int32\ndo\n  return small[0]\nend\nfunction rootStep(small: Array<Int32, 16>) returns Int32\ndo\n  return leafStep(small)\nend\n"
+    let smallModule = compiledModule(smallSource, "rootStep")
+    assertEq(listLength(validateEmbeddedModule(smallModule, "cortex-m4")), 0)
+    match emitC11WithOptions(smallModule, freestandingC11Options(FaultFlag, false, true))
+      case Ok(_)
+        assert(true)
+      case Err(reason)
+        assertEq("", reason)
+    end
+  end
+
+  test "W5.4 Review: faulting arraySet index/value never mutates memory, secret fault-spill scrubs, and $hw.call_fn_ptr0 rejected" effects [alloc]
+  do
+    let arrayFaultSource = "function setBadValue(edit cells: Array<Int32, 2>, divisor: Int32)\ndo\n  arraySet(edit cells, 0, (10 as Int32) / divisor)\nend\nfunction setBadIndex(edit cells: Array<Int32, 2>, divisor: Int)\ndo\n  arraySet(edit cells, 1 / divisor, 99 as Int32)\nend\n"
+    let arrayArt = mustEmitFlag(arrayFaultSource, "setBadValue setBadIndex")
+    let badValueBody = extractFunctionBody(arrayArt.source, "void sal_fn_setBadValue(")
+    let badValueFault = stringLength(listGet(splitText(badValueBody, "goto sal_fault_exit;"), 0))
+    let badValueWrite = stringLength(listGet(splitText(badValueBody, "->items["), 0))
+    assert(badValueFault < badValueWrite)
+    let badIndexBody = extractFunctionBody(arrayArt.source, "void sal_fn_setBadIndex(")
+    let badIndexFault = stringLength(listGet(splitText(badIndexBody, "goto sal_fault_exit;"), 0))
+    let badIndexWrite = stringLength(listGet(splitText(badIndexBody, "->items["), 0))
+    assert(badIndexFault < badIndexWrite)
+
+    let secretSpillSource = "function makeCheckedSecret(seed: Int, divisor: Int) returns Secret<Int>\ndo\n  let checked = 100 / divisor\n  return secret(seed + checked)\nend\nfunction useCheckedSecret(seed: Int, divisor: Int) returns Int\ndo\n  let _ = makeCheckedSecret(seed, divisor)\n  return 1\nend\n"
+    let spillArt = mustEmitFlag(secretSpillSource, "useCheckedSecret")
+    let spillBody = extractFunctionBody(spillArt.source, "int64_t sal_fn_useCheckedSecret(")
+    assert(containsText(spillBody, "sal_scrub(&sal_v"))
+
+    let indirectSource = "function leafTarget() returns UInt64\ndo\n  return 7 as UInt64\nend\nfunction invokeIndirect() returns UInt64 effects [hw]\ndo\n  return unsafe do\n    let targetAddress = functionAddress(leafTarget)\n    callFnPtr0(targetAddress)\n  end\nend\n"
+    let indirectModule = compiledModule(indirectSource, "invokeIndirect")
+    let indirectErrors = joinText(validateEmbeddedModule(indirectModule, "cortex-m4"), "\n")
+    assert(containsText(indirectErrors, "unresolved indirect call"))
+  end
+end

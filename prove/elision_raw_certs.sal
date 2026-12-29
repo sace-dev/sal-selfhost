@@ -1,0 +1,419 @@
+namespace prove.elision
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use kernels::elide
+
+  use ir::elide_apply
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  use ir::verify_raw
+
+  use ir::check_lower_state
+
+  private record DualGuardPath
+    fullPath: LivePath
+    keptPath: LivePath
+  end
+
+  private record ProvedCertWalk
+    functionName: String
+    target: TargetCapabilities
+    erasedTraps: MirNameIndex<MirStatement>
+    beforeStatementIndex: Int
+    afterStatementIndex: Int
+    expressionOrdinal: Int
+    certificates: CertifiedRawTable
+  end
+
+  private function erasedTrapKey(functionName: String, statementIndex: Int) returns String effects [alloc]
+  do
+    return functionName + "#" + integerText(statementIndex)
+  end
+
+  private function siteWillBeElided(facts: ProvedFactSet, site: ProvedSite) returns Bool
+  do
+    var query = site.query
+    query.allowSmt = false
+    query.signatureValid = site.query.signatureValid and facts.signature != "" and facts.verifiedSignature == Some(facts.signature)
+    query.firHashMatch = site.query.firHashMatch and facts.currentHash != "" and facts.currentHash == facts.recordedHash
+    if not query.bodyAligned
+      return false
+    end
+    if query.target == ElideRequiresClause and not query.entriesResolved
+      return false
+    end
+    return decideElide(query).allow
+  end
+
+  private function buildErasedTrapIndex(facts: ProvedFactSet) returns MirNameIndex<MirStatement> effects [alloc]
+  do
+    var index: MirNameIndex<MirStatement> = MirNameEmpty
+    if facts.signature == "" or facts.verifiedSignature != Some(facts.signature) or facts.currentHash == "" or facts.currentHash != facts.recordedHash
+      return index
+    end
+    var cursor = facts.sites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if siteWillBeElided(facts, site)
+            let key = erasedTrapKey(site.functionName, site.statementIndex)
+            indexName(edit index, key, own(site.statement))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return index
+  end
+
+  private function clearDualGuards(edit paths: DualGuardPath)
+  do
+    paths.fullPath.excluded = MirNil
+    paths.keptPath.excluded = MirNil
+  end
+
+  private function collectRawValues(edit walk: ProvedCertWalk, edit paths: DualGuardPath, values: MirSeq<MirExpression>)
+    effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectRawExpression(edit walk, edit paths, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectRawInitializers(
+    edit walk: ProvedCertWalk,
+    edit paths: DualGuardPath,
+    fields: MirSeq<MirFieldInitializer>
+  )
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectRawExpression(edit walk, edit paths, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectRawCallValueArguments(
+    edit walk: ProvedCertWalk,
+    edit paths: DualGuardPath,
+    arguments: MirSeq<MirArgument>
+  ) returns Bool
+    effects [alloc]
+  do
+    var hasPlace = false
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              collectRawExpression(edit walk, edit paths, value)
+            case MirArgumentPlace(_)
+              hasPlace = true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return hasPlace
+  end
+
+  private function collectRawExpression(edit walk: ProvedCertWalk, edit paths: DualGuardPath, value: MirExpression)
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionField(base, _)
+        collectRawExpression(edit walk, edit paths, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        collectRawValues(edit walk, edit paths, elements)
+      case MirExpressionUnary(_, operand)
+        collectRawExpression(edit walk, edit paths, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        collectRawExpression(edit walk, edit paths, unbox(left))
+        collectRawExpression(edit walk, edit paths, unbox(right))
+      case MirExpressionCast(operand)
+        collectRawExpression(edit walk, edit paths, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        collectRawExpression(edit walk, edit paths, unbox(operand))
+        collectRawExpression(edit walk, edit paths, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        collectRawExpression(edit walk, edit paths, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        collectRawExpression(edit walk, edit paths, unbox(left))
+        collectRawExpression(edit walk, edit paths, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        collectRawValues(edit walk, edit paths, arguments)
+      case MirExpressionRecord(_, fields)
+        collectRawInitializers(edit walk, edit paths, fields)
+      case MirExpressionVariant(_, _, fields)
+        collectRawInitializers(edit walk, edit paths, fields)
+      case MirExpressionArrayGet(array, index)
+        collectRawExpression(edit walk, edit paths, unbox(array))
+        collectRawExpression(edit walk, edit paths, unbox(index))
+      case MirExpressionView(_, arguments)
+        collectRawValues(edit walk, edit paths, arguments)
+      case MirExpressionCall(callee, arguments)
+        let hasPlace = collectRawCallValueArguments(edit walk, edit paths, arguments)
+        if startsWith(callee, rawPrefix())
+          walk.expressionOrdinal = walk.expressionOrdinal + 1
+          let fullStatus = if classifyRaw(callee) == Some(RawStore) and value.valueType == MirTypeUnit
+            validRawStoreStatus(paths.fullPath, walk.target, arguments)
+          else
+            0
+          end
+          let keptStatus = if classifyRaw(callee) == Some(RawStore) and value.valueType == MirTypeUnit
+            validRawStoreStatus(paths.keptPath, walk.target, arguments)
+          else
+            0
+          end
+          if fullStatus == 2 and keptStatus == 1
+            let site = CertifiedRawSite(walk.functionName, walk.afterStatementIndex, walk.expressionOrdinal, callee)
+            certifyRawSite(edit walk.certificates, site)
+          end
+        end
+        if hasPlace
+          clearDualGuards(edit paths)
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        if startsWith(symbol, rawPrefix())
+          walk.expressionOrdinal = walk.expressionOrdinal + 1
+          let fullStatus = validRawShapeAndGuard(paths.fullPath, walk.target, value)
+          let keptStatus = validRawShapeAndGuard(paths.keptPath, walk.target, value)
+          if fullStatus == 2 and keptStatus == 1
+            let site = CertifiedRawSite(walk.functionName, walk.afterStatementIndex, walk.expressionOrdinal, symbol)
+            certifyRawSite(edit walk.certificates, site)
+          end
+        end
+        collectRawValues(edit walk, edit paths, arguments)
+      case MirExpressionOwnNew(operand)
+        collectRawExpression(edit walk, edit paths, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        collectRawExpression(edit walk, edit paths, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        collectRawExpression(edit walk, edit paths, unbox(operand))
+      else
+    end
+  end
+
+  private function collectRawArms(edit walk: ProvedCertWalk, paths: DualGuardPath, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var armPaths = paths
+          let _ = collectRawBlock(edit walk, edit armPaths, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectKeptStatement(
+    edit walk: ProvedCertWalk,
+    edit paths: DualGuardPath,
+    statement: MirStatement
+  ) returns Bool
+    effects [alloc]
+  do
+    walk.afterStatementIndex = walk.afterStatementIndex + 1
+    walk.expressionOrdinal = 0
+    match statement
+      case MirLet(_, _, value)
+        collectRawExpression(edit walk, edit paths, value)
+        clearDualGuards(edit paths)
+        return true
+      case MirAssign(_, value)
+        collectRawExpression(edit walk, edit paths, value)
+        clearDualGuards(edit paths)
+        return true
+      case MirArraySet(_, index, value)
+        collectRawExpression(edit walk, edit paths, index)
+        collectRawExpression(edit walk, edit paths, value)
+        clearDualGuards(edit paths)
+        return true
+      case MirExpressionStatement(value)
+        collectRawExpression(edit walk, edit paths, value)
+        clearDualGuards(edit paths)
+        return true
+      case MirReturn(returned)
+        match returned
+          case Some(value)
+            collectRawExpression(edit walk, edit paths, value)
+          case None
+        end
+        clearDualGuards(edit paths)
+        return false
+      case MirTrapIf(condition, _, _)
+        collectRawExpression(edit walk, edit paths, condition)
+        if expressionMutatesPlace(condition)
+          clearDualGuards(edit paths)
+        else
+          excludeCondition(edit paths.fullPath, condition)
+          excludeCondition(edit paths.keptPath, condition)
+        end
+        return match condition.kind
+          case MirExpressionBool(always)
+            not always
+          else
+            true
+        end
+      case MirIf(condition, thenBody, elseBody)
+        collectRawExpression(edit walk, edit paths, condition)
+        let mutatesCondition = expressionMutatesPlace(condition)
+        if mutatesCondition
+          clearDualGuards(edit paths)
+        end
+        var thenFull = paths.fullPath
+        var elseFull = paths.fullPath
+        var thenKept = paths.keptPath
+        var elseKept = paths.keptPath
+        if not mutatesCondition
+          assumeBranch(edit thenFull, edit elseFull, condition)
+          assumeBranch(edit thenKept, edit elseKept, condition)
+        end
+        var thenPaths = DualGuardPath(thenFull, thenKept)
+        var elsePaths = DualGuardPath(elseFull, elseKept)
+        let thenFalls = collectRawBlock(edit walk, edit thenPaths, thenBody)
+        let elseFalls = collectRawBlock(edit walk, edit elsePaths, elseBody)
+        if not mutatesCondition and not thenFalls and not ir::lower_request::hasItems(elseBody)
+          paths.fullPath.excluded = elsePaths.fullPath.excluded
+          paths.keptPath.excluded = elsePaths.keptPath.excluded
+        else
+          clearDualGuards(edit paths)
+        end
+        return thenFalls or elseFalls
+      case MirWhile(condition, inner)
+        var loopPaths = DualGuardPath(emptyPath(), emptyPath())
+        collectRawExpression(edit walk, edit loopPaths, condition)
+        let _ = collectRawBlock(edit walk, edit loopPaths, inner)
+        clearDualGuards(edit paths)
+        return true
+      case MirForRange(_, _, lower, upper, inner)
+        collectRawExpression(edit walk, edit paths, lower)
+        collectRawExpression(edit walk, edit paths, upper)
+        var loopPaths = DualGuardPath(emptyPath(), emptyPath())
+        let _ = collectRawBlock(edit walk, edit loopPaths, inner)
+        clearDualGuards(edit paths)
+        return true
+      case MirMatch(scrutinee, arms)
+        collectRawExpression(edit walk, edit paths, scrutinee)
+        collectRawArms(edit walk, paths, arms)
+        clearDualGuards(edit paths)
+        return true
+      case MirBreak
+        clearDualGuards(edit paths)
+        return false
+      case MirContinue
+        clearDualGuards(edit paths)
+        return false
+      case MirDrop(_)
+        clearDualGuards(edit paths)
+        return true
+    end
+  end
+
+  private function collectRawBlock(edit walk: ProvedCertWalk, edit paths: DualGuardPath, body: MirSeq<MirStatement>) returns Bool
+    effects [alloc]
+  do
+    var fallsThrough = true
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          walk.beforeStatementIndex = walk.beforeStatementIndex + 1
+          let isErasedTrap = match statement
+            case MirTrapIf(_, _, _)
+              let key = erasedTrapKey(walk.functionName, walk.beforeStatementIndex)
+              match indexedName(walk.erasedTraps, key)
+                case Some(expected)
+                  expected == statement
+                case None
+                  false
+              end
+            else
+              false
+          end
+          if isErasedTrap
+            match statement
+              case MirTrapIf(condition, _, _)
+                if expressionMutatesPlace(condition)
+                  paths.fullPath.excluded = MirNil
+                else
+                  excludeCondition(edit paths.fullPath, condition)
+                end
+              else
+            end
+          else if not collectKeptStatement(edit walk, edit paths, statement)
+            fallsThrough = false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return fallsThrough
+  end
+
+  -- Directly emits per-site raw-op certificates from an authenticated `ProvedFactSet`
+  -- against the pre-elision MIR. A raw op is certified at `(fn, postStmtIdx, exprOrd, sym)`
+  -- ONLY if it was guarded before elision and its exact guarding trap(s) are erased by `facts`.
+  function collectProvedRawCertificates(
+    beforeElision: MirModule,
+    facts: ProvedFactSet,
+    target: TargetCapabilities
+  ) returns CertifiedRawTable
+    effects [alloc]
+  do
+    var certificates = emptyCertifiedRawTable()
+    certificates.allowGuardedRaw = true
+    let erasedTraps = buildErasedTrapIndex(facts)
+    match facts.sites
+      case MirNil
+        return certificates
+      else
+    end
+    var cursor = beforeElision.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          var walk = ProvedCertWalk(routine.name, target, erasedTraps, 0, 0, 0, certificates)
+          var paths = DualGuardPath(emptyPath(), emptyPath())
+          let _ = collectRawBlock(edit walk, edit paths, routine.body)
+          certificates = walk.certificates
+          cursor = unbox(tail)
+      end
+    end
+    return certificates
+  end
+end

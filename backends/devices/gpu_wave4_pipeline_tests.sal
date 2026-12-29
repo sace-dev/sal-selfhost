@@ -1,0 +1,275 @@
+namespace backends.devices.gpu_wave4_pipeline_tests
+  use types::mir
+
+  use kernels::effect
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::effect_sets
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::devices::wgsl
+
+  use backends::devices::glsl
+
+  use backends::devices::msl_emit
+
+  use backends::devices::hlsl_emit
+
+  use backends::devices::cuda_emit
+
+  use backends::devices::spirv_emit
+
+  use backends::devices::spirv_encode
+
+  private function emitAllTargets(source: String, target: TargetId) returns Result<String, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("check: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(target), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitModuleForTarget(lowered.module, shaders, target)
+  end
+
+  private function emitModuleForTarget(
+    module: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    target: TargetId
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    return match target
+      case TargetWgsl
+        emitWgslShaders(module, shaders)
+      case TargetGlsl
+        emitGlslShaders(module, shaders)
+      case TargetMsl
+        emitMslShaders(module, shaders)
+      case TargetHlsl
+        emitHlslShaders(module, shaders)
+      case TargetCuda
+        emitCudaShaders(module, shaders)
+      case TargetSpirv
+        match emitSpirvShaders(module, shaders)
+          case Ok(binary)
+            Ok(integerText(bytesLength(binary)))
+          case Err(reason)
+            Err(reason)
+        end
+      else
+        Err("unknown target")
+    end
+  end
+
+  private function spirvContainsOpcode(binary: Bytes, opcode: UInt32) returns Bool
+  do
+    let totalWords = bytesLength(binary) / 4
+    var cursor = 5
+    while cursor < totalWords
+      let header = spirvReadWord(binary, cursor)
+      let width = (header >> 16) as Int
+      let currentOpcode = header & 65535
+      if width <= 0
+        return false
+      end
+      if currentOpcode == opcode
+        return true
+      end
+      cursor = cursor + width
+    end
+    return false
+  end
+
+  test "W4.1 QA-26: all 6 GPU targets enforce checked arithmetic and reject log and hw effects" effects [alloc]
+  do
+    let addSource = "gpu compute(workgroup = (16, 1, 1)) function checkedAdd(input: StorageRead<UInt32>, edit output: StorageReadWrite<UInt32>)\ndo\n  let lane = vec3uGet(globalInvocationId(), 0)\n  let value = storageReadAt(input, lane)\n  storageWriteAt(edit output, lane, value + (1 as UInt32))\nend\n"
+    let textTargets: Array<TargetId, 5> = [TargetWgsl, TargetGlsl, TargetMsl, TargetHlsl, TargetCuda]
+    for index in 0..5
+      match emitAllTargets(addSource, arrayGet(textTargets, index))
+        case Err(reason)
+          assertEq(reason, "")
+        case Ok(emitted)
+          assert(containsText(emitted, "sal_fault"))
+      end
+    end
+    match emitAllTargets(addSource, TargetSpirv)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(sizeText)
+        assert(sizeText != "0")
+    end
+
+    let logFrontend = checkFlatSource("namespace demo\ngpu compute(workgroup = (1, 1, 1)) function badLog() effects [log]\ndo\nend\nend\n")
+    assert(listLength(logFrontend.diagnostics) > 0)
+    let hardwareFrontend = checkFlatSource("namespace demo\ngpu compute(workgroup = (1, 1, 1)) function badHardware() effects [hw]\ndo\nend\nend\n")
+    assert(listLength(hardwareFrontend.diagnostics) > 0)
+
+    let forbiddenMasks: Array<EffectMask, 2> = [effectSingle(EffectLog), effectSingle(EffectHardware)]
+    let allTargets: Array<TargetId, 6> = [TargetWgsl, TargetGlsl, TargetMsl, TargetHlsl, TargetCuda, TargetSpirv]
+    for maskIndex in 0..2
+      let routine = MirFunction("badEffect", MirNil, MirTypeUnit, arrayGet(forbiddenMasks, maskIndex), MirNil, None)
+      let synthetic = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+      for targetIndex in 0..6
+        match emitModuleForTarget(synthetic, MirNil, arrayGet(allTargets, targetIndex))
+          case Ok(_)
+            assert(false)
+          case Err(reason)
+            assert(containsText(reason, "effects"))
+        end
+      end
+    end
+  end
+
+  test "W4.2 QA-27: implies desugaring, arraySet, SPIR-V field write, MSL Float64 reject, edit field prefix, and no silent drop" effects [alloc]
+  do
+    let leftLocal = mirExpressionOf(MirExpressionLocal("left$0"), MirTypeBool)
+    let rightLocal = mirExpressionOf(MirExpressionLocal("right$0"), MirTypeBool)
+    let impliesExpression = mirExpressionOf(MirExpressionBinary(MirOperatorImplies, own(leftLocal), own(rightLocal)), MirTypeBool)
+    let impliesParameters = MirCons(own(MirParameter("left$0", MirTypeBool, MirModeRead)), own(MirCons(own(MirParameter("right$0", MirTypeBool, MirModeRead)), own(MirNil))))
+    let impliesFunction = MirFunction("demo::checkImplies", impliesParameters, MirTypeBool, effectNone(), MirCons(own(MirReturn(Some(impliesExpression))), own(MirNil)), None)
+    var shellChecked = checkFlatSource("namespace demo\nfunction checkImplies(left: Bool, right: Bool) returns Bool\ndo\n  return true\nend\ngpu compute(workgroup = (1, 1, 1)) function entryImplies(edit output: StorageReadWrite<UInt32>)\ndo\n  if checkImplies(false, false)\n    storageWriteAt(edit output, 0 as UInt32, 1 as UInt32)\n  end\nend\nend\n")
+    assertEq(listLength(shellChecked.diagnostics), 0)
+    let shellRequest = LowerRequest(listNew(), capabilitiesFor(TargetSpirv), ExecutableMir)
+    let shellLowered = lowerFlatCheckedProgram(edit shellChecked, take shellRequest)
+    let shellShaders = extractGpuShaders(shellChecked.index, shellLowered.module)
+    var patchedFunctions: MirSeq<MirFunction> = MirCons(own(impliesFunction), own(MirNil))
+    var functionCursor = shellLowered.module.functions
+    while true
+      match functionCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).name != "demo::checkImplies"
+            patchedFunctions = MirCons(head, own(patchedFunctions))
+          end
+          functionCursor = unbox(tail)
+      end
+    end
+    let impliesModule = MirModule(shellLowered.module.records, shellLowered.module.choices, shellLowered.module.externs, patchedFunctions, shellLowered.module.trapSites)
+    match emitSpirvShaders(impliesModule, shellShaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        assert(spirvContainsOpcode(binary, 168))
+        assert(spirvContainsOpcode(binary, 166) or spirvContainsOpcode(binary, 250))
+    end
+
+    let arraySource = "gpu compute(workgroup = (1, 1, 1)) function arrayWrite(edit output: StorageReadWrite<UInt32>)\ndo\n  var table: Array<UInt32, 4> = [1 as UInt32, 2 as UInt32, 3 as UInt32, 4 as UInt32]\n  arraySet(edit table, 1, 9 as UInt32)\n  storageWriteAt(edit output, 0 as UInt32, arrayGet(table, 1))\nend\n"
+    match emitAllTargets(arraySource, TargetMsl)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(mslText)
+        assert(containsText(mslText, "table") and containsText(mslText, "] = ") and containsText(mslText, "9u"))
+    end
+    var arrayChecked = checkFlatSource("namespace demo\n" + arraySource + "end\n")
+    assertEq(listLength(arrayChecked.diagnostics), 0)
+    let arrayRequest = LowerRequest(listNew(), capabilitiesFor(TargetSpirv), ExecutableMir)
+    let arrayLowered = lowerFlatCheckedProgram(edit arrayChecked, take arrayRequest)
+    let arrayShaders = extractGpuShaders(arrayChecked.index, arrayLowered.module)
+    match emitSpirvShaders(arrayLowered.module, arrayShaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        assert(spirvContainsOpcode(binary, 65))
+    end
+
+    let fieldWriteSource = "gpu_layout record Pair\n  first: UInt32\n  second: UInt32\nend\nfunction bumpField(edit slot: UInt32)\ndo\n  slot = slot + (1 as UInt32)\nend\ngpu compute(workgroup = (1, 1, 1)) function mutatePair(edit output: StorageReadWrite<UInt32>)\ndo\n  var pair = Pair(1 as UInt32, 2 as UInt32)\n  pair.second = 7 as UInt32\n  bumpField(edit pair.first)\n  storageWriteAt(edit output, 0 as UInt32, pair.first + pair.second)\nend\n"
+    let prefixTargets: Array<TargetId, 3> = [TargetMsl, TargetHlsl, TargetCuda]
+    for index in 0..3
+      match emitAllTargets(fieldWriteSource, arrayGet(prefixTargets, index))
+        case Err(reason)
+          assertEq(reason, "")
+        case Ok(emitted)
+          assert(containsText(emitted, ".first"))
+      end
+    end
+    var fieldChecked = checkFlatSource("namespace demo\n" + fieldWriteSource + "end\n")
+    assertEq(listLength(fieldChecked.diagnostics), 0)
+    let fieldRequest = LowerRequest(listNew(), capabilitiesFor(TargetSpirv), ExecutableMir)
+    let fieldLowered = lowerFlatCheckedProgram(edit fieldChecked, take fieldRequest)
+    let fieldShaders = extractGpuShaders(fieldChecked.index, fieldLowered.module)
+    match emitSpirvShaders(fieldLowered.module, fieldShaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(binary)
+        assert(spirvContainsOpcode(binary, 65))
+    end
+
+    let float64Function = MirFunction("badDouble", MirNil, MirTypeFloat64, effectNone(), MirCons(own(MirReturn(Some(mirExpressionOf(MirExpressionFloat(1.0), MirTypeFloat64)))), own(MirNil)), None)
+    match emitMslSource(MirModule(MirNil, MirNil, MirNil, MirCons(own(float64Function), own(MirNil)), listNew()))
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "Float64"))
+    end
+
+    let dropFunction = MirFunction(
+      "badDrop",
+      MirCons(own(MirParameter("slot$0", MirTypeInteger(MirUInt32), MirModeTake)), own(MirNil)),
+      MirTypeUnit,
+      effectNone(),
+      MirCons(own(MirDrop(PlaceLocal("slot$0", MirTypeInteger(MirUInt32)))), own(MirNil)),
+      None,
+    )
+    let dropModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(dropFunction), own(MirNil)), listNew())
+    let dropTargets: Array<TargetId, 4> = [TargetMsl, TargetHlsl, TargetCuda, TargetSpirv]
+    for index in 0..4
+      match emitModuleForTarget(dropModule, MirNil, arrayGet(dropTargets, index))
+        case Ok(_)
+          assert(false)
+        case Err(reason)
+          assert(stringLength(reason) > 0)
+      end
+    end
+  end
+
+  test "W4.1 review QA-26: wrapping ops do not skip SIMD lowering and public WGSL/GLSL enforce checked pipeline" effects [alloc]
+  do
+    let mixedWrappingAndSimd = "gpu compute(workgroup = (16, 1, 1)) function wrapAndSimd(vectors: StorageRead<Vec4f>, edit output: StorageReadWrite<Float32>)\ndo\n  let idx = localInvocationIndex()\n  let wrapped = wrappingAdd(idx, 1 as UInt32)\n  let lane = wrapped % (4 as UInt32)\n  storageWriteAt(edit output, idx, vec4fGet(storageReadAt(vectors, idx), lane as Int))\nend\n"
+    let mixedTargets: Array<TargetId, 3> = [TargetWgsl, TargetMsl, TargetCuda]
+    for index in 0..3
+      match emitAllTargets(mixedWrappingAndSimd, arrayGet(mixedTargets, index))
+        case Err(reason)
+          assertEq(reason, "")
+        case Ok(emitted)
+          assert(containsText(emitted, "sal_fault"))
+          assert(containsText(emitted, ">= 4"))
+      end
+    end
+
+    var checkedPub = checkFlatSource("namespace demo\nfunction pubDynamic(vector: Vec4f, lane: Int32) returns Float32\ndo\n  return vec4fGet(vector, lane as Int)\nend\nend\n")
+    assertEq(listLength(checkedPub.diagnostics), 0)
+    let pubLowered = lowerFlatCheckedProgram(edit checkedPub, take LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir))
+    match emitWgslSource(pubLowered.module)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(wgslText)
+        assert(containsText(wgslText, "sal_fault"))
+        assert(containsText(wgslText, ">= 4"))
+    end
+    match emitGlslSource(pubLowered.module)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(glslText)
+        assert(containsText(glslText, "sal_fault"))
+        assert(containsText(glslText, ">= 4"))
+    end
+  end
+end

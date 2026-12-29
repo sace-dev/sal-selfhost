@@ -1,0 +1,373 @@
+namespace backends.devices.gpu_trap_emit
+  use types::mir
+
+  use types::span
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::names
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_bindings
+
+  use util::text
+
+  -- Shared barrier-safe GPU first-fault-wins trap protocol helpers across all 6 GPU targets.
+  -- Records exact `TrapCode` 1..6 (`Overflow=1`, `DivZero=2`, `Cast=3`, `Contract=4`, `Bounds=5`, `Assert=6`)
+  -- via first-fault-wins atomic compare-and-exchange (`0u -> code`) and per-lane `sal_lane_faulted`
+  -- predication with zero divergent early returns before GPU barriers.
+
+  function gpuTrapCodeLiteral(code: TrapCode) returns String effects [alloc]
+  do
+    return integerText(trapCodeNumber(code) as Int) + "u"
+  end
+
+  function gpuBoundsTrapCode() returns Int
+  do
+    return trapCodeNumber(Bounds) as Int
+  end
+
+  function wgslFaultHelperCode() returns String
+  do
+    return "fn sal_record_fault(code: u32) {\n  loop {\n    let res = atomicCompareExchangeWeak(&sal_fault, 0u, code);\n    if (res.exchanged || res.old_value != 0u) {\n      break;\n    }\n  }\n}\n\n"
+  end
+
+  function mslFaultHelperCode() returns String
+  do
+    return "static inline void sal_msl_record_fault(device atomic_uint* target, uint code) {\n  uint expected = 0u;\n  while (!atomic_compare_exchange_weak_explicit(target, &expected, code, memory_order_relaxed, memory_order_relaxed) && expected == 0u) {}\n}\n\n"
+  end
+
+  function mslTrapStatement(conditionText: String, code: TrapCode) returns String effects [alloc]
+  do
+    return "if (!sal_lane_faulted && (" + conditionText + ")) { sal_msl_record_fault(sal_fault, " + gpuTrapCodeLiteral(code) + "); sal_lane_faulted = true; }"
+  end
+
+  function hlslFaultHelperCode() returns String
+  do
+    return "void sal_hlsl_record_fault(uint code) {\n  uint sal_prev = 0u;\n  InterlockedCompareExchange(sal_fault[0], 0u, code, sal_prev);\n}\n\n"
+  end
+
+  function hlslTrapStatement(conditionText: String, code: TrapCode) returns String effects [alloc]
+  do
+    return "if (!sal_lane_faulted && (" + conditionText + ")) { sal_hlsl_record_fault(" + gpuTrapCodeLiteral(code) + "); sal_lane_faulted = true; }"
+  end
+
+  function cudaTrapStatement(conditionText: String, code: TrapCode) returns String effects [alloc]
+  do
+    return "if (!sal_lane_faulted && (" + conditionText + ")) { sal_cuda_record_fault(sal_fault, " + gpuTrapCodeLiteral(code) + "); sal_lane_faulted = true; }"
+  end
+
+  -- Emits `OpAtomicCompareExchange` (`0u -> codeValue`, Device scope, Relaxed semantics) into `sal_fault`
+  -- and sets the per-lane `sal_lane_faulted` flag when present.
+  function spirvEmitAtomicFault(edit emitter: SpirvEmitter, codeValue: UInt32) effects [alloc]
+  do
+    let faultGlobal = spirvEnsureFaultGlobal(edit emitter)
+    let uintType = spirvTypeInteger(edit emitter, 32, 0)
+    let memberPointerType = spirvTypePointer(edit emitter, 12, uintType)
+    let scopeDevice = spirvConstantUInt32(edit emitter, 1)
+    let semanticsNone = spirvConstantUInt32(edit emitter, 0)
+    let zeroValue = spirvConstantUInt32(edit emitter, 0)
+    let memberPointerId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 65, SpirvBinaryTriple(memberPointerType, memberPointerId, faultGlobal, zeroValue))
+    let trapCodeId = spirvConstantUInt32(edit emitter, codeValue)
+    let previousId = spirvNextId(edit emitter)
+    var operands: List<UInt32> = listNew()
+    listPush(edit operands, uintType)
+    listPush(edit operands, previousId)
+    listPush(edit operands, memberPointerId)
+    listPush(edit operands, scopeDevice)
+    listPush(edit operands, semanticsNone)
+    listPush(edit operands, semanticsNone)
+    listPush(edit operands, trapCodeId)
+    listPush(edit operands, zeroValue)
+    spirvAppendInstruction(edit emitter.sections.functions, 230, operands)
+    if emitter.laneFaultedVariableId != 0
+      let trueId = spirvConstantBool(edit emitter, true)
+      spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(emitter.laneFaultedVariableId, trueId, 0))
+    end
+  end
+
+  -- Loads `!sal_lane_faulted` as a SPIR-V `Bool` SSA id, or returns `0` when the active function is fault-free.
+  function spirvEmitLaneNotFaulted(edit emitter: SpirvEmitter) returns UInt32 effects [alloc]
+  do
+    if emitter.laneFaultedVariableId == 0
+      return 0
+    end
+    let boolType = spirvTypeBool(edit emitter)
+    let loadedId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(boolType, loadedId, emitter.laneFaultedVariableId))
+    let negatedId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 168, SpirvTernaryOperands(boolType, negatedId, loadedId))
+    return negatedId
+  end
+
+  function spirvEmitTrapCheck(edit emitter: SpirvEmitter, conditionId: UInt32, code: TrapCode) effects [alloc]
+  do
+    let notFaultedId = spirvEmitLaneNotFaulted(edit emitter)
+    let triggerId = if notFaultedId != 0
+      let boolType = spirvTypeBool(edit emitter)
+      let combinedId = spirvNextId(edit emitter)
+      spirvAppendBinary(edit emitter.sections.functions, 167, SpirvBinaryTriple(boolType, combinedId, notFaultedId, conditionId))
+      combinedId
+    else
+      conditionId
+    end
+    let thenLabel = spirvNextId(edit emitter)
+    let mergeLabel = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.functions, 247, SpirvTernaryOperands(mergeLabel, 0, 0))
+    spirvAppendThree(edit emitter.sections.functions, 250, SpirvTernaryOperands(triggerId, thenLabel, mergeLabel))
+    spirvAppendOne(edit emitter.sections.functions, 248, thenLabel)
+    spirvEmitAtomicFault(edit emitter, trapCodeNumber(code) as UInt32)
+    spirvAppendOne(edit emitter.sections.functions, 249, mergeLabel)
+    spirvAppendOne(edit emitter.sections.functions, 248, mergeLabel)
+  end
+
+  function spirvSetupEntryLaneFault(edit emitter: SpirvEmitter, usesFault: Bool) effects [alloc]
+  do
+    emitter.laneFaultedVariableId = 0
+    if not usesFault
+      return
+    end
+    let boolType = spirvTypeBool(edit emitter)
+    let pointerType = spirvTypePointer(edit emitter, 7, boolType)
+    let variableId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.hoistedVariables, 59, SpirvTernaryOperands(pointerType, variableId, 7))
+    let falseId = spirvConstantBool(edit emitter, false)
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(variableId, falseId, 0))
+    emitter.laneFaultedVariableId = variableId
+  end
+
+  function spirvBeginSelection(edit emitter: SpirvEmitter, conditionId: UInt32) returns SpirvTernaryOperands
+    effects [alloc]
+  do
+    let thenLabel = spirvNextId(edit emitter)
+    let elseLabel = spirvNextId(edit emitter)
+    let mergeLabel = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.functions, 247, SpirvTernaryOperands(mergeLabel, 0, 0))
+    spirvAppendThree(edit emitter.sections.functions, 250, SpirvTernaryOperands(conditionId, thenLabel, elseLabel))
+    spirvAppendOne(edit emitter.sections.functions, 248, thenLabel)
+    return SpirvTernaryOperands(thenLabel, elseLabel, mergeLabel)
+  end
+
+  function spirvFinishBranch(edit emitter: SpirvEmitter, terminated: Bool, mergeLabel: UInt32) effects [alloc]
+  do
+    if not terminated
+      spirvAppendOne(edit emitter.sections.functions, 249, mergeLabel)
+    end
+  end
+
+  function isStaticSmallLaneText(laneText: String) returns Bool
+  do
+    let lanes = ["0", "0u", "0i", "1", "1u", "1i", "2", "2u", "2i", "3", "3u", "3i"]
+    for index in 0..12
+      if laneText == arrayGet(lanes, index)
+        return true
+      end
+    end
+    return false
+  end
+
+  function cLikeGuardIndex(inFaulting: Bool, indexText: String) returns String effects [alloc]
+  do
+    if not inFaulting or isStaticSmallLaneText(indexText)
+      return indexText
+    end
+    return "(sal_lane_faulted ? 0 : (" + indexText + "))"
+  end
+
+  function cLikeGuardStatement(inFaulting: Bool, statementText: String) returns String effects [alloc]
+  do
+    if inFaulting
+      return "if (!sal_lane_faulted) { " + statementText + " }"
+    end
+    return statementText
+  end
+
+  function gpuGuardFaultedScalar(language: DeviceLanguage, faultedLiteral: String, valueText: String) returns String
+    effects [alloc]
+  do
+    if language == LanguageWgsl
+      return "select(" + valueText + ", " + faultedLiteral + ", sal_lane_faulted)"
+    end
+    return "(sal_lane_faulted ? " + faultedLiteral + " : (" + valueText + "))"
+  end
+
+  function gpuGuardZeroLiteral(language: DeviceLanguage, valueType: MirType) returns String
+  do
+    if valueType == MirTypeInteger(MirUInt32)
+      return "0u"
+    end
+    if language == LanguageWgsl
+      return "0i"
+    end
+    return "0"
+  end
+
+  function gpuGuardOneLiteral(language: DeviceLanguage, valueType: MirType) returns String
+  do
+    if valueType == MirTypeInteger(MirUInt32)
+      return "1u"
+    end
+    if language == LanguageWgsl
+      return "1i"
+    end
+    return "1"
+  end
+
+  -- Selects `operands.secondId` when `sal_lane_faulted` is true, else `operands.thirdId`.
+  function cLikeGuardDivisor(valueType: MirType, divisorText: String, guardFaulted: Bool) returns String effects [alloc]
+  do
+    if not guardFaulted
+      return divisorText
+    end
+    return match valueType
+      case MirTypeInteger(width)
+        if mirIntegerSigned(width)
+          "(sal_lane_faulted ? 1 : (" + divisorText + "))"
+        else
+          "(sal_lane_faulted ? 1u : (" + divisorText + "))"
+        end
+      else
+        divisorText
+    end
+  end
+
+  function gpuGuardDivisor(writer: DeviceWriter, valueType: MirType, divisorText: String) returns String effects [alloc]
+  do
+    if not writer.shaderMode or not writer.mayFault and listLength(writer.faulting) == 0
+      return divisorText
+    end
+    return gpuGuardFaultedScalar(writer.language, gpuGuardOneLiteral(writer.language, valueType), divisorText)
+  end
+
+  function gpuGuardIndex(writer: DeviceWriter, valueType: MirType, indexText: String) returns String effects [alloc]
+  do
+    if not writer.shaderMode or not writer.mayFault and listLength(writer.faulting) == 0 or isStaticSmallLaneText(indexText)
+      return indexText
+    end
+    return gpuGuardFaultedScalar(writer.language, gpuGuardZeroLiteral(writer.language, valueType), indexText)
+  end
+
+  record CLikeRawOptions
+    castPrefix: String
+    guardFaultedLane: Bool
+  end
+
+  function formatCLikeRawGuarded(
+    expression: MirExpression,
+    operandTexts: List<String>,
+    options: CLikeRawOptions
+  ) returns String
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, _, _)
+        let kind = classifyRaw(symbol)
+        if (kind == Some(RawDivide) or kind == Some(RawRemainder)) and listLength(operandTexts) == 2
+          let safeRight = cLikeGuardDivisor(expression.valueType, listGet(operandTexts, 1), options.guardFaultedLane)
+          let operatorText = if kind == Some(RawDivide)
+            " / "
+          else
+            " % "
+          end
+          return "(" + listGet(operandTexts, 0) + operatorText + safeRight + ")"
+        end
+        if kind == Some(RawArrayGet) and listLength(operandTexts) == 2
+          return listGet(operandTexts, 0) + "[" + cLikeGuardIndex(options.guardFaultedLane, listGet(operandTexts, 1)) + "]"
+        end
+        return backends::devices::gpu_raw_ops::formatCLikeRawRuntime(expression, operandTexts, options.castPrefix)
+      else
+        return ""
+    end
+  end
+
+  function spirvSelectOnLaneFaulted(edit emitter: SpirvEmitter, operands: SpirvTernaryOperands) returns UInt32
+    effects [alloc]
+  do
+    if emitter.laneFaultedVariableId == 0
+      return operands.thirdId
+    end
+    let boolType = spirvTypeBool(edit emitter)
+    let faultedId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 61, SpirvTernaryOperands(boolType, faultedId, emitter.laneFaultedVariableId))
+    let selectedId = spirvNextId(edit emitter)
+    var words: List<UInt32> = listNew()
+    listPush(edit words, operands.firstId)
+    listPush(edit words, selectedId)
+    listPush(edit words, faultedId)
+    listPush(edit words, operands.secondId)
+    listPush(edit words, operands.thirdId)
+    spirvAppendInstruction(edit emitter.sections.functions, 169, words)
+    return selectedId
+  end
+
+  -- Stores `operands.thirdId` into `operands.firstId[operands.secondId]` (Function storage),
+  -- gated on `!sal_lane_faulted` when `emitter.laneFaultedVariableId != 0`.
+  function spirvGuardedIndexedStore(
+    edit emitter: SpirvEmitter,
+    elementPointerType: UInt32,
+    operands: SpirvTernaryOperands
+  )
+    effects [alloc]
+  do
+    let laneGuard = spirvEmitLaneNotFaulted(edit emitter)
+    if laneGuard != 0
+      let storeLabel = spirvNextId(edit emitter)
+      let mergeLabel = spirvNextId(edit emitter)
+      spirvAppendTwo(edit emitter.sections.functions, 247, SpirvTernaryOperands(mergeLabel, 0, 0))
+      spirvAppendThree(edit emitter.sections.functions, 250, SpirvTernaryOperands(laneGuard, storeLabel, mergeLabel))
+      spirvAppendOne(edit emitter.sections.functions, 248, storeLabel)
+      let elementPointer = spirvNextId(edit emitter)
+      spirvAppendBinary(edit emitter.sections.functions, 65, SpirvBinaryTriple(elementPointerType, elementPointer, operands.firstId, operands.secondId))
+      spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(elementPointer, operands.thirdId, 0))
+      spirvAppendOne(edit emitter.sections.functions, 249, mergeLabel)
+      spirvAppendOne(edit emitter.sections.functions, 248, mergeLabel)
+      return
+    end
+    let elementPointer = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, 65, SpirvBinaryTriple(elementPointerType, elementPointer, operands.firstId, operands.secondId))
+    spirvAppendTwo(edit emitter.sections.functions, 62, SpirvTernaryOperands(elementPointer, operands.thirdId, 0))
+  end
+
+  -- Chooses a descriptor-set-0 binding for `sal_fault` strictly above every user binding (`>= 31`).
+  function spirvComputeFaultBinding(entries: MirSeq<GpuEntryUnit>) returns UInt32 effects [alloc]
+  do
+    var highest: UInt32 = 30
+    var entryCursor = entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(entryHead, entryTail)
+          var bindingCursor = unbox(entryHead).bindings
+          while true
+            match bindingCursor
+              case MirNil
+                break
+              case MirCons(bindingHead, bindingTail)
+                let binding = unbox(bindingHead)
+                match binding.bindingKind
+                  case GpuWorkgroup
+                  else
+                    if binding.bindingIndex as UInt32 > highest
+                      highest = binding.bindingIndex as UInt32
+                    end
+                end
+                bindingCursor = unbox(bindingTail)
+            end
+          end
+          entryCursor = unbox(entryTail)
+      end
+    end
+    return highest + 1
+  end
+end

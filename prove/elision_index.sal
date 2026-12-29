@@ -1,0 +1,389 @@
+namespace prove.elision
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use ir::mir_util
+
+  use util::text
+
+  use prove::types
+
+  -- Per-origin proof certification summary built in a single pass over FIR sites.
+  record OriginSummary
+    certifiedCount: Int
+    hasUnproved: Bool
+  end
+
+  -- Indexed map from origin text to a dense list of `OriginSummary` entries.
+  record OriginBucketTable
+    slots: MirNameIndex<Int>
+    entries: List<OriginSummary>
+  end
+
+  -- Indexed map from origin text to executable trap occurrence counts.
+  record OriginCountTable
+    slots: MirNameIndex<Int>
+    counts: List<Int>
+  end
+
+  -- Single-pass per-routine certification tables keyed by trap code and origin.
+  record RoutineElisionIndex
+    proofOnlyCertified: Bool
+    contractOrigins: OriginBucketTable
+    boundsOrigins: OriginBucketTable
+    overflowOrigins: OriginBucketTable
+    divZeroOrigins: OriginBucketTable
+    castOrigins: OriginBucketTable
+  end
+
+  -- Single-pass partition of all elidable traps in a routine body by trap code.
+  record RoutineTrapScan
+    position: Int
+    contractTraps: MirSeq<ContractTrap>
+    boundsTraps: MirSeq<ContractTrap>
+    overflowTraps: MirSeq<ContractTrap>
+    divZeroTraps: MirSeq<ContractTrap>
+    castTraps: MirSeq<ContractTrap>
+    contractCounts: OriginCountTable
+    boundsCounts: OriginCountTable
+    overflowCounts: OriginCountTable
+    divZeroCounts: OriginCountTable
+    castCounts: OriginCountTable
+  end
+
+  -- Combined indexed tables for a single routine's FIR facts and executable MIR traps.
+  record RoutineElisionTables
+    index: RoutineElisionIndex
+    traps: RoutineTrapScan
+  end
+
+  function emptyOriginBucketTable() returns OriginBucketTable effects [alloc]
+  do
+    return OriginBucketTable(MirNameEmpty, listNew())
+  end
+
+  function emptyOriginCountTable() returns OriginCountTable effects [alloc]
+  do
+    return OriginCountTable(MirNameEmpty, listNew())
+  end
+
+  function recordOriginOccurrence(edit table: OriginCountTable, origin: String) effects [alloc]
+  do
+    if origin == ""
+      return
+    end
+    match indexedName(table.slots, origin)
+      case Some(slot)
+        let nextCount = listGet(table.counts, slot) + 1
+        listSet(edit table.counts, slot, nextCount)
+      case None
+        let slot = listLength(table.counts)
+        listPush(edit table.counts, 1)
+        indexName(edit table.slots, origin, own(slot))
+    end
+  end
+
+  function originOccurrenceCount(table: OriginCountTable, origin: String) returns Int effects [alloc]
+  do
+    if origin == ""
+      return 0
+    end
+    return match indexedName(table.slots, origin)
+      case Some(slot)
+        listGet(table.counts, slot)
+      case None
+        0
+    end
+  end
+
+  function siteTrapCategory(kind: SiteKind) returns Option<TrapCode>
+  do
+    return match kind
+      case SiteEnsures
+        Some(Contract)
+      case SiteArrayBounds
+        Some(Bounds)
+      case SiteSliceBounds
+        Some(Bounds)
+      case SiteAddOverflow
+        Some(Overflow)
+      case SiteSubtractOverflow
+        Some(Overflow)
+      case SiteMultiplyOverflow
+        Some(Overflow)
+      case SiteDivideOverflow
+        Some(Overflow)
+      case SiteRemainderOverflow
+        Some(Overflow)
+      case SiteNegateOverflow
+        Some(Overflow)
+      case SiteShiftCount
+        Some(Overflow)
+      case SiteRotateCount
+        Some(Overflow)
+      case SiteOverflow
+        Some(Overflow)
+      case SiteDivideByZero
+        Some(DivZero)
+      case SiteRemainderByZero
+        Some(DivZero)
+      case SiteCastOverflow
+        Some(Cast)
+      else
+        None
+    end
+  end
+
+  -- Rejects contract traps whose provenance is never a function `ensures` / refined-result obligation.
+  function isNonEnsuresContractOrigin(origin: String) returns Bool
+  do
+    return origin == "" or origin == "requires" or ir::refinement_keys::isNonResultRefinementOrigin(origin) or startsWith(origin, "invariant_exit:") or startsWith(origin, "invariant_entry:") or startsWith(origin, "invariant_construct:")
+  end
+
+  private function recordBucketSite(edit table: OriginBucketTable, origin: String, isCertified: Bool) effects [alloc]
+  do
+    match indexedName(table.slots, origin)
+      case Some(slot)
+        let current = listGet(table.entries, slot)
+        if not isCertified or current.hasUnproved
+          listSet(edit table.entries, slot, OriginSummary(0, true))
+        else
+          listSet(edit table.entries, slot, OriginSummary(current.certifiedCount + 1, false))
+        end
+      case None
+        let slot = listLength(table.entries)
+        let entry = if isCertified
+          OriginSummary(1, false)
+        else
+          OriginSummary(0, true)
+        end
+        listPush(edit table.entries, entry)
+        indexName(edit table.slots, origin, own(slot))
+    end
+  end
+
+  private function bucketCertifiedCount(table: OriginBucketTable, origin: String) returns Int effects [alloc]
+  do
+    if origin == ""
+      return 0
+    end
+    return match indexedName(table.slots, origin)
+      case Some(slot)
+        let entry = listGet(table.entries, slot)
+        if entry.hasUnproved
+          0
+        else
+          entry.certifiedCount
+        end
+      case None
+        0
+    end
+  end
+
+  private function buildCertifiedFactMap(facts: List<ProvedFact>) returns Map<Int, Bool> effects [alloc]
+  do
+    var certified: Map<Int, Bool> = mapNew()
+    for index in 0..listLength(facts)
+      let fact = listGet(facts, index)
+      if fact.trust == TrustTier0 or fact.trust == TrustKernel
+        mapSet(edit certified, fact.site as Int, true)
+      end
+    end
+    return certified
+  end
+
+  -- Builds O(1)-lookup certification tables for all obligation sites of a routine in a single pass.
+  function buildRoutineElisionIndex(facts: List<ProvedFact>, sites: FirSeq<ObligationSite>) returns RoutineElisionIndex
+    effects [alloc]
+  do
+    let certified = buildCertifiedFactMap(facts)
+    var proofOnlyCertified = true
+    var contractOrigins = emptyOriginBucketTable()
+    var boundsOrigins = emptyOriginBucketTable()
+    var overflowOrigins = emptyOriginBucketTable()
+    var divZeroOrigins = emptyOriginBucketTable()
+    var castOrigins = emptyOriginBucketTable()
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let isCertified = mapHas(certified, site.id as Int)
+          let proofOnly = site.kind == SiteContract or site.kind == SiteRequires or site.kind == SiteRuntime
+          if proofOnly and not isCertified
+            proofOnlyCertified = false
+          end
+          if site.origin != ""
+            match siteTrapCategory(site.kind)
+              case Some(Contract)
+                recordBucketSite(edit contractOrigins, site.origin, isCertified)
+              case Some(Bounds)
+                recordBucketSite(edit boundsOrigins, site.origin, isCertified)
+              case Some(Overflow)
+                recordBucketSite(edit overflowOrigins, site.origin, isCertified)
+              case Some(DivZero)
+                recordBucketSite(edit divZeroOrigins, site.origin, isCertified)
+              case Some(Cast)
+                recordBucketSite(edit castOrigins, site.origin, isCertified)
+              else
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return RoutineElisionIndex(
+      proofOnlyCertified: proofOnlyCertified,
+      contractOrigins: contractOrigins,
+      boundsOrigins: boundsOrigins,
+      overflowOrigins: overflowOrigins,
+      divZeroOrigins: divZeroOrigins,
+      castOrigins: castOrigins,
+    )
+  end
+
+  function indexedOriginCertifiedCount(index: RoutineElisionIndex, origin: String, code: TrapCode) returns Int
+    effects [alloc]
+  do
+    return match code
+      case Contract
+        bucketCertifiedCount(index.contractOrigins, origin)
+      case Bounds
+        bucketCertifiedCount(index.boundsOrigins, origin)
+      case Overflow
+        bucketCertifiedCount(index.overflowOrigins, origin)
+      case DivZero
+        bucketCertifiedCount(index.divZeroOrigins, origin)
+      case Cast
+        bucketCertifiedCount(index.castOrigins, origin)
+      else
+        0
+    end
+  end
+
+  private function scanRoutineArms(edit scan: RoutineTrapScan, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanRoutineTrapsInto(edit scan, unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanRoutineTrapsInto(edit scan: RoutineTrapScan, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          scan.position = scan.position + 1
+          match statement
+            case MirTrapIf(_, code, origin)
+              let entry = ContractTrap(scan.position, origin, statement)
+              match code
+                case Contract
+                  scan.contractTraps = MirCons(own(entry), own(scan.contractTraps))
+                  recordOriginOccurrence(edit scan.contractCounts, origin)
+                case Bounds
+                  scan.boundsTraps = MirCons(own(entry), own(scan.boundsTraps))
+                  recordOriginOccurrence(edit scan.boundsCounts, origin)
+                case Overflow
+                  scan.overflowTraps = MirCons(own(entry), own(scan.overflowTraps))
+                  recordOriginOccurrence(edit scan.overflowCounts, origin)
+                case DivZero
+                  scan.divZeroTraps = MirCons(own(entry), own(scan.divZeroTraps))
+                  recordOriginOccurrence(edit scan.divZeroCounts, origin)
+                case Cast
+                  scan.castTraps = MirCons(own(entry), own(scan.castTraps))
+                  recordOriginOccurrence(edit scan.castCounts, origin)
+                else
+              end
+            case MirIf(_, thenBody, elseBody)
+              scanRoutineTrapsInto(edit scan, thenBody)
+              scanRoutineTrapsInto(edit scan, elseBody)
+            case MirWhile(_, inner)
+              scanRoutineTrapsInto(edit scan, inner)
+            case MirForRange(_, _, _, _, inner)
+              scanRoutineTrapsInto(edit scan, inner)
+            case MirMatch(_, arms)
+              scanRoutineArms(edit scan, arms)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Scans every elidable trap and counts per-origin occurrences in a single preorder walk.
+  function scanRoutineTraps(body: MirSeq<MirStatement>) returns RoutineTrapScan effects [alloc]
+  do
+    var scan = RoutineTrapScan(
+      position: 0,
+      contractTraps: MirNil,
+      boundsTraps: MirNil,
+      overflowTraps: MirNil,
+      divZeroTraps: MirNil,
+      castTraps: MirNil,
+      contractCounts: emptyOriginCountTable(),
+      boundsCounts: emptyOriginCountTable(),
+      overflowCounts: emptyOriginCountTable(),
+      divZeroCounts: emptyOriginCountTable(),
+      castCounts: emptyOriginCountTable(),
+    )
+    scanRoutineTrapsInto(edit scan, body)
+    scan.contractTraps = orderedMir(scan.contractTraps)
+    scan.boundsTraps = orderedMir(scan.boundsTraps)
+    scan.overflowTraps = orderedMir(scan.overflowTraps)
+    scan.divZeroTraps = orderedMir(scan.divZeroTraps)
+    scan.castTraps = orderedMir(scan.castTraps)
+    return scan
+  end
+
+  function trapBucketFor(scan: RoutineTrapScan, code: TrapCode) returns MirSeq<ContractTrap> effects [alloc]
+  do
+    return match code
+      case Contract
+        scan.contractTraps
+      case Bounds
+        scan.boundsTraps
+      case Overflow
+        scan.overflowTraps
+      case DivZero
+        scan.divZeroTraps
+      case Cast
+        scan.castTraps
+      else
+        MirNil
+    end
+  end
+
+  function trapCountTableFor(scan: RoutineTrapScan, code: TrapCode) returns OriginCountTable effects [alloc]
+  do
+    return match code
+      case Contract
+        scan.contractCounts
+      case Bounds
+        scan.boundsCounts
+      case Overflow
+        scan.overflowCounts
+      case DivZero
+        scan.divZeroCounts
+      case Cast
+        scan.castCounts
+      else
+        scan.contractCounts
+    end
+  end
+end

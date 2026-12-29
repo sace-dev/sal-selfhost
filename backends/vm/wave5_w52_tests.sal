@@ -1,0 +1,123 @@
+namespace backends.vm.wave5_w52_tests
+  use backends::caps
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::runtime_decls
+
+  use backends::vm::borrows
+
+  use backends::vm::integer
+
+  use ir::mir_util
+
+  use ir::ownership_plan
+
+  use ir::pipeline
+
+  use ir::verify
+
+  use ir::verify_ownership
+
+  use ir::verify_state
+
+  use kernels::effect
+
+  use kernels::mir_verify
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  private function singleExpression(value: MirExpression) returns MirSeq<MirExpression> effects [alloc]
+  do
+    return MirCons(own(value), own(MirNil))
+  end
+
+  test "W5.2 QA-37 VM borrows treats new_str and new_keyed containers as fresh with zero leak" effects [alloc]
+  do
+    let mapType = MirTypeContainer("Map", MirNil)
+    let setType = MirTypeContainer("Set", MirNil)
+    let mapNew = mirExpressionOf(MirExpressionRuntime("sal_rt_map_new_str", MirNil, false), mapType)
+    let setNew = mirExpressionOf(MirExpressionRuntime("sal_rt_set_new_str", MirNil, false), setType)
+    let keyedNew = mirExpressionOf(MirExpressionRuntime("sal_rt_map_new_keyed", singleExpression(mirExpressionOf(MirExpressionInteger(1), MirTypeInteger(MirInt64))), false), mapType)
+    assert(not vmBorrows(mapNew))
+    assert(not vmBorrows(setNew))
+    assert(not vmBorrows(keyedNew))
+    let source = "namespace tests.diagnostic\n" + "function entry() returns Int effects [alloc]\n" + "do\n" + "  var table: Map<String, Int> = mapNew()\n" + "  mapSet(edit table, \"alpha\", 1)\n" + "  let tableCount = mapRefCount(table)\n" + "  var names: Set<String> = setNew()\n" + "  let _ = setInsert(edit names, \"beta\")\n" + "  return tableCount * 10 + mapGet(table, \"alpha\") + setLength(names)\n" + "end\n" + "end\n"
+    match runSourceOnVm(source, "tests::diagnostic::entry", listNew())
+      case RunSuccess(value)
+        assertEq(vmSignedWord(value), 12)
+      else
+        assert(false)
+    end
+  end
+
+  test "W5.2 QA-37/38 classifyRuntimeOwnership fails closed and verify_ownership matches authority" effects [alloc]
+  do
+    assert(classifyRuntimeOwnership("sal_rt_bogus_len").mutationKind == MutationUnknown)
+    assert(classifyRuntimeOwnership("sal_rt_unknown_rc").mutationKind == MutationUnknown)
+    assert(classifyRuntimeOwnership("sal_rt_unknown_drop").mutationKind == MutationUnknown)
+    assert(classifyRuntimeOwnership("sal_rt_list_set_unique").mutationKind == MutationUnknown)
+    assertEq(uniqueSymbolFor("sal_rt_list_set"), "")
+    assertEq(uniqueSymbolFor("sal_rt_list_push"), "sal_rt_list_push_unique")
+    assertEq(containerCowSymbol(ContainerPool), "sal_rt_pool_cow")
+
+    assert(isMutatingContainerSymbol("sal_rt_map_insert"))
+    assert(isMutatingContainerSymbol("sal_rt_list_pop"))
+    assert(isMutatingContainerSymbol("$list.pop:Option"))
+    assert(isMutatingContainerSymbol("sal_rt_list_truncate"))
+    assert(isMutatingContainerSymbol("sal_rt_map_set_unique"))
+    assert(not isMutatingContainerSymbol("sal_rt_list_set_unique"))
+
+    let target = capabilitiesFor(TargetLlvm)
+    let bogusCall = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("sal_rt_mystery_len", MirNil, false), MirTypeInteger(MirInt64)))
+    let finish = MirCons(own(MirReturn(Some(mirExpressionOf(MirExpressionInteger(0), MirTypeInteger(MirInt64))))), own(MirNil))
+    let body = MirCons(own(bogusCall), own(finish))
+    let routine = MirFunction("entry", MirNil, MirTypeInteger(MirInt64), effectSingle(EffectAllocate), body, None)
+    let module = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    let report = verifyMirModule(module, StageCowLowered, target)
+    assert(listLength(report.errors) > 0)
+    assert(listGet(report.errors, 0).error == ErrorTypeMismatch)
+
+    let ownInteger = MirTypeOwn(own(MirTypeInteger(MirInt64)))
+    let ownList = MirTypeOwn(own(MirTypeContainer("List", MirCons(own(MirTypeInteger(MirInt64)), own(MirNil)))))
+    let detachOwnInteger = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("$own.detach", singleExpression(mirExpressionOf(MirExpressionLocal("boxed"), ownInteger)), false), ownInteger))
+    let parameter = MirParameter("boxed", ownInteger, MirModeEdit)
+    let detachRoutine = MirFunction("checkDetach", MirCons(own(parameter), own(MirNil)), MirTypeInteger(MirInt64), effectSingle(EffectAllocate), MirCons(own(detachOwnInteger), own(finish)), None)
+    let detachModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(detachRoutine), own(MirNil)), listNew())
+    let detachReport = verifyMirModule(detachModule, StageCowLowered, target)
+    assert(listLength(detachReport.errors) > 0)
+    assert(listGet(detachReport.errors, 0).error == ErrorInvalidDetachPlace)
+    assert(typeHoldsCowContainer(MirNameEmpty, MirNameEmpty, ownList))
+    assert(not typeHoldsCowContainer(MirNameEmpty, MirNameEmpty, ownInteger))
+  end
+
+  test "W5.2 QA-39 LLVM Pool CoW branches on flags before ownerCount and delegates slow path to sal_rt_pool_cow" effects [alloc]
+  do
+    let declarations = llvmDeclarations()
+    assert(not containsText(declarations, "sal_rt_list_set_unique"))
+    assert(containsText(declarations, "declare i64 @sal_rt_pool_cow(i64)"))
+
+    let source = "function mutatePool(edit pool: Pool<Int>, token: Id<Int>) returns Int effects [alloc]\ndo\n  let _ = poolSet(edit pool, token, 42)\n  return poolGet(pool, token)\nend\n"
+    var program = frontend::flat_check::driver::checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    var entries: List<String> = listNew()
+    listPush(edit entries, "mutatePool")
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), ir::elide_apply::noProvedFacts())
+    match ir::flat_pipeline::lowerFlatMir(edit program, take request)
+      case MirReady(module)
+        let emitted = emitMirModuleToLlvm(module)
+        assertEq(listLength(emitted.errors), 0)
+        assert(containsText(emitted.llvmText, "@sal_rt_pool_cow(i64"))
+        assert(not containsText(emitted.llvmText, "rt_core_allocate_block(i64 6"))
+        assert(not containsText(emitted.llvmText, "rt_core_bind_new"))
+      else
+        assert(false)
+    end
+  end
+end

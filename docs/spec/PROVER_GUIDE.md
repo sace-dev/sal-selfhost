@@ -10,14 +10,14 @@ Choose the weakest/fastest engine that decisively discharges the obligation—ne
 
 | Engine | Exact CLI Invocation (`shell/cli_args.sal`) | Best For | Don't Force Here | Trust Level |
 |---|---|---|---|---|
-| **Tier 0 (Intervals + Certs)** | `sal prove` / `sal prove --solver rust` | Body bounds, overflow, checked casts, refined record fields & entry assumptions (D2), interval & bitmask narrowing (D3), `Fn`-type & GPU bounds proofs (ms-scale) | Non-linear arithmetic, loops without invariants, recursion | **`Certified`** |
+| **Tier 0 (Intervals + Certs)** | `sal prove` / `sal prove --solver tier0` | Body bounds, overflow, checked casts, refined record fields & entry assumptions (D2), interval & bitmask narrowing (D3), `Fn`-type & GPU bounds proofs (ms-scale) | Non-linear arithmetic, loops without invariants, recursion | **`Certified`** |
 | **SMT (Z3)** | `sal prove --solver z3` / `sal prove --solver auto` | Bit-accurate overflow, bitwise ops, `Decimal128`, refined ints, sequences, fast counterexamples | Loops, recursive `Own<T>` ADTs, quantifiers, multi-step state | `SmtChecked` |
 | **Lean 4 Kernel** | `sal prove --lean` / `sal prove --solver lean` | Loops (`invariant` + `decreases`), algebraic `law`s (`proof auto`), signed `Int64` div/mod/alignment (D8), `SimdVec` laws (D9), fail-closed kernel proofs | Recursive functions (`UNKNOWN` for now), multi-step protocol search, I/O | **`Certified`** (`kernel` trust, zero `sorry`) |
 | **Quint + `--mbt` + `--replay`** | `sal emit quint` (`quint_mbt.sal`, D4) + `sal test --replay TRACE` | Multi-step state lifecycles (`cow`, `pool`, `mvs`, secret scrub-on-drop, protocols) | Deep bit arithmetic, unbounded structures | Bounded model check + trace replay |
 | **Fuzz & VOPR DST** | `sal test --fuzz [--seed N] [--max-tests N]`, `sal test --simulate [--seed N]` | Differential parity, deterministic fiber/network/disk fault simulation (`sim_faults.sal`), rapid falsification | Proving absence of bugs | Empirical falsification |
 
 ### Exact Verification & Elision CLI Reference (`shell/cli_args.sal`, `shell/cli_validate.sal`)
-- **`sal prove`:** `--solver rust|auto|z3|lean`, `--lean` *(shorthand for `--solver lean`)*, `--no-cache`, `--cache-dir PATH`, `--target smt|lean|quint`, `--write-proofs`, `--proofs PATH`.
+- **`sal prove`:** `--solver tier0|auto|z3|lean`, `--lean` *(shorthand for `--solver lean`)*, `--no-cache`, `--cache-dir PATH`, `--target smt|lean|quint`, `--write-proofs`, `--proofs PATH`.
 - **Check elision (`build` / `emit llvm`):** `--elide-proved` *(enabled by default on `sal build --release`, off on dev builds)*, `--no-elide-proved`.
 - **Testing & replay (`sal test`):** `--fuzz [--seed N] [--max-tests N]`, `--simulate [--seed N]`, `--replay TRACE`.
 - **Auditing & coverage (`sal check`):** `--coverage`, `--discarded`, `--audit`, `--write-lock`.
@@ -90,4 +90,4 @@ Every verdict is keyed by a deterministic SHA-256 `ProofKey` (`SAL-PROOF/1`) ove
 
 - **4 Mandatory Safeguards:** (1) Spec-authored `-- EXPECT:` headers in `tests/oracle/*.sal`; (2) multi-backend `-- CROSS_CHECK:` & `-- PROVE:` voting; (3) zero quarantine in `tests/oracle/run_oracle.sh`; (4) independent blind audit before weakening expectations.
 - **Tier 0 = Partial Correctness (Work-Bounded):** `PROVED (tier0)` guarantees every returning run reaching a site satisfies it (200k constraints/query, 20M/walk; out-of-budget ⇒ `UNKNOWN`). Lean proves total correctness of `while` loops carrying `invariant` + `decreases`. `for` loops, loops with `return`, and recursive functions stay `UNKNOWN` in Lean.
-- **External Solvers (`prove/external.sal`, `shell/native_prove.sal`):** `--solver rust` (Tier 0 only), `--solver auto` (Tier 0 → Z3 → Lean), `--solver z3`, `--solver lean` (`--lean`). Verdicts require Z3 `unsat` (`PROVED (smt)`) or Lean exit 0 with zero `sorry` and axioms ⊆ `{propext, Classical.choice, Quot.sound}` (`PROVED (kernel)`). Any `REFUTED` or `UNKNOWN` exits with status `1`.
+- **External Solvers (`prove/external.sal`, `shell/native_prove.sal`):** `--solver tier0` (Tier 0 only), `--solver auto` (Tier 0 → Z3 → Lean), `--solver z3`, `--solver lean` (`--lean`). Verdicts require Z3 `unsat` (`PROVED (smt)`) or Lean exit 0 with zero `sorry` and axioms ⊆ `{propext, Classical.choice, Quot.sound}` (`PROVED (kernel)`). Any `REFUTED` or `UNKNOWN` exits with status `1`.

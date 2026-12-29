@@ -1,0 +1,362 @@
+namespace backends.llvm.embedded_targets
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::caps
+
+  use backends::llvm::abi
+
+  private record StackRoutineSummary
+    name: String
+    pointerBits: Int
+    frameBytes: Int
+    callees: List<String>
+    hasIndirectCall: Bool
+  end
+
+  private record StackWalkState
+    routines: List<StackRoutineSummary>
+    positions: MirNameIndex<Int>
+    visitState: List<Int>
+    chainBytes: List<Int>
+    errors: List<String>
+    targetId: TargetId
+    targetName: String
+  end
+
+  function embeddedStackBudgetBytes() returns Int
+  do
+    return capabilitiesFor(TargetEmbedded).maximumStackBytes as Int
+  end
+
+  private function stackPointerBits(targetName: String) returns Int
+  do
+    match resolveEmbeddedPreset(targetName)
+      case Some(preset)
+        return preset.pointerBits
+      case None
+    end
+    if startsWith(targetName, "thumb") or startsWith(targetName, "arm") or startsWith(targetName, "riscv32")
+      return 32
+    end
+    return 64
+  end
+
+  private function buildStackLayouts(module: MirModule) returns LlvmLayouts effects [alloc]
+  do
+    var records: MirNameIndex<MirRecordDeclaration> = MirNameEmpty
+    var recordCursor = module.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          indexName(edit records, declaration.name, own(declaration))
+          recordCursor = unbox(tail)
+      end
+    end
+    var choices: MirNameIndex<MirChoiceDeclaration> = MirNameEmpty
+    var choiceCursor = module.choices
+    while true
+      match choiceCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          indexName(edit choices, declaration.name, own(declaration))
+          choiceCursor = unbox(tail)
+      end
+    end
+    return LlvmLayouts(records, choices, MirNameEmpty)
+  end
+
+  private function alignedSlotBytes(edit layouts: LlvmLayouts, valueType: MirType, bits: Int) returns Int effects [alloc]
+  do
+    let memory = llvmMemoryForBits(edit layouts, valueType, bits)
+    let align = if memory.align > 0
+      memory.align
+    else
+      1
+    end
+    let padded = (memory.size + align - 1) / align * align
+    return padded as Int
+  end
+
+  private function collectExpressionCalls(edit summary: StackRoutineSummary, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(callee, arguments)
+        listPush(edit summary.callees, callee)
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(value)
+                  collectExpressionCalls(edit summary, value)
+                case MirArgumentPlace(_)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionRuntime(symbol, arguments, _)
+        if ir::hw_operations::isCallFunctionPointerSymbol(symbol)
+          summary.hasIndirectCall = true
+        end
+        collectSequenceCalls(edit summary, arguments)
+      case MirExpressionField(base, _)
+        collectExpressionCalls(edit summary, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        collectSequenceCalls(edit summary, elements)
+      case MirExpressionUnary(_, operand)
+        collectExpressionCalls(edit summary, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        collectExpressionCalls(edit summary, unbox(left))
+        collectExpressionCalls(edit summary, unbox(right))
+      case MirExpressionCast(operand)
+        collectExpressionCalls(edit summary, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        collectExpressionCalls(edit summary, unbox(operand))
+        collectExpressionCalls(edit summary, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        collectExpressionCalls(edit summary, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        collectExpressionCalls(edit summary, unbox(left))
+        collectExpressionCalls(edit summary, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        collectSequenceCalls(edit summary, arguments)
+      case MirExpressionRecord(_, fields)
+        collectFieldCalls(edit summary, fields)
+      case MirExpressionVariant(_, _, fields)
+        collectFieldCalls(edit summary, fields)
+      case MirExpressionArrayGet(array, index)
+        collectExpressionCalls(edit summary, unbox(array))
+        collectExpressionCalls(edit summary, unbox(index))
+      case MirExpressionView(_, arguments)
+        collectSequenceCalls(edit summary, arguments)
+      case MirExpressionOwnNew(operand)
+        collectExpressionCalls(edit summary, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        collectExpressionCalls(edit summary, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        collectExpressionCalls(edit summary, unbox(operand))
+      else
+    end
+  end
+
+  private function collectSequenceCalls(edit summary: StackRoutineSummary, values: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectExpressionCalls(edit summary, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectFieldCalls(edit summary: StackRoutineSummary, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          collectExpressionCalls(edit summary, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectBlockStack(
+    edit layouts: LlvmLayouts,
+    edit summary: StackRoutineSummary,
+    body: MirSeq<MirStatement>
+  )
+    effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, valueType, value)
+              summary.frameBytes = summary.frameBytes + alignedSlotBytes(edit layouts, valueType, summary.pointerBits)
+              collectExpressionCalls(edit summary, value)
+            case MirAssign(_, value)
+              collectExpressionCalls(edit summary, value)
+            case MirArraySet(_, index, value)
+              collectExpressionCalls(edit summary, index)
+              collectExpressionCalls(edit summary, value)
+            case MirIf(condition, thenBody, elseBody)
+              collectExpressionCalls(edit summary, condition)
+              collectBlockStack(edit layouts, edit summary, thenBody)
+              collectBlockStack(edit layouts, edit summary, elseBody)
+            case MirWhile(condition, inner)
+              collectExpressionCalls(edit summary, condition)
+              collectBlockStack(edit layouts, edit summary, inner)
+            case MirForRange(_, _, rangeStart, rangeEnd, inner)
+              summary.frameBytes = summary.frameBytes + 8
+              collectExpressionCalls(edit summary, rangeStart)
+              collectExpressionCalls(edit summary, rangeEnd)
+              collectBlockStack(edit layouts, edit summary, inner)
+            case MirMatch(scrutinee, arms)
+              collectExpressionCalls(edit summary, scrutinee)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    let arm = unbox(armHead)
+                    match arm.pattern
+                      case MirPatternVariant(_, _, bindings)
+                        var bindCursor = bindings
+                        while true
+                          match bindCursor
+                            case MirNil
+                              break
+                            case MirCons(bindHead, bindTail)
+                              summary.frameBytes = summary.frameBytes + alignedSlotBytes(edit layouts, unbox(bindHead).valueType, summary.pointerBits)
+                              bindCursor = unbox(bindTail)
+                          end
+                        end
+                      else
+                    end
+                    collectBlockStack(edit layouts, edit summary, arm.body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  collectExpressionCalls(edit summary, value)
+                case None
+              end
+            case MirExpressionStatement(value)
+              collectExpressionCalls(edit summary, value)
+            case MirTrapIf(condition, _, _)
+              collectExpressionCalls(edit summary, condition)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function analyzeRoutineStack(edit layouts: LlvmLayouts, routine: MirFunction, bits: Int) returns StackRoutineSummary
+    effects [alloc]
+  do
+    var frameBytes = 16
+    let pointerBytes = bits / 8
+    var formalCursor = routine.parameters
+    while true
+      match formalCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let formal = unbox(head)
+          if formal.mode == MirModeEdit
+            frameBytes = frameBytes + pointerBytes
+          else
+            frameBytes = frameBytes + alignedSlotBytes(edit layouts, formal.valueType, bits)
+          end
+          formalCursor = unbox(tail)
+      end
+    end
+    if routine.returnType != MirTypeUnit
+      frameBytes = frameBytes + alignedSlotBytes(edit layouts, routine.returnType, bits)
+    end
+    var summary = StackRoutineSummary(routine.name, bits, frameBytes, listNew(), false)
+    collectBlockStack(edit layouts, edit summary, routine.body)
+    return summary
+  end
+
+  private function pushStackFailure(edit walk: StackWalkState, routineName: String, message: String) effects [alloc]
+  do
+    let detail = message + " on freestanding target `" + walk.targetName + "` in `" + routineName + "`"
+    insertSortedUnique(edit walk.errors, unsupportedFeatureDiagnostic(walk.targetId, detail))
+  end
+
+  private function resolveChainBytes(edit walk: StackWalkState, slot: Int) returns Int effects [alloc]
+  do
+    let status = listGet(walk.visitState, slot)
+    if status == 2
+      return listGet(walk.chainBytes, slot)
+    end
+    let current = listGet(walk.routines, slot)
+    if status == 1
+      pushStackFailure(edit walk, current.name, "unbounded recursion in embedded call chain")
+      return current.frameBytes
+    end
+    listSet(edit walk.visitState, slot, 1)
+    var deepestCallee = 0
+    for index in 0..listLength(current.callees)
+      let calleeName = listGet(current.callees, index)
+      match indexedName(walk.positions, calleeName)
+        case Some(targetSlot)
+          let calleeBytes = resolveChainBytes(edit walk, targetSlot)
+          if calleeBytes > deepestCallee
+            deepestCallee = calleeBytes
+          end
+        case None
+      end
+    end
+    let total = current.frameBytes + deepestCallee
+    listSet(edit walk.visitState, slot, 2)
+    listSet(edit walk.chainBytes, slot, total)
+    return total
+  end
+
+  function validateEmbeddedStackBudget(module: MirModule, targetId: TargetId, targetName: String) returns List<String>
+    effects [alloc]
+  do
+    let budget = embeddedStackBudgetBytes()
+    let bits = stackPointerBits(targetName)
+    var layouts = buildStackLayouts(module)
+    var routines: List<StackRoutineSummary> = listNew()
+    var positions: MirNameIndex<Int> = MirNameEmpty
+    var visitState: List<Int> = listNew()
+    var chainBytes: List<Int> = listNew()
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let index = listLength(routines)
+          let summary = analyzeRoutineStack(edit layouts, unbox(head), bits)
+          indexName(edit positions, summary.name, own(index))
+          listPush(edit routines, summary)
+          listPush(edit visitState, 0)
+          listPush(edit chainBytes, 0)
+          cursor = unbox(tail)
+      end
+    end
+    var walk = StackWalkState(routines, positions, visitState, chainBytes, listNew(), targetId, targetName)
+    for slot in 0..listLength(walk.routines)
+      let summary = listGet(walk.routines, slot)
+      if summary.hasIndirectCall
+        pushStackFailure(edit walk, summary.name, "unresolved indirect call on bounded embedded profile")
+      end
+      let total = resolveChainBytes(edit walk, slot)
+      if total > budget
+        let detail = "stack budget exceeded (" + integerText(total) + " > " + integerText(budget) + " bytes)"
+        pushStackFailure(edit walk, summary.name, detail)
+      end
+    end
+    return walk.errors
+  end
+end

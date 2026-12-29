@@ -1,0 +1,393 @@
+namespace frontend.flat_check.gpu_uniformity_worklist
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::gpu_recursion
+
+  use frontend::flat_check::gpu_uniformity_state
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  -- Sparse def-use worklist and memoized fixed-point helper summaries for GPU barrier uniformity.
+  record UniformityBarrierSite
+    nodeId: Int
+    name: String
+    reason: String
+  end
+
+  record HelperUniformitySummary
+    declarationId: Int
+    parameterCount: Int
+    intrinsicReturn: UniformityValue
+    parameterTaintsReturn: List<Bool>
+    unconditionalBarrier: UniformityBarrierSite
+    intrinsicBarrier: UniformityBarrierSite
+    parameterBarriers: List<UniformityBarrierSite>
+    parameterMutatedNonUniform: List<UniformityValue>
+    parameterTaintsOutput: List<Bool>
+  end
+
+  record UniformityWorklist
+    summaries: List<HelperUniformitySummary>
+    activeDeclarations: List<Int>
+    probeNonUniformBarrier: UniformityBarrierSite
+    probeUnconditionalBarrier: UniformityBarrierSite
+    collectingProbe: Bool
+    localFlips: Int
+  end
+
+  record UniformityRun
+    state: UniformityState
+    worklist: UniformityWorklist
+  end
+
+  record HelperCallContext
+    summary: HelperUniformitySummary
+    argumentValues: List<UniformityValue>
+    argumentNodes: List<Int>
+  end
+
+  record BranchFlowSnapshot
+    outerFlow: UniformityValue
+    outerReturned: UniformityValue
+    outerLoopExited: UniformityValue
+  end
+
+  function emptyBarrierSite() returns UniformityBarrierSite
+  do
+    return UniformityBarrierSite(0, "", "")
+  end
+
+  function newUniformityWorklist() returns UniformityWorklist effects [alloc]
+  do
+    return UniformityWorklist(listNew(), listNew(), emptyBarrierSite(), emptyBarrierSite(), false, 0)
+  end
+
+  function snapshotBranchFlow(state: UniformityState) returns BranchFlowSnapshot
+  do
+    return BranchFlowSnapshot(state.controlFlow, state.returnedNonUniform, state.loopExitedNonUniform)
+  end
+
+  function enterBranchFlow(edit state: UniformityState, flow: UniformityValue)
+  do
+    state.controlFlow = flow
+    state.returnedNonUniform = uniformValue()
+    state.loopExitedNonUniform = uniformValue()
+  end
+
+  function mergeBranchExit(
+    edit state: UniformityState,
+    snapshot: BranchFlowSnapshot,
+    exits: BranchFlowSnapshot
+  )
+  do
+    state.returnedNonUniform = joinUniformity(snapshot.outerReturned, exits.outerReturned)
+    state.loopExitedNonUniform = joinUniformity(snapshot.outerLoopExited, exits.outerLoopExited)
+    state.controlFlow = joinUniformity(snapshot.outerFlow, joinUniformity(exits.outerReturned, exits.outerLoopExited))
+  end
+
+  function isStatementOnlyTag(tag: Int) returns Bool
+  do
+    return tag == tagLet() or tag == tagVariable() or tag == tagLetPattern() or tag == tagAssign() or tag == tagWhile() or tag == tagFor() or tag == tagReturn() or tag == tagBreak() or tag == tagContinue() or tag == tagDefer()
+  end
+
+  function cloneUniformityLocals(locals: List<LocalUniformity>) returns List<LocalUniformity> effects [alloc]
+  do
+    var copy: List<LocalUniformity> = listNew()
+    for index in 0..listLength(locals)
+      listPush(edit copy, listGet(locals, index))
+    end
+    return copy
+  end
+
+  function buildProbeLocals(
+    walk: SafetyWalk,
+    calleeRow: DeclarationRow,
+    taintedOffset: Int
+  ) returns List<LocalUniformity>
+    effects [alloc]
+  do
+    var locals: List<LocalUniformity> = listNew()
+    for offset in 0..calleeRow.memberCount
+      let parameter = listGet(walk.index.parameters, calleeRow.firstMember + offset)
+      let status = if offset == taintedOffset
+        nonUniformValue(parameter.node, "divergent helper parameter")
+      else
+        uniformValue()
+      end
+      listPush(edit locals, LocalUniformity(parameter.symbol, status))
+    end
+    return locals
+  end
+
+  function newProbeRun(
+    locals: List<LocalUniformity>,
+    namespacePath: Int,
+    worklist: UniformityWorklist
+  ) returns UniformityRun
+    effects [alloc]
+  do
+    var nextWorklist = worklist
+    nextWorklist.collectingProbe = true
+    nextWorklist.probeNonUniformBarrier = emptyBarrierSite()
+    nextWorklist.probeUnconditionalBarrier = emptyBarrierSite()
+    let state = UniformityState(locals, uniformValue(), uniformValue(), uniformValue(), uniformValue(), false, 0, namespacePath, listNew())
+    return UniformityRun(state, nextWorklist)
+  end
+
+  function mergeMutatedLocals(edit target: List<LocalUniformity>, source: List<LocalUniformity>) effects [alloc]
+  do
+    for index in 0..listLength(target)
+      let prior = listGet(target, index)
+      let latest = listGet(source, index)
+      listSet(edit target, index, LocalUniformity(prior.symbol, joinUniformity(prior.status, latest.status)))
+    end
+  end
+
+  function lookupHelperSummary(worklist: UniformityWorklist, declarationId: Int) returns Option<HelperUniformitySummary>
+  do
+    for index in 0..listLength(worklist.summaries)
+      let summary = listGet(worklist.summaries, index)
+      if summary.declarationId == declarationId
+        return Some(summary)
+      end
+    end
+    return None
+  end
+
+  function popActiveDeclaration(edit worklist: UniformityWorklist) effects [alloc]
+  do
+    let keptCount = listLength(worklist.activeDeclarations) - 1
+    var remaining: List<Int> = listNew()
+    for index in 0..keptCount
+      listPush(edit remaining, listGet(worklist.activeDeclarations, index))
+    end
+    worklist.activeDeclarations = remaining
+  end
+
+  function divergentFlowWithLabel(nodeId: Int, outerFlow: UniformityValue, conditionStatus: UniformityValue) returns UniformityValue
+    effects [alloc]
+  do
+    if conditionStatus.isNonUniform and not outerFlow.isNonUniform
+      return nonUniformValue(nodeId, conditionStatus.reason)
+    end
+    return outerFlow
+  end
+
+  function labeledReason(prefix: String, status: UniformityValue) returns UniformityValue effects [alloc]
+  do
+    if not status.isNonUniform
+      return status
+    end
+    return nonUniformValue(status.originNode, prefix + status.reason)
+  end
+
+  function divergentWhileFlow(nodeId: Int, baseFlow: UniformityValue, conditionStatus: UniformityValue) returns UniformityValue
+    effects [alloc]
+  do
+    if conditionStatus.isNonUniform and not baseFlow.isNonUniform
+      let message = if startsWith(conditionStatus.reason, "divergent ")
+        conditionStatus.reason
+      else
+        "divergent `while` condition tainted by " + conditionStatus.reason
+      end
+      return nonUniformValue(nodeId, message)
+    end
+    return baseFlow
+  end
+
+  function unwrappedBindingValue(walk: SafetyWalk, rawValue: Int) returns Int
+  do
+    if rawValue != 0 and nodeTag(nodeOf(walk, rawValue)) == tagAnnotated()
+      return leftOf(nodeOf(walk, rawValue))
+    end
+    return rawValue
+  end
+
+  function argumentValueNode(walk: SafetyWalk, argumentNode: Int) returns Int
+  do
+    let argumentRow = nodeOf(walk, argumentNode)
+    if nodeTag(argumentRow) == tagArgument()
+      return leftOf(argumentRow)
+    end
+    return argumentNode
+  end
+
+  function loopBodyList(walk: SafetyWalk, node: AstNode) returns Int
+  do
+    if nodeTag(node) == tagFor()
+      return partOf(walk.index.tree, rightOf(node), 3)
+    end
+    return partOf(walk.index.tree, rightOf(node), 2)
+  end
+
+  -- Updates a local binding's uniformity and records a monotonic lattice flip when it becomes non-uniform.
+  function assignLocalMonotonic(edit run: UniformityRun, symbol: Int, status: UniformityValue) effects [alloc]
+  do
+    var position = listLength(run.state.locals) - 1
+    while position >= 0
+      let entry = listGet(run.state.locals, position)
+      if entry.symbol == symbol
+        let joined = joinUniformity(entry.status, status)
+        if joined.isNonUniform and not entry.status.isNonUniform
+          run.worklist.localFlips = run.worklist.localFlips + 1
+        end
+        listSet(edit run.state.locals, position, LocalUniformity(symbol, joined))
+        return
+      end
+      position = position - 1
+    end
+  end
+
+  private function pushUniqueSymbol(edit symbols: List<Int>, symbol: Int) effects [alloc]
+  do
+    if symbol != 0 and not hasGpuInteger(symbols, symbol)
+      listPush(edit symbols, symbol)
+    end
+  end
+
+  private function collectNodeDefs(walk: SafetyWalk, nodeId: Int, edit symbols: List<Int>) effects [alloc]
+  do
+    if nodeId == 0
+      return
+    end
+    let node = nodeOf(walk, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagAssign()
+      pushUniqueSymbol(edit symbols, rootPlaceSymbol(walk, leftOf(node)))
+    else if tag == tagIf() or tag == tagIfLet()
+      let thenPart = if tag == tagIfLet()
+        1
+      else
+        0
+      end
+      collectListDefs(walk, partOf(walk.index.tree, rightOf(node), thenPart), edit symbols)
+      if hasFlag(node, flagSecond())
+        collectListDefs(walk, partOf(walk.index.tree, rightOf(node), thenPart + 1), edit symbols)
+      end
+    else if tag == tagWhile() or tag == tagFor()
+      collectListDefs(walk, loopBodyList(walk, node), edit symbols)
+    else if tag == tagMatch()
+      let arms = rightOf(node)
+      for index in 0..childListLength(walk.index.tree, arms)
+        collectListDefs(walk, rightOf(nodeOf(walk, childAt(walk.index.tree, arms, index))), edit symbols)
+      end
+    else if tag == tagUnsafeBlock()
+      collectListDefs(walk, rightOf(node), edit symbols)
+    else if tag == tagDefer()
+      collectNodeDefs(walk, leftOf(node), edit symbols)
+    else if tag == tagCall()
+      for position in nodeExtra(node)..childListLength(walk.index.tree, rightOf(node))
+        let valueNode = argumentValueNode(walk, childAt(walk.index.tree, rightOf(node), position))
+        pushUniqueSymbol(edit symbols, rootPlaceSymbol(walk, valueNode))
+      end
+    end
+  end
+
+  function collectListDefs(walk: SafetyWalk, statements: Int, edit symbols: List<Int>) effects [alloc]
+  do
+    for position in 0..childListLength(walk.index.tree, statements)
+      collectNodeDefs(walk, childAt(walk.index.tree, statements, position), edit symbols)
+    end
+  end
+
+  function reportBarrierViolation(edit walk: SafetyWalk, edit run: UniformityRun, site: UniformityBarrierSite)
+    effects [alloc]
+  do
+    if site.nodeId == 0 or not run.state.emitDiagnostics
+      return
+    end
+    if hasGpuInteger(run.state.reportedBarriers, site.nodeId)
+      return
+    end
+    let message = "call to `" + site.name + "()` inside non-uniform control flow (" + site.reason + ")"
+    let hint = "move `" + site.name + "()` outside the non-uniform branch or loop, or compute the controlling condition from uniform values"
+    reportNode(edit walk.index, stageSafety(), Note(site.nodeId, message, hint))
+    listPush(edit run.state.reportedBarriers, site.nodeId)
+  end
+
+  function recordProbeBarrier(edit run: UniformityRun, site: UniformityBarrierSite, isNonUniform: Bool)
+  do
+    if not run.worklist.collectingProbe
+      return
+    end
+    if isNonUniform and run.worklist.probeNonUniformBarrier.nodeId == 0
+      run.worklist.probeNonUniformBarrier = site
+    else if not isNonUniform and run.worklist.probeUnconditionalBarrier.nodeId == 0
+      run.worklist.probeUnconditionalBarrier = site
+    end
+  end
+
+  function applyHelperSummary(
+    edit walk: SafetyWalk,
+    edit run: UniformityRun,
+    callContext: HelperCallContext
+  ) returns UniformityValue
+    effects [alloc]
+  do
+    let summary = callContext.summary
+    if summary.intrinsicBarrier.nodeId != 0
+      recordProbeBarrier(edit run, summary.intrinsicBarrier, true)
+      reportBarrierViolation(edit walk, edit run, summary.intrinsicBarrier)
+    end
+    if summary.unconditionalBarrier.nodeId != 0
+      if run.state.controlFlow.isNonUniform
+        let site = UniformityBarrierSite(summary.unconditionalBarrier.nodeId, summary.unconditionalBarrier.name, run.state.controlFlow.reason)
+        recordProbeBarrier(edit run, site, true)
+        reportBarrierViolation(edit walk, edit run, site)
+      else
+        recordProbeBarrier(edit run, summary.unconditionalBarrier, false)
+      end
+    end
+    var returnStatus = summary.intrinsicReturn
+    for index in 0..listLength(callContext.argumentValues)
+      let passed = listGet(callContext.argumentValues, index)
+      if index < listLength(summary.parameterTaintsReturn) and listGet(summary.parameterTaintsReturn, index)
+        returnStatus = joinUniformity(returnStatus, passed)
+      end
+      if passed.isNonUniform and index < listLength(summary.parameterBarriers)
+        let barrier = listGet(summary.parameterBarriers, index)
+        if barrier.nodeId != 0
+          let reason = if barrier.reason != ""
+            barrier.reason
+          else
+            "divergent helper argument tainted by " + passed.reason
+          end
+          let site = UniformityBarrierSite(barrier.nodeId, barrier.name, reason)
+          recordProbeBarrier(edit run, site, true)
+          reportBarrierViolation(edit walk, edit run, site)
+        end
+      end
+      if index < listLength(summary.parameterMutatedNonUniform) and index < listLength(callContext.argumentNodes)
+        let mutated = listGet(summary.parameterMutatedNonUniform, index)
+        if mutated.isNonUniform
+          let targetSymbol = rootPlaceSymbol(walk, listGet(callContext.argumentNodes, index))
+          if targetSymbol != 0
+            assignLocalMonotonic(edit run, targetSymbol, mutated)
+          end
+        end
+      end
+      if passed.isNonUniform and summary.parameterCount > 0 and index < summary.parameterCount
+        for destination in 0..summary.parameterCount
+          let slot = index * summary.parameterCount + destination
+          if slot < listLength(summary.parameterTaintsOutput) and listGet(summary.parameterTaintsOutput, slot) and destination < listLength(callContext.argumentNodes)
+            let targetSymbol = rootPlaceSymbol(walk, listGet(callContext.argumentNodes, destination))
+            if targetSymbol != 0
+              assignLocalMonotonic(edit run, targetSymbol, passed)
+            end
+          end
+        end
+      end
+    end
+    return returnStatus
+  end
+end

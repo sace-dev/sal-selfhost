@@ -1,0 +1,424 @@
+namespace ir.check_lower_simd
+  use types::mir
+
+  use types::span
+
+  use kernels::mir_verify
+
+  use ir::check_lower_guards
+
+  use ir::check_lower_state
+
+  use ir::mir_util
+
+  use ir::simd_operations
+
+  use util::text
+
+  -- Lowers dynamic SIMD lane bounds checks once in MIR: valid constant lanes fold to zero
+  -- runtime checks, invalid constant lanes fail compile-time lowering, and dynamic lanes
+  -- emit `MirTrapIf(..., Bounds, "simd_lane")` before the intrinsic.
+
+  private record SimdGuardContext
+    names: List<String>
+    values: List<Int128>
+    active: List<Bool>
+    serial: Int
+  end
+
+  private function setConstantLocal(edit context: SimdGuardContext, name: String, value: Option<Int128>) effects [alloc]
+  do
+    for index in 0..listLength(context.names)
+      if listGet(context.names, index) == name
+        match value
+          case Some(number)
+            listSet(edit context.values, index, number)
+            listSet(edit context.active, index, true)
+          case None
+            listSet(edit context.active, index, false)
+        end
+        return
+      end
+    end
+    match value
+      case Some(number)
+        listPush(edit context.names, name)
+        listPush(edit context.values, number)
+        listPush(edit context.active, true)
+      case None
+    end
+  end
+
+  private function lookupConstantLocal(context: SimdGuardContext, name: String) returns Option<Int128>
+  do
+    for index in 0..listLength(context.names)
+      if listGet(context.names, index) == name and listGet(context.active, index)
+        return Some(listGet(context.values, index))
+      end
+    end
+    return None
+  end
+
+  private function clearAllConstants(edit context: SimdGuardContext) effects [alloc]
+  do
+    for index in 0..listLength(context.active)
+      listSet(edit context.active, index, false)
+    end
+  end
+
+  private function simdLaneLimit(symbol: String, targetType: MirType) returns Int
+  do
+    if not isSimdOperation(symbol) or not simdOperationFallible(symbol)
+      return 0
+    end
+    return match targetType
+      case MirTypeRecord(name)
+        simdLaneCount(name)
+      case MirTypeContainer(name, _)
+        simdLaneCount(name)
+      else
+        0
+    end
+  end
+
+  private function unwrapWideningLane(lane: MirExpression) returns MirExpression effects [alloc]
+  do
+    let candidate = match lane.kind
+      case MirExpressionCast(operandBox)
+        unbox(operandBox)
+      case MirExpressionRuntime(symbol, arguments, _)
+        match arguments
+          case MirCons(head, tailBox)
+            let noMore: MirSeq<MirExpression> = MirNil
+            if symbol == rawSpelling(RawCast) and unbox(tailBox) == noMore
+              unbox(head)
+            else
+              lane
+            end
+          case MirNil
+            lane
+        end
+      else
+        lane
+    end
+    return match candidate.valueType
+      case MirTypeInteger(_)
+        candidate
+      else
+        lane
+    end
+  end
+
+  private function constantLaneNumber(context: SimdGuardContext, lane: MirExpression) returns Option<Int128> effects [alloc]
+  do
+    let unwrapped = unwrapWideningLane(lane)
+    return match unwrapped.kind
+      case MirExpressionInteger(number)
+        Some(number)
+      case MirExpressionLocal(name)
+        lookupConstantLocal(context, name)
+      case MirExpressionUnary(MirOperatorNegate, operand)
+        match constantLaneNumber(context, unbox(operand))
+          case Some(number)
+            Some(-number)
+          case None
+            None
+        end
+      else
+        None
+    end
+  end
+
+  private function guardSimdValues(edit state: RewriteState, edit context: SimdGuardContext, values: MirSeq<MirExpression>) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    return match values
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let first = guardSimdExpression(edit state, edit context, unbox(head))
+        MirCons(own(first), own(guardSimdValues(edit state, edit context, unbox(tail))))
+    end
+  end
+
+  private function guardSimdFields(edit state: RewriteState, edit context: SimdGuardContext, fields: MirSeq<MirFieldInitializer>) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    return match fields
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let item = unbox(head)
+        let nextValue = guardSimdExpression(edit state, edit context, item.value)
+        MirCons(own(MirFieldInitializer(item.name, nextValue)), own(guardSimdFields(edit state, edit context, unbox(tail))))
+    end
+  end
+
+  private function guardSimdArguments(edit state: RewriteState, edit context: SimdGuardContext, arguments: MirSeq<MirArgument>) returns MirSeq<MirArgument>
+    effects [alloc]
+  do
+    return match arguments
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let updated = match unbox(head)
+          case MirArgumentValue(value)
+            MirArgumentValue(guardSimdExpression(edit state, edit context, value))
+          case MirArgumentPlace(place)
+            match place
+              case PlaceLocal(name, _)
+                setConstantLocal(edit context, name, None)
+              else
+                clearAllConstants(edit context)
+            end
+            MirArgumentPlace(place)
+        end
+        MirCons(own(updated), own(guardSimdArguments(edit state, edit context, unbox(tail))))
+    end
+  end
+
+  private function materializeLane(edit state: RewriteState, edit context: SimdGuardContext, value: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    return match value.kind
+      case MirExpressionLocal(_)
+        value
+      case MirExpressionInteger(_)
+        value
+      else
+        let name = "$simd_lane." + integerText(context.serial)
+        context.serial = context.serial + 1
+        emitStatement(edit state, MirLet(name: name, valueType: value.valueType, value: value))
+        mirExpressionOf(MirExpressionLocal(name: name), value.valueType)
+    end
+  end
+
+  private function rewriteSimdRuntime(edit state: RewriteState, edit context: SimdGuardContext, value: MirExpression) returns MirExpressionKind
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let rewritten = guardSimdValues(edit state, edit context, arguments)
+        match rewritten
+          case MirCons(targetBox, restBox)
+            let limit = simdLaneLimit(symbol, unbox(targetBox).valueType)
+            if limit <= 0
+              return MirExpressionRuntime(symbol, rewritten, false)
+            end
+            match unbox(restBox)
+              case MirCons(laneBox, tailBox)
+                let lane = unbox(laneBox)
+                match constantLaneNumber(context, lane)
+                  case Some(constantLane)
+                    if constantLane < 0 or constantLane >= limit as Int128
+                      state.error = ErrorLocalOutOfRange
+                    end
+                    return MirExpressionRuntime(symbol, rewritten, false)
+                  case None
+                    let laneLocal = materializeLane(edit state, edit context, unwrapWideningLane(lane))
+                    let upper = predicate(MirOperatorGreaterEqual, laneLocal, integerOf(laneLocal.valueType, limit as Int128))
+                    let condition = match laneLocal.valueType
+                      case MirTypeInteger(width)
+                        if mirIntegerSigned(width)
+                          predicate(MirOperatorOr, predicate(MirOperatorLess, laneLocal, integerOf(laneLocal.valueType, 0)), upper)
+                        else
+                          upper
+                        end
+                      else
+                        state.error = ErrorTypeMismatch
+                        upper
+                    end
+                    emitStatement(edit state, MirTrapIf(condition, Bounds, "simd_lane"))
+                    let passedLane = if laneLocal.valueType == lane.valueType
+                      laneLocal
+                    else
+                      rawOperation(RawCast, singletonSequence(laneLocal), lane.valueType)
+                    end
+                    return MirExpressionRuntime(symbol, MirCons(targetBox, own(MirCons(own(passedLane), tailBox))), false)
+                end
+              case MirNil
+                return MirExpressionRuntime(symbol, rewritten, false)
+            end
+          case MirNil
+            return MirExpressionRuntime(symbol, rewritten, false)
+        end
+      else
+        return value.kind
+    end
+  end
+
+  private function guardSimdExpression(edit state: RewriteState, edit context: SimdGuardContext, value: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    let kind = match value.kind
+      case MirExpressionField(base, field)
+        MirExpressionField(own(guardSimdExpression(edit state, edit context, unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        MirExpressionArrayLiteral(guardSimdValues(edit state, edit context, elements))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(guardSimdExpression(edit state, edit context, unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        let nextLeft = guardSimdExpression(edit state, edit context, unbox(left))
+        MirExpressionBinary(operator, own(nextLeft), own(guardSimdExpression(edit state, edit context, unbox(right))))
+      case MirExpressionCast(operand)
+        MirExpressionCast(own(guardSimdExpression(edit state, edit context, unbox(operand))))
+      case MirExpressionRotate(direction, operand, count)
+        let nextOperand = guardSimdExpression(edit state, edit context, unbox(operand))
+        MirExpressionRotate(direction, own(nextOperand), own(guardSimdExpression(edit state, edit context, unbox(count))))
+      case MirExpressionBitCount(operator, operand)
+        MirExpressionBitCount(operator, own(guardSimdExpression(edit state, edit context, unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        let nextLeft = guardSimdExpression(edit state, edit context, unbox(left))
+        MirExpressionWrapping(operator, own(nextLeft), own(guardSimdExpression(edit state, edit context, unbox(right))))
+      case MirExpressionFloatMath(operator, arguments)
+        MirExpressionFloatMath(operator, guardSimdValues(edit state, edit context, arguments))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, guardSimdFields(edit state, edit context, fields))
+      case MirExpressionVariant(name, tag, fields)
+        MirExpressionVariant(name, tag, guardSimdFields(edit state, edit context, fields))
+      case MirExpressionArrayGet(array, index)
+        let nextArray = guardSimdExpression(edit state, edit context, unbox(array))
+        MirExpressionArrayGet(own(nextArray), own(guardSimdExpression(edit state, edit context, unbox(index))))
+      case MirExpressionView(operator, arguments)
+        MirExpressionView(operator, guardSimdValues(edit state, edit context, arguments))
+      case MirExpressionCall(callee, arguments)
+        MirExpressionCall(callee, guardSimdArguments(edit state, edit context, arguments))
+      case MirExpressionOwnNew(operand)
+        MirExpressionOwnNew(own(guardSimdExpression(edit state, edit context, unbox(operand))))
+      case MirExpressionUnbox(boxed, consumeBox)
+        MirExpressionUnbox(own(guardSimdExpression(edit state, edit context, unbox(boxed))), consumeBox)
+      case MirExpressionDeepClone(operand)
+        MirExpressionDeepClone(own(guardSimdExpression(edit state, edit context, unbox(operand))))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        if isSimdOperation(symbol) and simdOperationFallible(symbol)
+          rewriteSimdRuntime(edit state, edit context, value)
+        else
+          MirExpressionRuntime(symbol, guardSimdValues(edit state, edit context, arguments), checkError)
+        end
+      else
+        return value
+    end
+    return mirExpressionOf(kind, value.valueType)
+  end
+
+  private function guardSimdArms(edit state: RewriteState, edit context: SimdGuardContext, arms: MirSeq<MirArm>) returns MirSeq<MirArm>
+    effects [alloc]
+  do
+    return match arms
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let arm = unbox(head)
+        clearAllConstants(edit context)
+        let body = guardSimdBlock(edit state, edit context, arm.body)
+        clearAllConstants(edit context)
+        MirCons(own(MirArm(arm.pattern, body)), own(guardSimdArms(edit state, edit context, unbox(tail))))
+    end
+  end
+
+  private function prependChecks(checks: MirSeq<MirStatement>, tail: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return match checks
+      case MirNil
+        tail
+      case MirCons(head, rest)
+        MirCons(head, own(prependChecks(unbox(rest), tail)))
+    end
+  end
+
+  private function guardSimdBlock(edit state: RewriteState, edit context: SimdGuardContext, statements: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    let savedPending = state.pending
+    state.pending = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              let nextValue = guardSimdExpression(edit state, edit context, value)
+              let knownLane = constantLaneNumber(context, nextValue)
+              setConstantLocal(edit context, name, knownLane)
+              MirLet(name, valueType, nextValue)
+            case MirAssign(place, value)
+              let nextValue = guardSimdExpression(edit state, edit context, value)
+              match place
+                case PlaceLocal(name, _)
+                  let knownLane = constantLaneNumber(context, nextValue)
+                  setConstantLocal(edit context, name, knownLane)
+                else
+                  clearAllConstants(edit context)
+              end
+              MirAssign(place, nextValue)
+            case MirArraySet(place, index, value)
+              let nextIndex = guardSimdExpression(edit state, edit context, index)
+              MirArraySet(place, nextIndex, guardSimdExpression(edit state, edit context, value))
+            case MirIf(condition, thenBody, elseBody)
+              let nextCondition = guardSimdExpression(edit state, edit context, condition)
+              clearAllConstants(edit context)
+              let nextThen = guardSimdBlock(edit state, edit context, thenBody)
+              clearAllConstants(edit context)
+              let nextElse = guardSimdBlock(edit state, edit context, elseBody)
+              clearAllConstants(edit context)
+              MirIf(nextCondition, nextThen, nextElse)
+            case MirWhile(condition, body)
+              clearAllConstants(edit context)
+              let savedBefore = state.pending
+              state.pending = MirNil
+              let nextCondition = guardSimdExpression(edit state, edit context, condition)
+              let conditionChecks = orderedMir(state.pending)
+              state.pending = savedBefore
+              let nextBody = guardSimdBlock(edit state, edit context, body)
+              clearAllConstants(edit context)
+              match conditionChecks
+                case MirNil
+                  MirWhile(nextCondition, nextBody)
+                case MirCons(_, _)
+                  let exitIf = MirIf(predicate(MirOperatorNotEqual, nextCondition, mirExpressionOf(MirExpressionBool(true), MirTypeBool)), singletonSequence(MirBreak), MirNil)
+                  MirWhile(mirExpressionOf(MirExpressionBool(true), MirTypeBool), prependChecks(conditionChecks, MirCons(own(exitIf), own(nextBody))))
+              end
+            case MirForRange(name, valueType, start, finish, body)
+              let nextStart = guardSimdExpression(edit state, edit context, start)
+              let nextFinish = guardSimdExpression(edit state, edit context, finish)
+              clearAllConstants(edit context)
+              let nextBody = guardSimdBlock(edit state, edit context, body)
+              clearAllConstants(edit context)
+              MirForRange(name, valueType, nextStart, nextFinish, nextBody)
+            case MirMatch(scrutinee, arms)
+              let nextScrutinee = guardSimdExpression(edit state, edit context, scrutinee)
+              MirMatch(nextScrutinee, guardSimdArms(edit state, edit context, arms))
+            case MirReturn(Some(value))
+              MirReturn(Some(guardSimdExpression(edit state, edit context, value)))
+            case MirExpressionStatement(value)
+              MirExpressionStatement(guardSimdExpression(edit state, edit context, value))
+            case MirTrapIf(condition, code, origin)
+              MirTrapIf(guardSimdExpression(edit state, edit context, condition), code, origin)
+            case other
+              other
+          end
+          emitStatement(edit state, updated)
+          cursor = unbox(tail)
+      end
+    end
+    let result = orderedMir(state.pending)
+    state.pending = savedPending
+    return result
+  end
+
+  function lowerSimdLaneChecks(edit state: RewriteState, routines: MirSeq<MirFunction>) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    return match routines
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let routine = unbox(head)
+        var context = SimdGuardContext(listNew(), listNew(), listNew(), 0)
+        let updated = MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, guardSimdBlock(edit state, edit context, routine.body), routine.span)
+        MirCons(own(updated), own(lowerSimdLaneChecks(edit state, unbox(tail))))
+    end
+  end
+end
