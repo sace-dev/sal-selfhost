@@ -1,0 +1,380 @@
+namespace shell.symbol_parallel
+  use types::mir
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use ir::pipeline
+
+  use ir::verify_state
+
+  use util::text
+
+  private record ParallelRoutineOutput
+    routineIndex: Int
+    routine: LlvmRoutine
+    failure: String
+  end
+
+  private record RoutineEmissionBatch
+    routines: List<LlvmRoutine>
+    failure: String
+  end
+
+  private record RoutineCollection
+    expectedCount: Int
+    collectedCount: Int
+    routines: List<LlvmRoutine>
+    failures: List<String>
+  end
+
+  -- Collected shard outputs checked for completeness before reporting success.
+  record ShardCollection
+    workerCount: Int
+    expectedCount: Int
+    collectedCount: Int
+    texts: List<String>
+    failures: List<String>
+  end
+
+  private record RoutineDispatch
+    template: LlvmIndex
+    options: LlvmOutput
+    certified: Option<NativeCertifiedRoutineRequest>
+    workerCount: Int
+  end
+
+  private record ParallelShardConfig
+    options: LlvmOutput
+    certified: Option<NativeCertifiedRoutineRequest>
+    workerCount: Int
+  end
+
+  private function emptyRoutineSlot() returns LlvmRoutine effects [alloc]
+  do
+    return LlvmRoutine("", "", "", listNew())
+  end
+
+  private function emitIndexedRoutine(
+    dispatch: RoutineDispatch,
+    boxed: Own<MirFunction>,
+    routineIndex: Int
+  ) returns ParallelRoutineOutput
+    effects [alloc]
+  do
+    let routine = match dispatch.certified
+      case None
+        unbox(boxed)
+      case Some(routineRequest)
+        let name = unbox(boxed).name
+        match verifyNativeRoutineCertified(routineRequest, boxed)
+          case None
+            return ParallelRoutineOutput(routineIndex, emptyRoutineSlot(), "MIR verification failed for " + name)
+          case Some(verified)
+            verified
+        end
+    end
+    let outcome = emitLlvmRoutine(dispatch.template, routine, dispatch.options)
+    let failure = if listLength(outcome.errors) > 0
+      joinText(outcome.errors, "\n")
+    else
+      ""
+    end
+    return ParallelRoutineOutput(routineIndex, outcome.routine, failure)
+  end
+
+  private function finishRoutineCollection(collection: RoutineCollection) returns RoutineEmissionBatch effects [alloc]
+  do
+    if collection.collectedCount != collection.expectedCount
+      return RoutineEmissionBatch(listNew(), "parallel routine worker did not complete")
+    end
+    for index in 0..collection.expectedCount
+      let problem = listGet(collection.failures, index)
+      if problem != ""
+        return RoutineEmissionBatch(listNew(), problem)
+      end
+    end
+    return RoutineEmissionBatch(collection.routines, "")
+  end
+
+  private function emitRoutinesActive(functions: List<Own<MirFunction>>, dispatch: RoutineDispatch) returns RoutineEmissionBatch
+    effects [alloc, concurrent]
+  do
+    let count = listLength(functions)
+    var ordered: List<LlvmRoutine> = listNew()
+    var failures: List<String> = listNew()
+    for _ in 0..count
+      listPush(edit ordered, emptyRoutineSlot())
+      listPush(edit failures, "")
+    end
+    if dispatch.workerCount <= 1
+      for routineIndex in 0..count
+        let item = emitIndexedRoutine(dispatch, listGet(functions, routineIndex), routineIndex)
+        listSet(edit ordered, item.routineIndex, item.routine)
+        listSet(edit failures, item.routineIndex, item.failure)
+      end
+      return finishRoutineCollection(RoutineCollection(count, count, ordered, failures))
+    end
+    let channel = sal_rt_chan_new(count)
+    var sender: ChannelSender<Own<ParallelRoutineOutput>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<ParallelRoutineOutput>> = ChannelReceiver(handle: channel)
+    var collected = 0
+    scope group do
+      for workerSlot in 0..dispatch.workerCount
+        var workerSender = cloneParallelSender(edit sender)
+        spawn(edit group, take workerSender) do
+          var routineIndex = workerSlot
+          while routineIndex < count
+            let produced = own(emitIndexedRoutine(dispatch, listGet(functions, routineIndex), routineIndex))
+            select
+              case send(edit workerSender, take produced)
+              case closed
+                break
+              case cancelled
+                break
+            end
+            routineIndex = routineIndex + dispatch.workerCount
+          end
+          closeParallelSender(take workerSender)
+        end
+      end
+      closeParallelSender(take sender)
+      while collected < count
+        select
+          case recv(edit receiver) => boxed
+            let item = unbox(boxed)
+            listSet(edit ordered, item.routineIndex, item.routine)
+            listSet(edit failures, item.routineIndex, item.failure)
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeParallelReceiver(take receiver)
+    return finishRoutineCollection(RoutineCollection(count, collected, ordered, failures))
+  end
+
+  private function renderOneShard(template: LlvmIndex, plan: LlvmShardPlan, shardIndex: Int) returns ParallelShardOutput
+    effects [alloc]
+  do
+    var local = indexedBuilder(template, "")
+    let isSharded = plan.sections.shardCount > 1
+    let rendered = renderLlvmShard(edit local, plan, LlvmShard(shardIndex, isSharded))
+    let failure = if listLength(local.errors) > 0
+      joinText(local.errors, "\n")
+    else
+      ""
+    end
+    return ParallelShardOutput(shardIndex, bytesToString(rendered), failure)
+  end
+
+  -- Fails closed if any shard worker exited early before delivering all expected shards.
+  function finishShardCollection(collection: ShardCollection) returns ParallelShardReport effects [alloc]
+  do
+    if collection.collectedCount != collection.expectedCount
+      return ParallelShardReport(collection.workerCount, listNew(), "", "parallel shard worker did not complete")
+    end
+    for index in 0..collection.expectedCount
+      let problem = listGet(collection.failures, index)
+      if problem != ""
+        return ParallelShardReport(collection.workerCount, listNew(), "", problem)
+      end
+    end
+    var combined = bytesNew()
+    for index in 0..collection.expectedCount
+      appendLlvmText(edit combined, listGet(collection.texts, index))
+    end
+    return ParallelShardReport(collection.workerCount, collection.texts, bytesToString(combined), "")
+  end
+
+  private function renderShardsActive(template: LlvmIndex, plan: LlvmShardPlan, workerCount: Int) returns ParallelShardReport
+    effects [alloc, concurrent]
+  do
+    let shardCount = plan.sections.shardCount
+    var orderedTexts: List<String> = listNew()
+    var orderedFailures: List<String> = listNew()
+    for _ in 0..shardCount
+      listPush(edit orderedTexts, "")
+      listPush(edit orderedFailures, "")
+    end
+    if workerCount <= 1
+      for shardIndex in 0..shardCount
+        let item = renderOneShard(template, plan, shardIndex)
+        listSet(edit orderedTexts, item.shardIndex, item.llvmText)
+        listSet(edit orderedFailures, item.shardIndex, item.failure)
+      end
+      return finishShardCollection(ShardCollection(1, shardCount, shardCount, orderedTexts, orderedFailures))
+    end
+    let channel = sal_rt_chan_new(shardCount)
+    var sender: ChannelSender<Own<ParallelShardOutput>> = ChannelSender(handle: channel)
+    var receiver: ChannelReceiver<Own<ParallelShardOutput>> = ChannelReceiver(handle: channel)
+    var collected = 0
+    scope group do
+      for workerSlot in 0..workerCount
+        var workerSender = cloneParallelSender(edit sender)
+        spawn(edit group, take workerSender) do
+          var shardIndex = workerSlot
+          while shardIndex < shardCount
+            let rendered = own(renderOneShard(template, plan, shardIndex))
+            select
+              case send(edit workerSender, take rendered)
+              case closed
+                break
+              case cancelled
+                break
+            end
+            shardIndex = shardIndex + workerCount
+          end
+          closeParallelSender(take workerSender)
+        end
+      end
+      closeParallelSender(take sender)
+      while collected < shardCount
+        select
+          case recv(edit receiver) => boxed
+            let item = unbox(boxed)
+            listSet(edit orderedTexts, item.shardIndex, item.llvmText)
+            listSet(edit orderedFailures, item.shardIndex, item.failure)
+            collected = collected + 1
+          case closed
+            break
+          case cancelled
+            break
+        end
+      end
+    end
+    closeParallelReceiver(take receiver)
+    return finishShardCollection(ShardCollection(workerCount, shardCount, collected, orderedTexts, orderedFailures))
+  end
+
+  private function buildEntryWrapper(
+    template: LlvmIndex,
+    functions: List<Own<MirFunction>>,
+    entryName: String
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    if entryName == ""
+      return Ok("")
+    end
+    for index in 0..listLength(functions)
+      let routine = unbox(listGet(functions, index))
+      if routine.name == entryName
+        var entryBuilder = indexedBuilder(template, "")
+        let wrapper = llvmMain(edit entryBuilder, routine)
+        if listLength(entryBuilder.errors) > 0
+          return Err(joinText(entryBuilder.errors, "\n"))
+        end
+        return Ok(wrapper)
+      end
+    end
+    return Err("unknown entry " + entryName)
+  end
+
+  private function finalizeNoaliasReport(
+    module: MirModule,
+    options: LlvmOutput,
+    report: ParallelShardReport
+  ) returns ParallelShardReport
+    effects [alloc]
+  do
+    if report.failure != "" or not options.emitNoalias or options.shardCount > 1
+      return report
+    end
+    let validated = validateNoaliasSingleShard(module, options, report.combinedIr)
+    var updatedTexts = listClone(report.shardTexts)
+    if listLength(updatedTexts) == 1
+      listSet(edit updatedTexts, 0, validated)
+    end
+    return ParallelShardReport(report.workerCount, updatedTexts, validated, "")
+  end
+
+  private function largerWorkerCount(firstCount: Int, secondCount: Int) returns Int
+  do
+    if firstCount > secondCount
+      return firstCount
+    end
+    return secondCount
+  end
+
+  private function runParallelShardPipeline(
+    module: MirModule,
+    entryName: String,
+    config: ParallelShardConfig
+  ) returns ParallelShardReport
+    effects [alloc, concurrent, ffi]
+  do
+    let prepared = prepareLlvmSections(module, config.options)
+    if listLength(prepared.errors) > 0
+      return ParallelShardReport(1, listNew(), "", joinText(prepared.errors, "\n"))
+    end
+    let functions = flattenMirFunctions(module.functions)
+    let shardCount = if config.options.shardCount > 0
+      config.options.shardCount
+    else
+      1
+    end
+    let routineWorkers = clampWorkerCount(config.workerCount, listLength(functions))
+    let shardWorkers = clampWorkerCount(config.workerCount, shardCount)
+    let poolWorkers = largerWorkerCount(routineWorkers, shardWorkers)
+    let ownsScheduler = acquireParallelScheduler(poolWorkers)
+    let dispatch = RoutineDispatch(prepared.template, config.options, config.certified, routineWorkers)
+    let batch = emitRoutinesActive(functions, dispatch)
+    if batch.failure != ""
+      releaseParallelScheduler(ownsScheduler)
+      return ParallelShardReport(poolWorkers, listNew(), "", batch.failure)
+    end
+    let wrapper = match buildEntryWrapper(prepared.template, functions, entryName)
+      case Err(problem)
+        releaseParallelScheduler(ownsScheduler)
+        return ParallelShardReport(poolWorkers, listNew(), "", problem)
+      case Ok(text)
+        text
+    end
+    var sections = prepared.sections
+    sections.entryName = entryName
+    sections.wrapper = wrapper
+    let plan = planLlvmShards(sections, batch.routines)
+    var report = renderShardsActive(prepared.template, plan, shardWorkers)
+    releaseParallelScheduler(ownsScheduler)
+    report.workerCount = poolWorkers
+    return finalizeNoaliasReport(module, config.options, report)
+  end
+
+  -- Emits all MIR routines and renders all LLVM shards in parallel using SAL `scope`/`spawn`,
+  -- collecting both routines and shards strictly in deterministic index order.
+  function emitModuleShardsParallel(
+    module: MirModule,
+    entryName: String,
+    request: ParallelEmitRequest
+  ) returns ParallelShardReport
+    effects [alloc, concurrent, ffi]
+  do
+    return runParallelShardPipeline(module, entryName, ParallelShardConfig(request.options, None, request.workerCount))
+  end
+
+  -- Runs certified MIR verification, routine lowering, and shard assembly in parallel via `scope`/`spawn`,
+  -- matching serial `emitCertifiedLlvmDebugShards` (non-debug) byte-for-byte.
+  function emitCertifiedShardsParallel(
+    module: MirModule,
+    entryName: String,
+    request: ParallelCertifiedEmitRequest
+  ) returns ParallelShardReport
+    effects [alloc, concurrent, ffi]
+  do
+    if request.verifyMode != VerifyDisabled and not ir::verify::verifyNativeDeclarations(module)
+      return ParallelShardReport(1, listNew(), "", "the compiler made declarations that contradict each other")
+    end
+    let signatures = ir::verify_calls::callableSignatures(module.functions, module.externs)
+    let declarations = NativeDeclarations(signatures, ir::mir_util::indexChoices(module.choices), ir::mir_util::indexRecords(module.records))
+    let routineRequest = NativeCertifiedRoutineRequest(declarations, request.certificates, request.verifyMode)
+    let config = ParallelShardConfig(request.options, Some(routineRequest), request.workerCount)
+    return runParallelShardPipeline(module, entryName, config)
+  end
+end

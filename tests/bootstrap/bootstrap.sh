@@ -205,10 +205,7 @@ clear_stage() {
 link_stage() {
     local folder=$1 opt_flag=${2:--O2} stage_lto=${3-$lto} used_dir=""
     if [[ -n $obj_cache ]]; then
-        mkdir -p "$obj_cache"
-        used_dir="$work/used_${folder##*/}"
-        rm -rf "$used_dir"
-        mkdir -p "$used_dir"
+        used_dir="$work/used_${folder##*/}"; rm -rf "$used_dir"; mkdir -p "$obj_cache" "$used_dir"
     fi
     # Stable basenames keep stage and scratch paths out of ThinLTO module IDs.
     printf '%s\n' "$folder"/*.ll "$bridge" | xargs -P "$jobs" -n 1 bash -c '
@@ -241,7 +238,9 @@ link_stage() {
         esac
     ' _ "$stage_lto" "$opt_flag" "$folder" "$obj_cache" "$used_dir" \
         "${clang_ver}|${host_triple}|${opt_flag}|${stage_lto}" "$hash_tool"
-    (cd "$folder" && clang ${stage_lto:+"$stage_lto"} ${linker:+"$linker"} "$opt_flag" -pthread ./*.o -lm -o compiler)
+    local lto_cache=()
+    [[ $stage_lto == -flto=thin && ${#thinlto_cache[@]} -gt 0 ]] && lto_cache=("${thinlto_cache[@]}")
+    (cd "$folder" && clang ${stage_lto:+"$stage_lto"} ${linker:+"$linker"} "${lto_cache[@]+"${lto_cache[@]}"}" "$opt_flag" -pthread ./*.o -lm -o compiler)
 }
 split_shards() {
     awk -v count="$shards" -v folder="$1" '
@@ -374,27 +373,19 @@ SAL
     echo "LLVM -O2 list match probe passed (100% pure-SAL runtime)"
 }
 
-clear_stage sal3
-clear_stage sal4
+clear_stage sal3; clear_stage sal4
 list_sources > "$work/sources"
-sources=()
-while IFS= read -r path; do
-    sources+=("$path")
-done < "$work/sources"
+sources=(); while IFS= read -r path; do sources+=("$path"); done < "$work/sources"
 
 # Probe a real link. A compiler accepting -flto may lack a linker plugin.
-lto=
-linker=
+lto=; linker=; thinlto_cache=()
 jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN || echo 1)
 shards=${SAL_LLVM_SHARDS:-64}
 [[ $shards =~ ^[1-9][0-9]*$ ]] || die "SAL_LLVM_SHARDS must be a positive integer"
 for candidate in -fuse-ld=lld ""; do
     for mode in -flto=thin -flto; do
-        if clang -Werror "$mode" ${candidate:+"$candidate"} -x c - -o "$work/probe" \
-            <<< 'int main(void) { return 0; }' >/dev/null 2>&1; then
-            lto=$mode
-            linker=$candidate
-            break 2
+        if clang -Werror "$mode" ${candidate:+"$candidate"} -x c - -o "$work/probe" <<< 'int main(void) { return 0; }' >/dev/null 2>&1; then
+            lto=$mode; linker=$candidate; break 2
         fi
     done
 done
@@ -402,34 +393,33 @@ if [[ -z $linker ]] && clang -Werror -fuse-ld=lld -x c - -o "$work/probe" <<< "i
     linker=-fuse-ld=lld
 fi
 clang_ver=$(clang --version | head -n 1)
-hash_tool=sha256sum
-if ! command -v sha256sum >/dev/null 2>&1; then
-    hash_tool="shasum -a 256"
+hash_tool="shasum -a 256"; command -v sha256sum >/dev/null 2>&1 && hash_tool=sha256sum
+if [[ -n $obj_cache ]]; then
+    obj_cache=$(mkdir -p "$obj_cache" && cd "$obj_cache" && pwd)
+    thinlto_policy="prune_interval=0s:cache_size_bytes=200m:prune_after=1h"
+    if [[ $lto == -flto=thin && $linker == -fuse-ld=lld ]] && \
+        clang -Werror -flto=thin -fuse-ld=lld -Wl,--thinlto-cache-dir="$work/thinlto_probe" -Wl,--thinlto-cache-policy="$thinlto_policy" \
+            -x c - -o "$work/probe" <<< "int main(void) { return 0; }" >/dev/null 2>&1; then
+        mkdir -p "$obj_cache/thinlto"
+        thinlto_cache=(-Wl,--thinlto-cache-dir="$obj_cache/thinlto" -Wl,--thinlto-cache-policy="$thinlto_policy")
+    fi
 fi
-echo "Bootstrap optimization: -O2 ${lto:-without LTO} $linker${obj_cache:+ (obj-cache: $obj_cache)}"
+echo "Bootstrap optimization: -O2 ${lto:-without LTO} $linker${obj_cache:+ (obj-cache: $obj_cache)}${thinlto_cache:+ (thinlto-cache)}"
 
 compiler=$seed
-if ! can_emit_slab "$compiler"; then
-    die "Seed cannot emit all pure-SAL runtime ABIs (${abi_modules[*]}); C fallback was removed. Use a current sal3 binary."
-fi
+can_emit_slab "$compiler" || die "Seed cannot emit all pure-SAL runtime ABIs (${abi_modules[*]}); C fallback was removed. Use a current sal3 binary."
 if $fast_stage1; then
-    clear_stage sal2
-    build_stage "$compiler" sal2 -O1 ""
-    compiler=./build/sal2
+    clear_stage sal2; build_stage "$compiler" sal2 -O1 ""; compiler=./build/sal2
 fi
 build_stage "$compiler" sal3
-if $fast_stage1; then
-    clear_stage sal2
-fi
+$fast_stage1 && clear_stage sal2
 build_stage ./build/sal3 sal4
 # The seed may be older than the code generator in this tree. Then only sal4 is
 # what this tree makes of itself, so it takes the place of sal3.
 if ! same_modules sal3 sal4; then
     echo "The seed generates other code than this tree: building one more generation"
     clear_stage sal3
-    for suffix in "" .o .ll _shards; do
-        if [[ -e build/sal4$suffix ]]; then mv "build/sal4$suffix" "build/sal3$suffix"; fi
-    done
+    for suffix in "" .o .ll _shards; do [[ -e build/sal4$suffix ]] && mv "build/sal4$suffix" "build/sal3$suffix"; done
     build_stage ./build/sal3 sal4
 fi
 compare_stages sal3 sal4

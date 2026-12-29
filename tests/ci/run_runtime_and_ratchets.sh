@@ -18,6 +18,10 @@ echo "=== Pure-SAL anti-entropy ratchets ==="
 mapfile -d "" -t deps < <(find types kernels util diag frontend pkg ir prove runtime/abi.sal backends/caps.sal backends/vm backends/formal backends/wasm backends/text backends/hosts backends/devices backends/llvm shell/proc.sal shell/cli_args.sal shell/cli_validate.sal shell/emit_targets.sal stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path -name "*.sal" ! -name "*_tests.sal" ! -path "backends/llvm/*_verify.sal" -print0 | sort -z)
 ./build/sal3 test --native --filter shell::native_ratchets_tests:: "${deps[@]}" shell/native_ratchets_tests.sal shell/native_ratchets_abi_tests.sal
 
+echo "=== Pure-SAL AST style & naming checker ==="
+mapfile -d "" -t style_deps < <(find types kernels util diag frontend/flat -name "*.sal" ! -name "*_tests.sal" ! -name "recorded_syntax.sal" ! -name "record_kit.sal" ! -name "test_kit.sal" -print0 | sort -z)
+./build/sal3 test --native --filter shell::native_style_tests:: "${style_deps[@]}" shell/native_style_tests.sal
+
 echo "=== Differential parity and fuzz suite ==="
 python3 tests/parity/run_parity.py
 

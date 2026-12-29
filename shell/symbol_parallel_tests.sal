@@ -1,0 +1,197 @@
+namespace shell.symbol_parallel_tests
+  use backends::caps
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::verify_raw
+
+  use ir::verify_state
+
+  use shell::native_entry
+
+  use shell::symbol_parallel
+
+  use shell::symbol_cache
+
+  use types::mir
+
+  use util::text
+
+  private function generateMultiShardSource(routineCount: Int) returns String effects [alloc]
+  do
+    var chunks: List<String> = listNew()
+    listPush(edit chunks, "record MetricPair\n  firstValue: Int\n  secondValue: Int\nend\n")
+    for index in 0..routineCount
+      let name = "computeMetric" + integerText(index)
+      let helper = if index > 0
+        "computeMetric" + integerText(index - 1) + "(seed, label)"
+      else
+        "seed + stringLength(label)"
+      end
+      let line = "function " + name + "(seed: Int, label: String) returns Int\ndo\n  let pair = MetricPair(seed + " + integerText(index + 1) + ", " + helper + ")\n  return pair.firstValue + pair.secondValue\nend\n"
+      listPush(edit chunks, line)
+    end
+    let entryLine = "function appMain() returns Int\ndo\n  return computeMetric" + integerText(routineCount - 1) + "(7, \"phase2-parallel-shard-parity\")\nend\n"
+    listPush(edit chunks, entryLine)
+    return joinText(chunks, "\n")
+  end
+
+  private function lowerProgramSource(source: String, entryName: String) returns MirModule effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("parallel_probe.sal", source))
+    var program = checkFlatSources(files, false)
+    assertEq(listLength(program.diagnostics), 0)
+    var entries: List<String> = listNew()
+    if entryName != ""
+      listPush(edit entries, entryName)
+    end
+    let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    assertEq(listLength(lowered.errors), 0)
+    return lowered.module
+  end
+
+  test "Phase 2.1: parallel routine and shard emission matches serial emitLlvmShards byte-for-byte" effects [alloc, concurrent, ffi]
+  do
+    let source = generateMultiShardSource(48)
+    let module = lowerProgramSource(source, "appMain")
+    let options = LlvmOutput("arm64-apple-macosx14.0.0", 16, false, false)
+    let serial = emitLlvmShards(module, "appMain", options)
+    assertEq(listLength(serial.errors), 0)
+    let single = emitModuleShardsParallel(module, "appMain", ParallelEmitRequest(options, 1))
+    let parallel = emitModuleShardsParallel(module, "appMain", ParallelEmitRequest(options, 4))
+    assertEq(single.failure, "")
+    assertEq(parallel.failure, "")
+    assertEq(single.workerCount, 1)
+    assertEq(parallel.workerCount, 4)
+    assertEq(listLength(single.shardTexts), 16)
+    assertEq(listLength(parallel.shardTexts), 16)
+    for shardIndex in 0..16
+      assertEq(listGet(parallel.shardTexts, shardIndex), listGet(single.shardTexts, shardIndex))
+    end
+    assertEq(single.combinedIr, serial.llvmText)
+    assertEq(parallel.combinedIr, serial.llvmText)
+    assert(containsText(parallel.combinedIr, "define i32 @main()"))
+  end
+
+  test "Phase 2.1: emitCertifiedShardsParallel matches serial emitCertifiedLlvmDebugShards byte-for-byte" effects [alloc, concurrent, ffi]
+  do
+    let source = generateMultiShardSource(24)
+    let module = lowerProgramSource(source, "appMain")
+    let options = LlvmOutput("x86_64-pc-linux-gnu", 8, false, false)
+    let debugOptions = LlvmDebugOutput(options.triple, options.shardCount, options.callsRuntime, options.emitNoalias, false, listNew(), "")
+    let certificates = emptyCertifiedRawTable()
+    let serial = emitCertifiedLlvmDebugShards(module, "appMain", LlvmCertifiedDebugOutput(debugOptions, certificates, VerifyStandard))
+    assertEq(listLength(serial.errors), 0)
+    let single = emitCertifiedShardsParallel(module, "appMain", ParallelCertifiedEmitRequest(options, certificates, VerifyStandard, 1))
+    let parallel = emitCertifiedShardsParallel(module, "appMain", ParallelCertifiedEmitRequest(options, certificates, VerifyStandard, 4))
+    assertEq(single.failure, "")
+    assertEq(parallel.failure, "")
+    assertEq(single.workerCount, 1)
+    assertEq(parallel.workerCount, 4)
+    assertEq(listLength(parallel.shardTexts), 8)
+    for shardIndex in 0..8
+      assertEq(listGet(parallel.shardTexts, shardIndex), listGet(single.shardTexts, shardIndex))
+    end
+    assertEq(single.combinedIr, serial.llvmText)
+    assertEq(parallel.combinedIr, serial.llvmText)
+  end
+
+  test "Phase 2.1: per-function certificate indexing matches nativeEmitRoutines and isolates keys" effects [alloc]
+  do
+    let source = generateMultiShardSource(6)
+    let module = lowerProgramSource(source, "appMain")
+    var certificates = emptyCertifiedRawTable()
+    certificates.allowGuardedRaw = true
+    certifyRawSite(edit certificates, CertifiedRawSite("computeMetric0", 1, 0, "$raw.add"))
+    certifyRawSite(edit certificates, CertifiedRawSite("computeMetric0", 2, 1, "$raw.mul"))
+    certifyRawSite(edit certificates, CertifiedRawSite("computeMetric3", 4, 0, "$raw.list_get"))
+    var builder = freshBuilder()
+    let options = LlvmOutput("arm64-apple-macosx14.0.0", 4, false, false)
+    let _ = llvmSections(edit builder, module, options)
+    ir::mir_util::indexName(edit builder.module.choiceStorage, "$verify_mode", own("standard"))
+    indexCertifiedRawTable(edit builder.module.choiceStorage, certificates)
+    let firstTable = certifiedTableForRoutine(builder.module.choiceStorage, "computeMetric0", true)
+    assert(firstTable.allowGuardedRaw)
+    assertEq(listLength(firstTable.keys), 2)
+    assert(isCertifiedRawSite(firstTable, CertifiedRawSite("computeMetric0", 1, 0, "$raw.add")))
+    assert(isCertifiedRawSite(firstTable, CertifiedRawSite("computeMetric0", 2, 1, "$raw.mul")))
+    assert(not isCertifiedRawSite(firstTable, CertifiedRawSite("computeMetric3", 4, 0, "$raw.list_get")))
+    let thirdTable = certifiedTableForRoutine(builder.module.choiceStorage, "computeMetric3", true)
+    assertEq(listLength(thirdTable.keys), 1)
+    assert(isCertifiedRawSite(thirdTable, CertifiedRawSite("computeMetric3", 4, 0, "$raw.list_get")))
+    let emptyRoutineTable = certifiedTableForRoutine(builder.module.choiceStorage, "computeMetric1", true)
+    assert(emptyRoutineTable.allowGuardedRaw)
+    assertEq(listLength(emptyRoutineTable.keys), 0)
+    let emitOptions = EmitOptions("appMain", options.triple, options.shardCount, false, false, true)
+    var shared = EmitProgram(emitOptions, own(module), own(builder.module))
+    var emitted = EmitResult(listNew(), "")
+    assert(nativeEmitRoutines(edit shared, EmitRun(0, 7), edit emitted))
+    assertEq(listLength(emitted.routines), 7)
+    assert(containsText(emitted.wrapper, "define i32 @main()"))
+  end
+
+  test "Phase 2.1: incomplete worker collection fails closed and nested scheduler stays alive" effects [alloc, concurrent, ffi]
+  do
+    var partialTexts: List<String> = listNew()
+    var partialFailures: List<String> = listNew()
+    var partialObjects: List<SymbolObject> = listNew()
+    for _ in 0..4
+      listPush(edit partialTexts, "")
+      listPush(edit partialFailures, "")
+      listPush(edit partialObjects, SymbolObject("", ""))
+    end
+    let incompleteShards = finishShardCollection(ShardCollection(4, 4, 3, partialTexts, partialFailures))
+    assert(incompleteShards.failure != "")
+    assertEq(listLength(incompleteShards.shardTexts), 0)
+    assertEq(incompleteShards.combinedIr, "")
+    let incompleteUnits = finishUnitCollection(UnitCollection(4, 4, 2, partialObjects, partialTexts, partialFailures))
+    assert(incompleteUnits.failure != "")
+    assertEq(listLength(incompleteUnits.objects), 0)
+    assertEq(listLength(incompleteUnits.texts), 0)
+
+    let source = generateMultiShardSource(8)
+    let module = lowerProgramSource(source, "appMain")
+    let options = LlvmOutput("arm64-apple-macosx14.0.0", 4, false, false)
+    let serial = emitLlvmShards(module, "appMain", options)
+    assertEq(listLength(serial.errors), 0)
+    ensureCompilerFiberStack()
+    sal_rt_sched_init(2)
+    assert(sal_os_sched_ready())
+    let nested = emitModuleShardsParallel(module, "appMain", ParallelEmitRequest(options, 2))
+    assert(sal_os_sched_ready())
+    assertEq(nested.failure, "")
+    assertEq(nested.combinedIr, serial.llvmText)
+    sal_rt_sched_shutdown()
+    assert(not sal_os_sched_ready())
+  end
+
+  test "Phase 2.1: packed parallel shard payload round-trips large buffers without env vars" effects [alloc, ffi]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..256
+      listPush(edit parts, "segment-" + integerText(index) + "-0123456789abcdef0123456789abcdef")
+    end
+    let largePayload = joinText(parts, "|")
+    assert(stringLength(largePayload) > 8192)
+    let firstHandle = packParallelShardPayload(largePayload)
+    let secondHandle = packParallelShardPayload("concurrent-second-payload")
+    assert(firstHandle != 0 as UInt64 and secondHandle != 0 as UInt64 and firstHandle != secondHandle)
+    assertEq(readParallelShardPayload(firstHandle), largePayload)
+    assertEq(readParallelShardPayload(secondHandle), "concurrent-second-payload")
+    dropParallelShardPayload(firstHandle)
+    dropParallelShardPayload(secondHandle)
+    assertEq(readParallelShardPayload(0 as UInt64), "")
+  end
+end

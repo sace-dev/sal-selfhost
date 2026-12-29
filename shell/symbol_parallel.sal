@@ -9,6 +9,10 @@ namespace shell.symbol_parallel
 
   use backends::llvm::symbol_emit
 
+  use ir::verify_raw
+
+  use ir::verify_state
+
   use shell::symbol_cache
 
   use util::text
@@ -16,6 +20,8 @@ namespace shell.symbol_parallel
   extern function sal_rt_sched_init(workers: Int) effects [concurrent]
 
   extern function sal_rt_sched_shutdown() effects [concurrent]
+
+  extern function sal_os_sched_ready() returns Bool effects [ffi]
 
   extern function sal_rt_chan_new(capacity: Int) returns Int effects [concurrent]
 
@@ -66,6 +72,14 @@ namespace shell.symbol_parallel
     workerCount: Int
   end
 
+  -- Input specification for running certified MIR verification and LLVM shard emission in parallel.
+  record ParallelCertifiedEmitRequest
+    options: LlvmOutput
+    certificates: CertifiedRawTable
+    verifyMode: VerifyMode
+    workerCount: Int
+  end
+
   -- Result of emitting one symbol unit on a worker fiber.
   record ParallelUnitOutput
     unitIndex: Int
@@ -80,6 +94,16 @@ namespace shell.symbol_parallel
     objects: List<SymbolObject>
     texts: List<String>
     failure: String
+  end
+
+  -- Collected symbol-unit outputs checked for completeness before reporting success.
+  record UnitCollection
+    workerCount: Int
+    expectedCount: Int
+    collectedCount: Int
+    objects: List<SymbolObject>
+    texts: List<String>
+    failures: List<String>
   end
 
   private function closeParallelSender<item>(take sender: ChannelSender<item>) effects [concurrent]
@@ -101,11 +125,30 @@ namespace shell.symbol_parallel
 
   -- Ensures compiler worker fibers get at least 1 MiB stacks when the user has not set
   -- `SAL_FIBER_STACK_BYTES`, avoiding 64 KiB guard-page overflow in deep MIR/LLVM walks.
-  private function ensureCompilerFiberStack() effects [ffi]
+  function ensureCompilerFiberStack() effects [ffi]
   do
     var name = FiberStackName(4990631903675302227, 6866656004723138386, 357645441346)
     var value = FiberStackValue(15260350458114097)
     let _ = setenv(edit name, edit value, 0)
+  end
+
+  -- Starts the scheduler only if it is not already active, returning whether this call owns shutdown.
+  private function acquireParallelScheduler(workers: Int) returns Bool effects [concurrent, ffi]
+  do
+    if workers <= 1 or sal_os_sched_ready()
+      return false
+    end
+    ensureCompilerFiberStack()
+    sal_rt_sched_init(workers)
+    return true
+  end
+
+  -- Shuts down the scheduler only if this call initialized it, preserving nested/pre-existing schedulers.
+  private function releaseParallelScheduler(ownsScheduler: Bool) effects [concurrent]
+  do
+    if ownsScheduler
+      sal_rt_sched_shutdown()
+    end
   end
 
   -- Clamps requested workers to `[1, min(taskCount, 32)]`.
@@ -126,176 +169,6 @@ namespace shell.symbol_parallel
     end
   end
 
-  private function prepareModulePlan(module: MirModule, entryName: String, options: LlvmOutput) returns Option<LlvmShardPlan>
-    effects [alloc]
-  do
-    var builder = freshBuilder()
-    var sections = llvmSections(edit builder, module, options)
-    backends::llvm::runtime_thread::attachThreadTouch(edit builder.module, module, options.callsRuntime)
-    var functions = module.functions
-    var routines: List<LlvmRoutine> = listNew()
-    var wrapper = ""
-    while true
-      match functions
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let routine = unbox(head)
-          var local = indexedBuilder(builder.module, "")
-          local.planning = true
-          local.sharded = builder.sharded
-          local.callsRuntime = options.callsRuntime
-          local.emitNoalias = options.emitNoalias
-          let definition = llvmDefinition(edit local, routine)
-          if listLength(local.errors) > 0
-            return None
-          end
-          listPush(edit routines, llvmRoutine(edit local, routine, definition))
-          if entryName != "" and routine.name == entryName
-            wrapper = llvmMain(edit builder, routine)
-          end
-          functions = unbox(tail)
-      end
-    end
-    if entryName != "" and wrapper == ""
-      return None
-    end
-    sections.wrapper = wrapper
-    sections.entryName = entryName
-    return Some(planLlvmShards(sections, routines))
-  end
-
-  private function renderOneShard(template: LlvmIndex, plan: LlvmShardPlan, shardIndex: Int) returns ParallelShardOutput
-    effects [alloc]
-  do
-    var local = indexedBuilder(template, "")
-    let isSharded = plan.sections.shardCount > 1
-    let rendered = renderLlvmShard(edit local, plan, LlvmShard(shardIndex, isSharded))
-    let failure = if listLength(local.errors) > 0
-      joinText(local.errors, "\n")
-    else
-      ""
-    end
-    return ParallelShardOutput(shardIndex, bytesToString(rendered), failure)
-  end
-
-  private function finishShardReport(
-    workerCount: Int,
-    orderedTexts: List<String>,
-    orderedFailures: List<String>
-  ) returns ParallelShardReport
-    effects [alloc]
-  do
-    let count = listLength(orderedTexts)
-    for index in 0..count
-      let problem = listGet(orderedFailures, index)
-      if problem != ""
-        return ParallelShardReport(workerCount, listNew(), "", problem)
-      end
-    end
-    var combined = bytesNew()
-    for index in 0..count
-      appendLlvmText(edit combined, listGet(orderedTexts, index))
-    end
-    return ParallelShardReport(workerCount, orderedTexts, bytesToString(combined), "")
-  end
-
-  -- Renders all planned LLVM shards using SAL `scope`/`spawn` fibers (`effects [concurrent]`),
-  -- collecting outputs strictly in deterministic shard index order `0..shardCount`.
-  function emitModuleShardsParallel(
-    module: MirModule,
-    entryName: String,
-    request: ParallelEmitRequest
-  ) returns ParallelShardReport
-    effects [alloc, concurrent, ffi]
-  do
-    let plan = match prepareModulePlan(module, entryName, request.options)
-      case None
-        return ParallelShardReport(1, listNew(), "", "failed to prepare LLVM shard plan")
-      case Some(prepared)
-        prepared
-    end
-    var layoutBuilder = freshBuilder()
-    let _ = llvmSections(edit layoutBuilder, module, request.options)
-    backends::llvm::runtime_thread::attachThreadTouch(edit layoutBuilder.module, module, request.options.callsRuntime)
-    let template = layoutBuilder.module
-    let shardCount = plan.sections.shardCount
-    let workers = clampWorkerCount(request.workerCount, shardCount)
-    var orderedTexts: List<String> = listNew()
-    var orderedFailures: List<String> = listNew()
-    for _ in 0..shardCount
-      listPush(edit orderedTexts, "")
-      listPush(edit orderedFailures, "")
-    end
-    if workers <= 1
-      for shardIndex in 0..shardCount
-        let item = renderOneShard(template, plan, shardIndex)
-        listSet(edit orderedTexts, item.shardIndex, item.llvmText)
-        listSet(edit orderedFailures, item.shardIndex, item.failure)
-      end
-      return finishShardReport(1, orderedTexts, orderedFailures)
-    end
-    ensureCompilerFiberStack()
-    sal_rt_sched_init(workers)
-    let channel = sal_rt_chan_new(shardCount)
-    var sender: ChannelSender<Own<ParallelShardOutput>> = ChannelSender(handle: channel)
-    var receiver: ChannelReceiver<Own<ParallelShardOutput>> = ChannelReceiver(handle: channel)
-    scope group do
-      for workerSlot in 0..workers
-        var workerSender = cloneParallelSender(edit sender)
-        spawn(edit group, take workerSender) do
-          var shardIndex = workerSlot
-          while shardIndex < shardCount
-            let rendered = own(renderOneShard(template, plan, shardIndex))
-            select
-              case send(edit workerSender, take rendered)
-              case closed
-                break
-              case cancelled
-                break
-            end
-            shardIndex = shardIndex + workers
-          end
-          closeParallelSender(take workerSender)
-        end
-      end
-      closeParallelSender(take sender)
-      var collected = 0
-      while collected < shardCount
-        select
-          case recv(edit receiver) => boxed
-            let item = unbox(boxed)
-            listSet(edit orderedTexts, item.shardIndex, item.llvmText)
-            listSet(edit orderedFailures, item.shardIndex, item.failure)
-            collected = collected + 1
-          case closed
-            break
-          case cancelled
-            break
-        end
-      end
-    end
-    closeParallelReceiver(take receiver)
-    sal_rt_sched_shutdown()
-    return finishShardReport(workers, orderedTexts, orderedFailures)
-  end
-
-  private function countModuleFunctions(functions: MirSeq<MirFunction>) returns Int effects [alloc]
-  do
-    var total = 0
-    var cursor = functions
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(_, tail)
-          total = total + 1
-          cursor = unbox(tail)
-      end
-    end
-    return total
-  end
-
   private function emitUnitAt(program: SymbolProgram, routine: Own<MirFunction>, unitIndex: Int) returns ParallelUnitOutput
     effects [alloc]
   do
@@ -309,12 +182,28 @@ namespace shell.symbol_parallel
     return ParallelUnitOutput(unitIndex, SymbolObject(piece.name, piece.objectKey), emitted.llvmText, failure)
   end
 
+  -- Fails closed if any worker exited early before delivering all expected unit outputs.
+  function finishUnitCollection(collection: UnitCollection) returns ParallelUnitReport effects [alloc]
+  do
+    if collection.collectedCount != collection.expectedCount
+      return ParallelUnitReport(collection.workerCount, listNew(), listNew(), "parallel symbol worker did not complete")
+    end
+    for index in 0..collection.expectedCount
+      let problem = listGet(collection.failures, index)
+      if problem != ""
+        return ParallelUnitReport(collection.workerCount, listNew(), listNew(), problem)
+      end
+    end
+    return ParallelUnitReport(collection.workerCount, collection.objects, collection.texts, "")
+  end
+
   -- Emits all per-function symbol LLVM IR units of `module` in parallel using SAL `scope`/`spawn`,
   -- collecting outputs strictly in deterministic module function index order `0..count`.
   function emitSymbolUnitsParallel(program: SymbolProgram, module: MirModule, workerCount: Int) returns ParallelUnitReport
     effects [alloc, concurrent, ffi]
   do
-    let count = countModuleFunctions(module.functions)
+    let functions = flattenMirFunctions(module.functions)
+    let count = listLength(functions)
     if count == 0
       return ParallelUnitReport(1, listNew(), listNew(), "")
     end
@@ -327,25 +216,17 @@ namespace shell.symbol_parallel
       listPush(edit orderedTexts, "")
       listPush(edit orderedFailures, "")
     end
+    var collected = 0
     if workers <= 1
-      var cursor = module.functions
-      var unitIndex = 0
-      while true
-        match cursor
-          case MirNil
-            break
-          case MirCons(head, tail)
-            let item = emitUnitAt(program, head, unitIndex)
-            listSet(edit orderedObjects, item.unitIndex, item.object)
-            listSet(edit orderedTexts, item.unitIndex, item.llvmText)
-            listSet(edit orderedFailures, item.unitIndex, item.failure)
-            unitIndex = unitIndex + 1
-            cursor = unbox(tail)
-        end
+      for unitIndex in 0..count
+        let item = emitUnitAt(program, listGet(functions, unitIndex), unitIndex)
+        listSet(edit orderedObjects, item.unitIndex, item.object)
+        listSet(edit orderedTexts, item.unitIndex, item.llvmText)
+        listSet(edit orderedFailures, item.unitIndex, item.failure)
+        collected = collected + 1
       end
     else
-      ensureCompilerFiberStack()
-      sal_rt_sched_init(workers)
+      let ownsScheduler = acquireParallelScheduler(workers)
       let channel = sal_rt_chan_new(count)
       var sender: ChannelSender<Own<ParallelUnitOutput>> = ChannelSender(handle: channel)
       var receiver: ChannelReceiver<Own<ParallelUnitOutput>> = ChannelReceiver(handle: channel)
@@ -353,32 +234,22 @@ namespace shell.symbol_parallel
         for workerSlot in 0..workers
           var workerSender = cloneParallelSender(edit sender)
           spawn(edit group, take workerSender) do
-            var cursor = module.functions
-            var unitIndex = 0
-            while true
-              match cursor
-                case MirNil
+            var unitIndex = workerSlot
+            while unitIndex < count
+              let produced = own(emitUnitAt(program, listGet(functions, unitIndex), unitIndex))
+              select
+                case send(edit workerSender, take produced)
+                case closed
                   break
-                case MirCons(head, tail)
-                  if unitIndex % workers == workerSlot
-                    let produced = own(emitUnitAt(program, head, unitIndex))
-                    select
-                      case send(edit workerSender, take produced)
-                      case closed
-                        break
-                      case cancelled
-                        break
-                    end
-                  end
-                  unitIndex = unitIndex + 1
-                  cursor = unbox(tail)
+                case cancelled
+                  break
               end
+              unitIndex = unitIndex + workers
             end
             closeParallelSender(take workerSender)
           end
         end
         closeParallelSender(take sender)
-        var collected = 0
         while collected < count
           select
             case recv(edit receiver) => boxed
@@ -395,14 +266,9 @@ namespace shell.symbol_parallel
         end
       end
       closeParallelReceiver(take receiver)
-      sal_rt_sched_shutdown()
+      releaseParallelScheduler(ownsScheduler)
     end
-    for index in 0..count
-      let problem = listGet(orderedFailures, index)
-      if problem != ""
-        return ParallelUnitReport(workers, listNew(), listNew(), problem)
-      end
-    end
-    return ParallelUnitReport(workers, orderedObjects, orderedTexts, "")
+    let collection = UnitCollection(workers, count, collected, orderedObjects, orderedTexts, orderedFailures)
+    return finishUnitCollection(collection)
   end
 end

@@ -168,6 +168,83 @@ namespace backends.llvm.ir_emit
     return emitCertifiedLlvmDebugShards(module, entryName, certified)
   end
 
+  record LlvmPreparedSections
+    sections: LlvmSections
+    template: LlvmIndex
+    errors: List<String>
+  end
+
+  record LlvmRoutineOutcome
+    routine: LlvmRoutine
+    errors: List<String>
+  end
+
+  -- Flattens a linked MIR function sequence once so parallel workers index routines in O(1).
+  function flattenMirFunctions(functions: MirSeq<MirFunction>) returns List<Own<MirFunction>> effects [alloc]
+  do
+    var flattened: List<Own<MirFunction>> = listNew()
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          return flattened
+        case MirCons(head, tail)
+          listPush(edit flattened, head)
+          cursor = unbox(tail)
+      end
+    end
+    return flattened
+  end
+
+  -- Computes target layouts, module declarations, and thread hooks once for serial or parallel shard emission.
+  function prepareLlvmSections(module: MirModule, options: LlvmOutput) returns LlvmPreparedSections effects [alloc]
+  do
+    var builder = freshBuilder()
+    let sections = llvmSections(edit builder, module, options)
+    backends::llvm::runtime_thread::attachThreadTouch(edit builder.module, module, options.callsRuntime)
+    return LlvmPreparedSections(sections, builder.module, builder.errors)
+  end
+
+  -- Emits one non-debug MIR routine against a frozen declaration template; shared by serial and parallel emitters.
+  function emitLlvmRoutine(template: LlvmIndex, item: MirFunction, options: LlvmOutput) returns LlvmRoutineOutcome
+    effects [alloc]
+  do
+    var local = indexedBuilder(template, "")
+    local.planning = true
+    local.sharded = options.shardCount > 1
+    local.callsRuntime = options.callsRuntime
+    local.emitNoalias = options.emitNoalias
+    let definition = llvmDefinition(edit local, item)
+    if listLength(local.errors) > 0
+      return LlvmRoutineOutcome(LlvmRoutine("", "", item.name, listNew()), local.errors)
+    end
+    return LlvmRoutineOutcome(llvmRoutine(edit local, item, definition), local.errors)
+  end
+
+  function validateNoaliasSingleShard(module: MirModule, options: LlvmOutput, llvmText: String) returns String
+    effects [alloc]
+  do
+    if not options.emitNoalias or options.shardCount > 1
+      return llvmText
+    end
+    var validatedIr = llvmText
+    var checkFunctions = module.functions
+    let config = backends::llvm::ref_validate::ReferenceValidateConfig(options.triple, false)
+    while true
+      match checkFunctions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let input = backends::llvm::ref_validate::PreLinkValidationInput(module, item, validatedIr)
+          let report = backends::llvm::ref_validate::validatePreLinkLowering(input, config)
+          validatedIr = report.outputIr
+          checkFunctions = unbox(tail)
+      end
+    end
+    return validatedIr
+  end
+
   -- Match native workers: each routine sees only the immutable declaration
   -- index, and records its own literal and ownership helper requests.
   function emitLlvmShards(module: MirModule, entryName: String, options: LlvmOutput) returns LlvmEmitResult
@@ -201,25 +278,27 @@ namespace backends.llvm.ir_emit
           break
         case MirCons(head, tail)
           let item = unbox(head)
-          var local = indexedBuilder(builder.module, "")
-          local.planning = true
-          local.sharded = builder.sharded
-          local.callsRuntime = options.callsRuntime
-          local.emitNoalias = options.emitNoalias
           if options.emitDebug
+            var local = indexedBuilder(builder.module, "")
+            local.planning = true
+            local.sharded = builder.sharded
+            local.callsRuntime = options.callsRuntime
+            local.emitNoalias = options.emitNoalias
             local.debug = backends::llvm::debug_metadata::startDebugState(debugContext, bits, nextDebugNode)
             local.debug.trapSites = backends::llvm::debug_metadata::filterFunctionTrapSites(module.trapSites, item.name)
-          end
-          let definition = llvmDefinition(edit local, item)
-          if listLength(local.errors) > 0
-            return LlvmEmitResult("", local.errors)
-          end
-          if options.emitDebug
+            let definition = llvmDefinition(edit local, item)
+            if listLength(local.errors) > 0
+              return LlvmEmitResult("", local.errors)
+            end
             nextDebugNode = local.debug.nextNode
-          end
-          listPush(edit routines, llvmRoutine(edit local, item, definition))
-          if options.emitDebug
+            listPush(edit routines, llvmRoutine(edit local, item, definition))
             listPush(edit routineDebugNodes, backends::llvm::debug_metadata::debugNodesText(local.debug))
+          else
+            let emitted = emitLlvmRoutine(builder.module, item, baseOptions)
+            if listLength(emitted.errors) > 0
+              return LlvmEmitResult("", emitted.errors)
+            end
+            listPush(edit routines, emitted.routine)
           end
           if entryName != "" and item.name == entryName
             if options.emitDebug
@@ -250,22 +329,8 @@ namespace backends.llvm.ir_emit
     else
       assembleLlvm(take builder, sections, routines)
     end
-    if options.emitNoalias and options.shardCount <= 1 and listLength(assembled.errors) == 0
-      var validatedIr = assembled.llvmText
-      var checkFunctions = module.functions
-      let config = backends::llvm::ref_validate::ReferenceValidateConfig(options.triple, false)
-      while true
-        match checkFunctions
-          case MirNil
-            break
-          case MirCons(head, tail)
-            let item = unbox(head)
-            let input = backends::llvm::ref_validate::PreLinkValidationInput(module, item, validatedIr)
-            let report = backends::llvm::ref_validate::validatePreLinkLowering(input, config)
-            validatedIr = report.outputIr
-            checkFunctions = unbox(tail)
-        end
-      end
+    if listLength(assembled.errors) == 0
+      let validatedIr = validateNoaliasSingleShard(module, baseOptions, assembled.llvmText)
       return LlvmEmitResult(validatedIr, assembled.errors)
     end
     return assembled

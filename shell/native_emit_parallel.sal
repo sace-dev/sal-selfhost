@@ -1,0 +1,283 @@
+namespace shell.native_entry
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use diag::render
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use ir::verify_raw
+
+  use ir::verify_state
+
+  use prove::release_elision
+
+  use shell::cli_args
+
+  use shell::symbol_parallel
+
+  use util::text
+
+  use util::text_index
+
+  private extern function tmpfile() returns UInt64 effects [ffi]
+
+  private extern function fputc(byteValue: Int32, stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function rewind(stream: UInt64) effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private record ParallelShardEmitPayload
+    entryName: String
+    targetTriple: String
+    outputPath: String
+    shardCount: Int
+    callsRuntime: Bool
+    emitNoalias: Bool
+    elideProved: Bool
+    strictImports: Bool
+    verifyMode: VerifyMode
+    inputPaths: List<String>
+    logicalPaths: List<String>
+  end
+
+  private function certificateFunctionName(key: String) returns String effects [alloc]
+  do
+    let parts = splitText(key, "#")
+    if listLength(parts) == 0
+      return ""
+    end
+    return listGet(parts, 0)
+  end
+
+  -- Stores certified raw keys partitioned by function name so `nativeEmitRoutines`
+  -- avoids re-parsing the entire module's certificate table on every function.
+  function indexCertifiedRawTable(edit storage: MirNameIndex<String>, certificates: CertifiedRawTable) effects [alloc]
+  do
+    indexName(edit storage, "$certified_guarded", own(if certificates.allowGuardedRaw
+      "1"
+    else
+      "0"
+    end))
+    let keyCount = listLength(certificates.keys)
+    if keyCount == 0
+      return
+    end
+    var bucketIndex = newTextIndex()
+    var functionNames: List<String> = listNew()
+    var functionBuckets: List<List<String>> = listNew()
+    for position in 0..keyCount
+      let key = listGet(certificates.keys, position)
+      let ownerName = certificateFunctionName(key)
+      if ownerName != ""
+        let existing = textPosition(bucketIndex, ownerName)
+        if existing < 0
+          let slot = listLength(functionNames)
+          let _ = indexFirstText(edit bucketIndex, ownerName, slot)
+          listPush(edit functionNames, ownerName)
+          var keys: List<String> = listNew()
+          listPush(edit keys, key)
+          listPush(edit functionBuckets, keys)
+        else
+          var keys = listGet(functionBuckets, existing)
+          listPush(edit keys, key)
+          listSet(edit functionBuckets, existing, keys)
+        end
+      end
+    end
+    for slot in 0..listLength(functionNames)
+      let ownerName = listGet(functionNames, slot)
+      let joined = joinText(listGet(functionBuckets, slot), "\n")
+      indexName(edit storage, "$certified_fn:" + ownerName, own(joined))
+    end
+  end
+
+  function certifiedTableForRoutine(
+    storage: MirNameIndex<String>,
+    routineName: String,
+    allowGuardedRaw: Bool
+  ) returns CertifiedRawTable
+    effects [alloc]
+  do
+    match indexedName(storage, "$certified_fn:" + routineName)
+      case None
+        var emptyTable = emptyCertifiedRawTable()
+        emptyTable.allowGuardedRaw = allowGuardedRaw
+        return emptyTable
+      case Some(serialized)
+        var parsed = parseCertifiedRawTable(serialized)
+        parsed.allowGuardedRaw = allowGuardedRaw
+        return parsed
+    end
+  end
+
+  -- Packs an encoded request string into an isolated per-call anonymous stream handle
+  -- so callers pass requests directly across the C-ABI bridge with no global state or size cap.
+  function packParallelShardPayload(text: String) returns UInt64 effects [alloc, ffi]
+  do
+    let stream = tmpfile()
+    if stream == 0 as UInt64
+      return 0 as UInt64
+    end
+    let byteCount = stringLength(text)
+    for index in 0..byteCount
+      if fputc(stringByteAt(text, index) as Int32, stream) < 0 as Int32
+        let _ = fclose(stream)
+        return 0 as UInt64
+      end
+    end
+    rewind(stream)
+    return stream
+  end
+
+  -- Reads an isolated per-call anonymous stream handle back into a SAL String.
+  function readParallelShardPayload(payloadHandle: UInt64) returns String effects [alloc, ffi]
+  do
+    if payloadHandle == 0 as UInt64 as UInt64
+      return ""
+    end
+    var buffer = bytesNew()
+    while true
+      let nextByte = fgetc(payloadHandle)
+      if nextByte < 0 as Int32
+        break
+      end
+      let _ = bytesPush(edit buffer, nextByte as UInt8)
+    end
+    return bytesToString(buffer)
+  end
+
+  -- Releases an anonymous stream handle created by `packParallelShardPayload`.
+  function dropParallelShardPayload(payloadHandle: UInt64) effects [ffi]
+  do
+    if payloadHandle != 0 as UInt64
+      let _ = fclose(payloadHandle)
+    end
+  end
+
+  private function encodeParallelShardPayload(
+    command: ShellCommand,
+    logicalPaths: List<String>,
+    verifyMode: VerifyMode
+  ) returns String
+    effects [alloc]
+  do
+    var buffer = bytesNew()
+    let flags = flagText(command.callsRuntime) + flagText(command.emitNoalias) + flagText(command.elideProved) + flagText(command.strictImports)
+    let header = cacheFrame(command.entryName) + cacheFrame(command.targetTriple) + cacheFrame(command.outputPath) + cacheFrame(integerText(command.shardCount)) + cacheFrame(flags) + cacheFrame(verifyModeText(verifyMode))
+    bytesAppend(edit buffer, bytesFromString(header))
+    bytesAppend(edit buffer, bytesFromString(encodeTextList(command.inputPaths)))
+    bytesAppend(edit buffer, bytesFromString(encodeTextList(logicalPaths)))
+    return bytesToString(buffer)
+  end
+
+  private function decodeParallelShardPayload(text: String) returns Option<ParallelShardEmitPayload> effects [alloc]
+  do
+    var cursor = 0
+    let entryName = readCacheFrame(text, edit cursor)
+    let targetTriple = readCacheFrame(text, edit cursor)
+    let outputPath = readCacheFrame(text, edit cursor)
+    let shardCount = parseFrameInteger(readCacheFrame(text, edit cursor))
+    let flags = readCacheFrame(text, edit cursor)
+    let verifyLabel = readCacheFrame(text, edit cursor)
+    let inputPaths = decodeTextList(text, edit cursor)
+    let logicalPaths = decodeTextList(text, edit cursor)
+    if cursor != stringLength(text) or shardCount <= 1 or stringLength(flags) != 4
+      return None
+    end
+    if listLength(inputPaths) == 0 or listLength(inputPaths) != listLength(logicalPaths)
+      return None
+    end
+    let verifyMode = parseVerifyMode(verifyLabel, VerifyStandard)
+    return Some(ParallelShardEmitPayload(entryName, targetTriple, outputPath, shardCount, stringByteAt(flags, 0) == 49, stringByteAt(flags, 1) == 49, stringByteAt(flags, 2) == 49, stringByteAt(flags, 3) == 49, verifyMode, inputPaths, logicalPaths))
+  end
+
+  private function parallelShardWorkerTarget(shardCount: Int) returns Int effects [ffi]
+  do
+    let requested = nativeJobs()
+    if requested > 0
+      return requested
+    end
+    if shardCount > 8
+      return 8
+    end
+    return shardCount
+  end
+
+  export "nativeParallelShardEmit" function parallelShardEmitBridge(payloadHandle: UInt64) returns Int effects [alloc, concurrent, ffi]
+  do
+    let payload = match decodeParallelShardPayload(readParallelShardPayload(payloadHandle))
+      case None
+        return -1
+      case Some(decoded)
+        decoded
+    end
+    var files: List<SourceFile> = listNew()
+    for index in 0..listLength(payload.inputPaths)
+      let path = listGet(payload.inputPaths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        return -1
+      end
+      listPush(edit files, SourceFile(listGet(payload.logicalPaths, index), nativeText(handle)))
+    end
+    var program = checkFlatSources(files, payload.strictImports)
+    if listLength(program.diagnostics) > 0 or not hasCleanGraph(program.index)
+      return -1
+    end
+    var entries: List<String> = listNew()
+    if payload.entryName != ""
+      listPush(edit entries, payload.entryName)
+    end
+    let targetCapabilities = capabilitiesForTriple(TargetLlvm, payload.targetTriple)
+    let request = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return -1
+    end
+    let elided = if payload.elideProved
+      let elideRequest = ReleaseElisionRequest(listClone(entries), targetCapabilities, lowered.module)
+      elideReleaseModuleCertified(edit program, take elideRequest)
+    else
+      ElidedReleaseResult(lowered.module, emptyCertifiedRawTable())
+    end
+    let options = LlvmOutput(payload.targetTriple, payload.shardCount, payload.callsRuntime, payload.emitNoalias)
+    let workerTarget = parallelShardWorkerTarget(payload.shardCount)
+    let emitRequest = ParallelCertifiedEmitRequest(options, elided.certificates, payload.verifyMode, workerTarget)
+    let report = emitCertifiedShardsParallel(elided.module, payload.entryName, emitRequest)
+    if report.failure != ""
+      return -1
+    end
+    if nativeWriteFile(asStrSlice(payload.outputPath), asStrSlice(report.combinedIr)) == 0
+      return 1
+    end
+    return 0
+  end
+
+  private extern function nativeParallelShardEmit(payloadHandle: UInt64) returns Int effects [ffi]
+
+  private function runParallelShardFallback(command: ShellCommand, logicalPaths: List<String>, verifyMode: VerifyMode) returns Int
+    effects [alloc, ffi]
+  do
+    let encoded = encodeParallelShardPayload(command, logicalPaths, verifyMode)
+    let payloadHandle = packParallelShardPayload(encoded)
+    if payloadHandle == 0
+      return -1
+    end
+    let status = nativeParallelShardEmit(payloadHandle)
+    dropParallelShardPayload(payloadHandle)
+    return status
+  end
+end
