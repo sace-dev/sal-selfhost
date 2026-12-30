@@ -98,7 +98,7 @@ if command -v llvm-size >/dev/null 2>&1 && llvm-size -A "$work/mcu.o" >/dev/null
 elif size -A "$work/mcu.o" >/dev/null 2>&1; then
   text_bytes="$(size -A "$work/mcu.o" | awk '$1 ~ /^(\.text(\.|$)|__text$)/ { sum += $2 } END { print sum + 0 }')"
 elif size -m "$work/mcu.o" >/dev/null 2>&1; then
-  text_bytes="$(size -m "$work/mcu.o" | awk '/Section __text:/ { print $3 + 0; found = 1; exit } END { if (!found) print 0 }')"
+  text_bytes="$(size -m "$work/mcu.o" | awk '/__text\):/ { print $4 + 0; found = 1; exit } /Section __text:/ { print $3 + 0; found = 1; exit } END { if (!found) print 0 }')"
 else
   echo "FAIL: neither SysV size -A / llvm-size -A nor macOS size -m is available to measure exact .text bytes" >&2
   exit 1
