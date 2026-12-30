@@ -137,23 +137,26 @@ EOF
 
 host_triple=$("$cc" -x c -S -emit-llvm -o - - </dev/null | awk -F'"' '/^target triple =/ { print $2 }')
 host_triple=${host_triple:-$("$cc" -dumpmachine)}
-slab_elide=''
+slab_flags=()
 if "$bin" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
-    slab_elide=--elide-proved
+    slab_flags+=(--elide-proved)
+fi
+if "$bin" emit llvm --builtin-runtime --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
+    slab_flags+=(--builtin-runtime)
 fi
 abi_modules=(slab glue fiber containers fiber_ctx channel scope reactor values slots)
 rt_objs=()
 for abi in "${abi_modules[@]}"; do
-    "$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+    "$bin" emit llvm "${slab_flags[@]+"${slab_flags[@]}"}" --triple "$host_triple" \
         "runtime/sal/${abi}_abi.sal" -o "$work/objects/sal_rt_${abi}_sal.ll"
     "$cc" -O2 -x ir -c "$work/objects/sal_rt_${abi}_sal.ll" -o "$work/objects/sal_rt_${abi}_sal.o"
     rt_objs+=("sal_rt_${abi}_sal.o")
 done
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+"$bin" emit llvm "${slab_flags[@]+"${slab_flags[@]}"}" --triple "$host_triple" \
     runtime/sal/rt_core_*.sal -o "$work/objects/sal_rt_group_core.ll"
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+"$bin" emit llvm "${slab_flags[@]+"${slab_flags[@]}"}" --triple "$host_triple" \
     runtime/sal/rt_collections_*.sal -o "$work/objects/sal_rt_group_collections.ll"
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+"$bin" emit llvm "${slab_flags[@]+"${slab_flags[@]}"}" --triple "$host_triple" \
     runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$work/objects/sal_rt_group_values.ll"
 os_files=("runtime/sal/epoch_wake.sal" "runtime/sal/host_interface.sal")
 for f in runtime/sal/rt_os_*.sal; do
@@ -167,7 +170,7 @@ for f in runtime/sal/rt_os_*.sal; do
     fi
     os_files+=("$f")
 done
-"$bin" emit llvm ${slab_elide:+"$slab_elide"} --triple "$host_triple" \
+"$bin" emit llvm "${slab_flags[@]+"${slab_flags[@]}"}" --triple "$host_triple" \
     "${os_files[@]}" -o "$work/objects/sal_rt_group_os.ll"
 for part in core collections values os; do
     "$cc" -O2 -x ir -c "$work/objects/sal_rt_group_${part}.ll" -o "$work/objects/sal_rt_group_${part}.o"

@@ -145,22 +145,22 @@ build_auditor() {
     "$1" build --entry tests::bootstrap::verify_determinism::main kernels/utf8.sal util/text.sal util/text_helpers.sal util/intern.sal util/text_index.sal util/sha256.sal tests/bootstrap/host_support.sal tests/bootstrap/host_process.sal tests/bootstrap/determinism_hygiene.sal tests/bootstrap/verify_determinism.sal -o "$2" >/dev/null
 }
 emit_pure_sal_runtime() {
-    local compiler=$1 outdir=$2 slab_switches abi os_listing os_files=() pids=() pid f
-    slab_switches=$(read_slab_switches "$compiler")
+    local compiler=$1 outdir=$2 abi os_listing slab_switches=() os_files=() pids=() pid f
+    read -ra slab_switches <<< "$(read_slab_switches "$compiler")"
     for abi in "${abi_modules[@]}"; do
-        "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+        "$compiler" emit llvm "${slab_switches[@]+"${slab_switches[@]}"}" --triple "$host_triple" \
             "runtime/sal/${abi}_abi.sal" -o "$outdir/sal_rt_${abi}_sal.ll" &
         pids+=("$!")
     done
-    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+    "$compiler" emit llvm "${slab_switches[@]+"${slab_switches[@]}"}" --triple "$host_triple" \
         runtime/sal/rt_core_*.sal -o "$outdir/sal_rt_group_core.ll" & pids+=("$!")
-    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+    "$compiler" emit llvm "${slab_switches[@]+"${slab_switches[@]}"}" --triple "$host_triple" \
         runtime/sal/rt_collections_*.sal -o "$outdir/sal_rt_group_collections.ll" & pids+=("$!")
-    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+    "$compiler" emit llvm "${slab_switches[@]+"${slab_switches[@]}"}" --triple "$host_triple" \
         runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$outdir/sal_rt_group_values.ll" & pids+=("$!")
     os_listing=$(list_rt_os_sources)
     while IFS= read -r f; do [[ -n $f ]] && os_files+=("$f"); done <<< "$os_listing"
-    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+    "$compiler" emit llvm "${slab_switches[@]+"${slab_switches[@]}"}" --triple "$host_triple" \
         "${os_files[@]}" -o "$outdir/sal_rt_group_os.ll" & pids+=("$!")
     for pid in "${pids[@]}"; do wait "$pid"; done
     for abi in "${abi_modules[@]}"; do check_slab_ll "$outdir/sal_rt_${abi}_sal.ll"; done
@@ -242,10 +242,10 @@ read_switches() {
     fi
 }
 can_emit_slab() {
-    local sw abi
-    sw=$(read_slab_switches "$1")
+    local sw=() abi
+    read -ra sw <<< "$(read_slab_switches "$1")"
     for abi in "${abi_modules[@]}"; do
-        "$1" emit llvm ${sw:+"$sw"} --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$work/probe_${abi}_cap.ll" >/dev/null 2>&1 || return 1
+        "$1" emit llvm "${sw[@]+"${sw[@]}"}" --triple "$host_triple" "runtime/sal/${abi}_abi.sal" -o "$work/probe_${abi}_cap.ll" >/dev/null 2>&1 || return 1
         ! grep -qE 'call .*@(sal_rt_has_arith_error|sal_rt_set_trap)' "$work/probe_${abi}_cap.ll" || return 1
     done
 }
@@ -257,9 +257,10 @@ check_slab_ll() {
 }
 
 read_slab_switches() {
-    if "$1" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
-        echo --elide-proved
-    fi
+    local out=""
+    "$1" emit llvm --elide-proved --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1 && out="--elide-proved"
+    "$1" emit llvm --builtin-runtime --triple "$host_triple" runtime/sal/slab_abi.sal >/dev/null 2>&1 && out="${out:+$out }--builtin-runtime"
+    printf '%s\n' "$out"
 }
 
 emit_stage_ir() {
@@ -273,8 +274,8 @@ emit_stage_ir() {
         "$compiler" emit llvm ${switches:+"$switches"} --shards "$shards" --triple "$host_triple" "${sources[@]}" | split_shards "$folder"
     fi
     emit_pure_sal_runtime "$compiler" "$folder"
-    slab_switches=$(read_slab_switches "$compiler")
-    "$compiler" emit llvm ${slab_switches:+"$slab_switches"} --triple "$host_triple" \
+    local slab_flags=(); read -ra slab_flags <<< "$(read_slab_switches "$compiler")"
+    "$compiler" emit llvm "${slab_flags[@]+"${slab_flags[@]}"}" --triple "$host_triple" \
         runtime/sal/rt_host_*.sal -o "$folder/sal_rt_host_sal.ll"
     printf '%s\n' "$folder"/*.ll | xargs -P "$jobs" -n 1 "$auditor" --check-ll
 }

@@ -26,19 +26,23 @@ shards="${SAL_MACOS_SHARDS:-16}"
   END { if (!lines || seen != count || close(file)) exit 1 }
 '
 
+rt_flags=(--elide-proved)
+if ./build/sal3 emit llvm --builtin-runtime --triple "$triple" runtime/sal/slab_abi.sal >/dev/null 2>&1; then
+  rt_flags+=(--builtin-runtime)
+fi
 pids=()
 for abi in slab glue fiber containers fiber_ctx channel scope reactor values slots; do
-  ./build/sal3 emit llvm --elide-proved --triple "$triple" \
+  ./build/sal3 emit llvm "${rt_flags[@]}" --triple "$triple" \
     "runtime/sal/${abi}_abi.sal" -o "$out/sal_rt_${abi}_sal.ll" &
   pids+=("$!")
 done
-./build/sal3 emit llvm --elide-proved --triple "$triple" \
+./build/sal3 emit llvm "${rt_flags[@]}" --triple "$triple" \
   runtime/sal/rt_core_*.sal -o "$out/sal_rt_group_core.ll" &
 pids+=("$!")
-./build/sal3 emit llvm --elide-proved --triple "$triple" \
+./build/sal3 emit llvm "${rt_flags[@]}" --triple "$triple" \
   runtime/sal/rt_collections_*.sal -o "$out/sal_rt_group_collections.ll" &
 pids+=("$!")
-./build/sal3 emit llvm --elide-proved --triple "$triple" \
+./build/sal3 emit llvm "${rt_flags[@]}" --triple "$triple" \
   runtime/sal/rt_values_dec.sal runtime/sal/rt_values_queue.sal -o "$out/sal_rt_group_values.ll" &
 pids+=("$!")
 os_files=("runtime/sal/epoch_wake.sal" "runtime/sal/host_interface.sal")
@@ -46,10 +50,10 @@ for f in runtime/sal/rt_os_*.sal; do
   [[ $f == *_tests.sal || $f == *poller_epoll.sal || $f == *rt_os_windows*.sal ]] && continue
   os_files+=("$f")
 done
-./build/sal3 emit llvm --elide-proved --triple "$triple" \
+./build/sal3 emit llvm "${rt_flags[@]}" --triple "$triple" \
   "${os_files[@]}" -o "$out/sal_rt_group_os.ll" &
 pids+=("$!")
-./build/sal3 emit llvm --elide-proved --triple "$triple" \
+./build/sal3 emit llvm "${rt_flags[@]}" --triple "$triple" \
   runtime/sal/rt_host_*.sal -o "$out/sal_rt_host_sal.ll" &
 pids+=("$!")
 
