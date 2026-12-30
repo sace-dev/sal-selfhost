@@ -7,7 +7,7 @@ export function createSalGpuRenderHost(state) {
   const resolveColorView = (entry, surfKey) => {
     const surf = surfaces.get(surfKey);
     if (surf) {
-      if (!surf.gpuContext && typeof surf.surface.canvas?.getContext === "function") {
+      if (entry.device && !surf.gpuContext && typeof surf.surface.canvas?.getContext === "function") {
         const ctx = surf.surface.canvas.getContext("webgpu");
         if (ctx) { const format = surf.gpuFormat ?? preferredFor(entry); ctx.configure?.({ device: entry.device, format, alphaMode: "premultiplied" }); surf.gpuContext = ctx; surf.gpuFormat = format; }
       }

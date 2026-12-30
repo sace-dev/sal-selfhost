@@ -3,8 +3,9 @@ namespace shell.object_cache
 
   use util::text
 
-  -- POSIX storage and full-file SHA-256 sidecar verification for cached `.o` artifacts.
-  -- Every extern function has <= 3 parameters and never exposes partial writes.
+  -- Lock-free, self-verifying content-addressed object cache storage (`blobs/<sha256>.o` + `<key>.ref`).
+  -- Publication uses standard C89 `<stdio.h>` (`fopen`/`fgetc`/`fputc`/`fclose`/`rename`/`remove`)
+  -- so concurrent writers can never produce mismatched object/digest pairs or corrupt valid entries.
 
   private c_layout record ObjectPathBuffer
     words: Array<UInt64, 128>
@@ -12,6 +13,12 @@ namespace shell.object_cache
 
   private c_layout record ObjectModeBuffer
     bytes: Array<UInt8, 8>
+  end
+
+  private record ObjectPublishTarget
+    temporaryPath: String
+    finalPath: String
+    contentHash: String
   end
 
   private extern function getenv(edit name: ObjectPathBuffer) returns UInt64 effects [ffi]
@@ -22,13 +29,11 @@ namespace shell.object_cache
 
   private extern function getpid() returns Int32 effects [ffi]
 
-  private extern function access(edit path: ObjectPathBuffer, mode: Int32) returns Int32 effects [ffi]
-
   private extern function mkdir(edit path: ObjectPathBuffer, mode: Int32) returns Int32 effects [ffi]
 
   private extern function rename(edit source: ObjectPathBuffer, edit target: ObjectPathBuffer) returns Int32 effects [ffi]
 
-  private extern function unlink(edit path: ObjectPathBuffer) returns Int32 effects [ffi]
+  private extern function remove(edit path: ObjectPathBuffer) returns Int32 effects [ffi]
 
   private extern function fopen(edit path: ObjectPathBuffer, edit mode: ObjectModeBuffer) returns UInt64 effects [ffi]
 
@@ -62,44 +67,45 @@ namespace shell.object_cache
     return true
   end
 
-  private function openBinaryStream(path: String, writeMode: Bool) returns UInt64 effects [ffi]
+  private function openStreamWithMode(path: String, modeCode: Int) returns UInt64 effects [ffi]
   do
     var pathBuffer = emptyObjectPathBuffer()
     if not fillObjectPathBuffer(path, edit pathBuffer)
       return 0 as UInt64
     end
     var modeBuffer = ObjectModeBuffer([0 as UInt8; 8])
-    let firstByte = if writeMode
-      119 as UInt8
+    if modeCode == 2
+      arraySet(edit modeBuffer.bytes, 0, 114 as UInt8)
+      arraySet(edit modeBuffer.bytes, 1, 43 as UInt8)
+      arraySet(edit modeBuffer.bytes, 2, 98 as UInt8)
+    else if modeCode == 1
+      arraySet(edit modeBuffer.bytes, 0, 119 as UInt8)
+      arraySet(edit modeBuffer.bytes, 1, 98 as UInt8)
     else
-      114 as UInt8
+      arraySet(edit modeBuffer.bytes, 0, 114 as UInt8)
+      arraySet(edit modeBuffer.bytes, 1, 98 as UInt8)
     end
-    arraySet(edit modeBuffer.bytes, 0, firstByte)
-    arraySet(edit modeBuffer.bytes, 1, 98 as UInt8)
     return fopen(edit pathBuffer, edit modeBuffer)
+  end
+
+  private function regularFileExistsOnDisk(path: String) returns Bool effects [ffi]
+  do
+    let stream = openStreamWithMode(path, 2)
+    return stream != 0 as UInt64 and fclose(stream) == 0 as Int32
   end
 
   -- Distinguishes unset environment variable from explicitly empty (`VAR=""`).
   function isEnvironmentVariableDefined(name: String) returns Bool effects [ffi]
   do
     var buffer = emptyObjectPathBuffer()
-    if not fillObjectPathBuffer(name, edit buffer)
-      return false
-    end
-    return getenv(edit buffer) != 0 as UInt64
+    return fillObjectPathBuffer(name, edit buffer) and getenv(edit buffer) != 0 as UInt64
   end
 
   function setEnvironmentVariable(name: String, value: String) returns Bool effects [ffi]
   do
     var nameBuffer = emptyObjectPathBuffer()
     var valueBuffer = emptyObjectPathBuffer()
-    if not fillObjectPathBuffer(name, edit nameBuffer)
-      return false
-    end
-    if stringLength(value) == 0
-      return setenv(edit nameBuffer, edit valueBuffer, 1 as Int32) == 0 as Int32
-    end
-    if not fillObjectPathBuffer(value, edit valueBuffer)
+    if not fillObjectPathBuffer(name, edit nameBuffer) or stringLength(value) > 0 and not fillObjectPathBuffer(value, edit valueBuffer)
       return false
     end
     return setenv(edit nameBuffer, edit valueBuffer, 1 as Int32) == 0 as Int32
@@ -108,10 +114,7 @@ namespace shell.object_cache
   function unsetEnvironmentVariable(name: String) returns Bool effects [ffi]
   do
     var nameBuffer = emptyObjectPathBuffer()
-    if not fillObjectPathBuffer(name, edit nameBuffer)
-      return false
-    end
-    return unsetenv(edit nameBuffer) == 0 as Int32
+    return fillObjectPathBuffer(name, edit nameBuffer) and unsetenv(edit nameBuffer) == 0 as Int32
   end
 
   function currentProcessId() returns Int effects [ffi]
@@ -119,37 +122,32 @@ namespace shell.object_cache
     return getpid() as Int
   end
 
-  private function pathExistsOnDisk(path: String) returns Bool effects [ffi]
+  private function isFolderWritable(folder: String) returns Bool effects [alloc, ffi]
   do
-    var buffer = emptyObjectPathBuffer()
-    if not fillObjectPathBuffer(path, edit buffer)
+    if folder == ""
       return false
     end
-    return access(edit buffer, 0 as Int32) == 0 as Int32
-  end
-
-  private function isFolderWritable(path: String) returns Bool effects [ffi]
-  do
-    var buffer = emptyObjectPathBuffer()
-    if not fillObjectPathBuffer(path, edit buffer)
+    let probePath = folder + "/.sal_cache_probe_" + integerText(currentProcessId())
+    let stream = openStreamWithMode(probePath, 1)
+    if stream == 0 as UInt64
       return false
     end
-    return access(edit buffer, 2 as Int32) == 0 as Int32
+    let _ = fclose(stream)
+    let _ = removeObjectFileQuietly(probePath)
+    return true
   end
 
   private function makeSingleFolder(path: String) returns Bool effects [ffi]
   do
-    if path == "" or path == "." or path == "/" or pathExistsOnDisk(path)
+    if path == "" or path == "." or path == "/"
       return true
     end
     var buffer = emptyObjectPathBuffer()
     if not fillObjectPathBuffer(path, edit buffer)
       return false
     end
-    if mkdir(edit buffer, 493 as Int32) == 0 as Int32
-      return true
-    end
-    return pathExistsOnDisk(path)
+    let _ = mkdir(edit buffer, 493 as Int32)
+    return true
   end
 
   -- Creates `folder` and any missing parent segments without spawning a shell process.
@@ -158,19 +156,16 @@ namespace shell.object_cache
     if folder == ""
       return false
     end
-    let totalLength = stringLength(folder)
-    for index in 1..totalLength
-      if stringByteAt(folder, index) == 47
+    for index in 1..stringLength(folder)
+      let separator = stringByteAt(folder, index)
+      if separator == 47 or separator == 92
         let prefix = stringSlice(folder, 0, index)
         if prefix != "" and not makeSingleFolder(prefix)
           return false
         end
       end
     end
-    if not makeSingleFolder(folder)
-      return false
-    end
-    return isFolderWritable(folder)
+    return makeSingleFolder(folder) and isFolderWritable(folder)
   end
 
   function renameObjectFileAtomic(sourcePath: String, destinationPath: String) returns Bool effects [ffi]
@@ -186,16 +181,35 @@ namespace shell.object_cache
   function removeObjectFileQuietly(path: String) returns Bool effects [ffi]
   do
     var buffer = emptyObjectPathBuffer()
-    if not fillObjectPathBuffer(path, edit buffer)
+    return fillObjectPathBuffer(path, edit buffer) and remove(edit buffer) == 0 as Int32
+  end
+
+  private function copyBinaryFile(sourcePath: String, destinationPath: String) returns Bool effects [alloc, ffi]
+  do
+    let payload = match readBinaryFileBytes(sourcePath)
+      case None
+        return false
+      case Some(found)
+        found
+    end
+    let stream = openStreamWithMode(destinationPath, 1)
+    if stream == 0 as UInt64
       return false
     end
-    return unlink(edit buffer) == 0 as Int32
+    for index in 0..bytesLength(payload)
+      if fputc(bytesGet(payload, index) as Int32, stream) < 0 as Int32
+        let _ = fclose(stream)
+        let _ = removeObjectFileQuietly(destinationPath)
+        return false
+      end
+    end
+    return fclose(stream) == 0 as Int32
   end
 
   -- Reads up to 16 leading bytes and verifies valid object magic + minimum size.
   function hasValidObjectFileHeader(path: String) returns Bool effects [alloc, ffi]
   do
-    let stream = openBinaryStream(path, false)
+    let stream = openStreamWithMode(path, 0)
     if stream == 0 as UInt64
       return false
     end
@@ -214,7 +228,7 @@ namespace shell.object_cache
   -- Writes raw bytes to `path` using binary stdio (for self-contained tests without native_cli.c).
   function writeRawFileBytes(path: String, content: String) returns Bool effects [ffi]
   do
-    let stream = openBinaryStream(path, true)
+    let stream = openStreamWithMode(path, 1)
     if stream == 0 as UInt64
       return false
     end
@@ -227,12 +241,11 @@ namespace shell.object_cache
     return fclose(stream) == 0 as Int32
   end
 
-  -- Computes the full SHA-256 hex digest of any readable file's raw bytes (`.a`, `.o`, `.so`, `.dylib`).
-  function sha256RawFileBytes(path: String) returns String effects [alloc, ffi]
+  private function readBinaryFileBytes(path: String) returns Option<Bytes> effects [alloc, ffi]
   do
-    let stream = openBinaryStream(path, false)
+    let stream = openStreamWithMode(path, 0)
     if stream == 0 as UInt64
-      return ""
+      return None
     end
     var payload = bytesNew()
     while true
@@ -243,39 +256,38 @@ namespace shell.object_cache
       bytesPush(edit payload, nextByte as UInt8)
     end
     let _ = fclose(stream)
-    return sha256HexBytes(payload)
+    return Some(payload)
+  end
+
+  -- Computes the full SHA-256 hex digest of any readable file's raw bytes (`.a`, `.o`, `.so`, `.dylib`).
+  function sha256RawFileBytes(path: String) returns String effects [alloc, ffi]
+  do
+    return match readBinaryFileBytes(path)
+      case None
+        ""
+      case Some(payload)
+        sha256HexBytes(payload)
+    end
   end
 
   -- Computes the full SHA-256 hex digest of an object file after verifying its header and minimum size.
   function sha256ObjectFile(path: String) returns String effects [alloc, ffi]
   do
-    let stream = openBinaryStream(path, false)
-    if stream == 0 as UInt64
-      return ""
+    return match readBinaryFileBytes(path)
+      case None
+        ""
+      case Some(payload)
+        if isValidObjectPayloadBytes(payload)
+          sha256HexBytes(payload)
+        else
+          ""
+        end
     end
-    var payload = bytesNew()
-    while true
-      let nextByte = fgetc(stream)
-      if nextByte < 0 as Int32
-        break
-      end
-      bytesPush(edit payload, nextByte as UInt8)
-    end
-    let _ = fclose(stream)
-    if not isValidObjectPayloadBytes(payload)
-      return ""
-    end
-    return sha256HexBytes(payload)
-  end
-
-  private function isLowerHexByte(byteValue: Int) returns Bool
-  do
-    return byteValue >= 48 and byteValue <= 57 or byteValue >= 97 and byteValue <= 102
   end
 
   function readObjectDigestFile(path: String) returns String effects [alloc, ffi]
   do
-    let stream = openBinaryStream(path, false)
+    let stream = openStreamWithMode(path, 0)
     if stream == 0 as UInt64
       return ""
     end
@@ -287,7 +299,8 @@ namespace shell.object_cache
         break
       end
       let value = nextByte as Int
-      if bytesLength(digestBytes) >= 64 or not isLowerHexByte(value)
+      let validHex = value >= 48 and value <= 57 or value >= 97 and value <= 102
+      if bytesLength(digestBytes) >= 64 or not validHex
         overflow = true
         break
       end
@@ -300,58 +313,94 @@ namespace shell.object_cache
     return bytesToString(digestBytes)
   end
 
-  private function writeObjectDigestFile(path: String, digest: String) returns Bool effects [ffi]
+  -- Resolves `<key>.ref` to its self-verifying `blobs/<sha256>.o` path, or empty if missing/corrupt.
+  function resolveVerifiedCachedObjectPath(objectPath: String) returns String effects [alloc, ffi]
   do
-    if stringLength(digest) != 64
-      return false
+    let expectedHash = readObjectDigestFile(objectCacheReferencePath(objectPath))
+    if expectedHash == ""
+      return ""
     end
-    let stream = openBinaryStream(path, true)
-    if stream == 0 as UInt64
-      return false
+    let blobPath = objectCacheBlobPath(objectPath, expectedHash)
+    if sha256ObjectFile(blobPath) != expectedHash
+      return ""
     end
-    var wroteAll = true
-    for index in 0..64
-      if fputc(stringByteAt(digest, index) as Int32, stream) < 0 as Int32
-        wroteAll = false
-        break
-      end
-    end
-    return fclose(stream) == 0 as Int32 and wroteAll
+    return blobPath
   end
 
-  -- Verifies both valid object format/size and exact full-file SHA-256 match against `<path>.sha256`.
+  -- Verifies `<key>.ref` points to a valid `blobs/<sha256>.o` whose full-file SHA-256 matches its name.
   function verifyCachedObjectIntegrity(objectPath: String) returns Bool effects [alloc, ffi]
   do
-    let expected = readObjectDigestFile(objectCacheDigestPath(objectPath))
-    if expected == ""
-      return false
-    end
-    let actual = sha256ObjectFile(objectPath)
-    return actual != "" and actual == expected
+    return resolveVerifiedCachedObjectPath(objectPath) != ""
   end
 
-  -- Atomically publishes a temporary object and its `<final>.sha256` sidecar into the cache.
-  -- Preserves `temporaryPath` intact on any failure so callers own fallback staging and cleanup.
+  private function publishContentBlob(target: ObjectPublishTarget) returns Bool effects [alloc, ffi]
+  do
+    let blobPath = objectCacheBlobPath(target.finalPath, target.contentHash)
+    if sha256ObjectFile(blobPath) == target.contentHash
+      return true
+    end
+    let blobTemporary = objectCacheBlobsFolder(target.finalPath) + "/" + runtimeSourceBasename(target.temporaryPath)
+    if not copyBinaryFile(target.temporaryPath, blobTemporary)
+      return false
+    end
+    if renameObjectFileAtomic(blobTemporary, blobPath)
+      return true
+    end
+    if sha256ObjectFile(blobPath) == target.contentHash
+      let _ = removeObjectFileQuietly(blobTemporary)
+      return true
+    end
+    if regularFileExistsOnDisk(blobPath) and removeObjectFileQuietly(blobPath) and renameObjectFileAtomic(blobTemporary, blobPath)
+      return true
+    end
+    let _ = removeObjectFileQuietly(blobTemporary)
+    return false
+  end
+
+  private function publishContentReference(target: ObjectPublishTarget, temporaryReference: String) returns Bool
+    effects [alloc, ffi]
+  do
+    let finalReference = objectCacheReferencePath(target.finalPath)
+    if renameObjectFileAtomic(temporaryReference, finalReference)
+      return true
+    end
+    if resolveVerifiedCachedObjectPath(target.finalPath) != ""
+      let _ = removeObjectFileQuietly(temporaryReference)
+      return true
+    end
+    if regularFileExistsOnDisk(finalReference) and removeObjectFileQuietly(finalReference) and renameObjectFileAtomic(temporaryReference, finalReference)
+      return true
+    end
+    let _ = removeObjectFileQuietly(temporaryReference)
+    return false
+  end
+
+  -- Lock-free, self-verifying publication into `blobs/<sha256>.o` followed by atomic `<key>.ref` rename.
+  -- Copies into `blobs/` before renaming so `temporaryPath` stays untouched if `<key>.ref` fails.
   function commitCachedObjectAtomic(temporaryPath: String, finalPath: String) returns Bool effects [alloc, ffi]
   do
-    let digest = sha256ObjectFile(temporaryPath)
-    if digest == ""
+    let contentHash = sha256ObjectFile(temporaryPath)
+    if contentHash == ""
       return false
     end
-    let temporaryDigest = objectCacheDigestPath(temporaryPath)
-    let finalDigest = objectCacheDigestPath(finalPath)
-    if not writeObjectDigestFile(temporaryDigest, digest)
-      let _ = removeObjectFileQuietly(temporaryDigest)
+    let parentFolder = objectCacheParentFolder(finalPath)
+    if parentFolder != "" and not isFolderWritable(parentFolder) or not ensureObjectCacheFolder(objectCacheBlobsFolder(finalPath))
       return false
     end
-    if not renameObjectFileAtomic(temporaryDigest, finalDigest)
-      let _ = removeObjectFileQuietly(temporaryDigest)
+    let temporaryReference = objectCacheTemporaryReferencePath(temporaryPath)
+    if stringLength(contentHash) != 64 or not writeRawFileBytes(temporaryReference, contentHash)
+      let _ = removeObjectFileQuietly(temporaryReference)
       return false
     end
-    if not renameObjectFileAtomic(temporaryPath, finalPath)
-      let _ = removeObjectFileQuietly(finalDigest)
+    let target = ObjectPublishTarget(temporaryPath, finalPath, contentHash)
+    if not publishContentBlob(target)
+      let _ = removeObjectFileQuietly(temporaryReference)
       return false
     end
+    if not publishContentReference(target, temporaryReference)
+      return false
+    end
+    let _ = removeObjectFileQuietly(temporaryPath)
     return true
   end
 end

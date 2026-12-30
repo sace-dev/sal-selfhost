@@ -1,4 +1,4 @@
-// WebGPU capability detection, automatic WebGL2 fragment/render-pass fallback, and HiDPI canvas sizing.
+// WebGPU capability detection, deferred probing, automatic WebGL2 fallback, and HiDPI canvas sizing.
 export { compileWebGl2Pipeline, createWebGl2RenderPass } from "./gpu_webgl2_pass.mjs";
 
 const DEFAULT_WEBGL2_VERTEX = `#version 300 es
@@ -11,13 +11,22 @@ void main() {
   gl_Position = vec4(position, 0.0, 1.0);
 }`;
 
-export function detectGpuBackend(navigatorLike = globalThis.navigator, canvasLike = null) {
-  if (navigatorLike?.gpu && typeof navigatorLike.gpu.requestAdapter === "function") {
-    return "webgpu";
-  }
-  if (canvasLike && typeof canvasLike.getContext === "function" && canvasLike.getContext("webgl2")) {
-    return "webgl2";
-  }
+// Probes WebGPU adapter & device WITHOUT touching any HTMLCanvasElement to prevent canvas lockout.
+export async function probeWebGpuAsync(navigatorLike = globalThis.navigator) {
+  if (!navigatorLike?.gpu || typeof navigatorLike.gpu.requestAdapter !== "function") return null;
+  try {
+    const adapter = await navigatorLike.gpu.requestAdapter();
+    if (!adapter || typeof adapter.requestDevice !== "function") return null;
+    const device = await adapter.requestDevice();
+    if (!device) return null;
+    return { adapter, device, preferredFormat: navigatorLike.gpu.getPreferredCanvasFormat?.() || "bgra8unorm" };
+  } catch { return null; }
+}
+
+export function detectGpuBackend(navigatorLike = globalThis.navigator, canvasLike = null, options = {}) {
+  if (navigatorLike?.gpu && typeof navigatorLike.gpu.requestAdapter === "function") return "webgpu";
+  if (options.deferCanvas === true) return typeof globalThis.WebGL2RenderingContext !== "undefined" ? "webgl2" : "simulated";
+  if (canvasLike && typeof canvasLike.getContext === "function" && canvasLike.getContext("webgl2")) return "webgl2";
   return "simulated";
 }
 
@@ -56,9 +65,7 @@ export function createWebGl2FragmentRenderer(canvas, fragmentSource) {
       gl.viewport(0, 0, width, height);
       gl.useProgram(program);
       if (frameUniform) gl.uniform4f(frameUniform, input.timeSeconds, input.deltaSeconds, width, height);
-      if (pointerUniform) {
-        gl.uniform4f(pointerUniform, input.pointerHorizontal, input.pointerVertical, input.pointerDown ? 1 : 0, input.frameIndex);
-      }
+      if (pointerUniform) gl.uniform4f(pointerUniform, input.pointerHorizontal, input.pointerVertical, input.pointerDown ? 1 : 0, input.frameIndex);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
     dispose() { gl.deleteProgram(program); },
@@ -76,13 +83,8 @@ export function attachCanvasSurface(canvas, width, height, options = {}) {
     const pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-    if (canvas.style) {
-      canvas.style.width = `${cssWidth}px`;
-      canvas.style.height = `${cssHeight}px`;
-    }
-    surface.width = pixelWidth;
-    surface.height = pixelHeight;
-    surface.dpr = dpr;
+    if (canvas.style) { canvas.style.width = `${cssWidth}px`; canvas.style.height = `${cssHeight}px`; }
+    surface.width = pixelWidth; surface.height = pixelHeight; surface.dpr = dpr;
     return { width: pixelWidth, height: pixelHeight, dpr };
   };
   syncSize();
@@ -94,9 +96,6 @@ export function attachCanvasSurface(canvas, width, height, options = {}) {
   const onResize = () => syncSize();
   windowLike?.addEventListener?.("resize", onResize);
   surface.syncSize = syncSize;
-  surface.dispose = () => {
-    observer?.disconnect?.();
-    windowLike?.removeEventListener?.("resize", onResize);
-  };
+  surface.dispose = () => { observer?.disconnect?.(); windowLike?.removeEventListener?.("resize", onResize); };
   return surface;
 }

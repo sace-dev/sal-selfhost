@@ -7,6 +7,10 @@ namespace backends.devices.glsl
 
   use backends::devices::glsl_expr
 
+  use backends::devices::glsl_strip
+
+  use backends::devices::glsl_webgl
+
   use backends::devices::gpu_math
 
   use backends::devices::gpu_stages
@@ -18,6 +22,42 @@ namespace backends.devices.glsl
   use backends::devices::statements
 
   use util::text
+
+  choice GlslProfile
+    Glsl450
+    GlslEssl300
+  end
+
+  record GlslEmitOptions
+    profile: GlslProfile
+    omitFault: Bool
+  end
+
+  function defaultGlslOptions() returns GlslEmitOptions
+  do
+    return GlslEmitOptions(Glsl450, false)
+  end
+
+  function essl300GlslOptions() returns GlslEmitOptions
+  do
+    return GlslEmitOptions(GlslEssl300, true)
+  end
+
+  private function filterGlslRecords(records: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration> effects [alloc]
+  do
+    return match records
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let declaration = unbox(head)
+        let rest = filterGlslRecords(unbox(tail))
+        if ir::simd_operations::isSimdTypeName(declaration.name) or isGpuBuiltinContainerName(declaration.name)
+          rest
+        else
+          MirCons(head, own(rest))
+        end
+    end
+  end
 
   private function glslStruct(edit writer: DeviceWriter, declaration: MirRecordDeclaration) returns String effects [alloc]
   do
@@ -99,12 +139,17 @@ namespace backends.devices.glsl
     return text
   end
 
-  function printGlslShaders(code: DeviceCode, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+  private function printGlslWithOptions(
+    code: DeviceCode,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    options: GlslEmitOptions
+  ) returns Result<String, String>
     effects [alloc]
   do
     var writer = deviceWriterFor(LanguageGlsl, code)
     let noShaders: MirSeq<GpuShaderDescriptor> = MirNil
     writer.shaderMode = shaders != noShaders
+    let multiStage = options.profile == GlslEssl300 and isMultiStageEssl300(shaders)
     var pieces: List<String> = listNew()
     listPush(edit pieces, gpuChoiceDeclarations(edit writer, code.choices))
     var records = code.records
@@ -114,7 +159,9 @@ namespace backends.devices.glsl
           break
         case MirCons(head, tail)
           let declaration = unbox(head)
-          listPush(edit pieces, glslStruct(edit writer, declaration))
+          if not ir::simd_operations::isSimdTypeName(declaration.name) and not isGpuBuiltinContainerName(declaration.name)
+            listPush(edit pieces, glslStruct(edit writer, declaration))
+          end
           records = unbox(tail)
       end
     end
@@ -128,7 +175,11 @@ namespace backends.devices.glsl
           let definition = unbox(head)
           let text = match findExactGpuShader(shaders, definition.name)
             case Some(shader)
-              glslShaderEntry(edit writer, definition, shader)
+              if options.profile == GlslEssl300
+                glslEssl300ShaderEntry(edit writer, Essl300EntryRequest(definition, shader, multiStage))
+              else
+                glslShaderEntry(edit writer, definition, shader)
+              end
             case None
               glslFunction(edit writer, definition)
           end
@@ -139,12 +190,55 @@ namespace backends.devices.glsl
     if writer.failure != ""
       return Err(writer.failure)
     end
+    if options.profile == GlslEssl300
+      if listHas(writer.features, "glsl_f16")
+        return Err("target glsl-es300 does not support Float16 (GL_EXT_shader_explicit_arithmetic_types_float16)")
+      end
+      return Ok(glslEssl300Prologue(writer) + joinText(pieces, ""))
+    end
     return Ok(glslPrologue(writer) + joinText(pieces, ""))
+  end
+
+  function printGlslShaders(code: DeviceCode, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    return printGlslWithOptions(code, shaders, defaultGlslOptions())
   end
 
   function printGlsl(code: DeviceCode) returns Result<String, String> effects [alloc]
   do
     return printGlslShaders(code, MirNil)
+  end
+
+  function emitGlslWithOptions(
+    program: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    options: GlslEmitOptions
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let compiled = match backends::devices::gpu_pipeline::compileDeviceModule(program, shaders, backends::devices::gpu_lower::GpuLowerOptions(backends::caps::TargetGlsl, backends::devices::wgsl::moduleHasHostMain(program.functions), 0, true))
+      case Err(reason)
+        return Err(reason)
+      case Ok(module)
+        module
+    end
+    var cleanModule = MirModule(filterGlslRecords(compiled.lowered.records), compiled.module.choices, compiled.module.externs, compiled.module.functions, compiled.module.trapSites)
+    if options.profile == GlslEssl300
+      let profileFailure = validateGlslEssl300(cleanModule, shaders)
+      if profileFailure != ""
+        return Err(profileFailure)
+      end
+    end
+    if options.omitFault or options.profile == GlslEssl300
+      cleanModule = stripMirTrapsModule(cleanModule)
+    end
+    match prepareDevice(cleanModule, LanguageGlsl, true)
+      case Err(reason)
+        return Err(reason)
+      case Ok(prepared)
+        return printGlslWithOptions(prepared, shaders, options)
+    end
   end
 
   -- Emit `program` as a GLSL 4.50 function library with the same `sal_fault` protocol as WGSL.
@@ -156,17 +250,25 @@ namespace backends.devices.glsl
   function emitGlslShaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
     effects [alloc]
   do
-    let compiled = match backends::devices::gpu_pipeline::compileDeviceModule(program, shaders, backends::devices::gpu_lower::GpuLowerOptions(backends::caps::TargetGlsl, backends::devices::wgsl::moduleHasHostMain(program.functions), 0, true))
-      case Err(reason)
-        return Err(reason)
-      case Ok(module)
-        module
-    end
-    match prepareDevice(compiled.module, LanguageGlsl, true)
-      case Err(reason)
-        return Err(reason)
-      case Ok(prepared)
-        return printGlslShaders(prepared, shaders)
-    end
+    return emitGlslWithOptions(program, shaders, defaultGlslOptions())
+  end
+
+  -- Emit `program` as WebGL2 GLSL ES 3.00 (`#version 300 es`), omitting desktop-only `sal_fault` SSBOs.
+  function emitGlslEssl300(program: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return emitGlslEssl300Shaders(program, MirNil)
+  end
+
+  function emitGlslEssl300Shaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    return emitGlslWithOptions(program, shaders, essl300GlslOptions())
+  end
+
+  -- Emit `program` as desktop GLSL 4.50 with runtime fault traps omitted (`--no-fault`).
+  function emitGlslUnchecked(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    return emitGlslWithOptions(program, shaders, GlslEmitOptions(Glsl450, true))
   end
 end

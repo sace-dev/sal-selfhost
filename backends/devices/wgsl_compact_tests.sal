@@ -1,0 +1,190 @@
+namespace backends.devices.wgsl_compact_tests
+  use types::mir
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use backends::caps
+
+  use backends::devices::common_tests
+
+  use backends::devices::names
+
+  use backends::devices::wgsl
+
+  use util::text
+
+  private function countLinePrefix(text: String, prefix: String) returns Int effects [alloc]
+  do
+    var matches = 0
+    let length = stringLength(text)
+    var start = 0
+    for index in 0..length
+      if stringByteAt(text, index) == 10
+        let line = stringSlice(text, start, index)
+        if startsWith(line, prefix)
+          matches = matches + 1
+        end
+        start = index + 1
+      end
+    end
+    return matches
+  end
+
+  private function emitWgslWithMode(source: String, emitFaultChecks: Bool) returns Result<String, String> effects [alloc]
+  do
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    if listLength(checked.diagnostics) > 0
+      return Err("unchecked: " + listGet(checked.diagnostics, 0).message)
+    end
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    if listLength(lowered.errors) > 0
+      return Err("lower-error: " + listGet(lowered.errors, 0))
+    end
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    return emitWgslWithFault(lowered.module, shaders, emitFaultChecks)
+  end
+
+  test "WGSL compaction: pure multi-expression compute emits SSA let with zero local vars" effects [alloc]
+  do
+    let source = "function energy(px: Float32, py: Float32, pz: Float32, vx: Float32, vy: Float32, vz: Float32) returns Float32\n" + "do\n" + "  let r2 = px * px + py * py + pz * pz + 0.01\n" + "  let invR = 1.0 / f32Sqrt(r2)\n" + "  let speed2 = vx * vx + vy * vy + vz * vz\n" + "  let kinetic = 0.5 * speed2\n" + "  let potential = -1.5 * invR\n" + "  return kinetic + potential\n" + "end\n"
+    let text = emitted(LanguageWgsl, source)
+    assertEq(countLinePrefix(text, "    var "), 0)
+    assert(containsText(text, "    let r2_sal"))
+    assert(containsText(text, "    let kinetic_sal"))
+    assert(containsText(text, "    return "))
+  end
+
+  test "WGSL compaction: immutable snapshot of mutable variable is never reordered past mutation" effects [alloc]
+  do
+    let source = "function snapshotOrder(seed: Int32) returns Int32\n" + "do\n" + "  var counter: Int32 = seed\n" + "  let before: Int32 = counter\n" + "  counter = counter + 5\n" + "  return before + counter\n" + "end\n"
+    let text = emitted(LanguageWgsl, source)
+    assertEq(countLinePrefix(text, "    var "), 1)
+    assert(containsText(text, "    var counter_sal"))
+    assert(containsText(text, "    let before_sal"))
+    assert(containsText(text, "before_sal"))
+    let beforeDeclaration = findTextPosition(text, "let before_sal")
+    let counterMutation = findTextPosition(text, "counter_sal2 = ")
+    assert(beforeDeclaration >= 0)
+    assert(counterMutation > beforeDeclaration)
+  end
+
+  private function findTextPosition(text: String, needle: String) returns Int
+  do
+    let total = stringLength(text)
+    let needleLength = stringLength(needle)
+    if needleLength == 0 or needleLength > total
+      return -1
+    end
+    var position = 0
+    while position + needleLength <= total
+      var matches = true
+      for delta in 0..needleLength
+        if stringByteAt(text, position + delta) != stringByteAt(needle, delta)
+          matches = false
+          break
+        end
+      end
+      if matches
+        return position
+      end
+      position = position + 1
+    end
+    return -1
+  end
+
+  test "WGSL compaction: dynamically indexed fixed array stays var while scalar temps become let" effects [alloc]
+  do
+    let source = "function lookup(cells: Array<Int32, 4>, index: Int32) returns Int32\n" + "do\n" + "  let table = cells\n" + "  return table[index]\n" + "end\n"
+    let text = emitted(LanguageWgsl, source)
+    assert(containsText(text, "var saved_sal4: array<i32, 4> = table_sal3;"))
+    assert(containsText(text, "return saved_sal4[index_sal2];"))
+    assertEq(countLinePrefix(text, "    var "), 1)
+  end
+
+  test "WGSL unchecked: emitWgslUnchecked and emitWgslWithFault false omit sal_fault cleanly" effects [alloc]
+  do
+    let shaderSource = "gpu compute(workgroup = (64, 1, 1)) function scaleBuffer(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let value = storageReadAt(input, lane)\n" + "  storageWriteAt(edit output, lane, value * 2.0 + 1.0)\n" + "end\n"
+    match emitWgslWithMode(shaderSource, true)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(checkedText)
+        assert(containsText(checkedText, "sal_fault"))
+        assert(containsText(checkedText, "sal_lane_faulted"))
+    end
+    match emitWgslWithMode(shaderSource, false)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(uncheckedText)
+        assert(not containsText(uncheckedText, "sal_fault"))
+        assert(not containsText(uncheckedText, "sal_lane_faulted"))
+        assert(not containsText(uncheckedText, "sal_record_fault"))
+        assert(containsText(uncheckedText, "@compute @workgroup_size(64, 1, 1)"))
+        assert(containsText(uncheckedText, "sal_ns_4demo11scaleBuffer_output["))
+        assertEq(countLinePrefix(uncheckedText, "    var "), 0)
+    end
+
+    let arithmeticSource = "function addPair(left: Int32, right: Int32) returns Int32\n" + "do\n" + "  return left + right\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + arithmeticSource + "end\n")
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    match emitWgslUnchecked(lowered.module, MirNil)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(uncheckedText)
+        assert(not containsText(uncheckedText, "sal_fault"))
+        assert(containsText(uncheckedText, "return (left_sal1 + right_sal2);"))
+        assertEq(countLinePrefix(uncheckedText, "    var "), 0)
+    end
+  end
+
+  test "WGSL unchecked: storageReadWriteAt strips bounds checks and sal_fault" effects [alloc]
+  do
+    let shaderSource = "gpu compute(workgroup = (64, 1, 1)) function addInPlace(edit buffer: StorageReadWrite<Float32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let current = storageReadWriteAt(buffer, lane)\n" + "  storageWriteAt(edit buffer, lane, current + 1.0)\n" + "end\n"
+    match emitWgslWithMode(shaderSource, true)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(checkedText)
+        assert(containsText(checkedText, "sal_fault"))
+        assert(containsText(checkedText, "sal_lane_faulted"))
+    end
+    match emitWgslWithMode(shaderSource, false)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(uncheckedText)
+        assert(not containsText(uncheckedText, "sal_fault"))
+        assert(not containsText(uncheckedText, "sal_lane_faulted"))
+        assert(not containsText(uncheckedText, "sal_record_fault"))
+        assert(containsText(uncheckedText, "sal_ns_4demo10addInPlace_buffer["))
+        assertEq(countLinePrefix(uncheckedText, "    var "), 0)
+    end
+  end
+
+  test "WGSL compaction: mutable variable named returnValue stays var" effects [alloc]
+  do
+    let source = "function accumulateReturnValue(seed: Int32) returns Int32\n" + "do\n" + "  var returnValue: Int32 = seed\n" + "  returnValue = returnValue + 1\n" + "  return returnValue\n" + "end\n"
+    let text = emitted(LanguageWgsl, source)
+    assert(containsText(text, "    var returnValue_sal"))
+    assert(containsText(text, "returnValue_sal2 = "))
+    assertEq(countLinePrefix(text, "    var "), 1)
+  end
+
+  test "WGSL compaction: wrapping integer literals stay materialized at runtime" effects [alloc]
+  do
+    let source = "function wrapMaxUInt32() returns UInt32\n" + "do\n" + "  return wrappingAdd(4294967295 as UInt32, 1 as UInt32)\n" + "end\n" + "function wrapMinInt32() returns Int32\n" + "do\n" + "  return wrappingSub(-2147483648 as Int32, 1 as Int32)\n" + "end\n"
+    let text = emitted(LanguageWgsl, source)
+    assert(not containsText(text, "4294967295u + 1u"))
+    assert(not containsText(text, "i32(-2147483648) - 1i"))
+    assert(containsText(text, "4294967295u"))
+    assert(containsText(text, "i32(-2147483648)"))
+    assertEq(countLinePrefix(text, "    var "), 0)
+  end
+end

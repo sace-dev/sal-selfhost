@@ -1,0 +1,330 @@
+namespace backends.devices.wgsl_compact
+  use backends::devices::wgsl_compact_rules
+
+  use backends::devices::wgsl_ssa_scan
+
+  use backends::devices::wgsl_ssa_tokens
+
+  use util::text
+
+  record InlineCandidate
+    indent: String
+    name: String
+    typeText: String
+    valueText: String
+    wrappedText: String
+  end
+
+  private function splitLines(text: String) returns List<String> effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    let length = stringLength(text)
+    var start = 0
+    for index in 0..length
+      if stringByteAt(text, index) == 10
+        listPush(edit lines, stringSlice(text, start, index))
+        start = index + 1
+      end
+    end
+    if start < length
+      listPush(edit lines, stringSlice(text, start, length))
+    end
+    return lines
+  end
+
+  private function joinLines(lines: List<WgslParsedLine>) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    for index in 0..listLength(lines)
+      bytesAppend(edit output, bytesFromString(renderWgslLine(listGet(lines, index))))
+      bytesPush(edit output, 10 as UInt8)
+    end
+    return bytesToString(output)
+  end
+
+  private function promoteImmutableBindings(lines: List<WgslParsedLine>, scan: WgslBodyScan) returns List<WgslParsedLine>
+    effects [alloc]
+  do
+    var promoted: List<WgslParsedLine> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      match line.kind
+        case WgslLineMutable(name, typeText, valueText)
+          if not listHas(scan.mutableNames, name)
+            listPush(edit promoted, WgslParsedLine(line.indent, line.trimmed, WgslLineImmutable(name, typeText, valueText)))
+          else
+            listPush(edit promoted, line)
+          end
+        else
+          listPush(edit promoted, line)
+      end
+    end
+    return promoted
+  end
+
+  private function resolveReplacement(name: String, sources: List<String>, replacements: List<String>) returns String
+  do
+    var current = name
+    for step in 0..8
+      var changed = false
+      for index in 0..listLength(sources)
+        if listGet(sources, index) == current
+          current = listGet(replacements, index)
+          changed = true
+          break
+        end
+      end
+      if not changed
+        break
+      end
+    end
+    return current
+  end
+
+  private function applyAllReplacements(
+    line: WgslParsedLine,
+    sources: List<String>,
+    replacements: List<String>
+  ) returns WgslParsedLine
+    effects [alloc]
+  do
+    var current = line
+    for index in 0..listLength(sources)
+      let change = TokenReplacement(listGet(sources, index), listGet(replacements, index))
+      current = substituteInParsedLine(current, change)
+    end
+    return current
+  end
+
+  private function propagateTrivialCopies(lines: List<WgslParsedLine>, scan: WgslBodyScan) returns List<WgslParsedLine>
+    effects [alloc]
+  do
+    var sources: List<String> = listNew()
+    var replacements: List<String> = listNew()
+    var kept: List<WgslParsedLine> = listNew()
+    for index in 0..listLength(lines)
+      let updated = applyAllReplacements(listGet(lines, index), sources, replacements)
+      var dropped = false
+      match updated.kind
+        case WgslLineImmutable(name, typeText, valueText)
+          if isCompilerTemporaryName(name) and declarationCountOf(scan, name) == 1 and not startsWith(typeText, "array<")
+            let resolved = resolveReplacement(valueText, sources, replacements)
+            let immutableCopy = isValidWgslIdentifier(resolved) and resolved != name and isImmutableLocalOrParameter(scan, resolved)
+            if immutableCopy or isNonIntegerWgslLiteral(resolved)
+              listPush(edit sources, name)
+              listPush(edit replacements, resolved)
+              dropped = true
+            end
+          end
+        else
+          let _ = 0
+      end
+      if not dropped
+        listPush(edit kept, updated)
+      end
+    end
+    return kept
+  end
+
+  private function flushPendingCandidates(edit pending: List<InlineCandidate>, edit kept: List<WgslParsedLine>) effects [alloc]
+  do
+    for index in 0..listLength(pending)
+      let item = listGet(pending, index)
+      listPush(edit kept, WgslParsedLine(item.indent, "", WgslLineImmutable(item.name, item.typeText, item.valueText)))
+    end
+    pending = listNew()
+  end
+
+  private function isLoopOrScopeBoundary(line: WgslParsedLine) returns Bool
+  do
+    return match line.kind
+      case WgslLineOther
+        startsWith(line.trimmed, "for ") or startsWith(line.trimmed, "while ") or startsWith(line.trimmed, "}") or startsWith(line.trimmed, "loop") or startsWith(line.trimmed, "break") or startsWith(line.trimmed, "continue")
+      else
+        false
+    end
+  end
+
+  private function applyPendingToLine(line: WgslParsedLine, edit pending: List<InlineCandidate>) returns WgslParsedLine
+    effects [alloc]
+  do
+    var current = line
+    var remaining: List<InlineCandidate> = listNew()
+    for index in 0..listLength(pending)
+      let item = listGet(pending, index)
+      let next = substituteInParsedLine(current, TokenReplacement(item.name, item.wrappedText))
+      if renderWgslLine(next) != renderWgslLine(current)
+        current = next
+      else
+        listPush(edit remaining, item)
+      end
+    end
+    pending = remaining
+    return current
+  end
+
+  private function inlineSingleUsePureTemporaries(lines: List<WgslParsedLine>, scan: WgslBodyScan) returns List<WgslParsedLine>
+    effects [alloc]
+  do
+    let uses = buildUseCountTable(lines)
+    var pending: List<InlineCandidate> = listNew()
+    var kept: List<WgslParsedLine> = listNew()
+    for index in 0..listLength(lines)
+      let raw = listGet(lines, index)
+      if isLoopOrScopeBoundary(raw)
+        flushPendingCandidates(edit pending, edit kept)
+        listPush(edit kept, raw)
+      else
+        let updated = applyPendingToLine(raw, edit pending)
+        var deferred = false
+        match updated.kind
+          case WgslLineImmutable(name, typeText, valueText)
+            if isCompilerTemporaryName(name) and declarationCountOf(scan, name) == 1 and useCountOf(uses, name) == 1 and not startsWith(typeText, "array<") and isPureInlineExpression(valueText, scan)
+              let candidate = InlineCandidate(updated.indent, name, typeText, valueText, wrapExpressionIfNeeded(valueText))
+              listPush(edit pending, candidate)
+              deferred = true
+            end
+          else
+            let _ = 0
+        end
+        if not deferred
+          let needsFlush = match updated.kind
+            case WgslLineImmutable(_, _, valueText)
+              not isPureInlineExpression(valueText, scan)
+            case WgslLineMutable(_, _, valueText)
+              not isPureInlineExpression(valueText, scan)
+            else
+              true
+          end
+          if needsFlush
+            flushPendingCandidates(edit pending, edit kept)
+          end
+          listPush(edit kept, updated)
+        end
+      end
+    end
+    flushPendingCandidates(edit pending, edit kept)
+    return kept
+  end
+
+  private function mergeAdjacentTemporaries(lines: List<WgslParsedLine>, scan: WgslBodyScan) returns List<WgslParsedLine>
+    effects [alloc]
+  do
+    let uses = buildUseCountTable(lines)
+    var merged: List<WgslParsedLine> = listNew()
+    let total = listLength(lines)
+    var index = 0
+    while index < total
+      let current = listGet(lines, index)
+      var collapsed = false
+      if index + 1 < total
+        let next = listGet(lines, index + 1)
+        if current.indent == next.indent
+          match current.kind
+            case WgslLineImmutable(name, _, valueText)
+              if isCompilerTemporaryName(name) and declarationCountOf(scan, name) == 1 and useCountOf(uses, name) == 1
+                match next.kind
+                  case WgslLineReturn(returned)
+                    if returned == name
+                      listPush(edit merged, WgslParsedLine(next.indent, "", WgslLineReturn(valueText)))
+                      index = index + 2
+                      collapsed = true
+                    end
+                  case WgslLineImmutable(targetName, targetType, targetValue)
+                    if targetValue == name
+                      listPush(edit merged, WgslParsedLine(next.indent, "", WgslLineImmutable(targetName, targetType, valueText)))
+                      index = index + 2
+                      collapsed = true
+                    end
+                  case WgslLineMutable(targetName, targetType, targetValue)
+                    if targetValue == name
+                      listPush(edit merged, WgslParsedLine(next.indent, "", WgslLineMutable(targetName, targetType, valueText)))
+                      index = index + 2
+                      collapsed = true
+                    end
+                  else
+                    let _ = 0
+                end
+              end
+            else
+              let _ = 0
+          end
+        end
+      end
+      if not collapsed
+        listPush(edit merged, current)
+        index = index + 1
+      end
+    end
+    return merged
+  end
+
+  function compactWgslFunctionBody(parameterText: String, body: String) returns String effects [alloc]
+  do
+    let rawLines = splitLines(body)
+    var parsed: List<WgslParsedLine> = listNew()
+    for index in 0..listLength(rawLines)
+      listPush(edit parsed, parseWgslLine(listGet(rawLines, index)))
+    end
+    let scan = scanWgslBody(parameterText, parsed)
+    var current = promoteImmutableBindings(parsed, scan)
+    current = propagateTrivialCopies(current, scan)
+    current = inlineSingleUsePureTemporaries(current, scan)
+    current = mergeAdjacentTemporaries(current, scan)
+    current = mergeAdjacentTemporaries(current, scan)
+    return joinLines(current)
+  end
+
+  private function extractFunctionParameterText(header: String) returns String effects [alloc]
+  do
+    let openRound = findTextFrom(header, "(", 0)
+    if openRound < 0
+      return ""
+    end
+    var depth = 0
+    let length = stringLength(header)
+    for index in openRound..length
+      let code = stringByteAt(header, index)
+      if code == 40
+        depth = depth + 1
+      else if code == 41
+        depth = depth - 1
+        if depth == 0
+          return stringSlice(header, openRound + 1, index)
+        end
+      end
+    end
+    return ""
+  end
+
+  function compactWgslFunctionText(functionText: String) returns String effects [alloc]
+  do
+    let marker = if startsWith(functionText, "fn ")
+      0
+    else
+      let nested = findTextFrom(functionText, "\nfn ", 0)
+      if nested < 0
+        -1
+      else
+        nested + 1
+      end
+    end
+    if marker < 0
+      return functionText
+    end
+    let bodyStart = findTextFrom(functionText, " {\n", marker)
+    if bodyStart < 0
+      return functionText
+    end
+    let bodyEnd = findTextFrom(functionText, "\n}\n", bodyStart + 3)
+    if bodyEnd < 0
+      return functionText
+    end
+    let headerLine = stringSlice(functionText, marker, bodyStart)
+    let parameterText = extractFunctionParameterText(headerLine)
+    let prefix = stringSlice(functionText, 0, bodyStart + 3)
+    let body = stringSlice(functionText, bodyStart + 3, bodyEnd + 1)
+    let suffix = stringSlice(functionText, bodyEnd + 1, stringLength(functionText))
+    return prefix + compactWgslFunctionBody(parameterText, body) + suffix
+  end
+end

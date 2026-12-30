@@ -33,21 +33,36 @@ namespace shell.native_entry
     slotIndex: Int
   end
 
+  private record RuntimeCacheUnit
+    unitLabel: String
+    builtinRuntime: Bool
+  end
+
   private function disabledObjectCacheSession(disabled: Bool, lldAvailable: Bool) returns ObjectCacheSession
   do
     return ObjectCacheSession(disabled, lldAvailable, "", "", "", "", "", "", "", false, false)
   end
 
-  private function readObjectCacheEnvironment() returns EnvironmentState effects [alloc, ffi]
+  private function readEnvironmentState(name: String) returns EnvironmentState effects [alloc, ffi]
   do
-    if not isEnvironmentVariableDefined("SAL_OBJ_CACHE_DIR")
+    if not isEnvironmentVariableDefined(name)
       return EnvironmentMissing
     end
-    let configured = environmentText("SAL_OBJ_CACHE_DIR")
+    let configured = environmentText(name)
     if configured == ""
       return EnvironmentEmpty
     end
     return EnvironmentValue(configured)
+  end
+
+  private function readObjectCacheEnvironment() returns EnvironmentState effects [alloc, ffi]
+  do
+    return readEnvironmentState("SAL_OBJ_CACHE_DIR")
+  end
+
+  private function readGlobalCacheEnvironment() returns GlobalCacheEnvironment effects [alloc, ffi]
+  do
+    return GlobalCacheEnvironment(readEnvironmentState("SAL_CACHE_DIR"), environmentText("XDG_CACHE_HOME"), environmentText("HOME"), environmentText("LOCALAPPDATA"))
   end
 
   -- Probes whether Clang can invoke lld on non-Darwin platforms so GNU ld never sees lld-only flags.
@@ -135,24 +150,75 @@ namespace shell.native_entry
     return compilerSemanticStamp() + ":" + stampText(compilerStamp(executablePath))
   end
 
-  -- Computes a length-framed SHA-256 over the full contents of all runtime source files.
+  -- Computes a length-framed SHA-256 over the basenames and full contents of all runtime source files
+  -- so runtime objects reuse the global cache across different working directories and SAL_RUNTIME paths.
   private function hashRuntimeSourcePaths(paths: List<String>) returns String effects [alloc, ffi]
   do
     if listLength(paths) == 0
       return ""
     end
-    var payload = bytesFromString("sal-runtime-sources-v1\n")
+    var payload = bytesFromString("sal-runtime-sources-v2\n")
     for index in 0..listLength(paths)
       let sourcePath = listGet(paths, index)
       let handle = nativeReadFile(asStrSlice(sourcePath))
       if handle == 0
         return ""
       end
+      let label = runtimeSourceBasename(sourcePath)
       let content = nativeText(handle)
-      bytesAppend(edit payload, bytesFromString(integerText(stringLength(sourcePath)) + ":" + sourcePath + "\n"))
+      bytesAppend(edit payload, bytesFromString(integerText(stringLength(label)) + ":" + label + "\n"))
       bytesAppend(edit payload, bytesFromString(integerText(stringLength(content)) + ":" + content + "\n"))
     end
     return sha256HexBytes(payload)
+  end
+
+  -- Soundness digest containing only flags that affect compiled pure-SAL runtime objects,
+  -- including --builtin-runtime, independent of workspace sal.toml/sal.lock or entry flags.
+  private function buildRuntimePolicyDigest(build: SymbolBuild, builtinRuntime: Bool) returns String effects [alloc, ffi]
+  do
+    var parts: List<String> = listNew()
+    listPush(edit parts, "verify=" + verifyModeText(symbolVerifyMode(build)))
+    listPush(edit parts, "elide=" + elisionProverVersion())
+    listPush(edit parts, builtinRuntimePolicyTag(builtinRuntime))
+    listPush(edit parts, policyFlagPart("size", build.sizeMode))
+    listPush(edit parts, policyFlagPart("nodeadstrip", build.noDeadStrip))
+    listPush(edit parts, policyFlagPart("release", build.isRelease))
+    if build.isRelease
+      listPush(edit parts, "optimization=" + integerText(build.optimization))
+      listPush(edit parts, policyFlagPart("debug", build.emitDebug))
+    end
+    return joinText(parts, "|")
+  end
+
+  private function devRuntimePolicyCacheKey(
+    edit session: SymbolSession,
+    target: RuntimeCacheUnit,
+    runnerSources: List<String>
+  ) returns String
+    effects [alloc, ffi]
+  do
+    let savedPolicy = session.objectCache.policyDigest
+    session.objectCache.policyDigest = buildRuntimePolicyDigest(session.build, target.builtinRuntime)
+    let key = devRuntimeCacheKey(session, target.unitLabel, runnerSources)
+    session.objectCache.policyDigest = savedPolicy
+    return key
+  end
+
+  private function releaseRuntimeCacheKey(
+    edit session: SymbolSession,
+    target: RuntimeCacheUnit,
+    sources: List<String>
+  ) returns String
+    effects [alloc, ffi]
+  do
+    if session.objectCache.disabled or session.objectCache.folder == ""
+      return ""
+    end
+    let savedPolicy = session.objectCache.policyDigest
+    session.objectCache.policyDigest = buildRuntimePolicyDigest(session.build, target.builtinRuntime)
+    let key = runtimeObjectCacheKey(session, target.unitLabel, hashRuntimeSourcePaths(sources))
+    session.objectCache.policyDigest = savedPolicy
+    return key
   end
 
   private function buildSymbolPolicyDigest(build: SymbolBuild) returns String effects [alloc, ffi]
@@ -166,41 +232,13 @@ namespace shell.native_entry
     else
       "elide=none"
     end)
-    listPush(edit parts, if build.emitNoalias
-      "noalias=1"
-    else
-      "noalias=0"
-    end)
-    listPush(edit parts, if build.emitDebug
-      "debug=1"
-    else
-      "debug=0"
-    end)
-    listPush(edit parts, if build.isRelease
-      "release=1"
-    else
-      "release=0"
-    end)
-    listPush(edit parts, if build.noRuntime
-      "noruntime=1"
-    else
-      "noruntime=0"
-    end)
-    listPush(edit parts, if build.sizeMode
-      "size=1"
-    else
-      "size=0"
-    end)
-    listPush(edit parts, if build.noDeadStrip
-      "nodeadstrip=1"
-    else
-      "nodeadstrip=0"
-    end)
-    listPush(edit parts, if build.noThinning
-      "thin=0"
-    else
-      "thin=1"
-    end)
+    listPush(edit parts, policyFlagPart("noalias", build.emitNoalias))
+    listPush(edit parts, policyFlagPart("debug", build.emitDebug))
+    listPush(edit parts, policyFlagPart("release", build.isRelease))
+    listPush(edit parts, policyFlagPart("noruntime", build.noRuntime))
+    listPush(edit parts, policyFlagPart("size", build.sizeMode))
+    listPush(edit parts, policyFlagPart("nodeadstrip", build.noDeadStrip))
+    listPush(edit parts, policyFlagPart("thin", not build.noThinning))
     if listLength(build.linkLibraries) > 0
       listPush(edit parts, "links=" + encodeLengthPrefixedItems(build.linkLibraries))
     end
@@ -217,26 +255,20 @@ namespace shell.native_entry
     return "policy=" + readWorkspacePolicyStamp() + "|verify=" + verifyModeText(verifyMode) + "|mode=native-test"
   end
 
-  private function fallbackRuntimeObjectCacheFolder() returns String effects [alloc, ffi]
+  private function resolveWritableCachePath(preferred: String, fallbackSuffix: String) returns String effects [alloc, ffi]
   do
-    let runtimeCache = nativeRuntimeCache()
-    if runtimeCache == 0
-      return ""
-    end
-    return nativeText(runtimeCache) + "/obj"
-  end
-
-  private function resolveWritableCacheFolder(config: ObjectCacheConfig) returns String effects [alloc, ffi]
-  do
-    let preferred = resolveObjectCacheFolder(config)
     if preferred == ""
       return ""
     end
     if ensureObjectCacheFolder(preferred)
       return preferred
     end
-    let fallback = fallbackRuntimeObjectCacheFolder()
-    if fallback != "" and fallback != preferred and ensureObjectCacheFolder(fallback)
+    let runtimeCache = nativeRuntimeCache()
+    if runtimeCache == 0
+      return ""
+    end
+    let fallback = nativeText(runtimeCache) + fallbackSuffix
+    if fallback != preferred and ensureObjectCacheFolder(fallback)
       return fallback
     end
     return ""
@@ -251,13 +283,11 @@ namespace shell.native_entry
       hostTriple()
     end
     let lldAvailable = not build.noRuntime and probeLldAvailable(triple)
-    let environmentState = readObjectCacheEnvironment()
-    let explicitlyDisabled = build.noCache or environmentState == EnvironmentEmpty
-    if explicitlyDisabled
+    let config = ObjectCacheConfig(build.noCache, readObjectCacheEnvironment(), explicitFolder, "", readGlobalCacheEnvironment())
+    if isObjectCacheDisabled(config)
       return disabledObjectCacheSession(true, lldAvailable)
     end
-    let config = ObjectCacheConfig(false, environmentState, explicitFolder, "")
-    let folder = resolveWritableCacheFolder(config)
+    let folder = resolveWritableCachePath(resolveObjectCacheFolder(config), "/obj")
     if folder == ""
       return disabledObjectCacheSession(false, lldAvailable)
     end
@@ -265,22 +295,17 @@ namespace shell.native_entry
     if clangIdentity == ""
       return disabledObjectCacheSession(false, lldAvailable)
     end
-    var thinLtoFolder = resolveThinLtoCacheFolder(config)
-    if thinLtoFolder != "" and not ensureObjectCacheFolder(thinLtoFolder)
-      thinLtoFolder = ""
-    end
+    let thinLtoFolder = resolveWritableCachePath(resolveThinLtoCacheFolder(config), "/thinlto")
     return ObjectCacheSession(false, lldAvailable, folder, thinLtoFolder, symbolCompilerIdentity(build.executablePath), buildSymbolPolicyDigest(build), triple, readSanitizerFlags(), clangIdentity, false, false)
   end
 
   private function openTestObjectCache(build: TestBuild) returns ObjectCacheSession effects [alloc, ffi]
   do
-    let environmentState = readObjectCacheEnvironment()
-    let explicitlyDisabled = build.noCache or environmentState == EnvironmentEmpty
-    if explicitlyDisabled
+    let config = ObjectCacheConfig(build.noCache, readObjectCacheEnvironment(), "", "", readGlobalCacheEnvironment())
+    if isObjectCacheDisabled(config)
       return disabledObjectCacheSession(true, false)
     end
-    let config = ObjectCacheConfig(false, environmentState, "", "")
-    let folder = resolveWritableCacheFolder(config)
+    let folder = resolveWritableCachePath(resolveObjectCacheFolder(config), "/obj")
     if folder == ""
       return disabledObjectCacheSession(false, false)
     end
@@ -298,15 +323,16 @@ namespace shell.native_entry
 
   private function copyVerifiedObjectAtomic(sourcePath: String, destinationPath: String) returns Bool effects [alloc, ffi]
   do
-    let expected = readObjectDigestFile(objectCacheDigestPath(sourcePath))
+    let expected = readObjectDigestFile(objectCacheReferencePath(sourcePath))
     if expected == ""
       return false
     end
-    let sourceDigest = sha256ObjectFile(sourcePath)
+    let blobPath = objectCacheBlobPath(sourcePath, expected)
+    let sourceDigest = sha256ObjectFile(blobPath)
     if sourceDigest == "" or sourceDigest != expected
       return false
     end
-    if nativeKeepFile(asStrSlice(sourcePath), asStrSlice(destinationPath)) == 0
+    if nativeKeepFile(asStrSlice(blobPath), asStrSlice(destinationPath)) == 0
       return false
     end
     return sha256ObjectFile(destinationPath) == expected
@@ -334,7 +360,7 @@ namespace shell.native_entry
     for index in startIndex..listLength(pending)
       let temporaryPath = listGet(pending, index).temporaryPath
       let _ = removeObjectFileQuietly(temporaryPath)
-      let _ = removeObjectFileQuietly(objectCacheDigestPath(temporaryPath))
+      let _ = removeObjectFileQuietly(objectCacheTemporaryReferencePath(temporaryPath))
     end
   end
 
@@ -358,8 +384,13 @@ namespace shell.native_entry
     for index in 0..listLength(pending)
       let item = listGet(pending, index)
       if commitCachedObjectAtomic(item.temporaryPath, item.cachedPath)
-        listSet(edit objectPaths, item.slotIndex, item.cachedPath)
-      else if fallbackStageTemporaryObject(item.temporaryPath, item.destinationPath)
+        let resolvedPath = resolveVerifiedCachedObjectPath(item.cachedPath)
+        if resolvedPath != ""
+          listSet(edit objectPaths, item.slotIndex, resolvedPath)
+          continue
+        end
+      end
+      if fallbackStageTemporaryObject(item.temporaryPath, item.destinationPath)
         listSet(edit objectPaths, item.slotIndex, item.destinationPath)
       else
         cleanupPendingCompilesFrom(pending, index)

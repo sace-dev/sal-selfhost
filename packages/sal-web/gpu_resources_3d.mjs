@@ -1,6 +1,7 @@
-// Browser WebGPU/WebGL2 3D depth textures, 32-byte Reversed-Z render pipelines, and 3D PBR/shadow bind groups.
+// Browser WebGPU/WebGL2 3D depth textures, cached 32-byte Reversed-Z render pipelines, and 3D PBR/shadow bind groups.
 import { hasBalancedDelims, stripWgslComments } from "./gpu_wgsl_parse.mjs";
 import { compileWebGl2Pipeline } from "./gpu_wgsl_glsl.mjs";
+import { getCachedBindGroupLayout, getCachedPipeline, putCachedPipeline } from "./gpu_cache.mjs";
 
 const VERTEX_3D_LAYOUT = [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x3" }, { shaderLocation: 2, offset: 24, format: "float32x2" }] }];
 
@@ -31,12 +32,13 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
       const key = BigInt(deviceId), entry = devices.get(key), code = readSlice(wgslPtr, wgslLen);
       if (!entry || !code) return 0n;
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen);
-      const format = resolveFormat(formatCode, entry), clean = stripWgslComments(code), f = Number(flags);
-      if (!hasBalancedDelims(clean)) return 0n;
+      const format = resolveFormat(formatCode, entry), f = Number(flags), cacheKey = `3d\0${vsEntry}\0${fsEntry}\0${format}\0${f}\0${code}`;
+      const hit = getCachedPipeline(entry, cacheKey);
+      if (hit) { const id = allocHandle(); renderPipelines.set(id, { deviceId: key, ...hit }); return id; }
+      if (!hasBalancedDelims(stripWgslComments(code))) return 0n;
       const depthWriteEnabled = (f & 1) !== 0, reversedDepth = (f & 2) !== 0, cullBack = (f & 4) !== 0;
       const depthOnly = (f & 8) !== 0 || !fsEntry, alphaEnabled = (f & 16) !== 0;
-      const depthCompare = reversedDepth ? "greater-equal" : "less-equal";
-      const cullMode = cullBack ? "back" : "none";
+      const depthCompare = reversedDepth ? "greater-equal" : "less-equal", cullMode = cullBack ? "back" : "none";
       try {
         let pipeline = null, program = null, gl = null, vertexGlsl = null, fragmentGlsl = null;
         if (entry.device) {
@@ -62,13 +64,12 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
             program = compiled.program; vertexGlsl = compiled.vertexGlsl; fragmentGlsl = compiled.fragmentGlsl;
           }
         }
-        const id = allocHandle();
-        renderPipelines.set(id, {
-          deviceId: key, pipeline, program, glProgram: program, gl, vertexGlsl, fragmentGlsl,
+        const cached = putCachedPipeline(entry, cacheKey, {
+          pipeline, program, glProgram: program, gl, vertexGlsl, fragmentGlsl,
           wgslSource: code, code, vsEntry, fsEntry, format, vertexBuffers: VERTEX_3D_LAYOUT,
           is3d: true, depthWriteEnabled, reversedDepth, cullBack, depthOnly,
         });
-        return id;
+        const id = allocHandle(); renderPipelines.set(id, { deviceId: key, ...cached }); return id;
       } catch { return 0n; }
     },
     sal_gpu_create_bind_group_3d(deviceId, pipelineId, groupIndex, uniformBufId, materialBufId, albedoTexId, shadowTexId) {
@@ -92,8 +93,8 @@ export function createSalGpuResources3dHost(state, resolveFormat, alphaBlend, sa
           const shadowSampler = sTex.sampler ?? (entry.device ? entry.device.createSampler(sTex.isDepth ? shadowSamplerDesc : samplerDesc) : null);
           if (shadowSampler) entries.push({ binding: 5, resource: shadowSampler });
         }
-        const id = allocHandle();
-        const bindGroup = entry.device && pipe.pipeline ? entry.device.createBindGroup({ layout: pipe.pipeline.getBindGroupLayout(Number(groupIndex)), entries }) : null;
+        const id = allocHandle(), layout = getCachedBindGroupLayout(entry, pipe, groupIndex);
+        const bindGroup = entry.device && layout ? entry.device.createBindGroup({ layout, entries }) : null;
         bindGroups.set(id, { deviceId: key, bindGroup, groupIndex: Number(groupIndex), resourceKind: 4, uniformBufId: uKey, materialBufId: mKey, albedoTexId: aKey, shadowTexId: sKey });
         return id;
       } catch { return -3n; }

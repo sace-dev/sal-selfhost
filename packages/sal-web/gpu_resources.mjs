@@ -1,7 +1,8 @@
-// Browser WebGPU render pipeline (with WGSL stage validation + vertex layout inference + WebGL2 compilation), RGBA8 texture, and bind-group host imports.
+// Browser WebGPU render pipeline (cached + WGSL validation + WebGL2 fallback), RGBA8 texture, and bind-group host imports.
 import { hasBalancedDelims, parseWgslVertexLayout, stripWgslComments, validateWgslRenderStages } from "./gpu_wgsl_parse.mjs";
 import { compileWebGl2Pipeline } from "./gpu_wgsl_glsl.mjs";
 import { createSalGpuResources3dHost } from "./gpu_resources_3d.mjs";
+import { getCachedBindGroupLayout, getCachedPipeline, putCachedPipeline } from "./gpu_cache.mjs";
 export { parseWgslVertexLayout, validateWgslRenderStages };
 
 const ALPHA_BLEND = { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } };
@@ -26,7 +27,10 @@ export function createSalGpuResourcesHost(state) {
       const key = BigInt(deviceId), entry = devices.get(key), code = readSlice(wgslPtr, wgslLen);
       if (!entry || !code) return 0n;
       const vsEntry = readSlice(vsPtr, vsLen) || "vs_main", fsEntry = readSlice(fsPtr, fsLen) || "fs_main";
-      const format = resolveFormat(formatCode, entry), clean = stripWgslComments(code), isGlsl = clean.includes("#version 300 es");
+      const format = resolveFormat(formatCode, entry), cacheKey = `2d\0${vsEntry}\0${fsEntry}\0${format}\0${code}`;
+      const hit = getCachedPipeline(entry, cacheKey);
+      if (hit) { const id = allocHandle(); renderPipelines.set(id, { deviceId: key, ...hit }); return id; }
+      const clean = stripWgslComments(code), isGlsl = clean.includes("#version 300 es");
       if (!hasBalancedDelims(clean)) return 0n;
       let vertexBuffers = [], hasColorOutput = true;
       if (!isGlsl) { const checked = validateWgslRenderStages(code, vsEntry, fsEntry); if (!checked.ok) return 0n; vertexBuffers = checked.buffers; hasColorOutput = checked.hasColorOutput; }
@@ -44,13 +48,14 @@ export function createSalGpuResourcesHost(state) {
           gl = getWebGl2Context?.(entry) ?? null;
           if (gl) { const compiled = compileWebGl2Pipeline(gl, code, vsEntry, fsEntry); if (!compiled?.program) return 0n; program = compiled.program; vertexGlsl = compiled.vertexGlsl; fragmentGlsl = compiled.fragmentGlsl; }
         }
-        const id = allocHandle(); renderPipelines.set(id, { deviceId: key, pipeline, program, glProgram: program, gl, vertexGlsl, fragmentGlsl, wgslSource: code, code, vsEntry, fsEntry, format, vertexBuffers }); return id;
+        const cached = putCachedPipeline(entry, cacheKey, { pipeline, program, glProgram: program, gl, vertexGlsl, fragmentGlsl, wgslSource: code, code, vsEntry, fsEntry, format, vertexBuffers });
+        const id = allocHandle(); renderPipelines.set(id, { deviceId: key, ...cached }); return id;
       } catch { return 0n; }
     },
     sal_gpu_release_render_pipeline(deviceId, pipelineId) {
       const key = BigInt(pipelineId), rec = renderPipelines.get(key);
       if (!devices.has(BigInt(deviceId)) || !rec || rec.deviceId !== BigInt(deviceId)) return -1n;
-      if (rec.gl && rec.program) rec.gl.deleteProgram?.(rec.program);
+      if (!rec.cached && rec.gl && rec.program) rec.gl.deleteProgram?.(rec.program);
       renderPipelines.delete(key); return 0n;
     },
     sal_gpu_create_texture_rgba8(deviceId, width, height, rgbaPtr, byteLen) {
@@ -79,7 +84,7 @@ export function createSalGpuResourcesHost(state) {
         if (tex.sampler) entries.push({ binding: 1, resource: tex.sampler });
       } else { return -2n; }
       const id = allocHandle();
-      try { const bindGroup = entry.device && pipe.pipeline ? entry.device.createBindGroup({ layout: pipe.pipeline.getBindGroupLayout(Number(groupIndex)), entries }) : null; bindGroups.set(id, { deviceId: key, bindGroup, groupIndex: Number(groupIndex), resourceKind: kind, resourceId: resKey }); return id; } catch { return -3n; }
+      try { const layout = getCachedBindGroupLayout(entry, pipe, groupIndex); const bindGroup = entry.device && layout ? entry.device.createBindGroup({ layout, entries }) : null; bindGroups.set(id, { deviceId: key, bindGroup, groupIndex: Number(groupIndex), resourceKind: kind, resourceId: resKey }); return id; } catch { return -3n; }
     },
     sal_gpu_create_bind_group_2d(deviceId, pipelineId, groupIndex, uniformBufId, instanceBufId, textureId) {
       const key = BigInt(deviceId), entry = devices.get(key), pipe = renderPipelines.get(BigInt(pipelineId)) ?? pipelines.get(BigInt(pipelineId));
@@ -98,7 +103,7 @@ export function createSalGpuResourcesHost(state) {
         if (iBuf.gpuBuffer) entries.push({ binding: 1, resource: { buffer: iBuf.gpuBuffer } });
         if (tex.view || tex.texture) entries.push({ binding: 2, resource: tex.view ?? tex.texture.createView() });
         if (tex.sampler) entries.push({ binding: 3, resource: tex.sampler });
-        const id = allocHandle(), bindGroup = entry.device && pipe.pipeline ? entry.device.createBindGroup({ layout: pipe.pipeline.getBindGroupLayout(Number(groupIndex)), entries }) : null;
+        const id = allocHandle(), layout = getCachedBindGroupLayout(entry, pipe, groupIndex), bindGroup = entry.device && layout ? entry.device.createBindGroup({ layout, entries }) : null;
         bindGroups.set(id, { deviceId: key, bindGroup, groupIndex: Number(groupIndex), resourceKind: 3, uniformBufId: BigInt(uniformBufId), instanceBufId: BigInt(instanceBufId), textureId: texKey });
         return id;
       } catch { return -3n; }
