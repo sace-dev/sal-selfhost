@@ -1,3 +1,24 @@
+> [!CAUTION]
+> **STOP — ARCHIVED / SUPERSEDED LEGACY REPOSITORY (READ THIS FIRST)**
+>
+> **Do NOT make new feature edits, bug fixes, or package changes in this legacy repository** unless the user **explicitly** asks to inspect historical SAL code or `archive/pre-prune-v0.1`. Redirect all active work to **`Spur-lang/*`** (`/Users/brytoncooper/spur-workspace`).
+>
+> **SAL** has been pruned, rebranded to **Spur** (`.spur`, `https://spur-lang.org`), and split into focused repositories under **`https://github.com/Spur-lang`**:
+>
+> - **`https://github.com/Spur-lang/spur`** — Active self-hosted Spur compiler, runtime, formal verification (Tier 0 / Z3 / Lean 4 / Quint), lean core `stdlib/`, and bundled `tools/spur-pkg/` (replaces `sace-dev/sal-selfhost`).
+> - **`https://github.com/Spur-lang/spur-bootstrap`** — Stage-0 Rust seed compiler for Spur (replaces `sace-dev/sal`).
+> - **`https://github.com/Spur-lang/spur-packages`** — Official general libraries (`csv`, `sqlite`, `toml`, `compress`, `archive`, `http2`, `ws`, `dns`, `tls_pq`, `audio`).
+> - **`https://github.com/Spur-lang/spur-gfx`** — 2D/3D GPU engine, live Metal/Vulkan/WebGPU bindings, and zero-JSPI `spur-web` runtime.
+> - **`https://github.com/Spur-lang/spur-ui`** — Unified Web/Desktop/Mobile UI & routing framework (`spur-mobile`).
+> - **`https://github.com/Spur-lang/spur-ai`** — LLM SDK and `spur::tensor` compute.
+>
+> **Local workspace path (for agents):**
+> - Root workspace: `/Users/brytoncooper/spur-workspace`
+> - Individual repos: `/Users/brytoncooper/spur-workspace/{spur,spur-bootstrap,spur-packages,spur-gfx,spur-ui,spur-ai}`
+> - SACE repos: `spur`, `spur-bootstrap`, `spur-packages`, `spur-gfx`, `spur-ui`, `spur-ai`
+
+---
+
 # SAL Stage 1 Self-Hosted Compiler (`sal-selfhost`)
 
 > **Doing an audit, QA pass, or architecture review?** Read [`docs/AUDIT_GUIDE.md`](docs/AUDIT_GUIDE.md) **first** (alongside [`docs/TENETS.md`](docs/TENETS.md), [`docs/RUST_BRAIN.md`](docs/RUST_BRAIN.md), and [`docs/spec/SEMANTICS.md`](docs/spec/SEMANTICS.md)) — it covers SAL's non-Rust invariants, bootstrap fixed-point rules, FFI vs internal visibility, secret-scrubbing tiers, proof models vs production code, and mandatory verification hygiene.
